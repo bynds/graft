@@ -1,4 +1,11 @@
-use std::{future, ops::Range, time::Duration};
+use std::{
+    fs::File,
+    future,
+    io::Write,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
 use bilrost::{Message, OwnedMessage};
@@ -12,7 +19,7 @@ use opendal::{
     layers::{HttpClientLayer, RetryLayer},
     options::{ReadOptions, WriteOptions},
     raw::HttpClient,
-    services::{Fs, Memory, S3, S3_SCHEME},
+    services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -20,11 +27,22 @@ use thiserror::Error;
 pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
+/// Directory under a filesystem remote's root that holds commit objects
+/// while they are written. Nothing reads it; a crash can leave files here.
+const FS_TMP_DIR: &str = ".tmp";
 const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// Largest commit object this client reads or writes. A commit holds 36
 /// bytes of leaf index per changed page, so this allows about 7 million
 /// changed pages in one commit.
 pub(crate) const MAX_COMMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Most pages one commit may name. A commit published by this client holds
+/// a 36 byte leaf index entry per page, so no commit within
+/// `MAX_COMMIT_BYTES` can name more.
+pub(crate) const MAX_COMMIT_PAGES: usize =
+    (MAX_COMMIT_BYTES / crate::core::commit::LEAF_HASH_ENTRY_SIZE as u64) as usize;
+/// Most entries in a commit's checkpoint list. Writers list at most the
+/// commit's own LSN; each entry costs a reader one re-fetch.
+pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -103,6 +121,66 @@ fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<
     }
 }
 
+/// Publishes a commit object on a filesystem remote, atomically and only if
+/// no object exists at `path` (relative to `root`).
+///
+/// The bytes are written and synced to a temporary file under `root`, on the
+/// same filesystem, then hard-linked to the target. `link` fails if the target
+/// exists, and the target appears with its full contents or not at all. A
+/// crash leaves at most a temporary file behind. The parent directory is
+/// synced so the new name survives a crash. Filesystems without hard links
+/// return an error.
+fn publish_fs_commit(root: &Path, path: &str, bytes: &[u8]) -> opendal::Result<()> {
+    let io_err = |what: &'static str| {
+        move |err: std::io::Error| {
+            opendal::Error::new(ErrorKind::Unexpected, what)
+                .with_context("path", path)
+                .set_source(err)
+        }
+    };
+    let target = root.join(path);
+    let parent = target.parent().expect("commit path has a parent");
+    let tmp_dir = root.join(FS_TMP_DIR);
+    std::fs::create_dir_all(&tmp_dir).map_err(io_err("create temporary directory"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+        .map_err(io_err("create temporary commit file"))?;
+    tmp.write_all(bytes)
+        .map_err(io_err("write temporary commit file"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(io_err("sync temporary commit file"))?;
+
+    let created = !parent.exists();
+    std::fs::create_dir_all(parent).map_err(io_err("create commit directory"))?;
+    let linked = std::fs::hard_link(tmp.path(), &target);
+    // The temporary file is removed when `tmp` is dropped.
+    drop(tmp);
+    match linked {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(
+                opendal::Error::new(ErrorKind::ConditionNotMatch, "commit already exists")
+                    .with_context("path", path)
+                    .set_source(err),
+            );
+        }
+        Err(err) => return Err(io_err("link commit file")(err)),
+    }
+    // Sync the parent so the new entry is durable, and any directories
+    // created for it up to the root.
+    let mut dir = Some(parent);
+    while let Some(d) = dir {
+        File::open(d)
+            .and_then(|f| f.sync_all())
+            .map_err(io_err("sync commit directory"))?;
+        if !created || d == root {
+            break;
+        }
+        dir = d.parent();
+    }
+    Ok(())
+}
+
 impl RemoteErr {
     fn objectstore_err_kind(&self) -> Option<opendal::ErrorKind> {
         if let RemoteErr::ObjectStore(err) = self {
@@ -169,13 +247,20 @@ impl RemoteConfig {
 #[derive(Debug, Clone)]
 pub struct Remote {
     store: Operator,
+    /// The root directory of a filesystem remote, where commits are
+    /// published by Graft rather than through `opendal`.
+    fs_root: Option<PathBuf>,
 }
 
 impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
+        let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
-            RemoteConfig::Fs { root } => Operator::new(Fs::default().root(&root))?.finish(),
+            RemoteConfig::Fs { root } => {
+                fs_root = Some(PathBuf::from(&root));
+                Operator::new(Fs::default().root(&root))?.finish()
+            }
             RemoteConfig::S3Compatible { bucket, prefix } => {
                 let mut builder = S3::default().bucket(&bucket);
                 if let Some(prefix) = prefix {
@@ -205,7 +290,7 @@ impl Remote {
             }
         };
 
-        Ok(Self { store })
+        Ok(Self { store, fs_root })
     }
 
     /// Streams commits by LSN in the same order as the input iterator.
@@ -279,8 +364,13 @@ impl Remote {
         }
     }
 
-    /// Atomically write a commit to the remote, returning
-    /// `RemoteErr::ObjectStore(Error::AlreadyExists)` on a collision
+    /// Atomically write a commit to the remote, returning an error for which
+    /// `RemoteErr::precondition_failed` is true if the LSN is already taken.
+    ///
+    /// A reader sees either no object or the complete commit. On the
+    /// filesystem remote `opendal` cannot give both that and create-only (it
+    /// opens the target with `O_EXCL` and then writes into it), so Graft
+    /// publishes the commit itself with `publish_fs_commit`.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit),
         fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
     )]
@@ -293,6 +383,13 @@ impl Remote {
                 commit: commit.logref(),
                 limit: MAX_COMMIT_BYTES,
             });
+        }
+        if let Some(root) = &self.fs_root {
+            let root = root.clone();
+            return tokio::task::spawn_blocking(move || publish_fs_commit(&root, &path, &bytes))
+                .await
+                .expect("publish_fs_commit task failed")
+                .map_err(RemoteErr::from);
         }
         self.store
             .write_options(
@@ -364,21 +461,43 @@ impl Remote {
         Ok(())
     }
 
-    /// Reads a byte range of a segment
+    /// Reads a byte range of a segment.
+    ///
+    /// Returns `InvalidSegment` unless exactly the requested bytes are read,
+    /// so a segment shorter than its frame index says is an error on every
+    /// backend.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self))]
     pub async fn get_segment_range(&self, sid: &SegmentId, bytes: Range<u64>) -> Result<Bytes> {
         let path = RemotePath::Segment(sid).build();
+        let short = |len: u64| RemoteErr::InvalidSegment {
+            sid: sid.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("requested bytes {bytes:?} of a segment, got {len}"),
+            ),
+        };
+        // OpenDAL's memory backend panics on a range past the end of the
+        // object instead of returning an error, so check the length first.
+        if self.store.info().scheme() == MEMORY_SCHEME {
+            let len = self.store.stat(&path).await?.content_length();
+            if bytes.end > len {
+                return Err(short(len.saturating_sub(bytes.start)));
+            }
+        }
         let buffer = self
             .store
             .read_options(
                 &path,
                 ReadOptions {
-                    range: bytes.into(),
+                    range: bytes.clone().into(),
                     concurrent: REMOTE_CONCURRENCY,
                     ..ReadOptions::default()
                 },
             )
             .await?;
+        if buffer.len() as u64 != bytes.end.saturating_sub(bytes.start) {
+            return Err(short(buffer.len() as u64));
+        }
         Ok(buffer.to_bytes())
     }
 
@@ -413,6 +532,7 @@ impl Remote {
             .await
             .unwrap()
             .into_iter()
+            .filter(|entry| entry.path().trim_end_matches('/') != FS_TMP_DIR)
             .map(|entry| entry.path().split("/").map(|s| s.to_string()).collect_vec())
             .collect_vec();
 
@@ -483,7 +603,7 @@ mod tests {
             .unwrap()
             .layer(HttpClientLayer::new(HttpClient::with(transport)))
             .finish();
-        Remote { store }
+        Remote { store, fs_root: None }
     }
 
     #[test]
@@ -548,6 +668,183 @@ mod tests {
         }
     }
 
+    fn decode_local(commit: &Commit) -> Result<Commit> {
+        let logref = commit.logref();
+        decode_untrusted_commit(commit.encode_to_bytes(), move || logref.clone())
+    }
+
+    fn commit_with_pages(
+        lsn: LSN,
+        page_count: crate::core::PageCount,
+        pages: crate::core::pageset::PageSet,
+        frame_pages: usize,
+    ) -> Commit {
+        use crate::core::commit::{SegmentFrameIdx, SegmentIdx};
+        let values: Vec<_> = pages.iter().collect();
+        let frames = values
+            .chunks(frame_pages)
+            .map(|chunk| SegmentFrameIdx::new(1, *chunk.last().unwrap()))
+            .collect();
+        Commit::new(LogId::random(), lsn, page_count).with_segment_idx(Some(
+            SegmentIdx::new(SegmentId::random(), pages).with_frames(frames),
+        ))
+    }
+
+    #[test]
+    fn huge_compact_pageset_rejected_quickly() {
+        use crate::core::{
+            PageCount, PageIdx,
+            commit::{SegmentFrameIdx, SegmentIdx},
+            pageset::PageSet,
+        };
+        let commit =
+            Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX).with_segment_idx(Some(
+                SegmentIdx::new(
+                    SegmentId::random(),
+                    PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST),
+                )
+                .with_frames(
+                    [SegmentFrameIdx::new(1, PageIdx::LAST)]
+                        .into_iter()
+                        .collect(),
+                ),
+            ));
+        let bytes = commit.encode_to_bytes();
+        assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
+        let logref = commit.logref();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_untrusted_commit(bytes, move || logref.clone()));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("decoding a compact page set of 4 billion pages did not finish in 5s");
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn frame_with_too_many_pages_rejected() {
+        use crate::core::{PageCount, PageIdx, pageset::PageSet};
+        let range = |n| PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(n).unwrap());
+        // A frame of exactly 64 pages is what the writer produces.
+        let ok = commit_with_pages(LSN::FIRST, PageCount::new(128), range(128), 64);
+        decode_local(&ok).unwrap();
+        let bad = commit_with_pages(LSN::FIRST, PageCount::new(65), range(65), 65);
+        let result = decode_local(&bad);
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_list_structure_rejected() {
+        use crate::core::{PageCount, PageIdx, pageset::PageSet};
+        use thin_vec::ThinVec;
+        let lsn = LSN::new(3);
+        let full = || {
+            commit_with_pages(
+                lsn,
+                PageCount::new(3),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(3).unwrap()),
+                64,
+            )
+        };
+        let partial = || {
+            commit_with_pages(
+                lsn,
+                PageCount::new(3),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(2).unwrap()),
+                64,
+            )
+        };
+        let lsns = |v: &[u64]| v.iter().map(|&n| LSN::new(n)).collect::<ThinVec<_>>();
+
+        // What writers produce, and an announcement of older checkpoints.
+        let accepted = [
+            full().with_checkpoints(lsns(&[3])),
+            full().with_checkpoints(lsns(&[1, 3])),
+            partial(),
+            partial().with_checkpoints(lsns(&[1, 2])),
+            Commit::new(LogId::random(), lsn, PageCount::ZERO).with_checkpoints(lsns(&[3])),
+        ];
+        for commit in accepted {
+            decode_local(&commit).unwrap_or_else(|err| panic!("{commit:?}: {err}"));
+        }
+
+        let too_long: Vec<u64> = (1..=MAX_COMMIT_CHECKPOINTS as u64 + 1).collect();
+        let rejected = [
+            ("not increasing", partial().with_checkpoints(lsns(&[2, 1]))),
+            ("duplicate", partial().with_checkpoints(lsns(&[2, 2]))),
+            ("forward reference", partial().with_checkpoints(lsns(&[4]))),
+            ("too long", partial().with_checkpoints(lsns(&too_long))),
+            (
+                "self checkpoint with missing page",
+                partial().with_checkpoints(lsns(&[3])),
+            ),
+            (
+                "self checkpoint without pages",
+                Commit::new(LogId::random(), lsn, PageCount::new(3)).with_checkpoints(lsns(&[3])),
+            ),
+        ];
+        for (case, commit) in rejected {
+            let result = decode_local(&commit);
+            assert!(
+                matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_beyond_page_count_rejected() {
+        use crate::core::{PageCount, PageIdx, commit::LeafHashIndex, pageset::PageSet};
+        let pages = PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(3).unwrap());
+        let result = decode_local(&commit_with_pages(
+            LSN::FIRST,
+            PageCount::new(2),
+            pages.clone(),
+            64,
+        ));
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+
+        // A leaf index must have exactly one entry for each page.
+        let base = commit_with_pages(LSN::FIRST, PageCount::new(3), pages, 64);
+        let entries = |n: u32| {
+            (1..=n)
+                .map(|i| (PageIdx::try_new(i).unwrap(), [0u8; 32]))
+                .collect::<Vec<_>>()
+        };
+        decode_local(
+            &base
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::new(&entries(3))),
+        )
+        .unwrap();
+        for n in [2, 4] {
+            let commit = base
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::new(&entries(n)));
+            let result = decode_local(&commit);
+            assert!(
+                matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+                "{n} entries: {result:?}"
+            );
+        }
+        let no_pages = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(3))
+            .with_leaf_hashes(LeafHashIndex::new(&entries(1)));
+        assert!(matches!(
+            decode_local(&no_pages),
+            Err(RemoteErr::InvalidCommit { .. })
+        ));
+    }
+
     #[tokio::test]
     async fn get_commit_checks_requested_identity() {
         let remote = RemoteConfig::Memory.build().unwrap();
@@ -585,6 +882,133 @@ mod tests {
             b"abcdef"
         );
         assert!(second.unwrap_err().precondition_failed());
+    }
+
+    async fn check_segment_range_past_end(remote: Remote) {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let sid = SegmentId::random();
+        remote
+            .put_segment(&sid, [Bytes::from_static(b"abcdef")])
+            .await
+            .unwrap();
+        assert_eq!(
+            &remote.get_segment_range(&sid, 2..6).await.unwrap()[..],
+            b"cdef"
+        );
+        for range in [0..10, 4..7, 8..10] {
+            let result = AssertUnwindSafe(remote.get_segment_range(&sid, range.clone()))
+                .catch_unwind()
+                .await;
+            let result = result.unwrap_or_else(|_| panic!("range {range:?} panicked"));
+            assert!(result.is_err(), "range {range:?}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn segment_range_past_end_is_an_error() {
+        check_segment_range_past_end(RemoteConfig::Memory.build().unwrap()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs {
+            root: dir.path().to_str().unwrap().to_owned(),
+        };
+        check_segment_range_past_end(config.build().unwrap()).await;
+    }
+
+    fn fs_remote() -> (tempfile::TempDir, Remote) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs {
+            root: dir.path().to_str().unwrap().to_owned(),
+        };
+        let remote = config.build().unwrap();
+        (dir, remote)
+    }
+
+    /// A reader polling the filesystem remote never sees a commit object
+    /// that is empty or partly written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_commit_appears_complete() {
+        use crate::core::{PageCount, PageIdx, commit::LeafHashIndex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, remote) = fs_remote();
+        // About 72 MiB, so the object is written in many pieces. put_commit
+        // does not validate, so the commit needs no matching page set.
+        let entries: Vec<_> = (1..=2_000_000u32)
+            .map(|i| (PageIdx::try_new(i).unwrap(), [7u8; 32]))
+            .collect();
+        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX)
+            .with_leaf_hashes(LeafHashIndex::new(&entries));
+        drop(entries);
+        let expected = commit.encode_to_bytes();
+        let target = dir
+            .path()
+            .join(RemotePath::Commit(commit.log(), commit.lsn()).build());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                loop {
+                    // Read after checking `done`, so a file published just
+                    // before the put returned is still observed.
+                    let finished = done.load(Ordering::Acquire);
+                    if let Ok(bytes) = std::fs::read(&target) {
+                        return Some(bytes);
+                    }
+                    if finished {
+                        return None;
+                    }
+                }
+            })
+        };
+        let put = {
+            let remote = remote.clone();
+            let commit = commit.clone();
+            tokio::spawn(async move { remote.put_commit(&commit).await })
+        };
+        put.await.unwrap().unwrap();
+        done.store(true, Ordering::Release);
+        let first_seen = poller.join().unwrap().expect("commit was never seen");
+        assert_eq!(
+            first_seen.len(),
+            expected.len(),
+            "first observation of the commit object was partial"
+        );
+        assert!(first_seen == expected[..]);
+        // No temporary file is left behind.
+        let tmp = dir.path().join(FS_TMP_DIR);
+        assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+    }
+
+    /// Two writers racing for the same LSN: exactly one wins and the other
+    /// gets a precondition failure. Guards against an overwriting publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_concurrent_put_commit_one_winner() {
+        use crate::core::PageCount;
+        let (_dir, remote) = fs_remote();
+        let log = LogId::random();
+        for round in 0..20 {
+            let lsn = LSN::new(round + 1);
+            let a = Commit::new(log.clone(), lsn, PageCount::new(1));
+            let b = Commit::new(log.clone(), lsn, PageCount::new(2));
+            let (ra, rb) = tokio::join!(
+                tokio::spawn({
+                    let (remote, a) = (remote.clone(), a.clone());
+                    async move { remote.put_commit(&a).await }
+                }),
+                tokio::spawn({
+                    let (remote, b) = (remote.clone(), b.clone());
+                    async move { remote.put_commit(&b).await }
+                }),
+            );
+            let (winner, loser) = match (ra.unwrap(), rb.unwrap()) {
+                (Ok(()), Err(err)) => (a, err),
+                (Err(err), Ok(())) => (b, err),
+                other => panic!("round {round}: expected one winner, got {other:?}"),
+            };
+            assert!(loser.precondition_failed(), "round {round}: {loser:?}");
+            assert_eq!(remote.get_commit(&log, lsn).await.unwrap(), Some(winner));
+        }
     }
 
     #[tokio::test]

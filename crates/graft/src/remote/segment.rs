@@ -1,7 +1,7 @@
 /*
-* Segments are sequences of compressed ZStd frames. All pages in a Segment is stored
-* in order by `PageIdx`.
-*/
+ * Segments are sequences of compressed ZStd frames. All pages in a Segment is stored
+ * in order by `PageIdx`.
+ */
 
 use std::io::{self, Read};
 
@@ -16,7 +16,7 @@ use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndD
 
 /// The maximum number of pages per Frame.
 /// At 4k per page this is 256k
-const FRAME_MAX_PAGES: PageCount = PageCount::new(64);
+pub(crate) const FRAME_MAX_PAGES: PageCount = PageCount::new(64);
 
 /// The ZSTD compression level
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;

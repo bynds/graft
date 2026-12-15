@@ -459,6 +459,9 @@ The page indexes come from the expected page set of the commit, not from the
 segment, which stores pages in order without their indexes. A range that
 holds fewer pages than expected fails at line 7, and data after the expected
 pages fails at line 10. `CheckPage` is the comparison used in Algorithm 3.
+Line 1 itself fails, without decoding anything, when the store returns fewer
+bytes than the frame index gives for the range, as it does for a truncated
+segment object.
 
 This verify-before-store pattern ensures that corrupted or tampered pages
 never enter the local storage layer. The writes are staged in one batch
@@ -724,7 +727,15 @@ object larger than 256 MiB is refused, on read and on write. The commit must
 name the requested log and LSN. Before anything else uses it, its structure
 is validated: the page set must be strictly increasing from 1, and the frame
 index must consist of non-empty frames that partition the page set, with
-sizes that sum without overflow. Decoding and validation run under
+sizes that sum without overflow. Pages are counted while the set is read,
+since a compact encoding can describe billions of pages in a few bytes and
+its stored cardinality is not trusted; validation stops once the commit names
+more than about 7.46 million pages (256 MiB divided by 36 bytes of leaf index
+per page) or a frame holds more than 64 pages. The last page must lie within
+the commit's page count, a nonempty leaf index must have one entry per page,
+and the checkpoint list must be strictly increasing, at most 16 entries long
+and name no later LSN. A commit that lists itself as a checkpoint must
+contain every page of the volume. Decoding and validation run under
 `catch_unwind`, because the page-set library can panic on a malformed
 encoding, and a panic is reported as an invalid commit (Section 7.6).
 
@@ -810,6 +821,12 @@ the pending record must be the one this push wrote. A stale plan is an
 error, not an assertion. A push whose commit would exceed the 256 MiB
 commit limit (36 bytes of leaf index per page, about 7 million changed
 pages) is refused before anything is uploaded.
+
+Commits are published create-only, and a reader sees either no commit object
+or a complete one. On the filesystem remote the client writes and syncs a
+temporary file under the remote root and hard-links it to the commit path,
+which fails if the path already exists; a crash leaves only the temporary
+file, not a truncated commit occupying the LSN.
 
 Before a push commits to source pages, it verifies them against the leaf
 hashes their local commits carry, and it first checks the claimed binding
@@ -1224,9 +1241,6 @@ The following limitations of the current implementation are known and open.
 - **Malformed page sets.** The page-set library can panic on a malformed
   encoding. Containment relies on catching the unwinding panic. In a build
   where panics abort, a malformed commit would terminate the process.
-
-- **Filesystem remote.** The filesystem backend writes a commit object in
-  place, so a concurrent reader can observe a partially written commit.
 
 - **Push across a soft truncate.** A push combines the unpushed local
   commits and keeps only pages within the final page count. Pages beyond

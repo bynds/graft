@@ -19,9 +19,10 @@ use crate::core::{
     pageset::PageSet,
 };
 use crate::derive_newtype_proxy;
+use crate::remote::{MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_PAGES, segment::FRAME_MAX_PAGES};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
-const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
+pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
 
 /// A compact sorted index of per-page leaf hashes.
 ///
@@ -285,48 +286,60 @@ impl Commit {
     ///
     /// Callers at the remote boundary run this under `catch_unwind`, because
     /// the page set library can panic on a malformed encoding.
+    ///
+    /// The work done here is bounded by what a commit may describe, not by
+    /// what its encoding claims: pages are counted as they are read, and the
+    /// walk stops at `MAX_COMMIT_PAGES` pages or `FRAME_MAX_PAGES` pages in
+    /// one frame. A compact page set can name billions of pages in a few
+    /// bytes, so its encoded cardinality is never trusted.
     pub(crate) fn validate_untrusted(&mut self) -> Result<(), &'static str> {
-        let Some(idx) = self.segment_idx.as_mut() else {
-            return Ok(());
-        };
-        let mut owned = Splinter::default();
-        let mut previous = 0u32;
-        for value in idx.pageset.splinter().iter() {
-            if value <= previous {
-                return Err("page set is not strictly increasing from 1");
-            }
-            previous = value;
-            owned.insert(value);
-        }
-        owned.optimize();
-        idx.pageset = PageSet::from(owned);
+        self.validate_untrusted_with(MAX_COMMIT_PAGES)
+    }
 
-        if idx.pageset.is_empty() {
-            return if idx.frames.is_empty() {
-                Ok(())
-            } else {
-                Err("frames without pages")
-            };
+    fn validate_untrusted_with(&mut self, max_pages: usize) -> Result<(), &'static str> {
+        self.validate_checkpoint_list()?;
+        let pages = match self.segment_idx.as_mut() {
+            Some(idx) => idx.rebuild_untrusted(max_pages)?,
+            None => 0,
+        };
+        let pageset = self.segment_idx.as_ref().map(|idx| &idx.pageset);
+        if let Some(last) = pageset.and_then(|set| set.last())
+            && !self.page_count.contains(last)
+        {
+            return Err("page set extends beyond the page count");
         }
-        let mut total = 0u64;
-        let mut last = None;
-        for frame in &idx.frames {
-            if frame.frame_size == 0 {
-                return Err("empty frame");
+        if !self.leaf_hashes.is_empty() {
+            if self.leaf_hashes.len() != pages {
+                return Err("leaf index does not have one entry per page");
             }
-            total = total
-                .checked_add(frame.frame_size)
-                .ok_or("frame sizes overflow")?;
-            if last.is_some_and(|last| frame.last_pageidx <= last) {
-                return Err("frames are not strictly increasing");
+            let pageset = pageset.ok_or("leaf index without pages")?;
+            if !pageset
+                .iter()
+                .eq(self.leaf_hashes.iter().map(|(idx, _)| idx))
+            {
+                return Err("leaf index does not match the page set");
             }
-            if !idx.pageset.contains(frame.last_pageidx) {
-                return Err("frame ends on a page outside the page set");
-            }
-            last = Some(frame.last_pageidx);
         }
-        if last != idx.pageset.last() {
-            return Err("frames do not cover the page set");
+        // The pages are strictly increasing from 1 and at most `page_count`,
+        // so `page_count` of them are exactly `1..=page_count`.
+        if self.is_checkpoint() && pages != self.page_count.to_usize() {
+            return Err("checkpoint does not contain every page");
+        }
+        Ok(())
+    }
+
+    /// A checkpoint list names older LSNs once each, in order, and at most
+    /// the commit's own LSN. Each entry costs a reader a re-fetch, so the list
+    /// is short.
+    fn validate_checkpoint_list(&self) -> Result<(), &'static str> {
+        if self.checkpoints.len() > MAX_COMMIT_CHECKPOINTS {
+            return Err("too many checkpoints");
+        }
+        if !self.checkpoints.iter().tuple_windows().all(|(a, b)| a < b) {
+            return Err("checkpoints are not strictly increasing");
+        }
+        if self.checkpoints.last().is_some_and(|&lsn| lsn > self.lsn) {
+            return Err("checkpoint after the commit");
         }
         Ok(())
     }
@@ -583,6 +596,85 @@ impl SegmentIdx {
             })
     }
 
+    /// Reads every page of an untrusted page set once, replaces the set with
+    /// an owned copy, and checks the frame index against it. Returns the
+    /// number of pages read.
+    ///
+    /// The frame index must partition the page set into non-empty frames of
+    /// at most `FRAME_MAX_PAGES` pages whose sizes sum without overflow. The
+    /// walk stops as soon as a page exceeds `max_pages` or a frame's limit,
+    /// so its cost is bounded whatever the encoding claims.
+    fn rebuild_untrusted(&mut self, max_pages: usize) -> Result<usize, &'static str> {
+        let mut total = 0u64;
+        let mut last = None;
+        for frame in &self.frames {
+            if frame.frame_size == 0 {
+                return Err("empty frame");
+            }
+            total = total
+                .checked_add(frame.frame_size)
+                .ok_or("frame sizes overflow")?;
+            if last.is_some_and(|last| frame.last_pageidx <= last) {
+                return Err("frames are not strictly increasing");
+            }
+            last = Some(frame.last_pageidx);
+        }
+
+        let mut owned = Splinter::default();
+        let mut previous = 0u32;
+        let mut count = 0usize;
+        let mut frames = self.frames.iter().peekable();
+        let mut frame_pages = 0usize;
+        for value in self.pageset.splinter().iter() {
+            if value <= previous {
+                return Err("page set is not strictly increasing from 1");
+            }
+            previous = value;
+            count += 1;
+            if count > max_pages {
+                return Err("page set is too large");
+            }
+            // Local segments have no frames; a remote one is checked below
+            // to have frames whenever it has pages.
+            if !self.frames.is_empty() {
+                while frames
+                    .peek()
+                    .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
+                {
+                    frames.next();
+                    frame_pages = 0;
+                }
+                if frames.peek().is_none() {
+                    return Err("frames do not cover the page set");
+                }
+                frame_pages += 1;
+                if frame_pages > FRAME_MAX_PAGES.to_usize() {
+                    return Err("frame has too many pages");
+                }
+            }
+            owned.insert(value);
+        }
+        owned.optimize();
+        self.pageset = PageSet::from(owned);
+
+        if self.pageset.is_empty() {
+            return if self.frames.is_empty() {
+                Ok(0)
+            } else {
+                Err("frames without pages")
+            };
+        }
+        for frame in &self.frames {
+            if !self.pageset.contains(frame.last_pageidx) {
+                return Err("frame ends on a page outside the page set");
+            }
+        }
+        if last != self.pageset.last() {
+            return Err("frames do not cover the page set");
+        }
+        Ok(count)
+    }
+
     pub fn frame_for_pageidx(&self, pageidx: PageIdx) -> Option<SegmentRangeRef> {
         if !self.pageset.contains(pageidx) {
             return None;
@@ -696,6 +788,25 @@ mod tests {
             data: Bytes::from_static(&[0; LEAF_HASH_ENTRY_SIZE]),
         });
         assert!(Commit::decode(commit.encode_to_bytes()).is_err());
+    }
+
+    #[test]
+    fn untrusted_page_limit_counts_pages_read() {
+        let pageset = PageSet::from_range(pageidx!(1)..=pageidx!(200));
+        let frames = (64..=200)
+            .step_by(64)
+            .chain([200])
+            .map(|last| SegmentFrameIdx::new(1, PageIdx::try_new(last).unwrap()))
+            .collect();
+        let mut commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(200))
+            .with_segment_idx(Some(
+                SegmentIdx::new(SegmentId::random(), pageset).with_frames(frames),
+            ));
+        commit.clone().validate_untrusted_with(200).unwrap();
+        assert_eq!(
+            commit.validate_untrusted_with(199),
+            Err("page set is too large")
+        );
     }
 
     #[test]
