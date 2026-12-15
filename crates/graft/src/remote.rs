@@ -796,6 +796,37 @@ mod tests {
         ))
     }
 
+    /// Found by fuzzing (a libFuzzer timeout): without frames, nothing
+    /// stopped the page walk before `MAX_COMMIT_PAGES`, so a 107 byte commit
+    /// naming every page cost about 10 s of CPU in a release build before it
+    /// was rejected for having no frames.
+    #[test]
+    fn huge_pageset_without_frames_rejected_quickly() {
+        use crate::core::{PageCount, PageIdx, commit::SegmentIdx, pageset::PageSet};
+        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX).with_segment_idx(
+            Some(SegmentIdx::new(
+                SegmentId::random(),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST),
+            )),
+        );
+        let bytes = commit.encode_to_bytes();
+        assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let result = decode_untrusted_commit(bytes, move || commit.logref());
+            let _ = tx.send((result, start.elapsed()));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("decoding a page set without frames did not finish in 5s");
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
     #[test]
     fn huge_compact_pageset_rejected_quickly() {
         use crate::core::{

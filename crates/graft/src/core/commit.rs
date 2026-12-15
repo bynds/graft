@@ -630,23 +630,22 @@ impl SegmentIdx {
             if count > max_pages {
                 return Err("page set is too large");
             }
-            // Local segments have no frames; a remote one is checked below
-            // to have frames whenever it has pages.
-            if !self.frames.is_empty() {
-                while frames
-                    .peek()
-                    .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
-                {
-                    frames.next();
-                    frame_pages = 0;
-                }
-                if frames.peek().is_none() {
-                    return Err("frames do not cover the page set");
-                }
-                frame_pages += 1;
-                if frame_pages > FRAME_MAX_PAGES.to_usize() {
-                    return Err("frame has too many pages");
-                }
+            // Every page lies in a frame. This also rejects a segment with
+            // pages and no frames at its first page: otherwise only
+            // `max_pages` would limit the walk.
+            while frames
+                .peek()
+                .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
+            {
+                frames.next();
+                frame_pages = 0;
+            }
+            if frames.peek().is_none() {
+                return Err("frames do not cover the page set");
+            }
+            frame_pages += 1;
+            if frame_pages > FRAME_MAX_PAGES.to_usize() {
+                return Err("frame has too many pages");
             }
             owned.insert(value);
         }
