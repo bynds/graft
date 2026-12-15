@@ -877,4 +877,93 @@ mod tests {
         assert_eq!(page, Page::test_filled(3));
         assert_eq!(runtime.volume_status(&vid).unwrap().to_string(), "3 r3");
     }
+
+    /// `volume_pull`, `volume_push` and autosync's pull each take the
+    /// volume's sync lock: while the test holds it, none of them proceeds,
+    /// and each completes once it is released.
+    #[test]
+    fn push_and_pull_take_the_volume_sync_lock() {
+        use crate::{core::lsn::LSN, pageidx};
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+        let log = LogId::random();
+        let vid = runtime
+            .volume_open(None, None, Some(log.clone()))
+            .unwrap()
+            .vid;
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        writer
+            .write_page(pageidx!(1), Page::test_filled(1))
+            .unwrap();
+        writer.commit().unwrap();
+
+        type SyncCall = fn(&Runtime, crate::core::VolumeId) -> crate::rt::runtime::Result<()>;
+        let calls: [(&str, SyncCall); 2] = [
+            ("pull", |runtime, vid| runtime.volume_pull(vid)),
+            ("push", |runtime, vid| runtime.volume_push(vid)),
+        ];
+        for (name, call) in calls {
+            let guard = storage.volume_sync_lock(&vid).try_lock_owned().unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let caller = runtime.clone();
+            let call_vid = vid.clone();
+            std::thread::spawn(move || done_tx.send(call(&caller, call_vid)).unwrap());
+            let early = done_rx.recv_timeout(Duration::from_millis(200));
+            assert!(
+                matches!(early, Err(RecvTimeoutError::Timeout)),
+                "{name} must wait for the sync lock: {early:?}"
+            );
+            drop(guard);
+            let result = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(result.is_ok(), "{name}: {result:?}");
+        }
+        assert_eq!(
+            runtime.volume_get(&vid).unwrap().sync().unwrap().remote,
+            LSN::FIRST
+        );
+
+        // Autosync on a second store: its fetch runs, but the pull waits
+        // until the lock is free.
+        let storage_2 = Arc::new(FjallStorage::open_temporary().unwrap());
+        let vid_2 = storage_2
+            .read_write()
+            .volume_open(None, None, Some(log.clone()))
+            .unwrap()
+            .vid;
+        let guard = storage_2.volume_sync_lock(&vid_2).try_lock_owned().unwrap();
+        let runtime_2 = Runtime::new(
+            remote,
+            storage_2.clone(),
+            Some(Duration::from_millis(10)),
+            false,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while runtime_2.get_commit(&log, LSN::FIRST).unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "autosync never fetched"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Several more ticks while the lock is held.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(runtime_2.volume_get(&vid_2).unwrap().sync(), None);
+        drop(guard);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while runtime_2.volume_get(&vid_2).unwrap().sync().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "autosync never pulled"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            runtime_2.volume_get(&vid_2).unwrap().sync().unwrap().remote,
+            LSN::FIRST
+        );
+    }
 }
