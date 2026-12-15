@@ -436,6 +436,15 @@ impl FjallStorage {
     }
 }
 
+/// Whether `landed` is the commit a pre-Merkle writer prepared as `pending`:
+/// its hash, and no Merkle binding this build could check.
+fn is_legacy_landing(pending: &PendingCommit, landed: &Commit) -> bool {
+    !pending.merkle
+        && landed.commit_hash() == Some(&pending.commit_hash)
+        && landed.leaf_hashes.is_empty()
+        && !landed.leaf_hashes_required
+}
+
 /// Where the leaf hashes of a stored commit's pages are, if anywhere.
 #[derive(Debug, Clone)]
 pub(crate) enum PageHashes {
@@ -466,6 +475,24 @@ impl StoredCommit {
             return Err(LogicalErr::UnverifiedLeafIndex { commit: self.header.logref() });
         }
         Ok(())
+    }
+
+    /// Checks a local row that push takes pages or a page count from.
+    ///
+    /// A verified row's pages are checked against its leaf hashes as push
+    /// reads them. An unverified row has nothing to check its pages against,
+    /// so it is accepted only if it claims no binding: an ordinary local
+    /// write, or a legacy commit a permissive fork copied. A row that keeps a
+    /// leaf index inline is refused. A row flagged `leaf_hashes_required`
+    /// must have no pages and the empty-tree hash, as a forked
+    /// page-count-only Merkle commit has. The local log has no policy
+    /// boundary, so only the row's own flag applies.
+    pub(crate) fn check_push_source(&self) -> Result<(), LogicalErr> {
+        if self.verified {
+            return Ok(());
+        }
+        self.refuse_inline_index()?;
+        self.header.check_required_leaf_hashes(None)
     }
 
     pub(crate) fn page_hashes(&self) -> PageHashes {
@@ -1489,6 +1516,37 @@ impl<'a> ReadWriteGuard<'a> {
             .insert(volume.vid.clone(), volume.with_pending_commit(None))
     }
 
+    /// Recognises a pending push of a pre-Merkle writer that landed as
+    /// `landed`, read directly from the remote because the log's policy will
+    /// not admit it to fetched history. If it is that push, the pending
+    /// commit is dropped and `LegacyPendingCommit` returned, as recovery does
+    /// for a fetched copy. `landed` is never stored. Otherwise nothing
+    /// changes and this returns `Ok`.
+    pub fn refuse_landed_legacy_pending(
+        self,
+        vid: &VolumeId,
+        landed: &Commit,
+    ) -> Result<(), FjallStorageErr> {
+        let volume = self.read.volume(vid)?;
+        let Some(pending) = &volume.pending_commit else {
+            return Ok(());
+        };
+        if landed.log != volume.remote
+            || landed.lsn != pending.commit
+            || !is_legacy_landing(pending, landed)
+        {
+            return Ok(());
+        }
+        self.drop_pending_commit(&volume.vid)?;
+        tracing::warn!(
+            "volume {} has a pending push from a pre-Merkle writer that landed at {}/{}; not completing it",
+            volume.vid,
+            volume.remote,
+            pending.commit
+        );
+        Err(LogicalErr::LegacyPendingCommit { vid: volume.vid, commit: landed.logref() }.into())
+    }
+
     /// Attempt to recover a pending commit by checking to see if it's included in the remote log.
     /// There are three outcomes:
     /// 1. the remote log contains a commit with the pending LSN and commit hash -> `remote_commit_success`
@@ -1516,12 +1574,7 @@ impl<'a> ReadWriteGuard<'a> {
                     tracing::debug!("recovery success");
                     Ok(())
                 }
-                Some(commit)
-                    if !pending.merkle
-                        && commit.commit_hash() == Some(&pending.commit_hash)
-                        && commit.leaf_hashes.is_empty()
-                        && !commit.leaf_hashes_required =>
-                {
+                Some(commit) if is_legacy_landing(&pending, &commit) => {
                     // Case 2a: the commit landed, but it was prepared by a
                     // pre-Merkle writer and has no binding this build can
                     // check. Refuse it as divergence is refused, with an
@@ -1856,6 +1909,89 @@ mod tests {
         let storage = FjallStorage::open(dir.path()).unwrap();
         assert!(!is_promoted(&storage, &late));
         assert!(pending.iter().all(|row| is_promoted(&storage, row)));
+    }
+
+    /// A page set whose encoding stores a cardinality one less than the
+    /// pages it iterates: `{1..=10, 300, 301}`, iterated whole, with a
+    /// cardinality of 11. Built from a valid encoding with one cumulative
+    /// count lowered and the checksum footer recomputed, as a writer of
+    /// commit bytes could.
+    fn undercounted_pageset() -> PageSet {
+        use splinter_rs::CowSplinter;
+        let valid =
+            CowSplinter::<bytes::Bytes>::from(Splinter::from_iter((1u32..=10).chain([300, 301])))
+                .encode_to_bytes();
+        let mut body = valid[..valid.len() - 12].to_vec();
+        assert_eq!(body[43], 0x0b, "the encoding changed; find the count again");
+        body[43] -= 1;
+        let mut digest = crc64fast_nvme::Digest::new();
+        digest.write(&body);
+        body.extend_from_slice(&digest.sum64().to_le_bytes());
+        body.extend_from_slice(&valid[valid.len() - 4..]);
+        let set = PageSet::new(CowSplinter::from_bytes(bytes::Bytes::from(body)).unwrap());
+        assert_eq!(set.cardinality(), PageCount::new(11));
+        assert_eq!(set.iter().count(), 12);
+        set
+    }
+
+    /// An inline row whose page set iterates one page more than its stored
+    /// cardinality, with a leaf index and commit hash over the pages that
+    /// cardinality covers. The binding check must see the extra page: the
+    /// row is refused, not promoted, and opening the store does not panic.
+    #[test]
+    fn inline_row_with_undercounted_pageset_is_refused() {
+        use crate::core::CommitHashBuilder;
+        use std::panic::AssertUnwindSafe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogId::random();
+        let sid = SegmentId::random();
+        let page = Page::test_filled(0x21);
+        let pageset = undercounted_pageset();
+        let page_count = PageCount::new(301);
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, page_count);
+        for pageidx in pageset.iter().take(11) {
+            builder.write_page(pageidx, &page);
+        }
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
+        let commit = Commit::new(log.clone(), LSN::FIRST, page_count)
+            .with_segment_idx(Some(SegmentIdx::new(sid, pageset)))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves);
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            seed_old_row(&db, &commit, &page);
+        }
+        let opened = std::panic::catch_unwind(|| FjallStorage::open(dir.path()));
+        let storage = opened
+            .expect("opening the store panicked")
+            .expect("opening the store failed");
+        assert!(
+            !storage
+                .read()
+                .commit_header(&commit.logref())
+                .unwrap()
+                .verified
+        );
+        assert!(matches!(
+            commit.verify_leaf_index(None),
+            Err(LogicalErr::InvalidMerkleCommit { .. })
+        ));
+        // A fork rebinds the row and would store it verified: refused too.
+        let snapshot = Snapshot::new(log, LSN::FIRST..=LSN::FIRST, page_count);
+        let forked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            storage.volume_from_snapshot(&snapshot, false)
+        }))
+        .expect("forking the row panicked");
+        assert!(
+            matches!(
+                forked,
+                Err(FjallStorageErr::LogicalErr(
+                    LogicalErr::InvalidMerkleCommit { .. }
+                ))
+            ),
+            "{forked:?}"
+        );
     }
 
     #[test]

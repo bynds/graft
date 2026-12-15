@@ -488,10 +488,26 @@ impl Remote {
     /// filesystem remote `opendal` cannot give both that and create-only (it
     /// opens the target with `O_EXCL` and then writes into it), so Graft
     /// publishes the commit itself with `FsRemote::publish_commit`.
-    #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit),
+    pub async fn put_commit(&self, commit: &Commit) -> Result<()> {
+        self.put_commit_holding(commit, ()).await
+    }
+
+    /// `put_commit`, keeping `hold` alive until the write has finished.
+    ///
+    /// On the filesystem remote the commit is published on a blocking
+    /// thread, which keeps running if this future is dropped (for example
+    /// when the runtime shuts down). `hold` moves into that thread and is
+    /// dropped only after the publication returns, so a lock passed here is
+    /// not released while a commit may still appear. Elsewhere the write is
+    /// a request owned by this future, and `hold` is dropped with it.
+    #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit, hold),
         fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
     )]
-    pub async fn put_commit(&self, commit: &Commit) -> Result<()> {
+    pub(crate) async fn put_commit_holding<H: Send + 'static>(
+        &self,
+        commit: &Commit,
+        hold: H,
+    ) -> Result<()> {
         let path = RemotePath::Commit(commit.log(), commit.lsn()).build();
         let bytes = commit.encode_to_bytes();
         // Never publish a commit that readers would refuse.
@@ -503,10 +519,16 @@ impl Remote {
         }
         if let Some(fs) = &self.fs_root {
             let fs = fs.clone();
-            return tokio::task::spawn_blocking(move || fs.publish_commit(&path, &bytes))
-                .await
-                .expect("filesystem commit publish task failed")
-                .map_err(RemoteErr::from);
+            return tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                test_hooks::before_fs_publish(&fs.root);
+                let published = fs.publish_commit(&path, &bytes);
+                drop(hold);
+                published
+            })
+            .await
+            .expect("filesystem commit publish task failed")
+            .map_err(RemoteErr::from);
         }
         self.store
             .write_options(
@@ -763,6 +785,44 @@ impl Remote {
             })
             .unwrap()
             .to_string()
+    }
+}
+
+/// Test-only: a hook that runs on the blocking thread of a filesystem
+/// commit publication, before the commit is written, for remotes rooted at
+/// a given directory.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+    static BEFORE_FS_PUBLISH: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+    /// Runs `hook` before each commit publication under `root`.
+    pub(crate) fn set_before_fs_publish(root: &Path, hook: impl Fn() + Send + Sync + 'static) {
+        BEFORE_FS_PUBLISH
+            .lock()
+            .unwrap()
+            // The remote holds its root in canonical form.
+            .push((
+                root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+                Arc::new(hook),
+            ));
+    }
+
+    pub(super) fn before_fs_publish(root: &Path) {
+        let hook = BEFORE_FS_PUBLISH
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(r, _)| r == root)
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 

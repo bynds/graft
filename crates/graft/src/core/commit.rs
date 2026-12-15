@@ -482,12 +482,19 @@ impl Commit {
         {
             return Err(invalid());
         }
+        // Walk the page set itself, not its stored cardinality: a decoded
+        // set can iterate more pages than it counts. Every page must have
+        // its leaf, in order, and none may be left over.
         let mut nodes = Vec::with_capacity(self.leaf_hashes.len());
-        for (pageidx, (leaf_idx, hash)) in segment.pageset.iter().zip(self.leaf_hashes.iter()) {
-            if pageidx != leaf_idx {
+        let mut pages = segment.pageset.iter();
+        for (leaf_idx, hash) in self.leaf_hashes.iter() {
+            if pages.next() != Some(leaf_idx) {
                 return Err(invalid());
             }
-            nodes.push(compute_merkle_node(pageidx, &hash));
+            nodes.push(compute_merkle_node(leaf_idx, &hash));
+        }
+        if pages.next().is_some() {
+            return Err(invalid());
         }
         let root = merkle::root_in_place(nodes).ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);

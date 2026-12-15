@@ -49,7 +49,9 @@ struct RuntimeInner {
 /// runtime: background tasks such as autosync are cancelled at their next
 /// await point (a push cancelled mid-flight is recovered from its pending
 /// record, as after a crash), and blocking tasks already running are waited
-/// for. The dropping thread joins the driver thread, so the storage and remote
+/// for. A filesystem commit publication is such a task; it keeps the
+/// volume's sync lock until it finishes, so nothing acts on the volume while
+/// the cancelled push's commit may still appear. The dropping thread joins the driver thread, so the storage and remote
 /// the tasks held are released when drop returns, unless the drop happens
 /// inside a Tokio runtime context. There a join could block a runtime worker,
 /// or deadlock when the dropping thread is one of the blocking threads the
@@ -384,7 +386,15 @@ impl Runtime {
         let sync_lock = self.storage().volume_sync_lock(&vid);
         let _sync_guard = self.block_on(sync_lock.lock_owned())?;
         let volume = self.inner.storage.read().volume(&vid)?;
-        self.fetch_log(volume.remote.clone(), None, None)?;
+        if let Err(err) = self.fetch_log(volume.remote.clone(), None, None) {
+            if volume.pending_commit.is_none() {
+                return Err(err);
+            }
+            let (storage, remote) = (self.inner.storage.clone(), self.inner.remote.clone());
+            return Err(self.block_on(async move {
+                RemoteCommit::diagnose_failed_recovery_fetch(&storage, &remote, &vid, err).await
+            })?);
+        }
 
         if volume.pending_commit.is_some() {
             self.storage().read_write().recover_pending_commit(&vid)?;
@@ -776,10 +786,18 @@ mod tests {
 
     /// A synchronous pull waits for the volume's sync lock. When the holder
     /// is a task suspended on a timer, as an autosync push is while it
-    /// uploads, the pull must still complete: the runtime the holder runs on
-    /// is driven by the Graft runtime's own thread.
+    /// uploads, the pull must still complete once the holder lets go: the
+    /// runtime the holder runs on is driven by the Graft runtime's own
+    /// thread.
+    ///
+    /// The test proves the pull reached the lock (it holds a reference to
+    /// the volume's mutex), stays pending while the holder sleeps on its
+    /// timer, and completes only after the holder releases the lock.
     #[test]
     fn sync_pull_waits_for_suspended_lock_holder() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::mpsc::RecvTimeoutError;
+
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
@@ -787,20 +805,138 @@ mod tests {
 
         let lock = storage.volume_sync_lock(&vid);
         let (held_tx, held_rx) = std::sync::mpsc::channel();
-        runtime.inner.tokio.spawn(async move {
-            let _guard = lock.lock_owned().await;
-            held_tx.send(()).unwrap();
-            sleep(Duration::from_millis(50)).await;
-        });
+        let release = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        {
+            let (release, released) = (release.clone(), released.clone());
+            runtime.inner.tokio.spawn(async move {
+                let guard = lock.lock_owned().await;
+                held_tx.send(()).unwrap();
+                // Suspended on a timer between checks, never blocking the
+                // runtime's thread.
+                while !release.load(SeqCst) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                released.store(true, SeqCst);
+                drop(guard);
+            });
+        }
         held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done_tx.send(runtime.volume_pull(vid)).unwrap());
+        let pull_vid = vid.clone();
+        std::thread::spawn(move || done_tx.send(runtime.volume_pull(pull_vid)).unwrap());
+
+        // References to the volume's mutex: the registry, the holder's guard
+        // and this probe, plus one once the pull is waiting on it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let probe = storage.volume_sync_lock(&vid);
+            if Arc::strong_count(&probe) == 4 {
+                break;
+            }
+            let early = done_rx.try_recv();
+            assert!(
+                std::time::Instant::now() < deadline && early.is_err(),
+                "the pull never waited on the sync lock: {early:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let early = done_rx.recv_timeout(Duration::from_millis(200));
+        assert!(
+            matches!(early, Err(RecvTimeoutError::Timeout)),
+            "the pull must wait while the holder sleeps: {early:?}"
+        );
+
+        release.store(true, SeqCst);
         let result = done_rx.recv_timeout(Duration::from_secs(2));
         assert!(
             matches!(result, Ok(Ok(()))),
-            "the pull must complete while the holder sleeps: {result:?}"
+            "the pull must complete once the holder releases: {result:?}"
         );
+        assert!(
+            released.load(SeqCst),
+            "the pull finished before the release"
+        );
+    }
+
+    /// Dropping a runtime while an autosync push publishes a commit on a
+    /// filesystem remote. Tokio cancels the push task at shutdown but lets
+    /// the blocking publication run to the end, so the commit can still
+    /// appear. The volume's sync lock stays held until it has: nothing (here,
+    /// a delete) acts on the volume meanwhile. Afterwards the pending record
+    /// is recovered as after a crash.
+    #[test]
+    fn runtime_drop_keeps_volume_locked_until_publication_ends() {
+        use crate::{LogicalErr, core::lsn::LSN, local::fjall_storage::FjallStorageErr, pageidx};
+        use std::sync::{Mutex, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(
+            RemoteConfig::Fs {
+                root: dir.path().to_str().unwrap().into(),
+            }
+            .build()
+            .unwrap(),
+        );
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, release_rx) = (Mutex::new(started_tx), Mutex::new(release_rx));
+        crate::remote::test_hooks::set_before_fs_publish(dir.path(), move || {
+            let _ = started_tx.lock().unwrap().send(());
+            let _ = release_rx.lock().unwrap().recv();
+        });
+
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(
+            remote.clone(),
+            storage.clone(),
+            Some(Duration::from_millis(10)),
+            false,
+        )
+        .unwrap();
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+        {
+            let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+            writer
+                .write_page(pageidx!(1), Page::test_filled(1))
+                .unwrap();
+            writer.commit().unwrap();
+        }
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("autosync never started publishing");
+
+        // The last clone: dropping it shuts the Tokio runtime down, which
+        // waits for the publication.
+        let dropper = std::thread::spawn(move || drop(runtime));
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            let deleted = storage.volume_delete(&vid);
+            assert!(
+                matches!(
+                    deleted,
+                    Err(FjallStorageErr::LogicalErr(LogicalErr::VolumeBusy(_)))
+                ),
+                "the volume was released while its commit was being published: {deleted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !dropper.is_finished(),
+            "drop returned before the publication"
+        );
+        release_tx.send(()).unwrap();
+        dropper.join().unwrap();
+
+        // The commit landed after the push was cancelled. A new runtime on
+        // the same store recovers it from the pending record.
+        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        assert!(runtime.volume_get(&vid).unwrap().pending_commit.is_some());
+        runtime.volume_pull(vid.clone()).unwrap();
+        let volume = runtime.volume_get(&vid).unwrap();
+        assert_eq!(volume.pending_commit, None);
+        assert_eq!(volume.sync().unwrap().remote, LSN::FIRST);
     }
 
     /// A synchronous call made from inside the current-thread runtime that
