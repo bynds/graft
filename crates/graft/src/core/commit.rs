@@ -18,7 +18,7 @@ use crate::core::{
 };
 use crate::derive_newtype_proxy;
 use crate::remote::{
-    MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_PAGES,
+    MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_FRAMES, MAX_COMMIT_PAGES,
     segment::{FRAME_MAX_BYTES, FRAME_MAX_PAGES, SEGMENT_READ_MAX_BYTES},
 };
 
@@ -177,6 +177,112 @@ derive_newtype_proxy!(
         Ok(())
     }
 );
+
+/// A collection that keeps at most `N` entries while it is decoded and
+/// notes whether more arrived, so a decode never builds more than `N`.
+#[derive(Debug, Default)]
+struct Capped<T, const N: usize> {
+    items: Vec<T>,
+    overflowed: bool,
+}
+
+impl<T, const N: usize> bilrost::encoding::ForOverwrite<(), Capped<T, N>> for () {
+    fn for_overwrite() -> Capped<T, N> {
+        Capped { items: Vec::new(), overflowed: false }
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::EmptyState<(), Capped<T, N>> for () {
+    fn is_empty(val: &Capped<T, N>) -> bool {
+        val.items.is_empty() && !val.overflowed
+    }
+
+    fn clear(val: &mut Capped<T, N>) {
+        val.items.clear();
+        val.overflowed = false;
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::Collection for Capped<T, N> {
+    type Item = T;
+    type RefIter<'a>
+        = std::slice::Iter<'a, T>
+    where
+        T: 'a;
+    type ReverseIter<'a>
+        = std::iter::Rev<std::slice::Iter<'a, T>>
+    where
+        T: 'a;
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn iter(&self) -> Self::RefIter<'_> {
+        self.items.iter()
+    }
+
+    fn reversed(&self) -> Self::ReverseIter<'_> {
+        self.items.iter().rev()
+    }
+
+    fn insert(&mut self, item: T) -> Result<(), bilrost::DecodeErrorKind> {
+        if self.items.len() < N {
+            self.items.push(item);
+        } else {
+            self.overflowed = true;
+        }
+        Ok(())
+    }
+}
+
+/// The repeated fields of an encoded `Commit`, read with capped
+/// collections. Every other field is skipped as unknown.
+#[derive(Message, Default)]
+struct CommitShape {
+    #[bilrost(1)]
+    log: LogId,
+    #[bilrost(2)]
+    lsn: LSN,
+    #[bilrost(5)]
+    segment_idx: Option<SegmentIdxShape>,
+    #[bilrost(tag(7), encoding(unpacked))]
+    checkpoints: Capped<LSN, MAX_COMMIT_CHECKPOINTS>,
+}
+
+#[derive(Message, Default)]
+struct SegmentIdxShape {
+    #[bilrost(tag(3), encoding(unpacked))]
+    frames: Capped<FrameShape, MAX_COMMIT_FRAMES>,
+}
+
+/// A frame with its fields skipped: decoding it builds nothing.
+#[derive(Message, Default)]
+struct FrameShape {}
+
+/// Checks the entry counts of an untrusted commit's repeated fields before
+/// `Commit::decode` builds them.
+///
+/// An object within the size limit can encode millions of checkpoint LSNs
+/// or empty frames in a few bytes each, and decoding builds every one of
+/// them (16 bytes or more each) before `validate_untrusted` runs. This pass
+/// decodes only the log, the LSN and the repeated fields, into collections
+/// that keep at most their limit, so it allocates a bounded amount.
+/// Returns the commit's identity and the reason when a limit is exceeded.
+pub(crate) fn check_repeated_fields(
+    bytes: Bytes,
+) -> Result<Option<(LogRef, &'static str)>, bilrost::DecodeError> {
+    use bilrost::OwnedMessage;
+    let shape = CommitShape::decode(bytes)?;
+    let reason = if shape.checkpoints.overflowed {
+        "too many checkpoints"
+    } else if shape.segment_idx.is_some_and(|idx| idx.frames.overflowed) {
+        "too many frames"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((LogRef::new(shape.log, shape.lsn), reason)))
+}
 
 /// A Commit tracks which pages have changed in a volume at a particular point in time (LSN).
 /// A commit's `SegmentIdx` may be omitted if only the Volume's `PageCount` has changed.
@@ -793,6 +899,71 @@ impl SegmentRangeRef {
             bytes: left.bytes.start..right.bytes.end,
             pageset: (left_splinter | right_splinter).into(),
         })
+    }
+}
+
+/// Counts the bytes allocated on the current thread, so a test can measure
+/// what a decode builds without allocating gigabytes.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn add(delta: isize) {
+        let _ = CURRENT.try_with(|current| {
+            let now = current.get() + delta;
+            current.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    // SAFETY: every call is forwarded unchanged to `System`; the counters
+    // are const-initialised thread locals without destructors, which an
+    // allocator may use.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            add(new_size as isize - layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Runs `f` and returns its result with the most bytes allocated on this
+    /// thread at any point during it, beyond what was allocated before.
+    pub(crate) fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let start = CURRENT.with(Cell::get);
+        PEAK.with(|peak| peak.set(start));
+        let result = f();
+        let peak = PEAK.with(Cell::get);
+        (result, (peak - start).max(0) as usize)
     }
 }
 

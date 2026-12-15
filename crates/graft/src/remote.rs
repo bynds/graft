@@ -45,6 +45,11 @@ pub(crate) const MAX_COMMIT_PAGES: usize =
 /// Most entries in a commit's checkpoint list. Writers list at most the
 /// commit's own LSN; each entry costs a reader one re-fetch.
 pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
+/// Most frames one commit's segment index may hold. The writer fills every
+/// frame but the last with `FRAME_MAX_PAGES` pages, so a commit of
+/// `MAX_COMMIT_PAGES` pages has at most this many.
+pub(crate) const MAX_COMMIT_FRAMES: usize =
+    MAX_COMMIT_PAGES.div_ceil(segment::FRAME_MAX_PAGES.to_u32() as usize);
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -128,6 +133,9 @@ fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<
 /// validation, with no panic containment. Fuzzing calls this directly so a
 /// panic is reported instead of hidden.
 fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
+    if let Some((commit, reason)) = crate::core::commit::check_repeated_fields(bytes.clone())? {
+        return Err(RemoteErr::InvalidCommit { commit, reason });
+    }
     let mut commit = Commit::decode(bytes)?;
     commit
         .validate_untrusted()
@@ -1094,6 +1102,43 @@ mod tests {
             decode_local(&no_pages),
             Err(RemoteErr::InvalidCommit { .. })
         ));
+    }
+
+    /// A commit object under the size limit can encode about a million
+    /// repeated entries in a few megabytes. The entry limits apply while
+    /// decoding, before the entries are built.
+    #[test]
+    fn repeated_fields_limited_before_they_are_built() {
+        use crate::core::{
+            PageCount,
+            commit::{SegmentFrameIdx, SegmentIdx, test_alloc::peak_during},
+            pageset::PageSet,
+        };
+        const N: usize = 1 << 20;
+        let frames =
+            Commit::new(LogId::random(), LSN::FIRST, PageCount::ZERO).with_segment_idx(Some(
+                SegmentIdx::new(SegmentId::random(), PageSet::EMPTY)
+                    .with_frames(std::iter::repeat_n(SegmentFrameIdx::default(), N).collect()),
+            ));
+        let checkpoints = Commit::new(LogId::random(), LSN::new(N as u64), PageCount::ZERO)
+            .with_checkpoints((1..=N as u64).map(LSN::new).collect());
+        for (name, commit, expected) in [
+            ("frames", frames, "too many frames"),
+            ("checkpoints", checkpoints, "too many checkpoints"),
+        ] {
+            let bytes = commit.encode_to_bytes();
+            let len = bytes.len();
+            let (result, peak) = peak_during(|| decode_and_validate_commit(bytes));
+            assert!(
+                matches!(&result, Err(RemoteErr::InvalidCommit { reason, commit: logref })
+                    if *reason == expected && *logref == commit.logref()),
+                "{name}: {result:?}"
+            );
+            assert!(
+                peak < 64 * 1024,
+                "{name}: decoding {len} bytes allocated {peak} bytes"
+            );
+        }
     }
 
     /// A read never requests more than `SEGMENT_READ_MAX_BYTES`, whatever a
