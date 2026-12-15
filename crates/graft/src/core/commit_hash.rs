@@ -1717,4 +1717,273 @@ mod tests {
         builder.write_page(pageidx!(9), &Page::test_filled(1));
         builder.build_with_tree();
     }
+
+    /// A small deterministic generator, so failures reproduce from the seed.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Random non-empty subsets of `0..n`, of varied density, plus the
+    /// singletons at both ends and the full set.
+    fn subsets(rng: &mut Lcg, n: usize, rounds: usize) -> Vec<Vec<usize>> {
+        let mut out = vec![vec![0], vec![n - 1], (0..n).collect()];
+        for round in 0..rounds {
+            let density = 1 + (round % 8) as u64;
+            let mut set: Vec<usize> = (0..n).filter(|_| rng.next() % 8 < density).collect();
+            if set.is_empty() {
+                set.push(rng.below(n));
+            }
+            out.push(set);
+        }
+        out
+    }
+
+    /// Guard for hash compatibility: the commit Merkle tree must agree with
+    /// `rs_merkle` (the implementation every stored hash was made with) on
+    /// roots, on the exact proof bytes, and on whether a proof verifies, for
+    /// genuine and tampered proofs alike.
+    #[test]
+    fn merkle_matches_rs_merkle_differential() {
+        use rs_merkle_reference as reference;
+
+        let mut rng = Lcg(0x5EED_0F_6EAF7);
+        // Fixture pages repeat their fill byte every 256 pages, so pick a
+        // replacement that differs from the page it replaces.
+        let (tamper_a, tamper_b) = (Page::test_filled(0xEE), Page::test_filled(0xEF));
+        let mut sizes: Vec<u32> = (1..=65).collect();
+        sizes.extend([66, 100, 127, 128, 129, 200, 255, 256, 257, 300, 333, 384]);
+        for _ in 0..12 {
+            sizes.push(66 + rng.below(300) as u32);
+        }
+        let mut proofs_checked = 0usize;
+        for n in sizes {
+            let (hash, tree, metadata, pages) = fixture(n);
+            let nodes: Vec<[u8; 32]> = pages
+                .iter()
+                .map(|(i, p)| compute_merkle_node(*i, &compute_leaf_hash(*i, p)))
+                .collect();
+            assert_eq!(Some(tree.root()), reference::root(&nodes), "root, n={n}");
+
+            let rounds = if n <= 65 { 24 } else { 8 };
+            for positions in subsets(&mut rng, n as usize, rounds) {
+                let request: Vec<PageIdx> = positions.iter().map(|&p| pages[p].0).collect();
+                let entries: Vec<(PageIdx, &Page)> = positions
+                    .iter()
+                    .map(|&p| (pages[p].0, &pages[p].1))
+                    .collect();
+                let proven: Vec<[u8; 32]> = positions.iter().map(|&p| nodes[p]).collect();
+                let ctx = format!("n={n} positions={positions:?}");
+
+                // Proof bytes.
+                let bytes = tree.proof(&request).unwrap().to_bytes();
+                let helpers = helpers_of(&bytes, positions.len()).to_vec();
+                assert_eq!(helpers, reference::proof(&nodes, &positions), "{ctx}");
+
+                // Verification of the genuine proof.
+                let reference_accepts = |helpers: &[u8], proven: &[[u8; 32]]| {
+                    reference::verify_root(helpers, &positions, proven, n as usize).is_some_and(
+                        |root| CommitHash::from_root(metadata.as_bytes(), &root) == hash,
+                    )
+                };
+                assert!(reference_accepts(&helpers, &proven), "{ctx}");
+                assert!(accepted(&bytes, &hash, &metadata, &entries), "{ctx}");
+
+                // A tampered page.
+                let i = rng.below(entries.len());
+                let tampered_page = if *entries[i].1 == tamper_a {
+                    &tamper_b
+                } else {
+                    &tamper_a
+                };
+                let mut bad_entries = entries.clone();
+                bad_entries[i].1 = tampered_page;
+                let mut bad_nodes = proven.clone();
+                bad_nodes[i] = compute_merkle_node(
+                    entries[i].0,
+                    &compute_leaf_hash(entries[i].0, tampered_page),
+                );
+                assert_eq!(
+                    accepted(&bytes, &hash, &metadata, &bad_entries),
+                    reference_accepts(&helpers, &bad_nodes),
+                    "tampered page, {ctx}"
+                );
+                assert!(!accepted(&bytes, &hash, &metadata, &bad_entries), "{ctx}");
+
+                // A tampered helper, and two helpers swapped.
+                if !helpers.is_empty() {
+                    let mut bad = helpers.clone();
+                    let byte = rng.below(bad.len());
+                    bad[byte] ^= 1 << rng.below(8);
+                    let k = positions.len();
+                    let mut bad_bytes = bytes[..bytes.len() - helpers.len()].to_vec();
+                    bad_bytes.extend_from_slice(&bad);
+                    assert_eq!(
+                        accepted(&bad_bytes, &hash, &metadata, &entries),
+                        reference_accepts(&bad, &proven),
+                        "tampered helper, {ctx}"
+                    );
+                    assert!(!accepted(&bad_bytes, &hash, &metadata, &entries), "{ctx}");
+                    assert_eq!(helpers_of(&bad_bytes, k), &bad[..]);
+
+                    let count = helpers.len() / 32;
+                    if count > 1 {
+                        let (a, b) = (rng.below(count), rng.below(count));
+                        let mut swapped = helpers.clone();
+                        for j in 0..32 {
+                            swapped.swap(a * 32 + j, b * 32 + j);
+                        }
+                        let mut swapped_bytes = bytes[..bytes.len() - helpers.len()].to_vec();
+                        swapped_bytes.extend_from_slice(&swapped);
+                        assert_eq!(
+                            accepted(&swapped_bytes, &hash, &metadata, &entries),
+                            reference_accepts(&swapped, &proven),
+                            "swapped helpers {a} and {b}, {ctx}"
+                        );
+                    }
+                }
+                proofs_checked += 1;
+            }
+        }
+        assert!(
+            proofs_checked > 1500,
+            "only {proofs_checked} proofs checked"
+        );
+    }
+    /// Proof generation and verification for a large tree and a large proven
+    /// set. Run in release with
+    /// `cargo test --release -p graft --lib large_multiproof_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn large_multiproof_cost() {
+        let n = 200_000u32;
+        let k = 100_000usize;
+        let log = LogId::random();
+        let vol_pages = PageCount::new(n);
+        let commit_pages = PageCount::new(n);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(1), vol_pages, commit_pages);
+        for i in 1..=n {
+            let mut page = [0u8; 4096];
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            builder.write_page(PageIdx::try_new(i).unwrap(), &Page::from(&page));
+        }
+        let start = std::time::Instant::now();
+        let (hash, tree) = builder.build_with_tree();
+        println!("build_with_tree n={n}: {:?}", start.elapsed());
+        let metadata = CommitMetadata::new(log, lsn!(1), vol_pages, commit_pages);
+
+        let mut rng = Lcg(42);
+        let mut request: Vec<u32> = (1..=n).collect();
+        for i in (1..request.len()).rev() {
+            request.swap(i, rng.below(i + 1));
+        }
+        request.truncate(k);
+        request.sort_unstable();
+        let request: Vec<PageIdx> = request
+            .into_iter()
+            .map(|i| PageIdx::try_new(i).unwrap())
+            .collect();
+        let pages: Vec<Page> = request
+            .iter()
+            .map(|i| {
+                let mut page = [0u8; 4096];
+                page[..4].copy_from_slice(&i.to_u32().to_le_bytes());
+                Page::from(&page)
+            })
+            .collect();
+        let entries: Vec<(PageIdx, &Page)> = request.iter().copied().zip(&pages).collect();
+
+        let start = std::time::Instant::now();
+        let proof = tree.proof(&request).unwrap();
+        let generate = start.elapsed();
+        let bytes = proof.to_bytes();
+        let start = std::time::Instant::now();
+        let decoded = MerkleInclusionProof::from_bytes(&bytes).unwrap();
+        assert!(decoded.verify(&hash, &metadata, &entries));
+        let verify = start.elapsed();
+        println!(
+            "n={n} k={k}: proof {} bytes, generate {generate:?}, decode+verify {verify:?}",
+            bytes.len()
+        );
+    }
+
+    /// Hashes a large commit, for measuring peak memory from outside the
+    /// process (for example with `/usr/bin/time -v`). With
+    /// `GRAFT_BENCH_SKIP_BUILD` set it writes the pages but does not build, to
+    /// measure the baseline.
+    #[test]
+    #[ignore = "benchmark"]
+    fn large_commit_hash_memory() {
+        let n = 1_000_000u32;
+        let mut builder = CommitHashBuilder::new(
+            LogId::random(),
+            lsn!(1),
+            PageCount::new(n),
+            PageCount::new(n),
+        );
+        let page = Page::test_filled(7);
+        for i in 1..=n {
+            builder.write_page(PageIdx::try_new(i).unwrap(), &page);
+        }
+        if std::env::var_os("GRAFT_BENCH_SKIP_BUILD").is_some() {
+            std::hint::black_box(builder);
+            return;
+        }
+        let start = std::time::Instant::now();
+        let (hash, leaves) = builder.build_with_leaf_hashes();
+        println!("build_with_leaf_hashes n={n}: {:?}", start.elapsed());
+        std::hint::black_box((hash, leaves));
+    }
+}
+
+/// The `rs_merkle` code path every existing commit hash was produced with,
+/// kept for differential tests only.
+#[cfg(test)]
+pub(crate) mod rs_merkle_reference {
+    use rs_merkle::{Hasher, MerkleProof, MerkleTree};
+
+    /// BLAKE3 adapter for `rs_merkle`, exactly as production used it.
+    #[derive(Clone)]
+    pub struct Blake3Algorithm;
+
+    impl Hasher for Blake3Algorithm {
+        type Hash = [u8; 32];
+        fn hash(data: &[u8]) -> [u8; 32] {
+            blake3::hash(data).into()
+        }
+    }
+
+    /// The root over `nodes`, or `None` for an empty tree.
+    pub fn root(nodes: &[[u8; 32]]) -> Option<[u8; 32]> {
+        MerkleTree::<Blake3Algorithm>::from_leaves(nodes).root()
+    }
+
+    /// The serialized helper hashes of a multiproof for sorted `positions`.
+    pub fn proof(nodes: &[[u8; 32]], positions: &[usize]) -> Vec<u8> {
+        MerkleTree::<Blake3Algorithm>::from_leaves(nodes)
+            .proof(positions)
+            .to_bytes()
+    }
+
+    /// The root a multiproof reconstructs, or `None` if `rs_merkle` rejects it.
+    pub fn verify_root(
+        helpers: &[u8],
+        positions: &[usize],
+        proven: &[[u8; 32]],
+        total_leaves: usize,
+    ) -> Option<[u8; 32]> {
+        MerkleProof::<Blake3Algorithm>::try_from(helpers)
+            .ok()?
+            .root(positions, proven, total_leaves)
+            .ok()
+    }
 }
