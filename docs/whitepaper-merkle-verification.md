@@ -774,7 +774,9 @@ breaking the cryptography but by preventing it from being applied.
 **Persisted log boundary.** The client records the earliest LSN at which it
 sees a nonempty leaf index or the in-band flag. Fetch stores the boundary
 and commits in one local transaction. A fetch that is rejected stores no
-commits but still records the earliest LSN in it whose binding verified.
+commits but still records the earliest LSN in it whose binding verified,
+whether it was rejected by the storage step or failed earlier on a commit
+that could not be read or decoded.
 All volumes following the log share this state. A re-fetch, including one
 requested by a checkpoint list, must match any commit already stored for
 that log and LSN.
@@ -791,7 +793,9 @@ boundary a client has already stored.
 from the first remote LSN, even on a fresh client. One policy function
 applies the requirement to fetch, to reads of rows not yet marked verified,
 to hydration, to audit and to fork. On the local log it requires a valid
-binding from any commit that claims one.
+binding from any commit that claims one. A checkout of a volume's own local
+log is judged by the local rule, so strict mode does not refuse a client's
+own unpushed writes.
 
 #### 4.3.3 Push Boundary
 
@@ -799,10 +803,25 @@ A Merkle-aware writer sets the in-band flag on every push. The client records
 the observed boundary atomically with the local copy of the successful push,
 including a push that changes only the volume page count.
 
-Push and pull are serialized per volume. If a push is interrupted after the
+Push and pull are serialized per volume, and a push re-checks its plan
+when it records the pending commit and when it completes: the volume must
+still name the planned logs, the remote head must be the planned one, and
+the pending record must be the one this push wrote. A stale plan is an
+error, not an assertion. A push whose commit would exceed the 256 MiB
+commit limit (36 bytes of leaf index per page, about 7 million changed
+pages) is refused before anything is uploaded.
+
+Before a push commits to source pages, it verifies them against the leaf
+hashes their local commits carry, and it first checks the claimed binding
+of any local commit not yet marked verified. Cached bytes that have changed
+therefore fail the push instead of receiving a fresh commitment.
+
+If a push is interrupted after the
 writer has recorded its pending commit, recovery fetches the log and
 accepts the commit at the pending LSN only if it carries the pending hash
 and a valid Merkle binding. Equality of the hash field alone is not enough.
+A push left pending by a pre-Merkle writer has no binding and is reported
+as diverged after an upgrade.
 
 Mixed-version writers on one log are unsupported. A pre-Merkle writer can
 publish a commit with pages and no leaves after the boundary, but Merkle-aware

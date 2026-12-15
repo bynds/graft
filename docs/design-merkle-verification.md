@@ -248,7 +248,10 @@ same for all clients.
 
 A fetch is accepted or rejected as a whole. A rejected fetch still records
 the earliest LSN in it whose binding verified, so a later fetch cannot
-accept a commit without one at or above that LSN.
+accept a commit without one at or above that LSN. This also holds when the
+fetch fails before the storage step, for example on a later commit that is
+malformed, too large or unreadable: the commits read up to that point are
+checked and the boundary is recorded from them.
 
 When the client downloads a frame, it takes the page indexes from the
 expected page set, not from the segment, and looks up each expected leaf
@@ -283,7 +286,15 @@ checks the requested page a second time before returning it.
 Through the SQLite VFS, verification failures (`PageIntegrity`,
 `MissingLeafHashes`, `MissingLeafHash`, `InvalidMerkleCommit`,
 `StoredCommitMismatch`, `InvalidCheckpoint`, `CommitHashMismatch`) are
-reported as `SQLITE_IOERR_DATA`, not `SQLITE_INTERNAL`.
+reported as `SQLITE_IOERR_DATA`, not `SQLITE_INTERNAL`. So are remote
+errors that mean the store returned malformed or mismatched data
+(`InvalidCommit`, `InvalidSegment`, `CommitIdentityMismatch`,
+`CommitTooLarge`, a decode failure). Transport and availability failures
+stay `SQLITE_IOERR`, and a page missing from a segment is `SQLITE_IOERR`.
+
+The set of pages reported as missing from the cache is exact: it lists the
+visible pages that are absent, including pages of a local segment that has
+no frame index, and no longer counts whole frames.
 
 ### 3. Hydration and audit
 
@@ -319,10 +330,17 @@ and are copied as they are, so no page is rehashed at fork time. Hydration
 and audit then treat the fork as a local log, where every claimed binding is
 checked.
 
+A checkout by log reference applies the local-log policy when the referenced
+log is some volume's own local log. A strict runtime can therefore check out
+its own unpushed writes, which have no remote binding to require.
+
 Pushing a fork reads each source page, verifies it against the leaf hash the
 fork carried over, and only then hashes it again for the remote commit.
 Changed cache bytes therefore fail the push instead of receiving a fresh
-commitment.
+commitment. A local source commit that is not marked verified first has its
+claimed binding checked, so an inline leaf index that does not match its
+commit hash cannot vouch for a page. A source page that is absent fails the
+push with `PageNotFound`.
 
 ## Trust Boundary
 
@@ -334,10 +352,30 @@ all volumes using that log, and written in the same local transaction as the
 commits accepted by a fetch or successful push. A rejected fetch records the
 earliest verified boundary it observed on its own.
 
-Push and pull are serialised per volume. When a push is interrupted, recovery
+Push and pull are serialised per volume by an in-memory lock that both hold
+for their whole duration, network I/O included. The push plan is checked
+again when the pending commit is recorded and when the push completes: the
+volume must still name the planned local and remote logs, the remote head
+must still be the planned one, and the pending record must be exactly the
+one this push wrote. A stale plan returns `VolumeConcurrentWrite`, and a
+remote log that moved under local changes returns `VolumeDiverged`; neither
+is an assertion any more.
+
+A writer's own successful push always records the boundary at the pushed
+LSN, including a push that changes only the page count.
+
+Before anything is uploaded, a push is refused if its commit would exceed
+the 256 MiB commit limit. The estimate is 36 bytes of leaf index per pushed
+page plus 1 MiB, which allows about 7 million changed pages in one commit.
+A segment larger than the remote's limit is likewise refused before its
+pages are written to the local cache.
+
+When a push is interrupted, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
-without a binding is treated as divergence.
+without a binding is treated as divergence. This includes a push left
+pending by a pre-Merkle writer: after an upgrade it is reported as diverged
+and is not completed.
 
 ### Enforcement in FetchLog
 
