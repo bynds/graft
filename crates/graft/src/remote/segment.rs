@@ -18,6 +18,21 @@ use zstd::zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, zstd_sys::ZSTD_EndD
 /// At 4k per page this is 256k
 pub(crate) const FRAME_MAX_PAGES: PageCount = PageCount::new(64);
 
+/// The largest compressed frame a reader accepts, and so the most bytes one
+/// page read requests.
+///
+/// A frame holds at most `FRAME_MAX_PAGES` pages, 256 KiB uncompressed.
+/// Zstandard never expands its input by more than `ZSTD_compressBound`
+/// allows (256 KiB + 1 KiB for this input); the frame header, block headers
+/// and checksum add a few dozen bytes. Twice the uncompressed size leaves a
+/// wide margin, and `SegmentBuilder` checks every frame it writes against
+/// this bound.
+pub(crate) const FRAME_MAX_BYTES: u64 = 2 * FRAME_MAX_PAGES.to_u32() as u64 * PAGESIZE.as_u64();
+
+/// The most bytes one coalesced segment read requests: the size of 16
+/// frames at `FRAME_MAX_BYTES`. A single frame always fits.
+pub(crate) const SEGMENT_READ_MAX_BYTES: u64 = 16 * FRAME_MAX_BYTES;
+
 /// The ZSTD compression level
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
@@ -134,6 +149,14 @@ impl SegmentBuilder {
             }
         }
 
+        // Readers refuse a larger frame. Zstandard's expansion bound keeps
+        // a frame of `FRAME_MAX_PAGES` pages far below it.
+        assert!(
+            self.current_frame_bytes <= FRAME_MAX_BYTES,
+            "BUG: compressed frame of {} bytes exceeds FRAME_MAX_BYTES",
+            self.current_frame_bytes
+        );
+
         // record the frame
         self.frames.push(SegmentFrameIdx::new(
             self.current_frame_bytes,
@@ -195,6 +218,34 @@ mod test {
     use test_log::test;
 
     use super::*;
+
+    /// The reader's frame size bound covers the worst case the writer can
+    /// produce: zstd's documented expansion bound for a full frame, and an
+    /// actual full frame of incompressible pages.
+    #[test]
+    fn written_frames_fit_the_reader_bound() {
+        let raw = FRAME_MAX_PAGES.to_usize() * PAGESIZE.as_usize();
+        assert!(zstd::zstd_safe::compress_bound(raw) as u64 <= FRAME_MAX_BYTES);
+
+        // xorshift64 output does not compress.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut segment = SegmentBuilder::new();
+        for i in 1..=FRAME_MAX_PAGES.to_u32() {
+            let mut page = BytesMut::zeroed(PAGESIZE.as_usize());
+            for chunk in page.chunks_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            segment.write(PageIdx::must_new(i), &Page::try_from(page).unwrap());
+        }
+        let (frames, _) = segment.finish();
+        assert_eq!(frames.len(), 1);
+        let size = frames[0].frame_size();
+        assert!(size > raw as u64, "the pages compressed to {size} bytes");
+        assert!(size <= FRAME_MAX_BYTES, "{size} bytes");
+    }
 
     #[test]
     fn test_empty_segment() {

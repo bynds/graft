@@ -464,7 +464,8 @@ holds fewer pages than expected fails at line 7, and data after the expected
 pages fails at line 10. `CheckPage` is the comparison used in Algorithm 3.
 Line 1 itself fails, without decoding anything, when the store returns fewer
 bytes than the frame index gives for the range, as it does for a truncated
-segment object.
+segment object, or more (the response is read only until it exceeds the
+range). A range larger than 8 MiB is refused before it is requested.
 
 This verify-before-store pattern ensures that corrupted or tampered pages
 never enter the local storage layer. The writes are staged in one batch
@@ -733,8 +734,11 @@ A commit read from the remote is treated as untrusted input. A commit
 object larger than 256 MiB is refused, on read and on write. The commit must
 name the requested log and LSN. Before anything else uses it, its structure
 is validated: the page set must be strictly increasing from 1, and the frame
-index must consist of non-empty frames that partition the page set, with
-sizes that sum without overflow. Pages are counted while the set is read,
+index must consist of non-empty frames that partition the page set, each
+of at most 512 KiB compressed. Frame sizes are not covered by the Merkle
+binding and a page read downloads its whole frame; an honest frame holds at
+most 64 pages of 4 KiB, which zstd expands by at most about 1 KiB, and the
+writer asserts the same bound. Pages are counted while the set is read,
 since a compact encoding can describe billions of pages in a few bytes and
 its stored cardinality is not trusted; validation stops once the commit names
 more than about 7.46 million pages (256 MiB divided by 36 bytes of leaf index
@@ -742,7 +746,13 @@ per page) or a frame holds more than 64 pages. The last page must lie within
 the commit's page count, a nonempty leaf index must have one entry per page,
 and the checkpoint list must be strictly increasing, at most 16 entries long
 and name no later LSN. A commit that lists itself as a checkpoint must
-contain every page of the volume. Decoding and validation run under
+contain every page of the volume. The checkpoint and frame limits (16
+entries, and one frame per 64 of the most pages a commit may name) are
+applied by a first decoding pass that keeps no more entries than the limit,
+before the commit itself is decoded, so an object of millions of tiny
+entries is refused without building them. The leaf index is copied out of
+the received object, so unknown fields padding a small commit are not kept
+alive. Decoding and validation run under
 `catch_unwind`, because the page-set library can panic on a malformed
 encoding, and a panic is reported as an invalid commit (Section 7.6).
 
@@ -798,8 +808,10 @@ that is rejected stores no commits but still records the earliest LSN in it
 whose binding verified, whether it was rejected by the storage step or
 failed earlier on a commit that could not be read or decoded. Chunks stored
 before the rejected one are kept, so the local log remains an unbroken
-prefix of the remote log. Storing chunk by chunk does not change what is
-accepted: a boundary found in a later chunk lies above every commit of the
+prefix of the remote log. A commit that a chunk has no room for is carried
+as read into the next chunk, never requested again, so the copy whose
+binding the client saw is the copy that is verified and stored. Storing
+chunk by chunk does not change what is accepted: a boundary found in a later chunk lies above every commit of the
 earlier chunks, and a boundary stored by a chunk applies to all later ones.
 All volumes following the log share this state. A re-fetch, including one
 requested by a checkpoint list, must match any commit already stored for
@@ -1152,8 +1164,9 @@ data before any page can be verified.
 The cost is paid in the metadata synchronization instead. Every fetched
 commit carries its whole leaf index (Section 6.2), and a fetch holds up to
 one chunk of commits (256 commits or 8 MiB) in memory while it validates and
-stores them. A lazy page fetch downloads a whole frame of up to 64 pages, not a
-single page.
+stores them. A lazy page fetch downloads a whole frame of up to 64 pages
+(at most 512 KiB compressed), not a single page; hydration coalesces
+adjacent frames into reads of at most 8 MiB.
 
 ### 6.5 Merkle Proof Size
 
@@ -1292,10 +1305,13 @@ similar to Certificate Transparency, would address this gap.
 The following limitations of the current implementation are known and open.
 
 - **Fetch memory.** A fetch holds one chunk at a time, closed at 256
-  commits or 8 MiB. The commit that crosses the byte limit is kept, with up
-  to 16 older checkpoints it names, and each can be up to 256 MiB, so one
-  chunk can reach about 8 MiB plus 17 commits of 256 MiB. This no longer
-  grows with the length of the log.
+  commits or 8 MiB of encoded commits. The commit that crosses the byte
+  limit is kept, with up to 16 older checkpoints it names, and each can be
+  up to 256 MiB, so one chunk can reach about 8 MiB plus 17 commits of
+  256 MiB. This no longer grows with the length of the log. The budget
+  counts encoded lengths; a decoded commit retains about that much, since
+  its leaf index is copied out of the received object, but its frame index
+  can take up to about four times its encoded size in memory.
 
 - **Malformed page sets.** The page-set library panics on some malformed
   encodings that pass its checksum, which a commit writer can compute.

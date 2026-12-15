@@ -17,7 +17,7 @@ use futures::{
 use opendal::{
     ErrorKind, Operator,
     layers::{HttpClientLayer, RetryLayer},
-    options::{ReadOptions, WriteOptions},
+    options::{ReaderOptions, WriteOptions},
     raw::HttpClient,
     services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
 };
@@ -45,6 +45,11 @@ pub(crate) const MAX_COMMIT_PAGES: usize =
 /// Most entries in a commit's checkpoint list. Writers list at most the
 /// commit's own LSN; each entry costs a reader one re-fetch.
 pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
+/// Most frames one commit's segment index may hold. The writer fills every
+/// frame but the last with `FRAME_MAX_PAGES` pages, so a commit of
+/// `MAX_COMMIT_PAGES` pages has at most this many.
+pub(crate) const MAX_COMMIT_FRAMES: usize =
+    MAX_COMMIT_PAGES.div_ceil(segment::FRAME_MAX_PAGES.to_u32() as usize);
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -91,6 +96,13 @@ pub enum RemoteErr {
         limit: u64,
     },
 
+    #[error("Read of bytes {bytes:?} of segment {sid} exceeds the {limit} byte limit")]
+    SegmentReadTooLarge {
+        sid: SegmentId,
+        bytes: Range<u64>,
+        limit: u64,
+    },
+
     #[error("Commit {commit} is larger than the {limit} byte limit")]
     CommitTooLarge { commit: LogRef, limit: u64 },
 
@@ -121,6 +133,9 @@ fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<
 /// validation, with no panic containment. Fuzzing calls this directly so a
 /// panic is reported instead of hidden.
 fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
+    if let Some((commit, reason)) = crate::core::commit::check_repeated_fields(bytes.clone())? {
+        return Err(RemoteErr::InvalidCommit { commit, reason });
+    }
     let mut commit = Commit::decode(bytes)?;
     commit
         .validate_untrusted()
@@ -602,6 +617,15 @@ impl Remote {
     /// backend.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self))]
     pub async fn get_segment_range(&self, sid: &SegmentId, bytes: Range<u64>) -> Result<Bytes> {
+        // A commit validated on fetch names frames of at most
+        // `FRAME_MAX_BYTES`, but a row stored by an older build may not.
+        if bytes.end.saturating_sub(bytes.start) > segment::SEGMENT_READ_MAX_BYTES {
+            return Err(RemoteErr::SegmentReadTooLarge {
+                sid: sid.clone(),
+                bytes,
+                limit: segment::SEGMENT_READ_MAX_BYTES,
+            });
+        }
         let path = RemotePath::Segment(sid).build();
         let short = |len: u64| RemoteErr::InvalidSegment {
             sid: sid.clone(),
@@ -618,21 +642,44 @@ impl Remote {
                 return Err(short(len.saturating_sub(bytes.start)));
             }
         }
-        let buffer = self
+        // Read the parts as they arrive and stop as soon as they exceed the
+        // range, so a response larger than requested is never collected.
+        let expected = bytes.end.saturating_sub(bytes.start);
+        let mut stream = self
             .store
-            .read_options(
+            .reader_options(
                 &path,
-                ReadOptions {
-                    range: bytes.clone().into(),
+                ReaderOptions {
                     concurrent: REMOTE_CONCURRENCY,
-                    ..ReadOptions::default()
+                    ..ReaderOptions::default()
                 },
             )
+            .await?
+            .into_stream(bytes.clone())
             .await?;
-        if buffer.len() as u64 != bytes.end.saturating_sub(bytes.start) {
-            return Err(short(buffer.len() as u64));
+        let mut parts = Vec::new();
+        let mut len = 0u64;
+        while let Some(part) = stream.try_next().await? {
+            len = len.saturating_add(part.len() as u64);
+            if len > expected {
+                return Err(RemoteErr::InvalidSegment {
+                    sid: sid.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("requested bytes {bytes:?} of a segment, got more"),
+                    ),
+                });
+            }
+            parts.push(part);
         }
-        Ok(buffer.to_bytes())
+        if len != expected {
+            return Err(short(len));
+        }
+        Ok(parts
+            .into_iter()
+            .flatten()
+            .collect::<opendal::Buffer>()
+            .to_bytes())
     }
 
     /// Test-only: replace a segment's raw bytes in remote storage.
@@ -1157,6 +1204,242 @@ mod tests {
             decode_local(&no_pages),
             Err(RemoteErr::InvalidCommit { .. })
         ));
+    }
+
+    /// A commit object under the size limit can encode about a million
+    /// repeated entries in a few megabytes. The entry limits apply while
+    /// decoding, before the entries are built.
+    #[test]
+    fn repeated_fields_limited_before_they_are_built() {
+        use crate::core::{
+            PageCount,
+            commit::{SegmentFrameIdx, SegmentIdx, test_alloc::peak_during},
+            pageset::PageSet,
+        };
+        const N: usize = 1 << 20;
+        let frames =
+            Commit::new(LogId::random(), LSN::FIRST, PageCount::ZERO).with_segment_idx(Some(
+                SegmentIdx::new(SegmentId::random(), PageSet::EMPTY)
+                    .with_frames(std::iter::repeat_n(SegmentFrameIdx::default(), N).collect()),
+            ));
+        let checkpoints = Commit::new(LogId::random(), LSN::new(N as u64), PageCount::ZERO)
+            .with_checkpoints((1..=N as u64).map(LSN::new).collect());
+        for (name, commit, expected) in [
+            ("frames", frames, "too many frames"),
+            ("checkpoints", checkpoints, "too many checkpoints"),
+        ] {
+            let bytes = commit.encode_to_bytes();
+            let len = bytes.len();
+            let (result, peak) = peak_during(|| decode_and_validate_commit(bytes));
+            assert!(
+                matches!(&result, Err(RemoteErr::InvalidCommit { reason, commit: logref })
+                    if *reason == expected && *logref == commit.logref()),
+                "{name}: {result:?}"
+            );
+            assert!(
+                peak < 64 * 1024,
+                "{name}: decoding {len} bytes allocated {peak} bytes"
+            );
+        }
+    }
+
+    /// A read never requests more than `SEGMENT_READ_MAX_BYTES`, whatever a
+    /// stored commit's frame index says.
+    #[tokio::test]
+    async fn segment_read_beyond_the_limit_refused() {
+        use segment::SEGMENT_READ_MAX_BYTES;
+        let remote = RemoteConfig::Memory.build().unwrap();
+        let sid = SegmentId::random();
+        let len = SEGMENT_READ_MAX_BYTES + 1;
+        remote
+            .put_segment(&sid, [Bytes::from(vec![0u8; len as usize])])
+            .await
+            .unwrap();
+        let fits = remote.get_segment_range(&sid, 1..len).await.unwrap();
+        assert_eq!(fits.len() as u64, SEGMENT_READ_MAX_BYTES);
+        let result = remote.get_segment_range(&sid, 0..len).await;
+        assert!(
+            matches!(result, Err(RemoteErr::SegmentReadTooLarge { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A server that answers a range request with more than the range is
+    /// read only until it exceeds the range.
+    #[tokio::test]
+    async fn oversized_segment_response_not_collected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PART: usize = 64 * 1024;
+        const PARTS: usize = 64;
+        struct IgnoresRange(Arc<AtomicUsize>);
+        impl HttpFetch for IgnoresRange {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::GET);
+                let polled = self.0.clone();
+                let body = stream::iter(0..PARTS).map(move |_| {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Ok(Buffer::from(vec![0u8; PART]))
+                });
+                Ok(http::Response::builder()
+                    .status(http::StatusCode::PARTIAL_CONTENT)
+                    .body(HttpBody::new(body, None))
+                    .unwrap())
+            }
+        }
+        let polled = Arc::new(AtomicUsize::new(0));
+        let remote = s3_with_transport(IgnoresRange(polled.clone()));
+        let result = remote
+            .get_segment_range(&SegmentId::random(), 0..PART as u64)
+            .await;
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidSegment { .. })),
+            "{result:?}"
+        );
+        let polled = polled.load(Ordering::SeqCst);
+        assert!(polled <= 2, "read {polled} parts of {PART} bytes");
+    }
+
+    /// A fetch chunk that cannot take a commit carries it into the next
+    /// chunk instead of requesting it again. Otherwise a remote can serve a
+    /// Merkle-bearing copy that never reaches verification, then a stripped
+    /// copy that is stored as legacy.
+    #[cfg(feature = "testutil")]
+    #[test]
+    fn deferred_commit_is_not_requested_again() {
+        use crate::{
+            core::{PageIdx, commit::LeafHashIndex, page::Page},
+            local::fjall_storage::FjallStorage,
+            rt::runtime::Runtime,
+            volume_writer::VolumeWrite,
+        };
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::Mutex;
+
+        /// Serves each object's versions in turn, keeping the last.
+        #[derive(Clone, Default)]
+        struct VersionedS3 {
+            objects: Arc<Mutex<HashMap<String, VecDeque<Bytes>>>>,
+            gets: Arc<Mutex<Vec<String>>>,
+        }
+        impl HttpFetch for VersionedS3 {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::GET);
+                let path = req.uri().path().to_owned();
+                self.gets.lock().unwrap().push(path.clone());
+                let mut objects = self.objects.lock().unwrap();
+                let found = objects
+                    .iter_mut()
+                    .find(|(key, _)| path.ends_with(key.as_str()))
+                    .map(|(_, versions)| {
+                        if versions.len() > 1 {
+                            versions.pop_front().unwrap()
+                        } else {
+                            versions[0].clone()
+                        }
+                    });
+                let response = http::Response::builder();
+                Ok(match found {
+                    Some(bytes) => {
+                        let len = bytes.len() as u64;
+                        response
+                            .status(http::StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, len)
+                            .body(HttpBody::new(
+                                stream::once(future::ready(Ok(Buffer::from(bytes)))),
+                                Some(len),
+                            ))
+                            .unwrap()
+                    }
+                    None => response
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(HttpBody::new(stream::empty(), Some(0)))
+                        .unwrap(),
+                })
+            }
+        }
+
+        // Four commits from an honest writer.
+        let source = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let writer = Runtime::new(
+            source,
+            Arc::new(FjallStorage::open_temporary().unwrap()),
+            None,
+            false,
+        )
+        .unwrap();
+        let volume = writer.volume_open(None, None, None).unwrap();
+        for fill in 1..=4u8 {
+            let mut tx = writer.volume_writer(volume.vid.clone()).unwrap();
+            tx.write_page(PageIdx::FIRST, Page::test_filled(fill))
+                .unwrap();
+            tx.commit().unwrap();
+            writer.volume_push(volume.vid.clone()).unwrap();
+        }
+        let log = volume.remote;
+        let commit = |lsn| writer.get_commit(&log, LSN::new(lsn)).unwrap().unwrap();
+        let strip = |commit: Commit| {
+            commit
+                .with_leaf_hashes(LeafHashIndex::default())
+                .with_leaf_hashes_required(false)
+        };
+        assert!(commit(1).is_checkpoint());
+
+        // LSN 1 to 3 are legacy, so the log has no boundary. LSN 4 names the
+        // checkpoint at LSN 1. Its first copy carries a valid Merkle binding,
+        // and any later one is stripped.
+        let fourth = commit(4).with_checkpoints([LSN::FIRST].into_iter().collect());
+        let fake = VersionedS3::default();
+        {
+            let mut objects = fake.objects.lock().unwrap();
+            for lsn in 1..=3 {
+                objects.insert(
+                    RemotePath::Commit(&log, LSN::new(lsn)).build(),
+                    [strip(commit(lsn)).encode_to_bytes()].into(),
+                );
+            }
+            objects.insert(
+                RemotePath::Commit(&log, LSN::new(4)).build(),
+                [
+                    fourth.encode_to_bytes(),
+                    strip(fourth.clone()).encode_to_bytes(),
+                ]
+                .into(),
+            );
+        }
+
+        // Two commits per chunk: LSN 1 and 2, then LSN 3, which leaves no
+        // room for LSN 4 and its re-fetched checkpoint.
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        storage.set_fetch_chunk_limits_for_test(2, 0);
+        let reader = Runtime::new(
+            Arc::new(s3_with_transport(fake.clone())),
+            storage,
+            None,
+            false,
+        )
+        .unwrap();
+        reader.fetch_log(log.clone(), None, None).unwrap();
+
+        let fourth_path = RemotePath::Commit(&log, LSN::new(4)).build();
+        let requests = fake
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with(&fourth_path))
+            .count();
+        assert_eq!(requests, 1, "LSN 4 was requested {requests} times");
+        assert_eq!(
+            reader.get_commit(&log, LSN::new(4)).unwrap(),
+            Some(fourth),
+            "the Merkle copy of LSN 4 is stored"
+        );
     }
 
     #[tokio::test]

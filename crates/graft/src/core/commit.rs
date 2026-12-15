@@ -17,7 +17,10 @@ use crate::core::{
     pageset::PageSet,
 };
 use crate::derive_newtype_proxy;
-use crate::remote::{MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_PAGES, segment::FRAME_MAX_PAGES};
+use crate::remote::{
+    MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_FRAMES, MAX_COMMIT_PAGES,
+    segment::{FRAME_MAX_BYTES, FRAME_MAX_PAGES, SEGMENT_READ_MAX_BYTES},
+};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
 pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
@@ -175,6 +178,112 @@ derive_newtype_proxy!(
     }
 );
 
+/// A collection that keeps at most `N` entries while it is decoded and
+/// notes whether more arrived, so a decode never builds more than `N`.
+#[derive(Debug, Default)]
+struct Capped<T, const N: usize> {
+    items: Vec<T>,
+    overflowed: bool,
+}
+
+impl<T, const N: usize> bilrost::encoding::ForOverwrite<(), Capped<T, N>> for () {
+    fn for_overwrite() -> Capped<T, N> {
+        Capped { items: Vec::new(), overflowed: false }
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::EmptyState<(), Capped<T, N>> for () {
+    fn is_empty(val: &Capped<T, N>) -> bool {
+        val.items.is_empty() && !val.overflowed
+    }
+
+    fn clear(val: &mut Capped<T, N>) {
+        val.items.clear();
+        val.overflowed = false;
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::Collection for Capped<T, N> {
+    type Item = T;
+    type RefIter<'a>
+        = std::slice::Iter<'a, T>
+    where
+        T: 'a;
+    type ReverseIter<'a>
+        = std::iter::Rev<std::slice::Iter<'a, T>>
+    where
+        T: 'a;
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn iter(&self) -> Self::RefIter<'_> {
+        self.items.iter()
+    }
+
+    fn reversed(&self) -> Self::ReverseIter<'_> {
+        self.items.iter().rev()
+    }
+
+    fn insert(&mut self, item: T) -> Result<(), bilrost::DecodeErrorKind> {
+        if self.items.len() < N {
+            self.items.push(item);
+        } else {
+            self.overflowed = true;
+        }
+        Ok(())
+    }
+}
+
+/// The repeated fields of an encoded `Commit`, read with capped
+/// collections. Every other field is skipped as unknown.
+#[derive(Message, Default)]
+struct CommitShape {
+    #[bilrost(1)]
+    log: LogId,
+    #[bilrost(2)]
+    lsn: LSN,
+    #[bilrost(5)]
+    segment_idx: Option<SegmentIdxShape>,
+    #[bilrost(tag(7), encoding(unpacked))]
+    checkpoints: Capped<LSN, MAX_COMMIT_CHECKPOINTS>,
+}
+
+#[derive(Message, Default)]
+struct SegmentIdxShape {
+    #[bilrost(tag(3), encoding(unpacked))]
+    frames: Capped<FrameShape, MAX_COMMIT_FRAMES>,
+}
+
+/// A frame with its fields skipped: decoding it builds nothing.
+#[derive(Message, Default)]
+struct FrameShape {}
+
+/// Checks the entry counts of an untrusted commit's repeated fields before
+/// `Commit::decode` builds them.
+///
+/// An object within the size limit can encode millions of checkpoint LSNs
+/// or empty frames in a few bytes each, and decoding builds every one of
+/// them (16 bytes or more each) before `validate_untrusted` runs. This pass
+/// decodes only the log, the LSN and the repeated fields, into collections
+/// that keep at most their limit, so it allocates a bounded amount.
+/// Returns the commit's identity and the reason when a limit is exceeded.
+pub(crate) fn check_repeated_fields(
+    bytes: Bytes,
+) -> Result<Option<(LogRef, &'static str)>, bilrost::DecodeError> {
+    use bilrost::OwnedMessage;
+    let shape = CommitShape::decode(bytes)?;
+    let reason = if shape.checkpoints.overflowed {
+        "too many checkpoints"
+    } else if shape.segment_idx.is_some_and(|idx| idx.frames.overflowed) {
+        "too many frames"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((LogRef::new(shape.log, shape.lsn), reason)))
+}
+
 /// A Commit tracks which pages have changed in a volume at a particular point in time (LSN).
 /// A commit's `SegmentIdx` may be omitted if only the Volume's `PageCount` has changed.
 #[derive(Debug, Clone, Message, PartialEq, Eq, Default)]
@@ -295,6 +404,13 @@ impl Commit {
     }
 
     fn validate_untrusted_with(&mut self, max_pages: usize) -> Result<(), &'static str> {
+        // The decoded index is a slice of the received object, which can be
+        // far larger than the commit (an unknown field is skipped, not
+        // rejected). A right-sized copy keeps only the index alive, so the
+        // commit's encoded length is what it retains.
+        if !self.leaf_hashes.is_empty() {
+            self.leaf_hashes.data = Bytes::copy_from_slice(&self.leaf_hashes.data);
+        }
         self.validate_checkpoint_list()?;
         let pages = match self.segment_idx.as_mut() {
             Some(idx) => idx.rebuild_untrusted(max_pages)?,
@@ -622,7 +738,7 @@ impl SegmentIdx {
     /// number of pages read.
     ///
     /// The frame index must partition the page set into non-empty frames of
-    /// at most `FRAME_MAX_PAGES` pages whose sizes sum without overflow. The
+    /// at most `FRAME_MAX_PAGES` pages and `FRAME_MAX_BYTES` bytes. The
     /// walk stops as soon as a page exceeds `max_pages` or a frame's limit,
     /// so its cost is bounded whatever the encoding claims.
     fn rebuild_untrusted(&mut self, max_pages: usize) -> Result<usize, &'static str> {
@@ -631,6 +747,11 @@ impl SegmentIdx {
         for frame in &self.frames {
             if frame.frame_size == 0 {
                 return Err("empty frame");
+            }
+            // Frame sizes are outside the Merkle binding, and a page read
+            // requests its whole frame.
+            if frame.frame_size > FRAME_MAX_BYTES {
+                return Err("frame is larger than a written frame");
             }
             total = total
                 .checked_add(frame.frame_size)
@@ -774,10 +895,13 @@ impl SegmentRangeRef {
     }
 
     /// Attempt to coalesce two frame refs together.
-    /// Returns the two frame refs unmodified if coalescing is impossible.
+    /// Returns the two frame refs unmodified if coalescing is impossible,
+    /// including when the result would exceed `SEGMENT_READ_MAX_BYTES`.
     #[allow(clippy::result_large_err)]
     pub fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
-        if self.sid != other.sid {
+        if self.sid != other.sid
+            || self.size().saturating_add(other.size()) > SEGMENT_READ_MAX_BYTES
+        {
             return Err((self, other));
         }
 
@@ -799,12 +923,154 @@ impl SegmentRangeRef {
     }
 }
 
+/// Counts the bytes allocated on the current thread, so a test can measure
+/// what a decode builds without allocating gigabytes.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn add(delta: isize) {
+        let _ = CURRENT.try_with(|current| {
+            let now = current.get() + delta;
+            current.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    // SAFETY: every call is forwarded unchanged to `System`; the counters
+    // are const-initialised thread locals without destructors, which an
+    // allocator may use.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            add(new_size as isize - layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Runs `f` and returns its result with the most bytes allocated on this
+    /// thread at any point during it, beyond what was allocated before.
+    pub(crate) fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let start = CURRENT.with(Cell::get);
+        PEAK.with(|peak| peak.set(start));
+        let result = f();
+        let peak = PEAK.with(Cell::get);
+        (result, (peak - start).max(0) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::pageidx;
     use test_log::test;
 
     use super::*;
+
+    fn one_page_commit(frame_size: u64) -> Commit {
+        let frames = [SegmentFrameIdx::new(frame_size, pageidx!(1))]
+            .into_iter()
+            .collect();
+        Commit::new(LogId::random(), LSN::FIRST, PageCount::new(1)).with_segment_idx(Some(
+            SegmentIdx::new(
+                SegmentId::random(),
+                PageSet::from_range(pageidx!(1)..=pageidx!(1)),
+            )
+            .with_frames(frames),
+        ))
+    }
+
+    /// A frame names the bytes one page read requests. Its size is outside
+    /// the Merkle binding, so validation bounds it by what a writer produces.
+    #[test]
+    fn frame_larger_than_any_written_frame_rejected() {
+        one_page_commit(FRAME_MAX_BYTES)
+            .validate_untrusted()
+            .unwrap();
+        for size in [FRAME_MAX_BYTES + 1, 4 << 30] {
+            assert_eq!(
+                one_page_commit(size).validate_untrusted(),
+                Err("frame is larger than a written frame"),
+                "{size} byte frame"
+            );
+        }
+    }
+
+    /// Coalescing adjacent frames stops before a read exceeds
+    /// `SEGMENT_READ_MAX_BYTES`.
+    #[test]
+    fn coalesced_read_is_bounded() {
+        let sid = SegmentId::random();
+        let range = |bytes: Range<u64>, page: u32| SegmentRangeRef {
+            sid: sid.clone(),
+            bytes,
+            pageset: PageSet::from_range(
+                PageIdx::try_new(page).unwrap()..=PageIdx::try_new(page).unwrap(),
+            ),
+        };
+        let half = SEGMENT_READ_MAX_BYTES / 2;
+        let fits = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES, 2));
+        assert_eq!(fits.unwrap().size(), SEGMENT_READ_MAX_BYTES);
+        let over = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES + 1, 2));
+        assert!(over.is_err());
+    }
+
+    /// A decoded leaf index is a slice of the received object. A small
+    /// commit padded with an unknown field must not keep the padding alive,
+    /// since fetch charges only the commit's encoded length.
+    #[test]
+    fn validated_leaf_index_does_not_retain_the_received_object() {
+        use bilrost::OwnedMessage;
+        #[derive(Message)]
+        struct Padding {
+            #[bilrost(100)]
+            pad: Bytes,
+        }
+        let commit =
+            one_page_commit(1).with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), [7; 32])]));
+        let mut buf = commit.encode_to_vec();
+        Padding { pad: Bytes::from(vec![0u8; 1 << 20]) }
+            .encode(&mut buf)
+            .unwrap();
+        let received = Bytes::from(buf);
+        let mut decoded = Commit::decode(received.clone()).expect("unknown fields are skipped");
+        assert_eq!(decoded, commit);
+        decoded.validate_untrusted().unwrap();
+        let object = received.as_ptr_range();
+        assert!(
+            !object.contains(&decoded.leaf_hashes.data.as_ptr()),
+            "the leaf index still points into the received object"
+        );
+        assert_eq!(decoded, commit);
+    }
 
     #[test]
     fn leaf_index_rejects_page_zero() {
