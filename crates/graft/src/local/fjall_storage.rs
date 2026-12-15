@@ -1876,6 +1876,89 @@ mod tests {
         assert!(pending.iter().all(|row| is_promoted(&storage, row)));
     }
 
+    /// A page set whose encoding stores a cardinality one less than the
+    /// pages it iterates: `{1..=10, 300, 301}`, iterated whole, with a
+    /// cardinality of 11. Built from a valid encoding with one cumulative
+    /// count lowered and the checksum footer recomputed, as a writer of
+    /// commit bytes could.
+    fn undercounted_pageset() -> PageSet {
+        use splinter_rs::CowSplinter;
+        let valid =
+            CowSplinter::<bytes::Bytes>::from(Splinter::from_iter((1u32..=10).chain([300, 301])))
+                .encode_to_bytes();
+        let mut body = valid[..valid.len() - 12].to_vec();
+        assert_eq!(body[43], 0x0b, "the encoding changed; find the count again");
+        body[43] -= 1;
+        let mut digest = crc64fast_nvme::Digest::new();
+        digest.write(&body);
+        body.extend_from_slice(&digest.sum64().to_le_bytes());
+        body.extend_from_slice(&valid[valid.len() - 4..]);
+        let set = PageSet::new(CowSplinter::from_bytes(bytes::Bytes::from(body)).unwrap());
+        assert_eq!(set.cardinality(), PageCount::new(11));
+        assert_eq!(set.iter().count(), 12);
+        set
+    }
+
+    /// An inline row whose page set iterates one page more than its stored
+    /// cardinality, with a leaf index and commit hash over the pages that
+    /// cardinality covers. The binding check must see the extra page: the
+    /// row is refused, not promoted, and opening the store does not panic.
+    #[test]
+    fn inline_row_with_undercounted_pageset_is_refused() {
+        use crate::core::CommitHashBuilder;
+        use std::panic::AssertUnwindSafe;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogId::random();
+        let sid = SegmentId::random();
+        let page = Page::test_filled(0x21);
+        let pageset = undercounted_pageset();
+        let page_count = PageCount::new(301);
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, page_count);
+        for pageidx in pageset.iter().take(11) {
+            builder.write_page(pageidx, &page);
+        }
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
+        let commit = Commit::new(log.clone(), LSN::FIRST, page_count)
+            .with_segment_idx(Some(SegmentIdx::new(sid.clone(), pageset)))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves);
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            seed_old_row(&db, &commit, &page);
+        }
+        let opened = std::panic::catch_unwind(|| FjallStorage::open(dir.path()));
+        let storage = opened
+            .expect("opening the store panicked")
+            .expect("opening the store failed");
+        assert!(
+            !storage
+                .read()
+                .commit_header(&commit.logref())
+                .unwrap()
+                .verified
+        );
+        assert!(matches!(
+            commit.verify_leaf_index(None),
+            Err(LogicalErr::InvalidMerkleCommit { .. })
+        ));
+        // A fork rebinds the row and would store it verified: refused too.
+        let snapshot = Snapshot::new(log, LSN::FIRST..=LSN::FIRST, page_count);
+        let forked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            storage.volume_from_snapshot(&snapshot, false)
+        }))
+        .expect("forking the row panicked");
+        assert!(
+            matches!(
+                forked,
+                Err(FjallStorageErr::LogicalErr(
+                    LogicalErr::InvalidMerkleCommit { .. }
+                ))
+            ),
+            "{forked:?}"
+        );
+    }
+
     #[test]
     fn hydrate_trusts_fetched_binding_but_audit_rechecks_it() {
         use crate::{core::CommitHashBuilder, remote::RemoteConfig, rt::runtime::Runtime};
