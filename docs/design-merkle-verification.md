@@ -694,8 +694,9 @@ Signed commits and independently pinned log heads are future work.
   sites reachable from a commit object in a release build (in
   `codec/tree_ref.rs` and `segment.rs`) and a sixth that needs overflow
   checks (`partition/run.rs`); the minimised inputs are in
-  `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` in `graft::remote::fuzzing`. Production contains them with
-  `catch_unwind` and reports `InvalidCommit`. In a build with
+  `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` in `graft::remote::fuzzing`.
+  Production contains them with `catch_unwind` and reports `InvalidCommit`.
+  In a build with
   `panic = "abort"`, any of them aborts the process; the CI job
   `decode-panic-abort` shows that each still does. The decoder outside the
   page set showed no panic in 30 minutes of fuzzing (30 million inputs),
@@ -714,3 +715,13 @@ Signed commits and independently pinned log heads are future work.
 - **Local commit durability** -- only the pending-commit record is synced.
   Local commits and fetched commits use fjall's buffered durability, so a
   power loss can drop the most recent of them.
+- **Filesystem remote on non-Unix platforms** -- the directory sync after
+  a commit is published runs only on Unix, where a directory can be opened
+  and synced. Elsewhere the publish is still create-only and atomic, but
+  the new directory entry is not synced. That path has not been built or
+  tested on Windows.
+- **Untested failure cases** -- power loss is not simulated by any test;
+  the durability claims above rest on what is synced, not on a fault
+  test. Dropping the `Runtime` (which shuts down the runtime it owns)
+  while a push is in flight is also untested; recovery of the pending
+  commit on the next open is the intended outcome.

@@ -1317,6 +1317,17 @@ The following limitations of the current implementation are known and open.
   synced to disk. Local commits are buffered, so a power loss can drop the
   most recent of them.
 
+- **Validation cost.** Validating a commit reads and rebuilds its whole
+  page set: 1.4 to 1.8 seconds of CPU in a release build for a valid commit
+  at the page limit, on the task that fetches it.
+
+- **Filesystem remote on non-Unix platforms.** The directory sync after a
+  commit is published runs only on Unix. That path has not been built or
+  tested on Windows.
+
+- **Untested failure cases.** No test simulates power loss, and dropping
+  the runtime while a push is in flight is untested.
+
 - **Proofs unused.** Proofs are not used by any fetch or read path
   (Section 7.1).
 
