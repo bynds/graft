@@ -1343,6 +1343,11 @@ The following limitations of the current implementation are known and open.
   proof. Removing the remaining panics needs a page-set decoder that
   validates the whole encoding.
 
+- **Frame lookup on wide frames.** A frame spanning 4096 page indexes or
+  more is found by reading the commit's page set in order up to the frame,
+  so one lookup costs time proportional to the pages before it (on the
+  order of 0.1 seconds at the page limit).
+
 - **Local commit durability.** Only the record of a pending push is
   synced to disk. Local commits are buffered, so a power loss can drop the
   most recent of them.

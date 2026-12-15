@@ -279,7 +279,10 @@ commit. The older checkpoints that a chunk's commits name are fetched again
 with the chunk and count toward both limits. A commit that would take a
 chunk past the commit limit with its checkpoints is carried, as read, into
 the next chunk rather than requested again, so a remote cannot show one copy
-of an LSN and have a different one verified. Each chunk, with those
+of an LSN and have a different one verified. Commits are requested up to
+five at a time, and those already received past the point where a chunk
+closes are still dropped unread and requested again; a boundary is recorded
+only from commits a chunk examined. Each chunk, with those
 checkpoints, is verified and stored in one batch before the next chunk is
 read, and is accepted or rejected as a whole. When a commit is invalid, the
 chunks before it stay stored and nothing from its own chunk is, so the
@@ -771,6 +774,12 @@ Signed commits and independently pinned log heads are future work.
   page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
   hashes (1 to 4 MB) took 1.4 to 1.8 s of CPU in a release build, on the
   task that fetches it.
+- **Frame lookup on wide frames** -- a frame spanning 4096 page indexes or
+  more (a sparse write produces these) is found by reading the commit's
+  page set in order up to the frame, so one lookup costs time proportional
+  to the pages before it: about 16 ms per million pages measured on a
+  loaded machine, so on the order of 0.1 s at `MAX_COMMIT_PAGES`. Reading
+  every frame of a commit reads the set once.
 - **Local commit durability** -- only the pending-commit record is synced.
   Local commits and fetched commits use fjall's buffered durability, so a
   power loss can drop the most recent of them.

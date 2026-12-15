@@ -173,7 +173,9 @@ range. A frame holding pages 1, 2 and N cost, per lookup in a release build:
 23 ms for N = 2^20, 0.38 s for 2^24, 7.8 s for 2^28 and 99 s for 2^32 - 1.
 Validation allows such frames (at most 64 pages, any range), and a writer
 produces one for a sparse write. Found by `decode_pageset` through
-`exercise`. The lookup now walks the frame's pages in the set
-(`frame_lookup_on_wide_frame_is_fast` in `core/commit.rs`). During the runs
+`exercise`. A frame spanning 4096 page indexes or more is now read from the
+set in order, and one read serves every wide frame of a pass
+(`frame_lookup_on_wide_frame_is_fast` in `core/commit.rs`); a lookup on such
+a frame costs time proportional to the pages before it in the set. During the runs
 recorded above `exercise` skipped frame lookups on sets wider than 2^16
 pages; it no longer does.
