@@ -1299,6 +1299,10 @@ The following limitations of the current implementation are known and open.
   encoding. Containment relies on catching the unwinding panic. In a build
   where panics abort, a malformed commit would terminate the process.
 
+- **Local commit durability.** Only the record of a pending push is
+  synced to disk. Local commits are buffered, so a power loss can drop the
+  most recent of them.
+
 - **Proofs unused.** Proofs are not used by any fetch or read path
   (Section 7.1).
 

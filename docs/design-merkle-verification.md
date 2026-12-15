@@ -662,3 +662,6 @@ Signed commits and independently pinned log heads are future work.
 - **Malformed page sets** -- the page set library can panic on a malformed
   encoding. Containment relies on `catch_unwind`, which works only when
   panics unwind. A build with `panic = "abort"` would terminate instead.
+- **Local commit durability** -- only the pending-commit record is synced.
+  Local commits and fetched commits use fjall's buffered durability, so a
+  power loss can drop the most recent of them.
