@@ -1,0 +1,177 @@
+# Fuzzing the commit decoder
+
+A commit fetched from object storage is untrusted. Production decodes it with
+`decode_untrusted_commit` (`crates/graft/src/remote.rs`): bilrost decoding,
+then `Commit::validate_untrusted`, inside `catch_unwind` because the page set
+library (splinter-rs) can panic on malformed data. `catch_unwind` does nothing
+when an embedder builds with `panic = "abort"`, so these targets look for any
+input that makes decoding or validation panic, hang or use too much memory.
+
+The targets call `graft::remote::fuzzing::decode_and_validate`, the body of
+`decode_untrusted_commit` without the `catch_unwind`, so a panic is a crash.
+It is exposed only with the `fuzzing` feature of `graft`. After a commit
+passes, the targets also run the reads production makes on it
+(`graft::remote::fuzzing::exercise`: leaf index verification, frame lookup)
+and check that it re-encodes to the same valid commit.
+
+| Target | Input |
+|---|---|
+| `decode_commit` | Arbitrary bytes, decoded as a commit object. |
+| `decode_pageset` | A seed selector byte, a flag byte and a page set body. The harness appends a valid checksum footer to the body and puts it into a copy of a valid seed commit, so mutations get past the outer decoder and the checksum and reach the page set decoder. Flags drop the frames or leaf hashes, set the page count to the maximum, or keep the body's own footer. |
+
+This crate is not a member of the repository workspace. It needs a nightly
+toolchain and `cargo-fuzz` (tested with 0.13.2).
+
+## Running
+
+From the repository root. `-s none` builds without AddressSanitizer: the
+code under test is safe Rust apart from one bounds-checked-by-construction
+`get_unchecked` in splinter-rs, and without the sanitizer a run is several
+times faster. cargo-fuzz still builds with debug assertions and overflow
+checks, so some panics it reports do not happen in a release build (see
+"Findings").
+
+```sh
+# Seed corpus: real encoded commits built with the crate's own types.
+cargo run -p graft --features fuzzing --example fuzz_seeds -- fuzz/seeds
+
+cargo +nightly fuzz build -s none
+
+# Each run below is what was measured on 2026-12-15: three worker processes
+# for 30 minutes, every crash, timeout and out-of-memory input kept.
+cd fuzz
+B=target/x86_64-unknown-linux-gnu/release
+$B/decode_commit corpus/decode_commit seeds/decode_commit \
+    -artifact_prefix=artifacts/decode_commit/ -fork=3 \
+    -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+    -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=65536
+$B/decode_pageset corpus/decode_pageset seeds/decode_pageset \
+    -artifact_prefix=artifacts/decode_pageset/ -fork=3 \
+    -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+    -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=4096
+
+# The known page set panics stop each decode_pageset worker within moments.
+# To look for anything else, list the known sites: a panic there ends the
+# input, a panic anywhere else still aborts.
+GRAFT_FUZZ_KNOWN_PANICS=codec/tree_ref.rs:73,codec/tree_ref.rs:74,codec/tree_ref.rs:75,partition/run.rs:46,src/segment.rs:91,src/segment.rs:94 \
+$B/decode_pageset corpus/decode_pageset_triage seeds/decode_pageset \
+    -artifact_prefix=artifacts/decode_pageset_triage/ -fork=2 \
+    -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
+    -max_total_time=1500 -timeout=10 -rss_limit_mb=2048 -max_len=4096
+```
+
+To reproduce one input, run the target binary with the file as its only
+argument. To see what production does with a set of inputs, replay them in a
+release build, grouped by result and panic site:
+
+```sh
+cargo run --release -p graft --features fuzzing --example fuzz_replay -- \
+    pageset fuzz/artifacts/decode_pageset
+```
+ To minimise one panic site, list every other known site in
+`GRAFT_FUZZ_KNOWN_PANICS` and add `-minimize_crash=1 -max_total_time=120
+-exact_artifact_path=<out>`.
+
+A `decode_pageset` input becomes the commit production decodes through
+`graft::remote::fuzzing::structured_commit`. The regression inputs in
+`graft::remote::fuzzing` are smaller: a commit holding only the page set
+(`0x15 len 0x09 len <page set>`, lengths as bilrost varints).
+
+New findings go into `REGRESSIONS` (fixed: rejected without a panic) or
+`KNOWN_PANICS` / `OVERFLOW_CHECK_PANICS` (still panic inside splinter-rs) in
+`crates/graft/src/remote/fuzzing.rs`. The tests
+`fuzzing_regressions_rejected_without_panic` and
+`known_page_set_panics_are_contained` in `crates/graft/src/remote.rs` and the
+`decode_abort` example read those lists.
+
+## The `panic = "abort"` check
+
+`crates/graft/examples/decode_abort.rs` decodes the seed commits, adversarial
+commits, the regression inputs and any directories given, with the
+production decoder, in a build where panics abort. It first checks that it
+was built that way and that a panic under `catch_unwind` really kills a copy
+of itself. It then checks that every known panicking input still kills a
+child copy of itself, so the list cannot silently go stale. CI runs it (job
+`decode-panic-abort`). Locally, optionally over a fuzz corpus:
+
+```sh
+CARGO_PROFILE_DEV_PANIC=abort cargo run -p graft --features fuzzing --example decode_abort -- \
+    fuzz/corpus/decode_commit fuzz/corpus/decode_pageset
+```
+
+`--slow` adds the two commits that cost validation the most work and prints
+their decode times.
+
+Fuzzing is not run in CI.
+
+## Findings (2026-12-15)
+
+Measured on a shared 20-core machine with a load average near 50, so the
+execution counts are lower than the machine could reach idle. Thirty minutes
+without a crash is evidence about the inputs the fuzzer reached, not a proof
+that none exists.
+
+| Run | Time | Executions | Coverage (edges / features) | Crashes / timeouts / OOMs |
+|---|---|---|---|---|
+| `decode_commit` | 30 min, 3 workers | 30.2 million | 2600 / 5437 | 0 / 0 / 0 |
+| `decode_pageset` | 30 min, 3 workers | 134,000 | 2849 / 8485 | 5293 / 0 / 0 |
+| `decode_pageset`, known sites listed (round 1: 3 sites) | 4 min, 2 workers | 284,000 | 2937 / 8651 | 156 / 0 / 0 |
+| `decode_pageset`, known sites listed (round 2: all 6) | 25.5 min, 2 workers | 1.06 million | 2969 / 9495 | 0 / 0 / 0 |
+
+`decode_commit` mostly exercises the bilrost layer: random changes to a page
+set fail its CRC-64 checksum, so few of its inputs reach the page set decoder.
+`decode_pageset` reaches it, and finds panics within seconds. With the six
+known sites listed, 25 minutes and a million inputs found no other panic, no
+timeout and no out-of-memory input.
+
+**Panics in splinter-rs 0.12.1 reachable from a commit object.** Every crash
+from both `decode_pageset` runs was replayed in a release build (no overflow
+checks, the production configuration) and grouped by panic site. Minimised
+inputs are in `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS`.
+
+| Site (splinter-rs `src/`) | Panic | Release build |
+|---|---|---|
+| `codec/tree_ref.rs:75` | slice range out of bounds (child offset larger than the data; with overflow checks the subtraction at `:74` panics first) | panics |
+| `codec/tree_ref.rs:75` | `unwrap()` of a child decode error (`Length`, `Validity`) | panics |
+| `codec/tree_ref.rs:73` | index out of bounds (segment position beyond the children) | panics |
+| `segment.rs:91` | `unreachable!`: can't split a u8 | panics |
+| `segment.rs:94` | `unreachable!`: can't unsplit a u8 | panics |
+| `partition/run.rs:46` | subtraction overflow (run start after its end) | no panic |
+
+All of them are inside the page set library, after its checksum and outer
+structure checks pass. An attacker who can write a commit object can compute
+the checksum. Production turns each into `InvalidCommit` ("decoding
+panicked") through `catch_unwind`. In a build with `panic = "abort"` each of
+the first five aborts the process; the sixth aborts only if overflow checks
+are also on. None was fixed here: a check that prevents them is a full
+validation of the page set encoding, which is the decoder itself.
+
+**Fixed in this repository.**
+
+- A fixed-size field (log ID, segment ID, commit hash) with a longer length
+  prefix panicked in `bytes` ("advance out of bounds") when copied into its
+  fixed buffer, and a shorter one was zero-padded and accepted. The
+  `derive_zerocopy_encoding` decoder now requires the exact size. Found by an
+  earlier mutation sweep in `decode_abort`.
+- A segment with pages and no frames was walked up to `MAX_COMMIT_PAGES`
+  before it was rejected for having no frames: a 107 byte commit cost about
+  10 s of CPU in a release build (a libFuzzer timeout under
+  AddressSanitizer). The walk now stops at the first page.
+- Validation rebuilt the page set by inserting one page at a time, about 2 µs
+  per contiguous page and 7 µs per sparse one in a release build: a commit at
+  the `MAX_COMMIT_PAGES` limit cost 15 s (contiguous, about 1.1 MB) to 51 s
+  (every third page). It now collects the pages and builds the set once: the
+  contiguous commit just over the limit is rejected in 0.25 s, and valid
+  commits at the limit (`max_pages_commit`, contiguous and every third page)
+  decode in 1.8 s and 1.4 s. That is still a few seconds of CPU on the
+  fetching task for a commit of 1 to 4 MB.
+
+**Not fixed: frame lookup cost grows with the page range a frame spans.**
+`SegmentIdx::iter_frames` intersects each frame's page range with the page
+set through splinter-rs's generic path, which iterates the whole range. A
+frame holding pages 1, 2 and N costs, per lookup in a release build: 23 ms
+for N = 2^20, 0.38 s for 2^24, 7.8 s for 2^28 and 99 s for 2^32 - 1.
+Validation allows such frames (at most 64 pages, any range), and a writer
+produces one for a sparse write. Found by `decode_pageset` through
+`exercise`, which now skips frame lookups on sets wider than 2^16 pages so
+the cost does not hide other findings.

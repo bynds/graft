@@ -1010,6 +1010,7 @@ dependencies = [
  "bytes",
  "bytestring",
  "circular-buffer",
+ "crc64fast-nvme",
  "fjall",
  "foldhash 0.2.0",
  "futures",
