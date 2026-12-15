@@ -423,6 +423,14 @@ exists, reported as a precondition failure), removes the temporary file and
 syncs the directory. A crash leaves at most a temporary file, never a
 truncated commit that would block the LSN. Reads still go through OpenDAL.
 
+The pending-commit record is written with a synced batch (the journal is
+fsynced) before the commit is written to the remote, so a crash or power loss
+after that point cannot lose the record while the remote commit exists. This
+costs one fsync per remote commit. Other local writes keep fjall's default
+buffered durability: they survive a process crash but not power loss. Graft
+requires fjall 3.1.13 or later, which reports a failed journal write instead
+of acknowledging the batch.
+
 When a push is interrupted, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
@@ -635,6 +643,3 @@ Signed commits and independently pinned log heads are future work.
 - **Malformed page sets** -- the page set library can panic on a malformed
   encoding. Containment relies on `catch_unwind`, which works only when
   panics unwind. A build with `panic = "abort"` would terminate instead.
-- **Pending push durability** -- the pending-commit record is not fsynced
-  before the commit is written to the remote. A crash in between can lose
-  the record while the remote commit exists.

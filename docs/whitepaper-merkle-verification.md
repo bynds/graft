@@ -851,6 +851,12 @@ hashes their local commits carry, and it first checks the claimed binding
 of any local commit not yet marked verified. Cached bytes that have changed
 therefore fail the push instead of receiving a fresh commitment.
 
+The pending-commit record is synced to disk (one fsync per remote commit)
+before the commit is written to the remote, so neither a crash nor a power
+loss can leave a remote commit without the local record that lets recovery
+recognise it. Other local writes are buffered and survive a process crash but
+not power loss.
+
 If a push is interrupted after the
 writer has recorded its pending commit, recovery fetches the log and
 accepts the commit at the pending LSN only if it carries the pending hash
@@ -1287,10 +1293,6 @@ The following limitations of the current implementation are known and open.
 - **Malformed page sets.** The page-set library can panic on a malformed
   encoding. Containment relies on catching the unwinding panic. In a build
   where panics abort, a malformed commit would terminate the process.
-
-- **Pending push durability.** The record of a pending push is not fsynced
-  before the commit is written to the remote. A crash in between can lose
-  the record while the remote commit exists.
 
 - **Proofs unused.** Proofs are not used by any fetch or read path
   (Section 7.1).

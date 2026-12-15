@@ -114,6 +114,10 @@ pub struct FjallStorage {
 
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
+
+    /// Test-only: how many batches were committed with synced durability.
+    #[cfg(test)]
+    synced_batches: std::sync::atomic::AtomicUsize,
 }
 
 /// Test-only: lower the fetch chunk limits for one store, and observe how
@@ -156,6 +160,8 @@ impl FjallStorage {
             sync_locks: Default::default(),
             #[cfg(feature = "testutil")]
             fetch_test_hooks: Default::default(),
+            #[cfg(test)]
+            synced_batches: Default::default(),
         })
     }
 
@@ -883,13 +889,20 @@ impl<'a> ReadGuard<'a> {
 pub struct WriteBatch<'a> {
     ks: &'a Keyspaces,
     batch: OwnedWriteBatch,
+    #[cfg(test)]
+    synced_batches: &'a std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> WriteBatch<'a> {
     fn open(storage: &'a FjallStorage) -> Self {
         let ks = &storage.ks;
         let batch = storage.db.batch();
-        Self { ks, batch }
+        Self {
+            ks,
+            batch,
+            #[cfg(test)]
+            synced_batches: &storage.synced_batches,
+        }
     }
 
     pub fn write_tag(&mut self, tag: &str, vid: VolumeId) {
@@ -955,6 +968,23 @@ impl<'a> WriteBatch<'a> {
 
     pub fn commit(self) -> Result<(), FjallStorageErr> {
         Ok(self.batch.commit()?)
+    }
+
+    /// Commits the batch and syncs the journal before returning, so the
+    /// batch (and every write before it) survives power loss.
+    ///
+    /// This uses `SyncAll` (fsync) rather than `SyncData` (fdatasync). A
+    /// journal append changes the file size, so both must write metadata and
+    /// cost about the same; fsync does not depend on how a filesystem
+    /// interprets fdatasync.
+    pub fn commit_synced(self) -> Result<(), FjallStorageErr> {
+        #[cfg(test)]
+        self.synced_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(self
+            .batch
+            .durability(Some(fjall::PersistMode::SyncAll))
+            .commit()?)
     }
 }
 
@@ -1277,11 +1307,13 @@ impl<'a> ReadWriteGuard<'a> {
         // remember to set the commit hash
         assert!(pending_commit.commit_hash != CommitHash::ZERO);
 
-        // save the new pending commit
+        // Save the new pending commit, synced: after this returns the push
+        // writes to the remote, and recovery needs this record to recognise
+        // its own commit after a crash or power loss.
         let volume = volume.with_pending_commit(Some(pending_commit));
-        self.ks().volumes.insert(volume.vid.clone(), volume)?;
-
-        Ok(())
+        let mut batch = self.read.storage.batch();
+        batch.write_volume(volume);
+        batch.commit_synced()
     }
 
     /// Finish the remote commit process by writing out an updated volume
@@ -1800,6 +1832,36 @@ mod tests {
             })
         );
         assert!(storage.read().get_commit(&remote, lsn2)?.is_some());
+        Ok(())
+    }
+
+    /// The pending-commit record guards an external side effect (the remote
+    /// commit), so `remote_commit_prepare` writes it with a synced batch.
+    /// Structural only: power loss itself is not tested.
+    #[test]
+    fn prepare_is_synced() -> Result<(), FjallStorageErr> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let storage = FjallStorage::open_temporary()?;
+        let volume = storage.read_write().volume_open(None, None, None)?;
+        let pending = PendingCommit {
+            local: LSN::FIRST,
+            commit: LSN::FIRST,
+            commit_hash: empty_commit(&volume.remote, LSN::FIRST)
+                .commit_hash
+                .unwrap(),
+        };
+        let before = storage.synced_batches.load(Relaxed);
+        storage.read_write().remote_commit_prepare(
+            &volume.vid,
+            &volume.local,
+            &volume.remote,
+            pending.clone(),
+        )?;
+        assert_eq!(storage.synced_batches.load(Relaxed), before + 1);
+        assert_eq!(
+            storage.read().volume(&volume.vid)?.pending_commit,
+            Some(pending)
+        );
         Ok(())
     }
 
