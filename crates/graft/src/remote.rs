@@ -128,11 +128,39 @@ fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     Ok(commit)
 }
 
+/// Creates a filesystem remote's root if it is missing and returns its
+/// canonical, absolute path.
+///
+/// OpenDAL and Graft must write under the same directory: OpenDAL writes
+/// segments, Graft publishes commits. OpenDAL canonicalises its root once,
+/// when it is built, so a relative root resolved again later (after the
+/// process changed its working directory) would name a different directory.
+/// Both are given this path instead.
+fn resolve_fs_root(root: &str) -> opendal::Result<PathBuf> {
+    let err = |what: &'static str| {
+        move |err: std::io::Error| {
+            opendal::Error::new(ErrorKind::ConfigInvalid, what)
+                .with_context("root", root)
+                .set_source(err)
+        }
+    };
+    std::fs::create_dir_all(root).map_err(err("create root directory"))?;
+    let root = std::fs::canonicalize(root).map_err(err("canonicalize root directory"))?;
+    if root.to_str().is_none() {
+        return Err(opendal::Error::new(
+            ErrorKind::ConfigInvalid,
+            "root directory is not valid UTF-8",
+        )
+        .with_context("root", root.to_string_lossy()));
+    }
+    Ok(root)
+}
+
 /// A filesystem remote's root and the directory syncs it issues.
 #[derive(Debug)]
 struct FsRemote {
-    /// The root directory, where commits are published by Graft rather
-    /// than through `opendal`.
+    /// The canonical root directory, the same one `opendal` writes
+    /// segments under. Graft publishes commits here itself.
     root: PathBuf,
     /// Every directory synced, in order, so tests can observe the syncs.
     #[cfg(test)]
@@ -302,8 +330,11 @@ impl Remote {
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
             RemoteConfig::Fs { root } => {
-                fs_root = Some(Arc::new(FsRemote::new(PathBuf::from(&root))));
-                Operator::new(Fs::default().root(&root))?.finish()
+                let root = resolve_fs_root(&root)?;
+                let store =
+                    Operator::new(Fs::default().root(root.to_str().expect("UTF-8 root")))?.finish();
+                fs_root = Some(Arc::new(FsRemote::new(root)));
+                store
             }
             RemoteConfig::S3Compatible { bucket, prefix } => {
                 let mut builder = S3::default().bucket(&bucket);
@@ -1250,6 +1281,30 @@ mod tests {
             assert!(loser.precondition_failed(), "round {round}: {loser:?}");
             assert_eq!(remote.get_commit(&log, lsn).await.unwrap(), Some(winner));
         }
+    }
+
+    /// A path that names `target` relative to the current directory.
+    fn relative_path_to(target: &Path) -> String {
+        let cwd = std::env::current_dir().unwrap();
+        let up = cwd.components().count() - 1;
+        let rest = target.strip_prefix("/").unwrap();
+        let rel = "../".repeat(up) + rest.to_str().unwrap();
+        assert!(Path::new(&rel).is_relative());
+        rel
+    }
+
+    /// A relative root is resolved once: Graft publishes commits under the
+    /// same absolute root OpenDAL writes segments under, so a later change
+    /// of working directory cannot split them.
+    #[test]
+    fn fs_relative_root_resolved_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs { root: relative_path_to(dir.path()) };
+        let remote = config.build().unwrap();
+        let fs = remote.fs_root.as_ref().unwrap();
+        assert!(fs.root.is_absolute(), "root {:?} is relative", fs.root);
+        assert_eq!(fs.root, PathBuf::from(remote.store.info().root()));
+        assert_eq!(fs.root, dir.path().canonicalize().unwrap());
     }
 
     #[tokio::test]
