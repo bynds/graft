@@ -786,10 +786,18 @@ mod tests {
 
     /// A synchronous pull waits for the volume's sync lock. When the holder
     /// is a task suspended on a timer, as an autosync push is while it
-    /// uploads, the pull must still complete: the runtime the holder runs on
-    /// is driven by the Graft runtime's own thread.
+    /// uploads, the pull must still complete once the holder lets go: the
+    /// runtime the holder runs on is driven by the Graft runtime's own
+    /// thread.
+    ///
+    /// The test proves the pull reached the lock (it holds a reference to
+    /// the volume's mutex), stays pending while the holder sleeps on its
+    /// timer, and completes only after the holder releases the lock.
     #[test]
     fn sync_pull_waits_for_suspended_lock_holder() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::mpsc::RecvTimeoutError;
+
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
@@ -797,19 +805,58 @@ mod tests {
 
         let lock = storage.volume_sync_lock(&vid);
         let (held_tx, held_rx) = std::sync::mpsc::channel();
-        runtime.inner.tokio.spawn(async move {
-            let _guard = lock.lock_owned().await;
-            held_tx.send(()).unwrap();
-            sleep(Duration::from_millis(50)).await;
-        });
+        let release = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        {
+            let (release, released) = (release.clone(), released.clone());
+            runtime.inner.tokio.spawn(async move {
+                let guard = lock.lock_owned().await;
+                held_tx.send(()).unwrap();
+                // Suspended on a timer between checks, never blocking the
+                // runtime's thread.
+                while !release.load(SeqCst) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                released.store(true, SeqCst);
+                drop(guard);
+            });
+        }
         held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done_tx.send(runtime.volume_pull(vid)).unwrap());
+        let pull_vid = vid.clone();
+        std::thread::spawn(move || done_tx.send(runtime.volume_pull(pull_vid)).unwrap());
+
+        // References to the volume's mutex: the registry, the holder's guard
+        // and this probe, plus one once the pull is waiting on it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let probe = storage.volume_sync_lock(&vid);
+            if Arc::strong_count(&probe) == 4 {
+                break;
+            }
+            let early = done_rx.try_recv();
+            assert!(
+                std::time::Instant::now() < deadline && early.is_err(),
+                "the pull never waited on the sync lock: {early:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let early = done_rx.recv_timeout(Duration::from_millis(200));
+        assert!(
+            matches!(early, Err(RecvTimeoutError::Timeout)),
+            "the pull must wait while the holder sleeps: {early:?}"
+        );
+
+        release.store(true, SeqCst);
         let result = done_rx.recv_timeout(Duration::from_secs(2));
         assert!(
             matches!(result, Ok(Ok(()))),
-            "the pull must complete while the holder sleeps: {result:?}"
+            "the pull must complete once the holder releases: {result:?}"
+        );
+        assert!(
+            released.load(SeqCst),
+            "the pull finished before the release"
         );
     }
 
