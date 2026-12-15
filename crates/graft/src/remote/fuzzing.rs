@@ -41,10 +41,6 @@ pub fn decode_untrusted(bytes: &[u8]) -> Result<Commit> {
     })
 }
 
-/// Widest page range (last page minus first) on which `exercise` looks up
-/// frames.
-pub const MAX_EXERCISED_SPAN: u32 = 1 << 16;
-
 /// Runs the reads production makes on a commit that passed validation, and
 /// checks properties validation is meant to guarantee. Panics if one fails.
 pub fn exercise(commit: &Commit) {
@@ -54,14 +50,7 @@ pub fn exercise(commit: &Commit) {
         let pages = idx.pageset.cardinality().to_usize();
         assert_eq!(idx.pageset.iter().count(), pages, "cardinality disagrees");
         assert!(commit.page_count().to_usize() >= pages);
-        // Frame lookup costs time proportional to the page range a frame
-        // spans, not to its pages (see fuzz/README.md, "Findings"). Skip it
-        // for wide sets so that known cost does not hide other findings.
-        let span = match (idx.pageset.first(), idx.pageset.last()) {
-            (Some(first), Some(last)) => last.to_u32() - first.to_u32(),
-            _ => 0,
-        };
-        if !idx.frames.is_empty() && span <= MAX_EXERCISED_SPAN {
+        if !idx.frames.is_empty() {
             let framed: usize = idx
                 .iter_frames(|_| true)
                 .map(|range| range.pageset.cardinality().to_usize())

@@ -703,11 +703,6 @@ Signed commits and independently pinned log heads are future work.
   which is evidence, not proof. Removing the remaining panics needs a page
   set decoder that validates the whole encoding, in splinter-rs or in Graft.
   See `fuzz/README.md`.
-- **Frame lookup on wide frames** -- finding a page's frame costs time
-  proportional to the page range the frame spans, not to its pages: in a
-  release build, 0.38 s for a frame spanning 2^24 pages and 99 s for one
-  spanning every page index. A commit within all limits can contain such a
-  frame, and every read that misses the cache on it pays the cost.
 - **Validation cost** -- validating a commit reads and rebuilds its whole
   page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
   hashes (1 to 4 MB) took 1.4 to 1.8 s of CPU in a release build, on the

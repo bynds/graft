@@ -587,7 +587,11 @@ impl SegmentIdx {
             .filter(move |(_, pages)| filter(pages))
             .map(|(bytes, pages)| {
                 let pages = pages.start().to_u32()..=pages.end().to_u32();
-                let pageset = (Splinter::from(pages) & self.pageset.splinter()).into();
+                // Collect the frame's pages from the set. Intersecting with
+                // a range set costs time proportional to the page indexes
+                // the frame spans, which a remote controls (99 s for a
+                // frame spanning every index), not to its pages.
+                let pageset = Splinter::from_iter(self.pageset.splinter().range(pages)).into();
                 SegmentRangeRef { sid: self.sid.clone(), bytes, pageset }
             })
     }
@@ -1060,5 +1064,34 @@ mod tests {
 
         let frames: Vec<_> = segment_idx.iter_frames(|_| true).collect();
         assert_eq!(frames.len(), 0);
+    }
+    /// Found by fuzzing: looking up a frame cost time proportional to the
+    /// page indexes the frame spans (99 s in a release build for this one).
+    #[test]
+    fn frame_lookup_on_wide_frame_is_fast() {
+        let mut pageset = PageSet::EMPTY;
+        for pageidx in [PageIdx::FIRST, pageidx!(70000), PageIdx::LAST] {
+            pageset.insert(pageidx);
+        }
+        let mut frames = ThinVec::new();
+        frames.push(SegmentFrameIdx {
+            frame_size: 100,
+            last_pageidx: PageIdx::LAST,
+        });
+        let segment_idx = SegmentIdx {
+            sid: SegmentId::random(),
+            pageset: pageset.clone(),
+            frames,
+        };
+
+        let start = std::time::Instant::now();
+        let frame = segment_idx.frame_for_pageidx(pageidx!(70000)).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(frame.pageset, pageset);
+        assert_eq!(frame.bytes, 0..100);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "took {elapsed:?}"
+        );
     }
 }

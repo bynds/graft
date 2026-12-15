@@ -166,12 +166,14 @@ validation of the page set encoding, which is the decoder itself.
   decode in 1.8 s and 1.4 s. That is still a few seconds of CPU on the
   fetching task for a commit of 1 to 4 MB.
 
-**Not fixed: frame lookup cost grows with the page range a frame spans.**
-`SegmentIdx::iter_frames` intersects each frame's page range with the page
-set through splinter-rs's generic path, which iterates the whole range. A
-frame holding pages 1, 2 and N costs, per lookup in a release build: 23 ms
-for N = 2^20, 0.38 s for 2^24, 7.8 s for 2^28 and 99 s for 2^32 - 1.
+**Fixed after the runs: frame lookup cost grew with the page range a frame
+spans.** `SegmentIdx::iter_frames` intersected each frame's page range with
+the page set through splinter-rs's generic path, which iterates the whole
+range. A frame holding pages 1, 2 and N cost, per lookup in a release build:
+23 ms for N = 2^20, 0.38 s for 2^24, 7.8 s for 2^28 and 99 s for 2^32 - 1.
 Validation allows such frames (at most 64 pages, any range), and a writer
 produces one for a sparse write. Found by `decode_pageset` through
-`exercise`, which now skips frame lookups on sets wider than 2^16 pages so
-the cost does not hide other findings.
+`exercise`. The lookup now walks the frame's pages in the set
+(`frame_lookup_on_wide_frame_is_fast` in `core/commit.rs`). During the runs
+recorded above `exercise` skipped frame lookups on sets wider than 2^16
+pages; it no longer does.
