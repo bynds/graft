@@ -1234,3 +1234,156 @@ fn truncated_segment_read_errors_without_panic() {
         );
     }
 }
+
+/// A fresh store whose fetches close a chunk at `commits` commits or `bytes`
+/// encoded bytes (zero keeps the production limit).
+fn limited_reader(fixture: &Fixture, commits: usize, bytes: usize) -> (Arc<FjallStorage>, Runtime) {
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    storage.set_fetch_chunk_limits_for_test(commits, bytes);
+    (storage.clone(), fixture.runtime(storage, false))
+}
+
+/// A fetch runs in bounded chunks. When a later commit is invalid, the
+/// chunks before it stay stored and nothing from the failing chunk is.
+#[test]
+fn fetch_stores_valid_prefix_before_invalid_commit() {
+    use graft::{core::commit::SegmentIdx, remote::RemoteErr};
+    const LIMIT: u64 = 4;
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    for fill in 1..=LIMIT + 2 {
+        push_pages(&writer, &volume, &[(1, fill as u8)]);
+    }
+    // The last commit loses its frame index, which makes it structurally
+    // invalid.
+    let last = writer
+        .get_commit(&fixture.log, LSN::new(LIMIT + 2))
+        .unwrap()
+        .unwrap();
+    let seg = last.segment_idx().unwrap();
+    fixture.replace(&last.clone().with_segment_idx(Some(SegmentIdx::new(
+        seg.sid().clone(),
+        seg.pageset().clone(),
+    ))));
+
+    let (storage, reader) = limited_reader(&fixture, LIMIT as usize, 0);
+    let volume = reader
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    let result = reader.volume_pull(volume.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::InvalidCommit { .. }))
+        ),
+        "{result:?}"
+    );
+    for lsn in 1..=LIMIT {
+        assert_eq!(
+            reader.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+            writer.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+            "LSN {lsn} of the valid first chunk is stored"
+        );
+    }
+    for lsn in LIMIT + 1..=LIMIT + 2 {
+        assert!(
+            reader
+                .get_commit(&fixture.log, LSN::new(lsn))
+                .unwrap()
+                .is_none(),
+            "LSN {lsn} of the failing chunk is not stored"
+        );
+    }
+    assert!(storage.largest_fetch_store_for_test() <= LIMIT as usize);
+}
+
+/// No single store call receives more commits than the chunk limit, counting
+/// re-fetched checkpoints, and a fetch that ends without error has stored the
+/// whole log.
+#[test]
+fn fetch_store_calls_respect_the_chunk_limit() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    for fill in 1..=5u8 {
+        push_pages(&writer, &volume, &[(1, fill), (u32::from(fill) + 1, fill)]);
+    }
+    // LSN 4 names the checkpoint at LSN 1, which a later chunk re-fetches
+    // after an earlier chunk of the same fetch stored it.
+    let fourth = writer
+        .get_commit(&fixture.log, LSN::new(4))
+        .unwrap()
+        .unwrap()
+        .with_checkpoints([LSN::FIRST].into_iter().collect());
+    fixture.replace(&fourth);
+    // (commits, bytes, largest store): a count limit, and a byte limit so low
+    // that every chunk holds one commit from the log, plus LSN 1 for LSN 4.
+    for (commits, bytes, expected) in [(2, 0, 2), (0, 1, 2)] {
+        let (storage, reader) = limited_reader(&fixture, commits, bytes);
+        reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+        for lsn in 1..=5 {
+            let expected = if lsn == 4 {
+                Some(fourth.clone())
+            } else {
+                writer.get_commit(&fixture.log, LSN::new(lsn)).unwrap()
+            };
+            assert_eq!(
+                reader.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(storage.largest_fetch_store_for_test(), expected);
+    }
+}
+
+/// A checkpoint list may only name commits that are themselves checkpoints,
+/// whether the target arrives in the same fetch or is already stored.
+#[test]
+fn checkpoint_reference_to_non_checkpoint_rejected() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    let first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let second = writer
+        .get_commit(&fixture.log, LSN::new(2))
+        .unwrap()
+        .unwrap();
+    assert!(first.is_checkpoint());
+    assert!(!second.is_checkpoint());
+
+    // A reader that already stored LSN 1 and 2 before LSN 3 appeared.
+    let (stored_reader, _) = fixture.peer(false);
+    stored_reader
+        .fetch_log(fixture.log.clone(), None, None)
+        .unwrap();
+
+    push_pages(&writer, &volume, &[(2, 0x32)]);
+    let third = writer
+        .get_commit(&fixture.log, LSN::new(3))
+        .unwrap()
+        .unwrap()
+        .with_checkpoints([second.lsn].into_iter().collect());
+    fixture.replace(&third);
+
+    let (fresh_reader, _) = fixture.peer(false);
+    for reader in [&fresh_reader, &stored_reader] {
+        let result = reader.fetch_log(fixture.log.clone(), None, None);
+        assert!(
+            matches!(
+                &result,
+                Err(GraftErr::Logical(LogicalErr::InvalidCheckpoint { checkpoint }))
+                    if checkpoint.lsn == second.lsn
+            ),
+            "{result:?}"
+        );
+        assert!(
+            reader
+                .get_commit(&fixture.log, third.lsn)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
