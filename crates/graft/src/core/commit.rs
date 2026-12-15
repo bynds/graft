@@ -298,6 +298,13 @@ impl Commit {
     }
 
     fn validate_untrusted_with(&mut self, max_pages: usize) -> Result<(), &'static str> {
+        // The decoded index is a slice of the received object, which can be
+        // far larger than the commit (an unknown field is skipped, not
+        // rejected). A right-sized copy keeps only the index alive, so the
+        // commit's encoded length is what it retains.
+        if !self.leaf_hashes.is_empty() {
+            self.leaf_hashes.data = Bytes::copy_from_slice(&self.leaf_hashes.data);
+        }
         self.validate_checkpoint_list()?;
         let pages = match self.segment_idx.as_mut() {
             Some(idx) => idx.rebuild_untrusted(max_pages)?,
@@ -842,6 +849,35 @@ mod tests {
         assert_eq!(fits.unwrap().size(), SEGMENT_READ_MAX_BYTES);
         let over = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES + 1, 2));
         assert!(over.is_err());
+    }
+
+    /// A decoded leaf index is a slice of the received object. A small
+    /// commit padded with an unknown field must not keep the padding alive,
+    /// since fetch charges only the commit's encoded length.
+    #[test]
+    fn validated_leaf_index_does_not_retain_the_received_object() {
+        use bilrost::OwnedMessage;
+        #[derive(Message)]
+        struct Padding {
+            #[bilrost(100)]
+            pad: Bytes,
+        }
+        let commit =
+            one_page_commit(1).with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), [7; 32])]));
+        let mut buf = commit.encode_to_vec();
+        Padding { pad: Bytes::from(vec![0u8; 1 << 20]) }
+            .encode(&mut buf)
+            .unwrap();
+        let received = Bytes::from(buf);
+        let mut decoded = Commit::decode(received.clone()).expect("unknown fields are skipped");
+        assert_eq!(decoded, commit);
+        decoded.validate_untrusted().unwrap();
+        let object = received.as_ptr_range();
+        assert!(
+            !object.contains(&decoded.leaf_hashes.data.as_ptr()),
+            "the leaf index still points into the received object"
+        );
+        assert_eq!(decoded, commit);
     }
 
     #[test]
