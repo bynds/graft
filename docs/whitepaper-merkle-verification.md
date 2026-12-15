@@ -1295,9 +1295,21 @@ The following limitations of the current implementation are known and open.
   chunk can reach about 8 MiB plus 17 commits of 256 MiB. This no longer
   grows with the length of the log.
 
-- **Malformed page sets.** The page-set library can panic on a malformed
-  encoding. Containment relies on catching the unwinding panic. In a build
-  where panics abort, a malformed commit would terminate the process.
+- **Malformed page sets.** The page-set library panics on some malformed
+  encodings that pass its checksum, which a commit writer can compute.
+  Thirty minutes of fuzzing found five such panic sites reachable from a
+  commit object in a release build, and a sixth only with overflow checks.
+  Containment relies on catching the unwinding panic. In a build where
+  panics abort, each of these inputs terminates the process; a CI job
+  checks that they still do. Thirty minutes of fuzzing the rest of the
+  commit decoder (30 million inputs) found no panic, which is evidence, not
+  proof. Removing the remaining panics needs a page-set decoder that
+  validates the whole encoding.
+
+- **Frame lookup on wide frames.** Finding the frame of a page costs time
+  proportional to the page range its frame spans, up to about 100 seconds in
+  a release build for a frame spanning every page index. A commit within
+  all limits can contain such a frame.
 
 - **Local commit durability.** Only the record of a pending push is
   synced to disk. Local commits are buffered, so a power loss can drop the
