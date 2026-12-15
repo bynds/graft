@@ -244,8 +244,10 @@ the commit's page count, and a nonempty leaf index must have exactly one
 entry for each page, in the same order. The checkpoint list is strictly
 increasing, names no LSN after the commit's own, and has at most 16
 entries; a commit that lists its own LSN must contain every page from 1 to
-its page count. Decoding and validation run under `catch_unwind`, and a
-panic is reported as `InvalidCommit`.
+its page count. A segment with pages must have frames; without them the
+walk stops at the first page. Fixed-size fields (log ID, segment ID, commit
+hash) must have exactly their size. Decoding and validation run under
+`catch_unwind`, and a panic is reported as `InvalidCommit`.
 
 When a client fetches commit metadata, it validates the leaf indexes, page
 sets and commit bindings before storing the batch. The page indexes in the
@@ -686,9 +688,29 @@ Signed commits and independently pinned log heads are future work.
   to 16 older checkpoints it names, and each of these can be up to 256 MiB.
   The worst case for one chunk is therefore about 8 MiB plus 17 commits of
   256 MiB, not a size proportional to the log.
-- **Malformed page sets** -- the page set library can panic on a malformed
-  encoding. Containment relies on `catch_unwind`, which works only when
-  panics unwind. A build with `panic = "abort"` would terminate instead.
+- **Malformed page sets** -- the page set library (splinter-rs 0.12.1)
+  panics on some malformed encodings that pass its checksum, and a commit
+  writer can compute that checksum. Fuzzing on 2026-12-15 found five panic
+  sites reachable from a commit object in a release build (in
+  `codec/tree_ref.rs` and `segment.rs`) and a sixth that needs overflow
+  checks (`partition/run.rs`); the minimised inputs are in
+  `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` in `graft::remote::fuzzing`. Production contains them with
+  `catch_unwind` and reports `InvalidCommit`. In a build with
+  `panic = "abort"`, any of them aborts the process; the CI job
+  `decode-panic-abort` shows that each still does. The decoder outside the
+  page set showed no panic in 30 minutes of fuzzing (30 million inputs),
+  which is evidence, not proof. Removing the remaining panics needs a page
+  set decoder that validates the whole encoding, in splinter-rs or in Graft.
+  See `fuzz/README.md`.
+- **Frame lookup on wide frames** -- finding a page's frame costs time
+  proportional to the page range the frame spans, not to its pages: in a
+  release build, 0.38 s for a frame spanning 2^24 pages and 99 s for one
+  spanning every page index. A commit within all limits can contain such a
+  frame, and every read that misses the cache on it pays the cost.
+- **Validation cost** -- validating a commit reads and rebuilds its whole
+  page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
+  hashes (1 to 4 MB) took 1.4 to 1.8 s of CPU in a release build, on the
+  task that fetches it.
 - **Local commit durability** -- only the pending-commit record is synced.
   Local commits and fetched commits use fjall's buffered durability, so a
   power loss can drop the most recent of them.

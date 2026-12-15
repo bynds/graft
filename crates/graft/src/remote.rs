@@ -24,6 +24,8 @@ use opendal::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
@@ -109,16 +111,21 @@ pub enum RemoteErr {
 /// an invalid commit. This containment relies on unwinding panics.
 fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<Commit> {
     let invalid = |reason| RemoteErr::InvalidCommit { commit: logref(), reason };
-    match std::panic::catch_unwind(move || -> Result<Commit> {
-        let mut commit = Commit::decode(bytes)?;
-        commit
-            .validate_untrusted()
-            .map_err(|reason| RemoteErr::InvalidCommit { commit: commit.logref(), reason })?;
-        Ok(commit)
-    }) {
+    match std::panic::catch_unwind(move || decode_and_validate_commit(bytes)) {
         Ok(result) => result,
         Err(_) => Err(invalid("decoding panicked")),
     }
+}
+
+/// The work `decode_untrusted_commit` contains: decoding and structural
+/// validation, with no panic containment. Fuzzing calls this directly so a
+/// panic is reported instead of hidden.
+fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
+    let mut commit = Commit::decode(bytes)?;
+    commit
+        .validate_untrusted()
+        .map_err(|reason| RemoteErr::InvalidCommit { commit: commit.logref(), reason })?;
+    Ok(commit)
 }
 
 /// Publishes a commit object on a filesystem remote, atomically and only if
@@ -774,6 +781,37 @@ mod tests {
         ))
     }
 
+    /// Found by fuzzing (a libFuzzer timeout): without frames, nothing
+    /// stopped the page walk before `MAX_COMMIT_PAGES`, so a 107 byte commit
+    /// naming every page cost about 10 s of CPU in a release build before it
+    /// was rejected for having no frames.
+    #[test]
+    fn huge_pageset_without_frames_rejected_quickly() {
+        use crate::core::{PageCount, PageIdx, commit::SegmentIdx, pageset::PageSet};
+        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX).with_segment_idx(
+            Some(SegmentIdx::new(
+                SegmentId::random(),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST),
+            )),
+        );
+        let bytes = commit.encode_to_bytes();
+        assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let result = decode_untrusted_commit(bytes, move || commit.logref());
+            let _ = tx.send((result, start.elapsed()));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("decoding a page set without frames did not finish in 5s");
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    }
+
     #[test]
     fn huge_compact_pageset_rejected_quickly() {
         use crate::core::{
@@ -807,6 +845,96 @@ mod tests {
             matches!(result, Err(RemoteErr::InvalidCommit { .. })),
             "{result:?}"
         );
+    }
+
+    /// Asserts that production rejects `bytes` as a malformed commit with an
+    /// error from decoding or validation, not by containing a panic.
+    fn assert_rejected_without_panic(bytes: &[u8]) {
+        let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
+            LogRef::new(LogId::EMPTY, LSN::FIRST)
+        });
+        match result {
+            Err(RemoteErr::InvalidCommit { reason: "decoding panicked", .. }) => {
+                panic!("decoding {bytes:02x?} panicked")
+            }
+            Err(RemoteErr::Decode(_) | RemoteErr::InvalidCommit { .. }) => {}
+            other => panic!("decoding {bytes:02x?} returned {other:?}"),
+        }
+    }
+
+    /// Found by the `decode_abort` mutations (see /fuzz): a fixed-size field
+    /// (here the log ID) whose length prefix is larger than the field.
+    /// Copying it into the fixed buffer panicked in `bytes`
+    /// ("advance out of bounds"), which `panic = "abort"` turns into an
+    /// abort.
+    #[test]
+    fn oversized_fixed_size_field_rejected() {
+        // Field 1 (log ID), length 17 instead of 16.
+        let mut log_id = vec![0x05, 0x11];
+        log_id.extend([0u8; 17]);
+        assert_rejected_without_panic(&log_id);
+
+        // The same for the segment ID inside the segment index (field 5,
+        // then field 1) and for the commit hash (field 4, 32 bytes).
+        let mut sid = vec![0x15, 0x13, 0x05, 0x11];
+        sid.extend([0u8; 17]);
+        assert_rejected_without_panic(&sid);
+        let mut hash = vec![0x11, 0x21];
+        hash.extend([0u8; 33]);
+        assert_rejected_without_panic(&hash);
+    }
+
+    /// Every input fuzzing found and that is now fixed is rejected without a
+    /// panic.
+    #[test]
+    fn fuzzing_regressions_rejected_without_panic() {
+        for (name, bytes) in fuzzing::REGRESSIONS {
+            println!("{name}");
+            assert_rejected_without_panic(bytes);
+        }
+    }
+
+    /// Inputs that reach a panic in the page set library are rejected as
+    /// invalid commits, because the panic is caught while it unwinds. Under
+    /// `panic = "abort"` each of them aborts instead (see the
+    /// `decode_abort` example and the CI job that runs it).
+    #[test]
+    fn known_page_set_panics_are_contained() {
+        for (name, bytes) in fuzzing::KNOWN_PANICS {
+            let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
+                LogRef::new(LogId::EMPTY, LSN::FIRST)
+            });
+            assert!(
+                matches!(&result, Err(err) if fuzzing::is_contained_panic(err)),
+                "{name}: {result:?}"
+            );
+            let direct = std::panic::catch_unwind(|| {
+                decode_and_validate_commit(Bytes::copy_from_slice(bytes))
+            });
+            assert!(direct.is_err(), "{name}: no longer panics: {direct:?}");
+        }
+        // These panic only where overflow checks are on. Cargo turns them on
+        // with debug assertions unless a profile says otherwise.
+        for (name, bytes) in fuzzing::OVERFLOW_CHECK_PANICS {
+            let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
+                LogRef::new(LogId::EMPTY, LSN::FIRST)
+            });
+            let contained = matches!(&result, Err(err) if fuzzing::is_contained_panic(err));
+            assert_eq!(contained, cfg!(debug_assertions), "{name}: {result:?}");
+        }
+    }
+
+    /// A fixed-size field shorter than its type was zero-padded and could be
+    /// accepted, so two encodings decoded to the same commit.
+    #[test]
+    fn undersized_fixed_size_field_rejected() {
+        let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
+        let mut bytes = commit.encode_to_vec();
+        assert_eq!(&bytes[..2], &[0x05, 0x10], "log ID is the first field");
+        // Drop the last byte of the log ID: a 15 byte field.
+        bytes[1] = 0x0f;
+        bytes.remove(17);
+        assert_rejected_without_panic(&bytes);
     }
 
     #[test]

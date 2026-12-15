@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut, Range, RangeInclusive};
 use bilrost::Message;
 use bytes::Bytes;
 use itertools::Itertools;
-use splinter_rs::{Optimizable, PartitionRead, PartitionWrite, Splinter};
+use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::ThinVec;
 
 use crate::LogicalErr;
@@ -616,7 +616,11 @@ impl SegmentIdx {
             last = Some(frame.last_pageidx);
         }
 
-        let mut owned = Splinter::default();
+        // Collected and built in one step: inserting the pages one at a time
+        // costs about 2 to 7 µs each (15 s for `MAX_COMMIT_PAGES` contiguous
+        // pages, 51 s for as many sparse ones), building from the sorted
+        // list about 0.13 µs.
+        let mut values = Vec::new();
         let mut previous = 0u32;
         let mut count = 0usize;
         let mut frames = self.frames.iter().peekable();
@@ -630,26 +634,26 @@ impl SegmentIdx {
             if count > max_pages {
                 return Err("page set is too large");
             }
-            // Local segments have no frames; a remote one is checked below
-            // to have frames whenever it has pages.
-            if !self.frames.is_empty() {
-                while frames
-                    .peek()
-                    .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
-                {
-                    frames.next();
-                    frame_pages = 0;
-                }
-                if frames.peek().is_none() {
-                    return Err("frames do not cover the page set");
-                }
-                frame_pages += 1;
-                if frame_pages > FRAME_MAX_PAGES.to_usize() {
-                    return Err("frame has too many pages");
-                }
+            // Every page lies in a frame. This also rejects a segment with
+            // pages and no frames at its first page: otherwise only
+            // `max_pages` would limit the walk.
+            while frames
+                .peek()
+                .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
+            {
+                frames.next();
+                frame_pages = 0;
             }
-            owned.insert(value);
+            if frames.peek().is_none() {
+                return Err("frames do not cover the page set");
+            }
+            frame_pages += 1;
+            if frame_pages > FRAME_MAX_PAGES.to_usize() {
+                return Err("frame has too many pages");
+            }
+            values.push(value);
         }
+        let mut owned = Splinter::from_iter(values);
         owned.optimize();
         self.pageset = PageSet::from(owned);
 
