@@ -324,8 +324,11 @@ Opening a store now migrates such rows once. Every unverified row with a
 nonempty inline index has its Merkle binding checked, with no policy (for a
 nonempty index the check depends only on the commit). A row that passes is
 rewritten in the verified layout, its leaves moved to the page-version index,
-so later reads take the fast path. A row that fails is left exactly as it
-is. A row with an empty index is never promoted, because whether it is
+so later reads take the fast path. The check walks the row's page set itself
+rather than trusting its stored cardinality: every page must have its leaf,
+in order, with none left over, so a set that iterates more pages than it
+counts fails the check instead of panicking the migration (and so every
+open of the store). A row that fails is left exactly as it is. A row with an empty index is never promoted, because whether it is
 acceptable depends on the log's policy.
 
 The migration rewrites rows in write batches of at most 64 rows or 262,144
@@ -399,10 +402,18 @@ its own unpushed writes, which have no remote binding to require.
 Pushing a fork reads each source page, verifies it against the leaf hash the
 fork carried over, and only then hashes it again for the remote commit.
 Changed cache bytes therefore fail the push instead of receiving a fresh
-commitment. A local source commit that is not marked verified and still
-keeps a leaf index inline is refused with `UnverifiedLeafIndex`, so such an
-index cannot vouch for a page. A source page that is absent fails the push
-with `PageNotFound`.
+commitment. Every local header a push takes pages or its page count from is
+checked as a read checks it, before either is used. A row that is not marked
+verified and still keeps a leaf index inline is refused with
+`UnverifiedLeafIndex`, so such an index cannot vouch for a page. An
+unverified row flagged `leaf_hashes_required` has nothing to check its pages
+against: with pages it is refused with `MissingLeafHashes`, and without
+pages its hash must be the empty-tree hash of its identity (as a forked
+page-count-only Merkle commit's is), or the push fails with
+`CommitHashMismatch` or `InvalidMerkleCommit`. Such a row can reach a local
+log only through an older build. Ordinary local writes and legacy commits a
+permissive fork copied claim no binding and are pushed as before. A source
+page that is absent fails the push with `PageNotFound`.
 
 ## Trust Boundary
 
@@ -415,7 +426,12 @@ commits accepted by a fetch or successful push. A rejected fetch records the
 earliest verified boundary it observed on its own.
 
 Push and pull are serialised per volume by an in-memory lock that both hold
-for their whole duration, network I/O included. Deleting a volume tries the
+for their whole duration, network I/O included. On the filesystem remote a
+commit is published on a blocking thread, which runs to the end even if the
+push is cancelled (when the `Runtime` that owns its Tokio runtime is
+dropped); that thread keeps a share of the lock until the publication
+returns, so no pull or delete acts on the volume while the commit may still
+appear. Deleting a volume tries the
 same lock without waiting: while a push or pull holds it, `volume_delete`
 returns `VolumeBusy` (`SQLITE_BUSY` through the SQLite VFS) and changes
 nothing, and the delete holds the lock while it runs. The push plan is checked
@@ -434,10 +450,16 @@ covers. A push is therefore split before the first local commit whose page
 count is below the highest page written earlier in the same batch, so each
 remote commit's page count covers every page it carries. One `volume_push`
 pushes the batches in turn, under one hold of the sync lock, recovering and
-planning again from storage before each. A soft truncate followed by a regrow
+planning again from storage before each. It covers the local head as it was
+after its initial recovery: local writes made while it runs (they do not
+take the sync lock) wait for the next push, so a steady stream of writes
+cannot hold the lock indefinitely. A soft truncate followed by a regrow
 then shows the newest local write of a hidden page on every node, whether or
 not a push fell between the truncate and the regrow. If a batch ends in a
-recovery that did not land it, the push stops there.
+recovery that found its LSN empty (the remote refused the create-only write
+but holds nothing there), the pending commit is dropped and the push fails
+with `VolumeConcurrentWrite`, which autosync retries on its next tick and
+the SQLite VFS reports as `SQLITE_BUSY_SNAPSHOT`.
 
 Before anything is uploaded, a push is refused with `CommitTooLarge` if its
 commit would exceed the 256 MiB commit limit. The check runs twice. Before
@@ -473,7 +495,13 @@ pre-Merkle writer whose commit landed is not completed either: the pending
 record is dropped and recovery returns `LegacyPendingCommit`, which names the
 volume and the remote commit. The pending record carries a flag set by
 Merkle-aware writers, so a Merkle writer's own commit stripped of its binding
-is still reported as divergence rather than as a legacy push.
+is still reported as divergence rather than as a legacy push. In strict mode
+(or above a later boundary) the recovery fetch itself refuses the legacy
+commit. When that fetch fails and the pending record is a pre-Merkle one,
+push and pull read the pending LSN directly from the remote, for diagnosis
+only: if it holds that push, they drop the record and return
+`LegacyPendingCommit` without storing the commit. Otherwise the fetch error
+is returned.
 
 ### Enforcement in FetchLog
 
@@ -717,6 +745,10 @@ Signed commits and independently pinned log heads are future work.
   tested on Windows.
 - **Untested failure cases** -- power loss is not simulated by any test;
   the durability claims above rest on what is synced, not on a fault
-  test. Dropping the `Runtime` (which shuts down the runtime it owns)
-  while a push is in flight is also untested; recovery of the pending
-  commit on the next open is the intended outcome.
+  test. Dropping the `Runtime` while an autosync push is publishing on
+  the filesystem remote is tested: the volume stays locked until the
+  publication ends, and a new runtime on the same store recovers the
+  pending commit. Dropping it at other points of a push (during segment
+  upload, or on the S3 remote, where the cancelled request may or may not
+  reach the server) is untested; recovery of the pending commit, as after
+  a crash, is the intended outcome.

@@ -371,7 +371,10 @@ before that change kept the inline index in an unverified commit row.
 Opening such a store migrates those rows once: a row whose inline index
 matches its commit hash is rewritten in the verified layout, and a row that
 does not match is left as it is and refused on every read with
-`UnverifiedLeafIndex`. Rows with an empty index are left alone, since their
+`UnverifiedLeafIndex`. The match walks the row's page set rather than its
+stored cardinality, and requires one leaf per page in order with none left
+over, so a page set that iterates more pages than it counts is refused
+rather than promoted. Rows with an empty index are left alone, since their
 acceptance depends on the log's policy. Reads never consult an inline index.
 
 #### 4.1.3 Read-Path Verification
@@ -851,12 +854,24 @@ covers, so a push is split before any local commit that truncates below a
 page written earlier in the same batch. Each resulting remote commit covers
 every page it carries, and a later regrow shows the newest local write of a
 hidden page on every node, as soft truncation promises. One push call sends
-all the batches in turn while holding the volume's sync lock.
+all the batches in turn while holding the volume's sync lock, up to the local
+head it saw when it started; later local writes wait for the next push. A
+batch that does not land (the remote refused the create-only write, and
+recovery found its LSN empty) fails the push with a retryable
+`VolumeConcurrentWrite` rather than reporting success. On the filesystem
+remote the commit is published on a blocking thread that outlives a
+cancelled push, for example when the runtime is dropped; it holds a share of
+the sync lock until it returns, so nothing acts on the volume while the
+commit may still appear.
 
 Before a push commits to source pages, it verifies them against the leaf
 hashes their local commits carry, and it first checks the claimed binding
-of any local commit not yet marked verified. Cached bytes that have changed
-therefore fail the push instead of receiving a fresh commitment.
+of every local commit it takes pages or its page count from that is not
+marked verified: such a commit must keep no inline leaf index, and if it is
+flagged as requiring leaf hashes it must have no pages and the zero-page
+hash of its identity. Cached bytes that have changed, or that no leaf hash
+covers in a commit that claims a binding, therefore fail the push instead of
+receiving a fresh commitment.
 
 The pending-commit record is synced to disk (one fsync per remote commit)
 before the commit is written to the remote, so neither a crash nor a power
@@ -871,6 +886,10 @@ and a valid Merkle binding. Equality of the hash field alone is not enough.
 A push left pending by a pre-Merkle writer has no binding and is not
 completed after an upgrade; recovery reports it with a dedicated error, so
 operators should finish pending pushes with the old binary before upgrading.
+Where the log's policy refuses the legacy commit at fetch (strict mode),
+recovery reads the pending LSN directly from the remote, without storing
+it, so the same error is reported instead of a fetch failure on every
+attempt.
 
 Mixed-version writers on one log are unsupported. A pre-Merkle writer can
 publish a commit with pages and no leaves after the boundary, but Merkle-aware
@@ -1320,8 +1339,9 @@ The following limitations of the current implementation are known and open.
   commit is published runs only on Unix. That path has not been built or
   tested on Windows.
 
-- **Untested failure cases.** No test simulates power loss, and dropping
-  the runtime while a push is in flight is untested.
+- **Untested failure cases.** No test simulates power loss. Dropping the
+  runtime while a push publishes on the filesystem remote is tested;
+  dropping it at other points of a push, or on the S3 remote, is not.
 
 - **Proofs unused.** Proofs are not used by any fetch or read path
   (Section 7.1).
