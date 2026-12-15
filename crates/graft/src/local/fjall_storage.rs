@@ -468,6 +468,24 @@ impl StoredCommit {
         Ok(())
     }
 
+    /// Checks a local row that push takes pages or a page count from.
+    ///
+    /// A verified row's pages are checked against its leaf hashes as push
+    /// reads them. An unverified row has nothing to check its pages against,
+    /// so it is accepted only if it claims no binding: an ordinary local
+    /// write, or a legacy commit a permissive fork copied. A row that keeps a
+    /// leaf index inline is refused. A row flagged `leaf_hashes_required`
+    /// must have no pages and the empty-tree hash, as a forked
+    /// page-count-only Merkle commit has. The local log has no policy
+    /// boundary, so only the row's own flag applies.
+    pub(crate) fn check_push_source(&self) -> Result<(), LogicalErr> {
+        if self.verified {
+            return Ok(());
+        }
+        self.refuse_inline_index()?;
+        self.header.check_required_leaf_hashes(None)
+    }
+
     pub(crate) fn page_hashes(&self) -> PageHashes {
         if self.verified {
             PageHashes::Indexed(self.header.logref())

@@ -320,6 +320,11 @@ fn build_segment(
     let mut pageset = Splinter::default();
     let mut commits = reader.commit_headers(&snapshot);
     while let Some(stored) = commits.try_next()? {
+        // Every header visited here gives the push its pages or, for the
+        // newest, its page count, which the new commit hash covers. An
+        // unverified row is checked as a read checks it, before either is
+        // used.
+        stored.check_push_source()?;
         if let Some(idx) = &stored.header.segment_idx {
             let mut commit_pages = idx.pageset.clone();
             // truncate any pages in this commit that extend beyond the page count
@@ -350,9 +355,8 @@ fn build_segment(
         // A forked commit carries the leaf hashes of its source. Its pages
         // are checked against them before they are hashed again for the
         // remote, so changed bytes never receive a fresh commitment.
-        // Ordinary local commits have none. An unverified row that keeps a
-        // leaf index inline is refused.
-        stored.refuse_inline_index()?;
+        // Ordinary local commits have none; unverified rows were checked in
+        // the first pass.
         let hashes = stored.has_leaf_hashes().then(|| stored.page_hashes());
         let sid = &stored
             .header
@@ -589,6 +593,188 @@ mod tests {
         assert!(
             matches!(result, Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))),
             "{result:?}"
+        );
+    }
+
+    /// A runtime and an empty volume on a memory remote.
+    fn runtime_and_volume(
+        strict: bool,
+    ) -> (
+        Arc<FjallStorage>,
+        Arc<Remote>,
+        crate::rt::runtime::Runtime,
+        crate::volume::Volume,
+    ) {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let remote = Arc::new(crate::remote::RemoteConfig::Memory.build().unwrap());
+        let runtime =
+            crate::rt::runtime::Runtime::new(remote.clone(), storage.clone(), None, strict)
+                .unwrap();
+        let volume = runtime
+            .volume_open(None, None, Some(LogId::random()))
+            .unwrap();
+        (storage, remote, runtime, volume)
+    }
+
+    /// Whether the remote holds a commit for `log` at `lsn`.
+    fn on_remote(remote: &Remote, log: &LogId, lsn: LSN) -> bool {
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio
+            .block_on(remote.get_commit(log, lsn))
+            .unwrap()
+            .is_some()
+    }
+
+    /// A local row that claims a Merkle binding (`leaf_hashes_required`)
+    /// but has no leaf index and is not verified, as an older permissive
+    /// build could copy into a fork, is refused by push. Its pages, or its
+    /// page count when it has none, never receive a fresh commitment.
+    #[test]
+    fn push_refuses_unverified_flagged_rows() {
+        use crate::core::{commit_hash::CommitHash, pageset::PageSet};
+
+        #[derive(Debug)]
+        enum Row {
+            /// Pages whose cached bytes nothing checks.
+            Pages,
+            /// No pages, and a hash that is not the empty-tree binding.
+            CountWrongHash,
+            /// No pages and no hash.
+            CountNoHash,
+        }
+        // (row, below an ordinary local commit, expected error)
+        let cases = [
+            (Row::Pages, false, "MissingLeafHashes"),
+            (Row::Pages, true, "MissingLeafHashes"),
+            (Row::CountWrongHash, false, "CommitHashMismatch"),
+            (Row::CountNoHash, false, "InvalidMerkleCommit"),
+        ];
+        let mut failures = vec![];
+        for (row, below, expected) in cases {
+            let (storage, remote, runtime, volume) = runtime_and_volume(false);
+            let sid = SegmentId::random();
+            let mut flagged = Commit::new(volume.local.clone(), LSN::FIRST, PageCount::new(2))
+                .with_leaf_hashes_required(true);
+            match row {
+                Row::Pages => {
+                    flagged = flagged
+                        .with_commit_hash(Some(CommitHash::testonly_random()))
+                        .with_segment_idx(Some(SegmentIdx::new(
+                            sid.clone(),
+                            PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
+                        )))
+                }
+                Row::CountWrongHash => {
+                    flagged = flagged.with_commit_hash(Some(CommitHash::testonly_random()))
+                }
+                Row::CountNoHash => {}
+            }
+            let mut batch = storage.batch();
+            batch.write_commit(flagged);
+            batch.write_page(sid, PageIdx::FIRST, Page::test_filled(0x66));
+            batch.commit().unwrap();
+            if below {
+                // A later local write of another page: the flagged row's
+                // page is still visible and still pushed from it.
+                let snapshot = storage.read().snapshot(&volume.vid).unwrap();
+                let pages = BTreeMap::from([(PageIdx::must_new(2), Page::test_filled(2))]);
+                storage
+                    .read_write()
+                    .commit(&volume.vid, snapshot, PageCount::new(2), pages)
+                    .unwrap();
+            }
+            let result = runtime.volume_push(volume.vid.clone());
+            let refused = match (&result, expected) {
+                (Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { .. })), e)
+                | (Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. })), e)
+                | (Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. })), e) => {
+                    format!("{result:?}").contains(e)
+                }
+                _ => false,
+            };
+            let published = on_remote(&remote, &volume.remote, LSN::FIRST);
+            if !refused || published {
+                failures.push(format!(
+                    "{row:?} below={below}: {result:?}, published={published}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The rows push still accepts from a local log: ordinary local writes,
+    /// a legacy commit forked under the permissive policy, and a forked
+    /// page-count-only Merkle commit (an unverified row with the flag set and
+    /// the empty-tree hash of its new identity).
+    #[test]
+    fn push_accepts_unverified_rows_it_can_check() {
+        // A legacy commit with pages and a legacy page-count-only commit,
+        // forked by a permissive runtime.
+        let (storage, remote, runtime, volume) = runtime_and_volume(false);
+        let source = LogId::random();
+        let sid = SegmentId::random();
+        let legacy_pages = Commit::new(source.clone(), LSN::FIRST, PageCount::new(2))
+            .with_commit_hash(Some(crate::core::commit_hash::CommitHash::testonly_random()))
+            .with_segment_idx(Some(SegmentIdx::new(
+                sid.clone(),
+                crate::core::pageset::PageSet::from_range(PageIdx::FIRST..=PageIdx::must_new(2)),
+            )));
+        let legacy_count = Commit::new(source.clone(), LSN::new(2), PageCount::new(3))
+            .with_commit_hash(Some(crate::core::commit_hash::CommitHash::testonly_random()));
+        storage
+            .read_write()
+            .store_fetched_commits(&source, vec![legacy_pages, legacy_count], None)
+            .unwrap();
+        for idx in 1..=2u32 {
+            storage
+                .write_page(
+                    sid.clone(),
+                    PageIdx::must_new(idx),
+                    Page::test_filled(idx as u8),
+                )
+                .unwrap();
+        }
+        let snapshot = Snapshot::new(source, LSN::FIRST..=LSN::new(2), PageCount::new(3));
+        let fork = runtime.volume_from_snapshot(&snapshot).unwrap();
+        runtime.volume_push(fork.vid.clone()).unwrap();
+        assert!(on_remote(&remote, &fork.remote, LSN::FIRST));
+        let reader = runtime.volume_reader(fork.vid.clone()).unwrap();
+        use crate::volume_reader::VolumeRead;
+        assert_eq!(
+            reader.read_page(PageIdx::must_new(2)).unwrap(),
+            Page::test_filled(2)
+        );
+
+        // A pushed Merkle volume truncated to a page-count-only commit, then
+        // forked: the fork's newest row is unverified and flagged, with the
+        // empty-tree hash of its new identity.
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        use crate::volume_writer::VolumeWrite;
+        writer
+            .write_page(PageIdx::must_new(3), Page::test_filled(3))
+            .unwrap();
+        writer.commit().unwrap();
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        writer.soft_truncate(PageCount::new(1)).unwrap();
+        writer.commit().unwrap();
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        let source = runtime.volume_snapshot(&volume.vid).unwrap();
+        let fork = runtime.volume_from_snapshot(&source).unwrap();
+        let head = storage
+            .read()
+            .commit_header(&LogRef::new(fork.local.clone(), LSN::new(2)))
+            .unwrap();
+        assert!(!head.verified && head.header.leaf_hashes_required);
+        assert!(head.header.segment_idx.is_none());
+        runtime.volume_push(fork.vid.clone()).unwrap();
+        assert!(on_remote(&remote, &fork.remote, LSN::FIRST));
+        assert_eq!(
+            runtime.volume_snapshot(&fork.vid).unwrap().page_count,
+            PageCount::new(1)
         );
     }
 }
