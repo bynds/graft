@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut, Range, RangeInclusive};
 use bilrost::Message;
 use bytes::Bytes;
 use itertools::Itertools;
-use splinter_rs::{Optimizable, PartitionRead, PartitionWrite, Splinter};
+use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::ThinVec;
 
 use crate::LogicalErr;
@@ -616,7 +616,11 @@ impl SegmentIdx {
             last = Some(frame.last_pageidx);
         }
 
-        let mut owned = Splinter::default();
+        // Collected and built in one step: inserting the pages one at a time
+        // costs about 2 to 7 µs each (15 s for `MAX_COMMIT_PAGES` contiguous
+        // pages, 51 s for as many sparse ones), building from the sorted
+        // list about 0.13 µs.
+        let mut values = Vec::new();
         let mut previous = 0u32;
         let mut count = 0usize;
         let mut frames = self.frames.iter().peekable();
@@ -647,8 +651,9 @@ impl SegmentIdx {
             if frame_pages > FRAME_MAX_PAGES.to_usize() {
                 return Err("frame has too many pages");
             }
-            owned.insert(value);
+            values.push(value);
         }
+        let mut owned = Splinter::from_iter(values);
         owned.optimize();
         self.pageset = PageSet::from(owned);
 
