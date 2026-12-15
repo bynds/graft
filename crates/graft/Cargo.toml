@@ -39,7 +39,7 @@ tempfile = { workspace = true }
 text_trees = { workspace = true }
 thin-vec = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "time", "parking_lot"] }
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "parking_lot"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 tryiter = { workspace = true }

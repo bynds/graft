@@ -1,4 +1,4 @@
-use std::{future::pending, num::NonZero, path::PathBuf, sync::Arc, time::Duration};
+use std::{num::NonZero, path::PathBuf, sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,32 +38,20 @@ pub enum InitErr {
     Remote(#[from] RemoteErr),
 }
 
-/// An opinionated but simple setup method. Sets up a Tokio current thread
-/// runtime on a background thread. Configures Graft using the provided config.
+/// An opinionated but simple setup method. Configures Graft using the
+/// provided config, on a Tokio runtime that the returned [`Runtime`] owns and
+/// drives on a background thread (see [`Runtime::new`]).
 ///
-/// For more complex setups such as custom Tokio runtimes, it's recommended to
-/// setup the Graft Runtime manually instead.
+/// To run Graft on a Tokio runtime you own, set up the Graft Runtime manually
+/// with [`Runtime::new_with_driven_handle`] instead, and keep to its contract.
 pub fn setup_graft(config: GraftConfig) -> Result<Runtime, InitErr> {
-    // spin up a tokio current thread runtime in a new thread
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let tokio_handle = rt.handle().clone();
-    std::thread::Builder::new()
-        .name("graft-runtime".to_string())
-        .spawn(move || {
-            // run the tokio event loop in this thread
-            rt.block_on(pending::<()>())
-        })?;
-
     let remote = Arc::new(config.remote.build()?);
     let storage = Arc::new(FjallStorage::open(config.data_dir)?);
     let autosync = config.autosync.map(|s| Duration::from_secs(s.get()));
     Ok(Runtime::new(
-        tokio_handle,
         remote,
         storage,
         autosync,
         config.require_leaf_hashes,
-    ))
+    )?)
 }

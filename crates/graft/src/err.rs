@@ -105,6 +105,17 @@ pub enum LogicalErr {
         actual: CommitHash,
     },
 
+    #[error(
+        "A synchronous Graft call was made from inside the current-thread Tokio runtime that \
+         Graft runs on, where blocking would deadlock. Call it from a thread outside that \
+         runtime (for example std::thread::spawn), give Graft its own runtime with \
+         Runtime::new, or use a multi-thread runtime"
+    )]
+    BlockingCallInsideRuntime,
+
+    #[error("The Tokio runtime that Graft runs on has shut down")]
+    RuntimeShutDown,
+
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
 }

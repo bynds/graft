@@ -1571,17 +1571,13 @@ mod tests {
                 .unwrap();
         }
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             true,
-        );
+        )
+        .unwrap();
         let vol = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         let reader = runtime.volume_reader(vol.vid).unwrap();
         assert_eq!(runtime.get_commit(&log, LSN::FIRST).unwrap(), Some(commit));
@@ -1637,18 +1633,13 @@ mod tests {
         assert!(stored.verified && stored.header.leaf_hashes.is_empty());
         stored.header.commit_hash = Some(CommitHash::ZERO);
         storage.ks.log.insert(key, stored).unwrap();
-
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let snapshot = Snapshot::new(log.clone(), LSN::FIRST..=LSN::FIRST, p.pages());
         runtime.snapshot_hydrate(snapshot.clone()).unwrap();
         assert!(matches!(
@@ -1676,17 +1667,13 @@ mod tests {
 
         let storage = Arc::new(FjallStorage::open_temporary()?);
         let log = LogId::random();
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         let read = storage.read();
         assert_eq!(read.log_boundary(&log)?, None);

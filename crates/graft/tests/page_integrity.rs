@@ -35,13 +35,7 @@ impl Fixture {
     }
 
     fn runtime(&self, storage: Arc<FjallStorage>, strict: bool) -> Runtime {
-        Runtime::new(
-            self.tokio.handle().clone(),
-            self.remote.clone(),
-            storage,
-            None,
-            strict,
-        )
+        Runtime::new(self.remote.clone(), storage, None, strict).unwrap()
     }
 
     fn peer(&self, strict: bool) -> (Runtime, Volume) {
@@ -1466,15 +1460,15 @@ fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) 
 }
 
 /// Pushes sparse pages on a fresh store and log through `remote`.
-fn push_sparse_pages(fixture: &Fixture, remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
+fn push_sparse_pages(remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
     const SPARSE: [u32; 5] = [1, 300, 5_000, 70_000, 1_000_000];
     let runtime = Runtime::new(
-        fixture.tokio.handle().clone(),
         remote,
         Arc::new(FjallStorage::open_temporary().unwrap()),
         None,
         false,
-    );
+    )
+    .unwrap();
     let volume = runtime.volume_open(None, None, None).unwrap();
     let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
     for idx in SPARSE {
@@ -1516,11 +1510,10 @@ fn remote_files(root: &std::path::Path, dir: &str) -> Vec<std::path::PathBuf> {
 #[test]
 fn oversized_commit_refused_before_upload() {
     use graft::remote::RemoteErr;
-    let fixture = Fixture::new();
 
     // The exact size of this commit, as published without a limit.
     let (dir, remote) = fs_remote_with_limit(None);
-    let (_, _, result) = push_sparse_pages(&fixture, remote);
+    let (_, _, result) = push_sparse_pages(remote);
     result.unwrap();
     let commits = remote_files(dir.path(), "logs");
     assert_eq!(commits.len(), 1);
@@ -1528,7 +1521,7 @@ fn oversized_commit_refused_before_upload() {
 
     // One byte over the limit: refused, with nothing on the remote.
     let (dir, remote) = fs_remote_with_limit(Some(size - 1));
-    let (runtime, volume, result) = push_sparse_pages(&fixture, remote);
+    let (runtime, volume, result) = push_sparse_pages(remote);
     assert!(
         matches!(
             result,
@@ -1550,7 +1543,7 @@ fn oversized_commit_refused_before_upload() {
 
     // Exactly at the limit: pushed.
     let (dir, remote) = fs_remote_with_limit(Some(size));
-    let (_, _, result) = push_sparse_pages(&fixture, remote);
+    let (_, _, result) = push_sparse_pages(remote);
     result.unwrap();
     assert_eq!(remote_files(dir.path(), "logs").len(), 1);
 }

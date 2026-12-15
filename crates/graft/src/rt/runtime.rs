@@ -1,10 +1,12 @@
-use std::{sync::Arc, time::Duration};
+use std::{panic::AssertUnwindSafe, sync::Arc, thread::JoinHandle, time::Duration};
 
 use crate::core::{
     LogId, PageCount, PageIdx, VolumeId, checksum::Checksum, commit::Commit, logref::LogRef,
     lsn::LSN, page::Page, pageset::PageSet,
 };
 use bytestring::ByteString;
+use futures::FutureExt;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
@@ -32,16 +34,132 @@ pub struct Runtime {
 
 #[derive(Debug)]
 struct RuntimeInner {
-    tokio: tokio::runtime::Handle,
+    tokio: Handle,
     storage: Arc<FjallStorage>,
     remote: Arc<Remote>,
     require_leaf_hashes: bool,
+    /// Present when this Runtime owns its Tokio runtime. Dropped after the
+    /// fields above, when the last clone of the Runtime is dropped.
+    _driver: Option<Driver>,
+}
+
+/// A Tokio runtime owned by a Graft [`Runtime`], driven by its own thread.
+///
+/// On drop the driver thread is told to stop. It then drops the Tokio
+/// runtime: background tasks such as autosync are cancelled at their next
+/// await point (a push cancelled mid-flight is recovered from its pending
+/// record, as after a crash), and blocking tasks already running are waited
+/// for. The dropping thread joins the driver thread, so the storage and remote
+/// the tasks held are released when drop returns, unless the drop happens
+/// inside a Tokio runtime context. There a join could block a runtime worker,
+/// or deadlock when the dropping thread is one of the blocking threads the
+/// driver waits for, so the driver thread is left to finish on its own.
+#[derive(Debug)]
+struct Driver {
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Driver {
+    fn start() -> std::io::Result<(Handle, Driver)> {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let handle = tokio_rt.handle().clone();
+        let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("graft-runtime".to_string())
+            .spawn(move || {
+                // A send or a dropped sender both mean stop.
+                tokio_rt.block_on(async {
+                    let _ = stop.await;
+                });
+                drop(tokio_rt);
+            })?;
+        Ok((
+            handle,
+            Driver {
+                shutdown: Some(shutdown),
+                thread: Some(thread),
+            },
+        ))
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if Handle::try_current().is_err()
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl Runtime {
-    /// Create a Graft `Runtime` wrapping the provided Tokio runtime handle.
+    /// Create a Graft `Runtime` with its own Tokio runtime.
+    ///
+    /// The Tokio runtime is a current-thread runtime driven by a dedicated
+    /// thread named `graft-runtime`, so background work such as autosync
+    /// always makes progress and a synchronous call never waits on a task
+    /// that nobody runs. The thread stops when the last clone of the returned
+    /// `Runtime` is dropped.
+    ///
+    /// Returns an error if the Tokio runtime or its thread cannot be created.
     pub fn new(
-        tokio_rt: tokio::runtime::Handle,
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        autosync: Option<Duration>,
+        require_leaf_hashes: bool,
+    ) -> std::io::Result<Runtime> {
+        let (handle, driver) = Driver::start()?;
+        Ok(Self::start(
+            handle,
+            Some(driver),
+            remote,
+            storage,
+            autosync,
+            require_leaf_hashes,
+        ))
+    }
+
+    /// Create a Graft `Runtime` on a Tokio runtime the caller owns.
+    ///
+    /// **Contract: the runtime behind `tokio_rt` must be driven continuously
+    /// for as long as this `Runtime` is used.** A multi-thread runtime is
+    /// always driven. A current-thread runtime is driven only while some
+    /// thread is inside its `Runtime::block_on`; if it is driven only now and
+    /// then, a synchronous call such as [`Runtime::volume_pull`] can wait
+    /// forever for a volume lock held by a background task (autosync) that
+    /// is suspended on that runtime. Prefer [`Runtime::new`].
+    ///
+    /// Synchronous calls made from inside this same runtime are refused when
+    /// it is a current-thread runtime: they return
+    /// [`LogicalErr::BlockingCallInsideRuntime`]. This includes its blocking
+    /// thread pool, which cannot be told apart from its scheduler thread.
+    pub fn new_with_driven_handle(
+        tokio_rt: Handle,
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        autosync: Option<Duration>,
+        require_leaf_hashes: bool,
+    ) -> Runtime {
+        Self::start(
+            tokio_rt,
+            None,
+            remote,
+            storage,
+            autosync,
+            require_leaf_hashes,
+        )
+    }
+
+    fn start(
+        tokio_rt: Handle,
+        driver: Option<Driver>,
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
@@ -64,7 +182,50 @@ impl Runtime {
                 storage,
                 remote,
                 require_leaf_hashes,
+                _driver: driver,
             }),
+        }
+    }
+
+    /// Runs `future` to completion for a synchronous caller.
+    ///
+    /// The caller's thread decides how:
+    /// - Outside any Tokio runtime context, block on Graft's runtime.
+    /// - On a multi-thread runtime, hand the worker's other tasks off with
+    ///   `block_in_place`, then block.
+    /// - On a different current-thread runtime, run the future on Graft's
+    ///   runtime and wait for it. Graft's runtime is driven by another thread,
+    ///   so this cannot deadlock.
+    /// - On Graft's own runtime when it is a current-thread runtime, blocking
+    ///   would panic (or deadlock), so return
+    ///   [`LogicalErr::BlockingCallInsideRuntime`].
+    ///
+    /// A panic inside `future` is resumed on the caller's thread.
+    fn block_on<F>(&self, future: F) -> Result<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let graft = &self.inner.tokio;
+        let Ok(ambient) = Handle::try_current() else {
+            return Ok(graft.block_on(future));
+        };
+        if ambient.runtime_flavor() == RuntimeFlavor::MultiThread {
+            return Ok(tokio::task::block_in_place(|| graft.block_on(future)));
+        }
+        if ambient.id() == graft.id() {
+            return Err(LogicalErr::BlockingCallInsideRuntime.into());
+        }
+        let (output_tx, output_rx) = std::sync::mpsc::sync_channel(1);
+        graft.spawn(async move {
+            let output = AssertUnwindSafe(future).catch_unwind().await;
+            let _ = output_tx.send(output);
+        });
+        match output_rx.recv() {
+            Ok(Ok(output)) => Ok(output),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            // The task was dropped without finishing.
+            Err(_) => Err(LogicalErr::RuntimeShutDown.into()),
         }
     }
 
@@ -128,14 +289,14 @@ impl Runtime {
         Ok(page)
     }
 
-    fn run_action<A: Action>(&self, action: A) -> Result<()> {
+    fn run_action<A: Action + 'static>(&self, action: A) -> Result<()> {
         let span = tracing::debug_span!("Action::run", ?action);
 
-        self.inner.tokio.block_on(
+        self.block_on(
             action
                 .run(self.inner.storage.clone(), self.inner.remote.clone())
                 .instrument(span),
-        )
+        )?
     }
 }
 
@@ -221,7 +382,7 @@ impl Runtime {
         // One push or pull at a time per volume, so a pull never recovers a
         // push that is still in flight.
         let sync_lock = self.storage().volume_sync_lock(&vid);
-        let _sync_guard = self.inner.tokio.block_on(sync_lock.lock());
+        let _sync_guard = self.block_on(sync_lock.lock_owned())?;
         let volume = self.inner.storage.read().volume(&vid)?;
         self.fetch_log(volume.remote.clone(), None, None)?;
 
@@ -379,6 +540,19 @@ mod tests {
         volume_reader::VolumeRead, volume_writer::VolumeWrite,
     };
 
+    /// Drives a current-thread runtime until `thread` finishes, then joins it.
+    fn drive_until_finished(
+        tokio_rt: &tokio::runtime::Runtime,
+        thread: std::thread::JoinHandle<()>,
+    ) {
+        tokio_rt.block_on(async {
+            while !thread.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        thread.join().unwrap();
+    }
+
     #[test]
     fn runtime_sanity() {
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
@@ -389,7 +563,8 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(
+        // This test drives the runtime itself, to control time.
+        let runtime = Runtime::new_with_driven_handle(
             tokio_rt.handle().clone(),
             remote.clone(),
             storage,
@@ -431,7 +606,7 @@ mod tests {
 
         // create a second runtime connected to the same remote
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime_2 = Runtime::new(
+        let runtime_2 = Runtime::new_with_driven_handle(
             tokio_rt.handle().clone(),
             remote.clone(),
             storage,
@@ -458,7 +633,10 @@ mod tests {
 
         // sanity check volume reader semantics in the second runtime
         let reader_2 = runtime_2.volume_reader(vid_2.clone()).unwrap();
-        let task = tokio_rt.spawn_blocking(move || {
+        // Read on a thread outside the runtime while this thread drives it.
+        // The runtime's own blocking pool would be refused: see
+        // `Runtime::new_with_driven_handle`.
+        let task = std::thread::spawn(move || {
             for i in [1u8, 2, 5, 9] {
                 let pageidx = PageIdx::must_new(i as u32);
                 tracing::info!("checking page {pageidx}");
@@ -467,7 +645,7 @@ mod tests {
                 assert_eq!(expected, actual, "read unexpected page contents");
             }
         });
-        tokio_rt.block_on(task).unwrap();
+        drive_until_finished(&tokio_rt, task);
 
         // now write to the second volume, and sync back to the first
         let mut writer_2 = runtime_2.volume_writer(vid_2.clone()).unwrap();
@@ -492,7 +670,10 @@ mod tests {
 
         // sanity check volume reader semantics in the first runtime
         let reader = runtime.volume_reader(vid.clone()).unwrap();
-        let task = tokio_rt.spawn_blocking(move || {
+        // Read on a thread outside the runtime while this thread drives it.
+        // The runtime's own blocking pool would be refused: see
+        // `Runtime::new_with_driven_handle`.
+        let task = std::thread::spawn(move || {
             for i in [3u8, 4, 5, 7] {
                 let pageidx = PageIdx::must_new(i as u32);
                 tracing::info!("checking page {pageidx}");
@@ -501,7 +682,7 @@ mod tests {
                 assert_eq!(expected, actual, "read unexpected page contents");
             }
         });
-        tokio_rt.block_on(task).unwrap();
+        drive_until_finished(&tokio_rt, task);
     }
 
     /// A stored row that lost its leaf index at or after the log's boundary is
@@ -512,20 +693,9 @@ mod tests {
         use crate::core::{commit::LeafHashIndex, compute_leaf_hash, lsn::LSN};
         use crate::{GraftErr, LogicalErr, pageidx};
 
-        let tokio_rt = tokio::runtime::Builder::new_current_thread()
-            .start_paused(true)
-            .enable_all()
-            .build()
-            .unwrap();
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(
-            tokio_rt.handle().clone(),
-            remote.clone(),
-            storage.clone(),
-            None,
-            false,
-        );
+        let runtime = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
         let log = LogId::random();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
@@ -584,5 +754,127 @@ mod tests {
             ),
             "{result:?}"
         );
+    }
+
+    /// A synchronous pull waits for the volume's sync lock. When the holder
+    /// is a task suspended on a timer, as an autosync push is while it
+    /// uploads, the pull must still complete: the runtime the holder runs on
+    /// is driven by the Graft runtime's own thread.
+    #[test]
+    fn sync_pull_waits_for_suspended_lock_holder() {
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+
+        let lock = storage.volume_sync_lock(&vid);
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        runtime.inner.tokio.spawn(async move {
+            let _guard = lock.lock_owned().await;
+            held_tx.send(()).unwrap();
+            sleep(Duration::from_millis(50)).await;
+        });
+        held_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(runtime.volume_pull(vid)).unwrap());
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "the pull must complete while the holder sleeps: {result:?}"
+        );
+    }
+
+    /// A synchronous call made from inside the current-thread runtime that
+    /// Graft runs on returns an error instead of panicking.
+    #[test]
+    fn sync_call_inside_runtime_returns_error() {
+        use crate::{GraftErr, LogicalErr};
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new_with_driven_handle(
+            tokio_rt.handle().clone(),
+            remote,
+            storage,
+            None,
+            false,
+        );
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+
+        let result = tokio_rt.block_on(async { runtime.volume_pull(vid.clone()) });
+        assert!(
+            matches!(
+                result,
+                Err(GraftErr::Logical(LogicalErr::BlockingCallInsideRuntime))
+            ),
+            "{result:?}"
+        );
+        // Outside the runtime the same call works.
+        runtime.volume_pull(vid).unwrap();
+    }
+
+    /// Synchronous calls work from inside a Tokio runtime other than the one
+    /// Graft owns: from a current-thread runtime's scheduler and blocking
+    /// pool, and from a multi-thread runtime's workers.
+    #[test]
+    fn sync_call_inside_other_runtime_succeeds() {
+        use crate::{core::VolumeId, pageidx};
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+        fn push_page(runtime: &Runtime, vid: &VolumeId, fill: u8) {
+            let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+            writer
+                .write_page(pageidx!(1), Page::test_filled(fill))
+                .unwrap();
+            writer.commit().unwrap();
+            runtime.volume_push(vid.clone()).unwrap();
+            runtime.volume_pull(vid.clone()).unwrap();
+        }
+
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        current.block_on(async { push_page(&runtime, &vid, 1) });
+        let blocking = runtime.clone();
+        let blocking_vid = vid.clone();
+        let blocking_push = move || push_page(&blocking, &blocking_vid, 2);
+        current
+            .block_on(current.spawn_blocking(blocking_push))
+            .unwrap();
+
+        let multi = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let worker = runtime.clone();
+        let worker_vid = vid.clone();
+        multi
+            .block_on(multi.spawn(async move {
+                let mut writer = worker.volume_writer(worker_vid.clone()).unwrap();
+                writer
+                    .write_page(pageidx!(1), Page::test_filled(3))
+                    .unwrap();
+                writer.commit().unwrap();
+                worker.volume_push(worker_vid.clone()).unwrap();
+            }))
+            .unwrap();
+
+        let page = runtime
+            .volume_reader(vid.clone())
+            .unwrap()
+            .read_page(pageidx!(1))
+            .unwrap();
+        assert_eq!(page, Page::test_filled(3));
+        assert_eq!(runtime.volume_status(&vid).unwrap().to_string(), "3 r3");
     }
 }

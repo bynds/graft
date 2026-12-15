@@ -93,6 +93,9 @@ impl ErrCtx {
                 | LogicalErr::InvalidCheckpoint { .. }
                 | LogicalErr::CommitHashMismatch { .. } => vars::SQLITE_IOERR_DATA,
                 LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
+                // The embedder called Graft from inside the runtime it runs on.
+                LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
+                LogicalErr::RuntimeShutDown => SQLITE_IOERR,
             },
         }
     }

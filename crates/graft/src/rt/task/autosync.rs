@@ -100,18 +100,31 @@ impl Task for AutosyncTask {
                 }
             }
 
-            // execute all scheduled actions
+            // execute all scheduled actions. Each takes its volume's sync
+            // lock, as a synchronous push or pull does. A volume whose lock is
+            // held (a push or pull in progress) is skipped and retried on the
+            // next tick, so one busy volume never delays the others or the
+            // next tick.
             let mut futures: FuturesUnordered<_> = actions
                 .into_iter()
                 .map(|action| async {
+                    let vid = match &action {
+                        Subtask::Push { vid } | Subtask::Pull { vid } => vid.clone(),
+                    };
+                    let Ok(sync_guard) = storage.volume_sync_lock(&vid).try_lock_owned() else {
+                        tracing::debug!(?vid, "Autosync skipped a busy volume");
+                        return Ok(());
+                    };
                     match action {
                         Subtask::Push { vid } => {
                             RemoteCommit { vid, require_leaf_hashes }
-                                .run(storage.clone(), remote.clone())
+                                .run_locked(&storage, &remote, sync_guard)
                                 .await
                         }
                         Subtask::Pull { vid } => {
-                            Ok(storage.read_write().sync_remote_to_local(vid)?)
+                            let result = storage.read_write().sync_remote_to_local(vid);
+                            drop(sync_guard);
+                            Ok(result?)
                         }
                     }
                 })

@@ -664,20 +664,9 @@ mod tests {
                 Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
             }
         }
-
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = s3_with_transport(FetchDuringPush(storage.clone()));
-        let runtime = Runtime::new(
-            tokio.handle().clone(),
-            Arc::new(remote),
-            storage,
-            None,
-            false,
-        );
+        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         for lsn in [LSN::FIRST, LSN::FIRST.next()] {
             let with_pages = lsn == LSN::FIRST;
@@ -728,11 +717,6 @@ mod tests {
                 Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
             }
         }
-
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let volume = storage.read_write().volume_open(None, None, None).unwrap();
         let result = Arc::new(Mutex::new(None));
@@ -741,13 +725,7 @@ mod tests {
             vid: volume.vid.clone(),
             result: result.clone(),
         });
-        let runtime = Runtime::new(
-            tokio.handle().clone(),
-            Arc::new(remote),
-            storage,
-            None,
-            false,
-        );
+        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
         let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
         tx.write_page(PageIdx::FIRST, Page::test_filled(7)).unwrap();
         tx.commit().unwrap();
