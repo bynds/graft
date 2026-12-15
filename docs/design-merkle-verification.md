@@ -93,7 +93,10 @@ node = BLAKE3("graft.merkle.node.v1" || BE32(pageidx) || leaf_hash)
 ```
 
 The nodes, in page order, are assembled into a Merkle tree using BLAKE3 as
-the hash function (via `rs_merkle` 1.5.0). The leaf hash itself is unchanged,
+the hash function. Graft computes the tree itself (`core::merkle`); existing
+hashes were made with `rs_merkle` 1.5.0, which is now a development
+dependency used only by a differential test that checks roots, proof bytes
+and verification results against it. The leaf hash itself is unchanged,
 and the `LeafHashIndex` still stores leaf hashes, not nodes.
 
 The tree shape is the one `rs_merkle` 1.5.0 produces, and an independent
@@ -167,21 +170,21 @@ increasing order by `PageIdx`, so an out-of-order tree is never built:
 
 ```rust
 pub fn write_page(&mut self, pageidx: PageIdx, page: &Page) {
-    if let Some(last_pageidx) = self.last_pageidx.replace(pageidx) {
+    if let Some(&(last_pageidx, _)) = self.leaf_hashes.last() {
         assert!(pageidx > last_pageidx,
             "Pages must be written in order by pageidx.");
     }
-    self.leaves.push(compute_leaf_hash(pageidx, page));
-    self.leaf_page_indices.push(pageidx);
+    let leaf = compute_leaf_hash(pageidx, page);
+    self.nodes.push(compute_merkle_node(pageidx, &leaf));
+    self.leaf_hashes.push((pageidx, leaf));
 }
 ```
 
-The builder also takes `vol_pages` and `commit_pages` up front. The `build*`
-methods check with a debug assertion only that exactly `commit_pages` pages
-were written and none lies beyond `vol_pages`. The `try_build`,
-`try_build_with_leaf_hashes` and `try_build_with_tree` variants return a
-`CommitHashBuildErr` instead. The push path derives `commit_pages` from the
-pages it writes.
+The builder takes `vol_pages` up front and derives `commit_pages` from the
+pages written. The `build`, `build_with_leaf_hashes` and `build_with_tree`
+methods return `CommitHashBuildErr::PageOutOfRange`, in release builds too,
+if a page written lies beyond `vol_pages`. `CommitHash::empty` gives the
+hash of a commit with no pages without a builder.
 
 ### Merkle Inclusion Proofs
 
@@ -211,9 +214,10 @@ Decoding and verification are strict. For a proof of `k` pages in a tree of
 The wire size is `12 + 8k + 32h` bytes. A single-page proof needs at most
 `ceil(log2(total_leaves))` helpers. A proof of every page needs none.
 
-Graft's own checks are linear in `k` for sorted input. `rs_merkle` derives
-helper positions with repeated linear scans, so generating or verifying a
-proof for a large batch remains quadratic in `k`.
+Generating or verifying a proof walks only the known nodes of each layer:
+`O(k log n)` steps besides the hashing, plus `O(k log k)` to sort an
+unsorted request. (The `rs_merkle` code used before was quadratic in `k`.)
+See Performance for measured figures.
 
 ## Verification Points
 
@@ -455,7 +459,19 @@ empty commit.
   O(n) in the number of pages, dominated by leaf hashing. Wrapping each leaf
   in an index-bound node adds one BLAKE3 hash of a 56-byte input (20-byte
   domain string, 4-byte page index, 32-byte leaf hash) per page, at push and
-  again when fetch rebuilds the root.
+  again when fetch rebuilds the root. The root is reduced in place over the
+  node list, so building it needs 32 bytes per page and no further
+  allocation. The builder keeps 68 bytes per page written (page index, leaf
+  hash and node).
+- **Measured** -- release build, one x86_64 machine, the ignored benchmarks
+  `large_commit_hash_memory` and `large_multiproof_cost` in
+  `core/commit_hash.rs`, peak RSS from `/usr/bin/time -v`. Hashing a
+  1,000,000-page commit with `build_with_leaf_hashes` peaked at 106 MB
+  (72 MB before `build`, after writing the pages); with `rs_merkle` it
+  peaked at 347 MB (41 MB before `build`). A proof of 100,000 random pages
+  of a 200,000-page commit took 7.5 ms to generate and 0.53 s to decode and
+  verify, most of it hashing the 100,000 pages; with `rs_merkle` it took
+  3.4 s and 4.0 s.
 - **Hydration** -- reads commit headers and checks visible cached pages and
   downloaded frames. Full commit reconstruction is reserved for audit, fork
   and callers that request the complete commit.
@@ -597,5 +613,3 @@ Signed commits and independently pinned log heads are future work.
 - **Pending push durability** -- the pending-commit record is not fsynced
   before the commit is written to the remote. A crash in between can lose
   the record while the remote commit exists.
-- **Proof cost** -- `rs_merkle` proof generation and reconstruction are
-  quadratic in the number of proven pages.
