@@ -93,7 +93,10 @@ node = BLAKE3("graft.merkle.node.v1" || BE32(pageidx) || leaf_hash)
 ```
 
 The nodes, in page order, are assembled into a Merkle tree using BLAKE3 as
-the hash function (via `rs_merkle` 1.5.0). The leaf hash itself is unchanged,
+the hash function. Graft computes the tree itself (`core::merkle`); existing
+hashes were made with `rs_merkle` 1.5.0, which is now a development
+dependency used only by a differential test that checks roots, proof bytes
+and verification results against it. The leaf hash itself is unchanged,
 and the `LeafHashIndex` still stores leaf hashes, not nodes.
 
 The tree shape is the one `rs_merkle` 1.5.0 produces, and an independent
@@ -167,21 +170,21 @@ increasing order by `PageIdx`, so an out-of-order tree is never built:
 
 ```rust
 pub fn write_page(&mut self, pageidx: PageIdx, page: &Page) {
-    if let Some(last_pageidx) = self.last_pageidx.replace(pageidx) {
+    if let Some(&(last_pageidx, _)) = self.leaf_hashes.last() {
         assert!(pageidx > last_pageidx,
             "Pages must be written in order by pageidx.");
     }
-    self.leaves.push(compute_leaf_hash(pageidx, page));
-    self.leaf_page_indices.push(pageidx);
+    let leaf = compute_leaf_hash(pageidx, page);
+    self.nodes.push(compute_merkle_node(pageidx, &leaf));
+    self.leaf_hashes.push((pageidx, leaf));
 }
 ```
 
-The builder also takes `vol_pages` and `commit_pages` up front. The `build*`
-methods check with a debug assertion only that exactly `commit_pages` pages
-were written and none lies beyond `vol_pages`. The `try_build`,
-`try_build_with_leaf_hashes` and `try_build_with_tree` variants return a
-`CommitHashBuildErr` instead. The push path derives `commit_pages` from the
-pages it writes.
+The builder takes `vol_pages` up front and derives `commit_pages` from the
+pages written. The `build`, `build_with_leaf_hashes` and `build_with_tree`
+methods return `CommitHashBuildErr::PageOutOfRange`, in release builds too,
+if a page written lies beyond `vol_pages`. `CommitHash::empty` gives the
+hash of a commit with no pages without a builder.
 
 ### Merkle Inclusion Proofs
 
@@ -211,9 +214,10 @@ Decoding and verification are strict. For a proof of `k` pages in a tree of
 The wire size is `12 + 8k + 32h` bytes. A single-page proof needs at most
 `ceil(log2(total_leaves))` helpers. A proof of every page needs none.
 
-Graft's own checks are linear in `k` for sorted input. `rs_merkle` derives
-helper positions with repeated linear scans, so generating or verifying a
-proof for a large batch remains quadratic in `k`.
+Generating or verifying a proof walks only the known nodes of each layer:
+`O(k log n)` steps besides the hashing, plus `O(k log k)` to sort an
+unsorted request. (The `rs_merkle` code used before was quadratic in `k`.)
+See Performance for measured figures.
 
 ## Verification Points
 
@@ -229,9 +233,32 @@ A commit object larger than 256 MiB is refused on read and on write
 (`CommitTooLarge`). A commit read from the remote must name the requested log
 and LSN. It is structurally validated before use (`validate_untrusted`): the
 page set is strictly increasing from 1, and the frames are non-empty,
-partition the page set, and have sizes that sum without overflow. Decoding
-and validation run under `catch_unwind`, and a panic is reported as
-`InvalidCommit`.
+partition the page set, and have sizes that sum without overflow. A frame's
+compressed size is at most 512 KiB (`FRAME_MAX_BYTES`): frame sizes are
+outside the Merkle binding and a page read requests its whole frame, and an
+honest frame holds at most 64 pages of 4 KiB, which zstd expands by at most
+about 1 KiB (`ZSTD_compressBound`); the writer asserts the same bound. Pages are
+counted as they are read, because a compact page set can name billions of
+pages in a few bytes and its encoded cardinality is not trusted. The walk
+stops with `InvalidCommit` as soon as the commit names more than
+`MAX_COMMIT_PAGES` pages (256 MiB / 36, about 7.46 million, the most a
+commit within the size limit can carry leaf hashes for) or a frame holds
+more than 64 pages (the writer's frame size). The last page must be within
+the commit's page count, and a nonempty leaf index must have exactly one
+entry for each page, in the same order. The checkpoint list is strictly
+increasing, names no LSN after the commit's own, and has at most 16
+entries; a commit that lists its own LSN must contain every page from 1 to
+its page count. A segment with pages must have frames; without them the
+walk stops at the first page. Fixed-size fields (log ID, segment ID, commit
+hash) must have exactly their size. Before the commit is decoded, a first
+pass reads only its log, LSN, checkpoint list and frame index into
+collections that keep at most 16 checkpoints and `MAX_COMMIT_FRAMES` frames
+(`MAX_COMMIT_PAGES / 64`, about 116,500, since the writer fills every frame
+but the last), so an object of millions of tiny checkpoint or frame entries
+is refused before they are built. A decoded leaf index is copied out of the
+received object, so a small commit padded with unknown fields does not keep
+the padding alive. Decoding and validation run under
+`catch_unwind`, and a panic is reported as `InvalidCommit`.
 
 When a client fetches commit metadata, it validates the leaf indexes, page
 sets and commit bindings before storing the batch. The page indexes in the
@@ -246,20 +273,52 @@ commit, Fjall stores a marked commit header and writes the segment ID and
 A page-count-only commit needs just the header. The remote encoding is the
 same for all clients.
 
-A fetch is accepted or rejected as a whole. A rejected fetch still records
-the earliest LSN in it whose binding verified, so a later fetch cannot
-accept a commit without one at or above that LSN. This also holds when the
-fetch fails before the storage step, for example on a later commit that is
-malformed, too large or unreadable: the commits read up to that point are
-checked and the boundary is recorded from them.
+A fetch reads the log in chunks. A chunk closes at 256 commits or 8 MiB of
+encoded commits, whichever comes first, and always holds at least one
+commit. The older checkpoints that a chunk's commits name are fetched again
+with the chunk and count toward both limits. A commit that would take a
+chunk past the commit limit with its checkpoints is carried, as read, into
+the next chunk rather than requested again, so a remote cannot show one copy
+of an LSN and have a different one verified. Commits are requested up to
+five at a time, and those already received past the point where a chunk
+closes are still dropped unread and requested again; a boundary is recorded
+only from commits a chunk examined. Each chunk, with those
+checkpoints, is verified and stored in one batch before the next chunk is
+read, and is accepted or rejected as a whole. When a commit is invalid, the
+chunks before it stay stored and nothing from its own chunk is, so the
+local copy is still an unbroken prefix of the remote log. A fetch reports
+success only once the remote has no further commit up to the requested LSN.
+
+A rejected chunk still records the earliest LSN in it whose binding
+verified, so a later fetch cannot accept a commit without one at or above
+that LSN. This also holds when the chunk fails before the storage step, for
+example on a later commit that is malformed, too large or unreadable: the
+commits read up to that point are checked and the boundary is recorded from
+them. A boundary stored by one chunk applies to every later chunk. Storing
+the chunks one at a time gives the same result as one batch would: a
+boundary found in a later chunk lies above every commit of the earlier
+chunks, and a checkpoint fetched again from below the start of the fetch
+is already stored locally, with its boundary already recorded.
+
+A frame is read as a byte range of its segment. If the store returns fewer
+bytes than the frame index says, the read fails with `InvalidSegment` (on
+the filesystem backend OpenDAL reports the short read first, as an object
+store error). The in-memory backend's length is checked before the read,
+because OpenDAL's memory service panics on a range past the end of an
+object. A read is refused before any request when it spans more than 8 MiB
+(`SEGMENT_READ_MAX_BYTES`, 16 frames at the size bound; this also covers a
+frame index stored by an older build), hydration stops coalescing adjacent
+frames at that size, and the response is consumed as it arrives and
+rejected with `InvalidSegment` as soon as it exceeds the requested range.
 
 When the client downloads a frame, it takes the page indexes from the
 expected page set, not from the segment, and looks up each expected leaf
 using the log, LSN and page index. It checks every page and stages the
 writes in one batch, so nothing reaches the cache unless the whole range
 verifies. A range with fewer pages than expected fails with `PageNotFound`,
-and data after the expected pages fails with `InvalidSegment`. Old stores
-with inline indexes continue to use those indexes.
+and data after the expected pages fails with `InvalidSegment`. A commit
+with no leaf hashes that the policy allows (a legacy commit) has nothing to
+check its pages against, and its frames are stored unchecked.
 
 ### 2. Cache-Hit Verification
 
@@ -269,16 +328,43 @@ read of a page that no commit in the snapshot covers.
 On a cache hit for a verified Merkle page, the page-version lookup supplies
 both the segment ID and the expected hash. The reader hashes the cached bytes
 together with the page index and compares the result with the expected hash.
-For an empty page-version row (an old store, a legacy commit or a local
-write), the reader loads the corresponding commit header. A header that is
-not marked verified is checked under the policy above before its page is
-returned: an inline index must match the commit hash, and a remote commit
-that the policy requires to have leaf hashes but has none is rejected with
-`LogicalErr::MissingLeafHashes`. If the inline index is not empty the page
-is checked against it, and a page it does not cover is rejected with
-`MissingLeafHash`. With an empty index (local writes, and legacy commits the
-policy allows) the page is returned unchecked. This dual-read path requires
-no migration at startup.
+For an empty page-version row (a legacy commit or a local write), the
+reader loads the corresponding commit header. A header that is not marked
+verified has no leaf hashes. It is checked under the policy above before its
+page is returned: a remote commit that the policy requires to have leaf
+hashes is rejected with `LogicalErr::MissingLeafHashes`. Otherwise (local
+writes, and legacy commits the policy allows) the page is returned
+unchecked.
+
+#### Rows Written by Earlier Builds
+
+Earlier builds of this branch stored a commit as an unverified row that kept
+its leaf index inline, and checked that index against the commit hash on
+every read, which cost work proportional to the whole commit per page read.
+Opening a store now migrates such rows once. Every unverified row with a
+nonempty inline index has its Merkle binding checked, with no policy (for a
+nonempty index the check depends only on the commit). A row that passes is
+rewritten in the verified layout, its leaves moved to the page-version index,
+so later reads take the fast path. The check walks the row's page set itself
+rather than trusting its stored cardinality: every page must have its leaf,
+in order, with none left over, so a set that iterates more pages than it
+counts fails the check instead of panicking the migration (and so every
+open of the store). A row that fails is left exactly as it is. A row with an empty index is never promoted, because whether it is
+acceptable depends on the log's policy.
+
+The migration rewrites rows in write batches of at most 64 rows or 262,144
+leaves, so its memory use is bounded by the batch and the largest single
+row. Each batch is atomic and a promoted row is skipped when the scan runs
+again; a marker in the `meta` keyspace is written after the last batch.
+A crash part way through therefore leaves a store that opens and resumes the
+migration. fjall locks the store directory while it is open, so two
+processes cannot migrate the same store at once.
+
+The read path, hydration, audit and push no longer read inline indexes. An
+unverified row that still has one, because its binding failed or because an
+older build wrote it after the migration, is refused with
+`LogicalErr::UnverifiedLeafIndex`. A fork checks each source commit's
+binding in full and so refuses a failed row with `CommitHashMismatch`.
 
 On a cache miss the reader downloads the frame as described above, then
 checks the requested page a second time before returning it.
@@ -337,10 +423,18 @@ its own unpushed writes, which have no remote binding to require.
 Pushing a fork reads each source page, verifies it against the leaf hash the
 fork carried over, and only then hashes it again for the remote commit.
 Changed cache bytes therefore fail the push instead of receiving a fresh
-commitment. A local source commit that is not marked verified first has its
-claimed binding checked, so an inline leaf index that does not match its
-commit hash cannot vouch for a page. A source page that is absent fails the
-push with `PageNotFound`.
+commitment. Every local header a push takes pages or its page count from is
+checked as a read checks it, before either is used. A row that is not marked
+verified and still keeps a leaf index inline is refused with
+`UnverifiedLeafIndex`, so such an index cannot vouch for a page. An
+unverified row flagged `leaf_hashes_required` has nothing to check its pages
+against: with pages it is refused with `MissingLeafHashes`, and without
+pages its hash must be the empty-tree hash of its identity (as a forked
+page-count-only Merkle commit's is), or the push fails with
+`CommitHashMismatch` or `InvalidMerkleCommit`. Such a row can reach a local
+log only through an older build. Ordinary local writes and legacy commits a
+permissive fork copied claim no binding and are pushed as before. A source
+page that is absent fails the push with `PageNotFound`.
 
 ## Trust Boundary
 
@@ -353,7 +447,15 @@ commits accepted by a fetch or successful push. A rejected fetch records the
 earliest verified boundary it observed on its own.
 
 Push and pull are serialised per volume by an in-memory lock that both hold
-for their whole duration, network I/O included. The push plan is checked
+for their whole duration, network I/O included. On the filesystem remote a
+commit is published on a blocking thread, which runs to the end even if the
+push is cancelled (when the `Runtime` that owns its Tokio runtime is
+dropped); that thread keeps a share of the lock until the publication
+returns, so no pull or delete acts on the volume while the commit may still
+appear. Deleting a volume tries the
+same lock without waiting: while a push or pull holds it, `volume_delete`
+returns `VolumeBusy` (`SQLITE_BUSY` through the SQLite VFS) and changes
+nothing, and the delete holds the lock while it runs. The push plan is checked
 again when the pending commit is recorded and when the push completes: the
 volume must still name the planned local and remote logs, the remote head
 must still be the planned one, and the pending record must be exactly the
@@ -364,18 +466,75 @@ is an assertion any more.
 A writer's own successful push always records the boundary at the pushed
 LSN, including a push that changes only the page count.
 
-Before anything is uploaded, a push is refused if its commit would exceed
-the 256 MiB commit limit. The estimate is 36 bytes of leaf index per pushed
-page plus 1 MiB, which allows about 7 million changed pages in one commit.
-A segment larger than the remote's limit is likewise refused before its
-pages are written to the local cache.
+A remote commit keeps only the final page count of the local commits it
+covers. A push is therefore split before the first local commit whose page
+count is below the highest page written earlier in the same batch, so each
+remote commit's page count covers every page it carries. One `volume_push`
+pushes the batches in turn, under one hold of the sync lock, recovering and
+planning again from storage before each. It covers the local head as it was
+after its initial recovery: local writes made while it runs (they do not
+take the sync lock) wait for the next push, so a steady stream of writes
+cannot hold the lock indefinitely. A soft truncate followed by a regrow
+then shows the newest local write of a hidden page on every node, whether or
+not a push fell between the truncate and the regrow. If a batch ends in a
+recovery that found its LSN empty (the remote refused the create-only write
+but holds nothing there), the pending commit is dropped and the push fails
+with `VolumeConcurrentWrite`, which autosync retries on its next tick and
+the SQLite VFS reports as `SQLITE_BUSY_SNAPSHOT`.
+
+Before anything is uploaded, a push is refused with `CommitTooLarge` if its
+commit would exceed the 256 MiB commit limit. The check runs twice. Before
+any page is read, the number of pages to push times 36 bytes of leaf index
+(a lower bound on the commit's size) is compared with the limit. After the
+segment is built, the push builds the exact commit it will publish and
+compares its encoded length with the limit, before the segment is uploaded
+and before the pending commit is recorded. About 7 million changed pages fit
+in one commit. A segment larger than the remote's limit is likewise refused
+before its pages are written to the local cache.
+
+A commit is published create-only, so two writers cannot both claim an LSN,
+and a reader sees either no object or the whole commit. On the filesystem
+remote Graft publishes commits itself: it writes and syncs a temporary file
+under `root/.tmp`, hard-links it to the commit path (which fails if the path
+exists, reported as a precondition failure), removes the temporary file and
+syncs the directory. A crash leaves at most a temporary file, never a
+truncated commit that would block the LSN. Reads still go through OpenDAL.
+
+Segments on the filesystem remote are written through OpenDAL, which syncs
+the file but not its directory, so `put_segment` then syncs `segments/`
+itself before it returns. The segment's name is therefore durable before
+the commit that references it is published. Each directory sync, for a
+segment or a commit, also syncs the ancestors up to the root the first time
+the remote uses a directory, whoever created it: a writer that created the
+directories may have stopped before syncing them. Later publishes sync only
+the parent. The root is created if missing and canonicalised once, when the
+remote is built, and OpenDAL and Graft both use that absolute path, so a
+relative root cannot name two directories after a change of working
+directory.
+
+The pending-commit record is written with a synced batch (the journal is
+fsynced) before the commit is written to the remote, so a crash or power loss
+after that point cannot lose the record while the remote commit exists. This
+costs one fsync per remote commit. Other local writes keep fjall's default
+buffered durability: they survive a process crash but not power loss. Graft
+requires fjall 3.1.13 or later, which reports a failed journal write instead
+of acknowledging the batch.
 
 When a push is interrupted, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
-without a binding is treated as divergence. This includes a push left
-pending by a pre-Merkle writer: after an upgrade it is reported as diverged
-and is not completed.
+without a binding is treated as divergence. A push left pending by a
+pre-Merkle writer whose commit landed is not completed either: the pending
+record is dropped and recovery returns `LegacyPendingCommit`, which names the
+volume and the remote commit. The pending record carries a flag set by
+Merkle-aware writers, so a Merkle writer's own commit stripped of its binding
+is still reported as divergence rather than as a legacy push. In strict mode
+(or above a later boundary) the recovery fetch itself refuses the legacy
+commit. When that fetch fails and the pending record is a pre-Merkle one,
+push and pull read the pending LSN directly from the remote, for diagnosis
+only: if it holds that push, they drop the record and return
+`LegacyPendingCommit` without storing the commit. Otherwise the fetch error
+is returned.
 
 ### Enforcement in FetchLog
 
@@ -390,7 +549,10 @@ Strict mode applies these rules to every fetched LSN.
 The in-band flag signals the writer's intent. It is outside the `CommitHash`
 preimage, so removing it leaves the hash unchanged. Once the client has
 observed the flag or leaf hashes, its local boundary survives later omissions.
-A checkpoint re-fetch must match the entire previously stored commit.
+A checkpoint re-fetch must match the entire previously stored commit. A
+commit that a checkpoint list names, whether it is in the same chunk, fetched
+again or already stored, must itself be a checkpoint (list its own LSN);
+otherwise the chunk is rejected with `InvalidCheckpoint`.
 
 ## Backward Compatibility
 
@@ -400,6 +562,15 @@ integrity state for a log, it considers both older volume boundaries and
 already stored commits. New pushes set the in-band flag, including for
 page-count-only commits.
 
+**Upgrade note.** Finish or drain pending pushes with the old binary before
+upgrading: run a push (or pull) on every volume until none has a pending
+commit. A push left pending by a pre-Merkle writer cannot be completed after
+the upgrade. If its commit landed, recovery returns `LegacyPendingCommit` and
+the volume stays at its old sync point; its local commits then appear
+diverged from the remote. Open a new volume on the remote log to continue
+from what was pushed. If the commit did not land, the pending record is
+dropped and the next push proceeds normally.
+
 Mixed-version writers on one log are unsupported. If a pre-Merkle writer
 pushes a commit with pages after the log has a boundary, a Merkle-aware client
 that has observed the boundary refuses that commit.
@@ -408,9 +579,11 @@ Binding the page index into each Merkle node changed the Merkle `CommitHash`
 in place, without a new prefix or version field. The Merkle format had not
 been merged or released, so there is no compatibility path: Merkle commits
 written by earlier builds of this branch fail at fetch with a commit-hash
-mismatch. Copies already held in a local store are not re-checked on read;
-they fail at audit, at fork, or when a checkpoint is fetched again, so local
-stores written by those builds should be discarded. Legacy commits with the
+mismatch. Copies held in a local store as inline rows fail the binding check
+when the store is opened, stay unverified, and are refused on read. Copies
+held in the verified layout are not re-checked on read; they fail at audit,
+at fork, or when a checkpoint is fetched again. Local stores written by those
+builds should be discarded. Legacy commits with the
 flat hash and an empty leaf index are unaffected. The zero-page hash is the
 same as in those earlier Merkle builds, because it uses the empty-tree
 sentinel and has no nodes. It is not the hash a pre-Merkle writer gave an
@@ -430,12 +603,25 @@ empty commit.
   O(n) in the number of pages, dominated by leaf hashing. Wrapping each leaf
   in an index-bound node adds one BLAKE3 hash of a 56-byte input (20-byte
   domain string, 4-byte page index, 32-byte leaf hash) per page, at push and
-  again when fetch rebuilds the root.
+  again when fetch rebuilds the root. The root is reduced in place over the
+  node list, so building it needs 32 bytes per page and no further
+  allocation. The builder keeps 68 bytes per page written (page index, leaf
+  hash and node).
+- **Measured** -- release build, one x86_64 machine, the ignored benchmarks
+  `large_commit_hash_memory` and `large_multiproof_cost` in
+  `core/commit_hash.rs`, peak RSS from `/usr/bin/time -v`. Hashing a
+  1,000,000-page commit with `build_with_leaf_hashes` peaked at 106 MB
+  (72 MB before `build`, after writing the pages); with `rs_merkle` it
+  peaked at 347 MB (41 MB before `build`). A proof of 100,000 random pages
+  of a 200,000-page commit took 7.5 ms to generate and 0.53 s to decode and
+  verify, most of it hashing the 100,000 pages; with `rs_merkle` it took
+  3.4 s and 4.0 s.
 - **Hydration** -- reads commit headers and checks visible cached pages and
   downloaded frames. Full commit reconstruction is reserved for audit, fork
   and callers that request the complete commit.
-- **Fetch** -- buffers every commit of the unseen log suffix in memory
-  before validating and storing them in one batch.
+- **Fetch** -- holds one chunk of the log in memory at a time (256 commits
+  or 8 MiB of encoded commits, with the checkpoints it names) and validates
+  and stores each chunk in one batch.
 
 ### Storage Overhead
 
@@ -558,21 +744,60 @@ Signed commits and independently pinned log heads are future work.
 
 ### Other Known Limitations
 
-- **Fetch memory** -- a fetch buffers the whole unseen suffix of the log
-  before storing any of it. Each commit is at most 256 MiB, but the number
-  of commits is not bounded.
-- **Malformed page sets** -- the page set library can panic on a malformed
-  encoding. Containment relies on `catch_unwind`, which works only when
-  panics unwind. A build with `panic = "abort"` would terminate instead.
-- **Filesystem remote** -- the filesystem backend writes a commit object in
-  place, so a reader can observe a partially written commit.
-- **Push across a soft truncate** -- a push combines the unpushed local
-  commits and keeps only pages within the final page count. Pages beyond it,
-  hidden by a soft truncate, are dropped from the pushed commit. Growing the
-  volume afterwards does not expose them again, as it would have before the
-  push.
-- **Pending push durability** -- the pending-commit record is not fsynced
-  before the commit is written to the remote. A crash in between can lose
-  the record while the remote commit exists.
-- **Proof cost** -- `rs_merkle` proof generation and reconstruction are
-  quadratic in the number of proven pages.
+- **Fetch memory** -- a fetch holds one chunk at a time, closed at 256
+  commits or 8 MiB of encoded commits. The commit that crosses the byte
+  limit is kept, with up to 16 older checkpoints it names, and each of these
+  can be up to 256 MiB. The worst case for one chunk is therefore about
+  8 MiB plus 17 commits of 256 MiB, not a size proportional to the log. The
+  budget counts each commit's encoded length, which tracks what the commit
+  retains: the leaf index is copied out of the received object, the page
+  set is rebuilt, and the repeated fields are capped before decoding. The
+  in-memory frame index (16 bytes a frame, plus vector growth) can still
+  take up to about four times its encoded size. While one object is
+  decoded, the whole object (up to 256 MiB) is held.
+- **Malformed page sets** -- the page set library (splinter-rs 0.12.1)
+  panics on some malformed encodings that pass its checksum, and a commit
+  writer can compute that checksum. Fuzzing on 2026-12-15 found five panic
+  sites reachable from a commit object in a release build (in
+  `codec/tree_ref.rs` and `segment.rs`) and a sixth that needs overflow
+  checks (`partition/run.rs`); the minimised inputs are in
+  `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` in `graft::remote::fuzzing`.
+  Production contains them with `catch_unwind` and reports `InvalidCommit`.
+  In a build with
+  `panic = "abort"`, any of them aborts the process; the CI job
+  `decode-panic-abort` shows that each still does. The decoder outside the
+  page set showed no panic in 30 minutes of fuzzing (30 million inputs),
+  which is evidence, not proof. Removing the remaining panics needs a page
+  set decoder that validates the whole encoding, in splinter-rs or in Graft.
+  See `fuzz/README.md`.
+- **Validation cost** -- validating a commit reads and rebuilds its whole
+  page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
+  hashes (1 to 4 MB) took 1.4 to 1.8 s of CPU in a release build, on the
+  task that fetches it.
+- **Frame lookup on wide frames** -- a frame spanning 4096 page indexes or
+  more (a sparse write produces these) is found by reading the commit's
+  page set in order up to the frame, so one lookup costs time proportional
+  to the pages before it: about 16 ms per million pages measured on a
+  loaded machine, so on the order of 0.1 s at `MAX_COMMIT_PAGES`. Reading
+  every frame of a commit reads the set once.
+- **Local commit durability** -- only the pending-commit record is synced.
+  Local commits and fetched commits use fjall's buffered durability, so a
+  power loss can drop the most recent of them.
+- **Filesystem remote on non-Unix platforms** -- the directory syncs after
+  a segment is written and a commit is published run only on Unix, where a
+  directory can be opened and synced. Elsewhere the publish is still
+  create-only and atomic, but new directory entries are not synced. That
+  path has not been built or tested on Windows.
+- **Filesystem remote root** -- the root's own entry in its parent is not
+  synced, including when Graft creates the root. Which directories a remote
+  has synced is remembered per process; a directory removed and recreated
+  by another process while this one runs is not synced again.
+- **Untested failure cases** -- power loss is not simulated by any test;
+  the durability claims above rest on what is synced, not on a fault
+  test. Dropping the `Runtime` while an autosync push is publishing on
+  the filesystem remote is tested: the volume stays locked until the
+  publication ends, and a new runtime on the same store recovers the
+  pending commit. Dropping it at other points of a push (during segment
+  upload, or on the S3 remote, where the cancelled request may or may not
+  reach the server) is untested; recovery of the pending commit, as after
+  a crash, is the intended outcome.

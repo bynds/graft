@@ -44,7 +44,7 @@ Follow these steps to add [Graft.swift] to your Xcode project using Swift Packag
    make_default = true
 
    [remote]
-   type = "memory"  // Use "fs" or "s3_compatible" for production
+   type = "memory"  # Use "s3_compatible" for production; "fs" suits development on one machine
    """
    try config.write(to: configPath, atomically: true, encoding: .utf8)
 

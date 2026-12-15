@@ -1,0 +1,518 @@
+//! Entry points for the fuzz targets in `/fuzz` and the `decode_abort`
+//! example. Enabled by the `fuzzing` feature; not part of the supported API.
+//!
+//! `decode_and_validate` is the work production does for a fetched commit,
+//! without the `catch_unwind` that production wraps around it, so a panic in
+//! decoding or validation reaches the caller (and the fuzzer) instead of
+//! becoming an error.
+
+use bilrost::Message;
+use bytes::Bytes;
+use std::sync::OnceLock;
+
+use splinter_rs::CowSplinter;
+use thin_vec::ThinVec;
+
+use crate::core::{
+    LogId, PageCount, PageIdx, SegmentId,
+    commit::{Commit, SegmentFrameIdx, SegmentIdx},
+    commit_hash::{CommitHash, CommitHashBuilder},
+    logref::LogRef,
+    lsn::LSN,
+    page::Page,
+    pageset::PageSet,
+};
+use crate::remote::{RemoteErr, Result};
+
+/// Size of the footer (checksum and magic) that ends an encoded page set.
+pub const PAGESET_FOOTER_SIZE: usize = 12;
+const PAGESET_MAGIC: [u8; 4] = [0x59, 0x11, 0xA7, 0xE2];
+
+/// Decodes and validates `bytes` as production does for a fetched commit,
+/// with no panic containment.
+pub fn decode_and_validate(bytes: &[u8]) -> Result<Commit> {
+    super::decode_and_validate_commit(Bytes::copy_from_slice(bytes))
+}
+
+/// The production decoder for a fetched commit, `catch_unwind` included.
+pub fn decode_untrusted(bytes: &[u8]) -> Result<Commit> {
+    super::decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
+        LogRef::new(LogId::EMPTY, LSN::FIRST)
+    })
+}
+
+/// Runs the reads production makes on a commit that passed validation, and
+/// checks properties validation is meant to guarantee. Panics if one fails.
+pub fn exercise(commit: &Commit) {
+    let _ = commit.verify_leaf_index(None);
+    let _ = commit.verify_leaf_index(Some(commit.lsn()));
+    if let Some(idx) = commit.segment_idx() {
+        let pages = idx.pageset.cardinality().to_usize();
+        assert_eq!(idx.pageset.iter().count(), pages, "cardinality disagrees");
+        assert!(commit.page_count().to_usize() >= pages);
+        if !idx.frames.is_empty() {
+            let framed: usize = idx
+                .iter_frames(|_| true)
+                .map(|range| range.pageset.cardinality().to_usize())
+                .sum();
+            assert_eq!(framed, pages, "frames do not partition the page set");
+            for pageidx in idx.pageset.iter().take(16) {
+                assert!(idx.frame_for_pageidx(pageidx).is_some(), "no frame");
+            }
+        }
+    }
+    let again = decode_and_validate(&commit.encode_to_bytes())
+        .expect("a validated commit re-encodes to a valid commit");
+    assert_eq!(&again, commit, "re-encoding changed the commit");
+}
+
+/// Mirrors `SegmentIdx` with the page set as raw bytes.
+#[derive(Message)]
+struct RawSegmentIdx {
+    #[bilrost(1)]
+    sid: SegmentId,
+    #[bilrost(2)]
+    pageset: Bytes,
+    #[bilrost(3)]
+    frames: ThinVec<SegmentFrameIdx>,
+}
+
+/// Mirrors `Commit` with the page set as raw bytes.
+#[derive(Message)]
+struct RawCommit {
+    #[bilrost(1)]
+    log: LogId,
+    #[bilrost(2)]
+    lsn: LSN,
+    #[bilrost(3)]
+    page_count: PageCount,
+    #[bilrost(4)]
+    commit_hash: Option<CommitHash>,
+    #[bilrost(5)]
+    segment_idx: Option<RawSegmentIdx>,
+    #[bilrost(7)]
+    checkpoints: ThinVec<LSN>,
+    #[bilrost(8)]
+    leaf_hashes: Bytes,
+    #[bilrost(9)]
+    leaf_hashes_required: bool,
+}
+
+/// Appends a valid footer (CRC-64/NVME checksum and magic) to the body of an
+/// encoded page set, as an attacker who writes a commit would.
+pub fn seal_pageset(body: &[u8]) -> Vec<u8> {
+    let mut digest = crc64fast_nvme::Digest::new();
+    digest.write(body);
+    let mut out = Vec::with_capacity(body.len() + PAGESET_FOOTER_SIZE);
+    out.extend_from_slice(body);
+    out.extend_from_slice(&digest.sum64().to_le_bytes());
+    out.extend_from_slice(&PAGESET_MAGIC);
+    out
+}
+
+/// Flags in the second byte of a structured input.
+const DROP_FRAMES: u8 = 1;
+const DROP_LEAF_HASHES: u8 = 1 << 1;
+const MAX_PAGE_COUNT: u8 = 1 << 2;
+const REQUIRE_LEAF_HASHES: u8 = 1 << 3;
+const KEEP_FOOTER: u8 = 1 << 4;
+
+/// Builds commit bytes from a structured input: a seed selector byte, a flag
+/// byte, and the page set. Unless `KEEP_FOOTER` is set the page set bytes are
+/// the body only and a valid footer is appended, so mutations reach the page
+/// set decoder instead of failing its checksum. Returns `None` if the input
+/// is shorter than two bytes.
+pub fn structured_commit(data: &[u8]) -> Option<Vec<u8>> {
+    let (&selector, rest) = data.split_first()?;
+    let (&flags, pageset) = rest.split_first()?;
+    let seeds = cached_seed_commits();
+    let (_, base) = &seeds[usize::from(selector) % seeds.len()];
+    let pageset = if flags & KEEP_FOOTER != 0 {
+        pageset.to_vec()
+    } else {
+        seal_pageset(pageset)
+    };
+    let segment = base
+        .segment_idx()
+        .cloned()
+        .unwrap_or_else(|| SegmentIdx::new(SegmentId::random(), PageSet::EMPTY));
+    let frames = if flags & DROP_FRAMES != 0 {
+        ThinVec::new()
+    } else {
+        segment.frames.clone()
+    };
+    let leaf_hashes = if flags & DROP_LEAF_HASHES != 0 {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(&leaf_hash_bytes(base))
+    };
+    let raw = RawCommit {
+        log: base.log().clone(),
+        lsn: base.lsn(),
+        page_count: if flags & MAX_PAGE_COUNT != 0 {
+            PageCount::MAX
+        } else {
+            base.page_count()
+        },
+        commit_hash: base.commit_hash().cloned(),
+        segment_idx: Some(RawSegmentIdx {
+            sid: segment.sid().clone(),
+            pageset: Bytes::from(pageset),
+            frames,
+        }),
+        checkpoints: base.checkpoints().clone(),
+        leaf_hashes,
+        leaf_hashes_required: base.leaf_hashes_required || flags & REQUIRE_LEAF_HASHES != 0,
+    };
+    Some(raw.encode_to_vec())
+}
+
+fn leaf_hash_bytes(commit: &Commit) -> Vec<u8> {
+    commit
+        .leaf_hashes
+        .iter()
+        .flat_map(|(pageidx, hash)| {
+            let mut entry = pageidx.to_u32().to_be_bytes().to_vec();
+            entry.extend_from_slice(&hash);
+            entry
+        })
+        .collect()
+}
+
+/// Structured inputs built from the seed commits: each seed's page set body
+/// under several flag combinations.
+pub fn structured_seeds() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (selector, (name, commit)) in seed_commits().iter().enumerate() {
+        let Some(idx) = commit.segment_idx() else {
+            continue;
+        };
+        let encoded = idx.pageset.splinter().encode_to_bytes();
+        let body = &encoded[..encoded.len() - PAGESET_FOOTER_SIZE];
+        for flags in [
+            0,
+            DROP_FRAMES,
+            DROP_LEAF_HASHES,
+            DROP_FRAMES | DROP_LEAF_HASHES,
+        ] {
+            let mut input = vec![u8::try_from(selector).expect("few seeds"), flags];
+            input.extend_from_slice(body);
+            out.push((format!("{name}-flags{flags}"), input));
+        }
+    }
+    out
+}
+
+fn page_range(first: u32, last: u32) -> PageSet {
+    let idx = |n| PageIdx::try_new(n).expect("page index is not zero");
+    PageSet::from_range(idx(first)..=idx(last))
+}
+
+fn page_list(pages: impl IntoIterator<Item = u32>) -> PageSet {
+    PageSet::new(CowSplinter::from_iter(pages))
+}
+
+struct Seed {
+    lsn: LSN,
+    page_count: PageCount,
+    pages: PageSet,
+    frames: bool,
+    leaf_hashes: bool,
+    checkpoints: &'static [u64],
+}
+
+impl Seed {
+    fn new(page_count: u32, pages: PageSet) -> Self {
+        Seed {
+            lsn: LSN::new(5),
+            page_count: PageCount::new(page_count),
+            pages,
+            frames: true,
+            leaf_hashes: false,
+            checkpoints: &[],
+        }
+    }
+
+    fn build(self) -> Commit {
+        let log = LogId::random();
+        let mut commit = Commit::new(log.clone(), self.lsn, self.page_count)
+            .with_checkpoints(self.checkpoints.iter().map(|&lsn| LSN::new(lsn)).collect());
+        // Hashing every page is slow under the fuzzer's sanitizers, so only
+        // Merkle seeds get a real binding; the others carry a legacy hash.
+        if self.leaf_hashes {
+            let mut builder = CommitHashBuilder::new(log, self.lsn, self.page_count);
+            for pageidx in self.pages.iter() {
+                builder.write_page(pageidx, &Page::EMPTY);
+            }
+            let (hash, leaf_hashes) = builder
+                .build_with_leaf_hashes()
+                .expect("seed pages lie within the page count");
+            commit = commit
+                .with_commit_hash(Some(hash))
+                .with_leaf_hashes(leaf_hashes);
+        } else {
+            commit = commit.with_commit_hash(Some(CommitHash::ZERO));
+        }
+        if self.pages.is_empty() {
+            return commit;
+        }
+        let frames = if self.frames {
+            let pages: Vec<PageIdx> = self.pages.iter().collect();
+            pages
+                .chunks(64)
+                .map(|chunk| SegmentFrameIdx::new(100 * chunk.len() as u64, *chunk.last().unwrap()))
+                .collect()
+        } else {
+            ThinVec::new()
+        };
+        commit.with_segment_idx(Some(
+            SegmentIdx::new(SegmentId::random(), self.pages).with_frames(frames),
+        ))
+    }
+}
+
+/// `seed_commits`, built once. Fuzz targets call this at start-up so the
+/// first input is not charged for building them.
+pub fn cached_seed_commits() -> &'static [(&'static str, Commit)] {
+    static SEEDS: OnceLock<Vec<(&'static str, Commit)>> = OnceLock::new();
+    SEEDS.get_or_init(seed_commits)
+}
+
+/// Valid commits that cover the page set encodings: runs, full partitions,
+/// sparse values across every level, dense bitmaps, with and without frames
+/// and leaf hashes, checkpoints and page-count-only commits. Every one passes
+/// `decode_and_validate`.
+pub fn seed_commits() -> Vec<(&'static str, Commit)> {
+    let sparse = || {
+        page_list([
+            1,
+            2,
+            3,
+            77,
+            255,
+            256,
+            257,
+            1000,
+            4096,
+            65535,
+            65536,
+            65537,
+            1 << 20,
+            (1 << 24) + 5,
+            3_000_000_000,
+            u32::MAX - 1,
+            u32::MAX,
+        ])
+    };
+    let runs = || page_list((1..=50).chain(300..=900).chain(70_000..=70_100));
+    let seeds = [
+        ("page_count_only", Seed::new(10, PageSet::EMPTY)),
+        (
+            "page_count_only_merkle",
+            Seed {
+                leaf_hashes: true,
+                ..Seed::new(10, PageSet::EMPTY)
+            },
+        ),
+        (
+            "checkpoint_range_hashes",
+            Seed {
+                leaf_hashes: true,
+                checkpoints: &[1, 5],
+                ..Seed::new(200, page_range(1, 200))
+            },
+        ),
+        ("range_frames", Seed::new(500, page_range(1, 200))),
+        (
+            "range_offset_frames",
+            Seed::new(5000, page_range(1000, 1300)),
+        ),
+        (
+            "sparse_frames_hashes",
+            Seed {
+                leaf_hashes: true,
+                ..Seed::new(u32::MAX, sparse())
+            },
+        ),
+        ("sparse_frames", Seed::new(u32::MAX, sparse())),
+        (
+            "full_low_partition_frames",
+            Seed::new(200_000, page_range(65_536, 131_071)),
+        ),
+        (
+            "full_partition_frames",
+            Seed::new(20_000, page_range(1, 16_384)),
+        ),
+        (
+            "bitmap_frames",
+            Seed::new(4096, page_list((1..=4096).filter(|n| n % 2 == 0))),
+        ),
+        (
+            "bitmap_hashes",
+            Seed {
+                leaf_hashes: true,
+                ..Seed::new(600, page_list((1..=600).filter(|n| n % 3 != 0)))
+            },
+        ),
+        ("runs_frames", Seed::new(80_000, runs())),
+        (
+            "runs_hashes",
+            Seed {
+                leaf_hashes: true,
+                ..Seed::new(80_000, runs())
+            },
+        ),
+        (
+            "high_pages_frames",
+            Seed::new(u32::MAX, page_range(u32::MAX - 300, u32::MAX)),
+        ),
+    ];
+    let commits: Vec<_> = seeds
+        .into_iter()
+        .map(|(name, seed)| (name, seed.build()))
+        .collect();
+    for (name, commit) in &commits {
+        if let Err(err) = decode_and_validate(&commit.encode_to_bytes()) {
+            panic!("seed {name} does not validate: {err}");
+        }
+    }
+    commits
+}
+
+/// Commits that production must reject: page sets that expand far beyond
+/// what a commit may name, and structural violations.
+pub fn adversarial_commits() -> Vec<(&'static str, Vec<u8>)> {
+    let huge = Seed {
+        frames: false,
+        ..Seed::new(u32::MAX, PageSet::EMPTY)
+    }
+    .build()
+    .with_segment_idx(Some(
+        SegmentIdx::new(SegmentId::random(), page_range(1, u32::MAX)).with_frames(
+            [SegmentFrameIdx::new(1, PageIdx::LAST)]
+                .into_iter()
+                .collect(),
+        ),
+    ));
+    let huge_unframed = huge.clone().with_segment_idx(Some(SegmentIdx::new(
+        SegmentId::random(),
+        page_range(1, u32::MAX),
+    )));
+    let wide_frame = Seed {
+        frames: false,
+        ..Seed::new(65, PageSet::EMPTY)
+    }
+    .build()
+    .with_segment_idx(Some(
+        SegmentIdx::new(SegmentId::random(), page_range(1, 65)).with_frames(
+            [SegmentFrameIdx::new(1, PageIdx::try_new(65).unwrap())]
+                .into_iter()
+                .collect(),
+        ),
+    ));
+    vec![
+        ("huge_range_one_frame", huge.encode_to_vec()),
+        ("huge_range_no_frames", huge_unframed.encode_to_vec()),
+        ("frame_of_65_pages", wide_frame.encode_to_vec()),
+    ]
+}
+
+/// Inputs that fuzzing found to be handled wrongly and that are now
+/// rejected without a panic, as the exact bytes production decodes.
+pub const REGRESSIONS: &[(&str, &[u8])] = &[
+    (
+        "oversized log ID (17 bytes)",
+        b"\x05\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    ),
+    (
+        "oversized segment ID (17 bytes)",
+        b"\x15\x13\x05\x11\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    ),
+    (
+        "oversized commit hash (33 bytes)",
+        b"\x11\x21\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    ),
+    (
+        "undersized log ID (15 bytes)",
+        b"\x05\x0f\xa0\x01\xa2\x79\xe6\x91\xa4\xd2\x80\xcc\x25\x22\xe8\x54\x7e",
+    ),
+];
+
+/// Inputs that reach a panic inside the page set library (splinter-rs
+/// 0.12.1; sites are under its `src/`), as the exact bytes production
+/// decodes: a commit holding only a page set. Each was minimised from a
+/// fuzzer crash. Production turns each into `InvalidCommit` ("decoding
+/// panicked") only because the panic unwinds; in a build with
+/// `panic = "abort"` each one aborts the process.
+pub const KNOWN_PANICS: &[(&str, &[u8])] = &[
+    (
+        "tree child offset beyond its data: tree_ref.rs:75 (slice range; with overflow checks, the subtraction at :74)",
+        b"\x15\x19\x09\x17\x00\x05\x05\x00\x00\x05\x05\x05\x00\x00\x05\xdc\xe4\x6f\x1e\x3a\
+          \x8a\x61\x79\x59\x11\xa7\xe2",
+    ),
+    (
+        "tree child that does not decode: tree_ref.rs:75 (unwrap of DecodeErr::Length)",
+        b"\x15\x19\x09\x17\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x05\xa9\xe0\x50\x8a\xac\
+          \x01\x16\xaf\x59\x11\xa7\xe2",
+    ),
+    (
+        "segment index past the tree's children: tree_ref.rs:73 (index out of bounds)",
+        b"\x15\xf9\x00\x09\xf6\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+          \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+          \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+          \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+          \x23\x23\x23\x23\x23\x05\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\x00\x00\x00\
+          \x00\x00\x00\x00\x00\x00\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x05\x00\x00\
+          \x00\x00\x57\x69\x00\x00\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\x00\x00\x02\
+          \xef\x00\x00\x05\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x23\x00\
+          \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x23\x23\x00\x00\x05\x23\x23\
+          \x23\x23\x23\x23\x05\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\x00\x00\x00\x00\
+          \x00\x00\x00\x00\x00\x23\x23\x23\x00\x00\x00\x00\x00\x00\x69\xc0\x05\x00\x00\x00\
+          \x00\x00\x00\x02\xef\x00\x00\x05\x05\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\
+          \x23\xc0\xe3\x30\x74\xf6\x64\xbd\x59\x11\xa7\xe2",
+    ),
+    (
+        "tree at the lowest level: segment.rs:91 (unreachable: can't split a u8)",
+        b"\x15\x2e\x09\x2c\x00\x02\xef\x00\x05\x00\x00\x02\xef\x00\x00\x05\x00\x00\x00\x00\
+          \x00\x05\x00\x00\x05\x00\x00\x00\x00\x00\x02\xef\x00\x00\x00\x05\x14\x62\x32\x7d\
+          \x88\xad\x8e\x7e\x59\x11\xa7\xe2",
+    ),
+    (
+        "tree at the lowest level: segment.rs:94 (unreachable: can't unsplit a u8)",
+        b"\x15\x2f\x09\x2d\x01\x00\x00\x01\x00\x05\x00\x00\x00\x64\x11\x00\x05\x00\x00\x00\
+          \x05\x02\xef\x05\x00\x05\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\xb4\x7c\x4a\
+          \x76\x23\x19\x2c\xe0\x59\x11\xa7\xe2",
+    ),
+];
+
+/// Inputs that panic only in builds with overflow checks (debug builds, and
+/// the fuzz targets). A release build wraps the subtraction and does not
+/// panic; for this input it accepts the commit, with the page set rebuilt
+/// from the values the walk read.
+pub const OVERFLOW_CHECK_PANICS: &[(&str, &[u8])] = &[(
+    "run whose start is after its end: partition/run.rs:46 (subtraction overflow)",
+    b"\x15\x1b\x09\x19\x00\x18\x00\x31\x00\x01\xff\xff\x00\x00\x00\x00\x04\xfd\xd5\xf9\
+          \xdd\x49\xfc\x88\xdb\x59\x11\xa7\xe2",
+)];
+
+/// Whether `err` is the error production reports for a contained panic.
+pub fn is_contained_panic(err: &RemoteErr) -> bool {
+    matches!(
+        err,
+        RemoteErr::InvalidCommit { reason: "decoding panicked", .. }
+    )
+}
+
+/// A valid commit naming `MAX_COMMIT_PAGES` pages, every `stride`th page
+/// from page 1, in frames of 64 pages and without leaf hashes (about 1.1 MB
+/// for a stride of 1). Validation reads and rebuilds every page: the most
+/// work one commit can cause, given how many pages it may name.
+pub fn max_pages_commit(stride: u32) -> Vec<u8> {
+    let pages = u32::try_from(crate::remote::MAX_COMMIT_PAGES).expect("fits in u32");
+    let last = (pages - 1) * stride + 1;
+    let set = page_list((1..=last).step_by(stride as usize));
+    Seed::new(last, set)
+        .build()
+        .with_commit_hash(None)
+        .encode_to_vec()
+}

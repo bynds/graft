@@ -35,13 +35,7 @@ impl Fixture {
     }
 
     fn runtime(&self, storage: Arc<FjallStorage>, strict: bool) -> Runtime {
-        Runtime::new(
-            self.tokio.handle().clone(),
-            self.remote.clone(),
-            storage,
-            None,
-            strict,
-        )
+        Runtime::new(self.remote.clone(), storage, None, strict).unwrap()
     }
 
     fn peer(&self, strict: bool) -> (Runtime, Volume) {
@@ -312,9 +306,11 @@ fn flagged_empty_commit_checks_hash_and_establishes_boundary() {
         .get_commit(&fixture.log, LSN::FIRST)
         .unwrap()
         .unwrap();
+    // Without its pages the commit is no longer a checkpoint.
     let empty = with_pages
         .clone()
         .with_segment_idx(None)
+        .with_checkpoints(Default::default())
         .with_leaf_hashes(Default::default());
     fixture.replace(&empty);
     let (reader, _) = fixture.peer(false);
@@ -327,13 +323,9 @@ fn flagged_empty_commit_checks_hash_and_establishes_boundary() {
         reader.fetch_log(fixture.log.clone(), None, None),
         Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. }))
     ));
-    let hash = CommitHashBuilder::new(
-        fixture.log.clone(),
-        LSN::FIRST,
-        empty.page_count,
-        PageCount::ZERO,
-    )
-    .build();
+    let hash = CommitHashBuilder::new(fixture.log.clone(), LSN::FIRST, empty.page_count)
+        .build()
+        .unwrap();
     fixture.replace(&empty.with_commit_hash(Some(hash)));
     reader.fetch_log(fixture.log.clone(), None, None).unwrap();
     fixture.replace(
@@ -365,19 +357,15 @@ fn checkpoint_refetch_preserves_stored_commit() {
         .get_commit(&fixture.log, first.lsn.next())
         .unwrap()
         .unwrap();
-    second.checkpoints.push(first.lsn);
+    // Checkpoint lists are strictly increasing.
+    second.checkpoints.insert(0, first.lsn);
     fixture.replace(&second);
 
     let mut changed_segment = first.clone();
     changed_segment.segment_idx.as_mut().unwrap().sid = SegmentId::random();
-    let mut builder = CommitHashBuilder::new(
-        fixture.log.clone(),
-        first.lsn,
-        first.page_count,
-        PageIdx::FIRST.pages(),
-    );
+    let mut builder = CommitHashBuilder::new(fixture.log.clone(), first.lsn, first.page_count);
     builder.write_page(PageIdx::FIRST, &Page::test_filled(3));
-    let (hash, leaves) = builder.build_with_leaf_hashes();
+    let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
     let changed_pages = changed_segment
         .clone()
         .with_commit_hash(Some(hash))
@@ -422,9 +410,12 @@ fn invalid_checkpoint_reference_rolls_back_fetch() {
     first.checkpoints.push(first.lsn.next());
     fixture.replace(&first);
     let (reader, volume) = fixture.peer(false);
+    // A forward reference is refused when the commit is decoded.
     assert!(matches!(
         reader.fetch_log(fixture.log.clone(), None, None),
-        Err(GraftErr::Logical(LogicalErr::InvalidCheckpoint { .. }))
+        Err(GraftErr::Remote(
+            graft::remote::RemoteErr::InvalidCommit { .. }
+        ))
     ));
     assert!(
         reader
@@ -452,7 +443,8 @@ fn strict_hydration_checks_previously_cached_empty_commit() {
         .unwrap()
         .with_leaf_hashes_required(false)
         .with_leaf_hashes(Default::default())
-        .with_segment_idx(None);
+        .with_segment_idx(None)
+        .with_checkpoints(Default::default());
     fixture.replace(&legacy);
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
     let permissive = fixture.runtime(storage.clone(), false);
@@ -670,13 +662,19 @@ fn relabel_beyond_page_count_rejected_at_pull() {
     let (writer, volume) = fixture.peer(false);
     push_pages(&writer, &volume, &[(1, 0x11)]);
     push_pages(&writer, &volume, &[(1, 0x22)]);
-    // Page 2 is beyond the page count of 1, so it is never read.
+    // Page 2 is beyond the page count of 1, so it is never read. Such a
+    // commit is refused when it is decoded, before the Merkle check.
     fixture.replace(&relabel_second_commit(&fixture, &writer, 2));
-    let err = pull_rejected(&fixture, 2);
+    let (reader, volume) = fixture.peer(true);
+    let result = reader.volume_pull(volume.vid);
     assert!(
-        matches!(err, LogicalErr::InvalidMerkleCommit { ref commit } if commit.lsn() == LSN::FIRST.next()),
-        "{err:?}"
+        matches!(result, Err(GraftErr::Remote(graft::remote::RemoteErr::InvalidCommit { ref commit, .. }))
+            if commit.lsn() == LSN::FIRST.next()),
+        "{result:?}"
     );
+    for lsn in [LSN::FIRST, LSN::FIRST.next()] {
+        assert!(reader.get_commit(&fixture.log, lsn).unwrap().is_none());
+    }
 }
 
 #[test]
@@ -713,7 +711,10 @@ fn relabel_to_visible_index_rejected_at_pull() {
 /// leaf hashes, without page-index binding) no longer verifies.
 #[test]
 fn raw_leaf_root_commit_hash_rejected_at_fetch() {
-    use graft::core::commit_hash::{Blake3Algorithm, CommitHash, CommitMetadata};
+    use graft::core::{
+        commit_hash::{CommitHash, CommitMetadata},
+        merkle,
+    };
     let fixture = Fixture::new();
     let (writer, volume) = fixture.peer(false);
     push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12), (3, 0x13)]);
@@ -722,9 +723,7 @@ fn raw_leaf_root_commit_hash_rejected_at_fetch() {
         .unwrap()
         .unwrap();
     let leaves: Vec<[u8; 32]> = genuine.leaf_hashes.iter().map(|(_, leaf)| leaf).collect();
-    let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&leaves)
-        .root()
-        .unwrap();
+    let root = merkle::root(&leaves).unwrap();
     let metadata = CommitMetadata::new(
         fixture.log.clone(),
         LSN::FIRST,
@@ -791,13 +790,9 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
     assert_eq!(
         empty.commit_hash,
         Some(
-            CommitHashBuilder::new(
-                fork.local.clone(),
-                newest,
-                empty.page_count,
-                PageCount::ZERO
-            )
-            .build()
+            CommitHashBuilder::new(fork.local.clone(), newest, empty.page_count)
+                .build()
+                .unwrap()
         )
     );
 
@@ -845,6 +840,42 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
         writer.verify_snapshot_commit_hashes(&snapshot),
         Err(GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
     ));
+}
+
+/// A local segment has no frame index. A page missing from it is still
+/// reported as missing, even though it cannot be fetched again.
+#[test]
+fn missing_pages_reports_absent_local_page() {
+    let fixture = Fixture::new();
+    let (runtime, volume) = fixture.peer(false);
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    for (idx, fill) in [(1, 0x11), (2, 0x22)] {
+        writer
+            .write_page(PageIdx::try_new(idx).unwrap(), Page::test_filled(fill))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+
+    let commit = runtime
+        .get_commit(&volume.local, LSN::FIRST)
+        .unwrap()
+        .expect("the local commit");
+    let segment = commit.segment_idx().expect("the commit has pages");
+    assert!(segment.frames.is_empty(), "a local segment has no frames");
+    let snapshot = runtime.volume_snapshot(&volume.vid).unwrap();
+    assert!(
+        runtime
+            .snapshot_missing_pages(&snapshot)
+            .unwrap()
+            .is_empty()
+    );
+
+    runtime
+        .storage_for_test()
+        .remove_page(segment.sid().clone(), PageIdx::FIRST)
+        .unwrap();
+    let missing = runtime.snapshot_missing_pages(&snapshot).unwrap();
+    assert_eq!(missing.iter().collect::<Vec<_>>(), vec![PageIdx::FIRST]);
 }
 
 /// Pushing a fork hashes its pages again for the new remote log. The pages
@@ -1137,5 +1168,442 @@ fn strict_checkout_of_unpushed_local_log() {
     assert_eq!(
         reader.read_page(PageIdx::FIRST).unwrap(),
         Page::test_filled(0x11)
+    );
+}
+
+/// A segment object shorter than its frame index says is reported as an
+/// error on read, never as a panic, and nothing from it is cached.
+#[test]
+fn truncated_segment_read_errors_without_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 0x11);
+    let commit = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let seg = commit.segment_idx().unwrap();
+    let size = seg.frames[0].frame_size() as usize;
+    let full = fixture
+        .tokio
+        .block_on(fixture.remote.get_segment_range(seg.sid(), 0..size as u64))
+        .unwrap();
+    fixture
+        .tokio
+        .block_on(
+            fixture
+                .remote
+                .testonly_replace_segment(seg.sid(), full.slice(..size / 2)),
+        )
+        .unwrap();
+
+    let (reader, volume) = fixture.peer(false);
+    reader.volume_pull(volume.vid.clone()).unwrap();
+    let pages = reader.volume_reader(volume.vid).unwrap();
+    for _ in 0..2 {
+        // The second read would succeed if the first had cached anything.
+        let result = catch_unwind(AssertUnwindSafe(|| pages.read_page(PageIdx::FIRST)));
+        let result = result.expect("reading a truncated segment panicked");
+        assert!(
+            matches!(
+                result,
+                Err(GraftErr::Remote(
+                    graft::remote::RemoteErr::InvalidSegment { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// A fresh store whose fetches close a chunk at `commits` commits or `bytes`
+/// encoded bytes (zero keeps the production limit).
+fn limited_reader(fixture: &Fixture, commits: usize, bytes: usize) -> (Arc<FjallStorage>, Runtime) {
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    storage.set_fetch_chunk_limits_for_test(commits, bytes);
+    (storage.clone(), fixture.runtime(storage, false))
+}
+
+/// A fetch runs in bounded chunks. When a later commit is invalid, the
+/// chunks before it stay stored and nothing from the failing chunk is.
+#[test]
+fn fetch_stores_valid_prefix_before_invalid_commit() {
+    use graft::{core::commit::SegmentIdx, remote::RemoteErr};
+    const LIMIT: u64 = 4;
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    for fill in 1..=LIMIT + 2 {
+        push_pages(&writer, &volume, &[(1, fill as u8)]);
+    }
+    // The last commit loses its frame index, which makes it structurally
+    // invalid.
+    let last = writer
+        .get_commit(&fixture.log, LSN::new(LIMIT + 2))
+        .unwrap()
+        .unwrap();
+    let seg = last.segment_idx().unwrap();
+    fixture.replace(&last.clone().with_segment_idx(Some(SegmentIdx::new(
+        seg.sid().clone(),
+        seg.pageset().clone(),
+    ))));
+
+    let (storage, reader) = limited_reader(&fixture, LIMIT as usize, 0);
+    let volume = reader
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    let result = reader.volume_pull(volume.vid);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::InvalidCommit { .. }))
+        ),
+        "{result:?}"
+    );
+    for lsn in 1..=LIMIT {
+        assert_eq!(
+            reader.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+            writer.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+            "LSN {lsn} of the valid first chunk is stored"
+        );
+    }
+    for lsn in LIMIT + 1..=LIMIT + 2 {
+        assert!(
+            reader
+                .get_commit(&fixture.log, LSN::new(lsn))
+                .unwrap()
+                .is_none(),
+            "LSN {lsn} of the failing chunk is not stored"
+        );
+    }
+    assert!(storage.largest_fetch_store_for_test() <= LIMIT as usize);
+}
+
+/// No single store call receives more commits than the chunk limit, counting
+/// re-fetched checkpoints, and a fetch that ends without error has stored the
+/// whole log.
+#[test]
+fn fetch_store_calls_respect_the_chunk_limit() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    for fill in 1..=5u8 {
+        push_pages(&writer, &volume, &[(1, fill), (u32::from(fill) + 1, fill)]);
+    }
+    // LSN 4 names the checkpoint at LSN 1, which a later chunk re-fetches
+    // after an earlier chunk of the same fetch stored it.
+    let fourth = writer
+        .get_commit(&fixture.log, LSN::new(4))
+        .unwrap()
+        .unwrap()
+        .with_checkpoints([LSN::FIRST].into_iter().collect());
+    fixture.replace(&fourth);
+    // (commits, bytes, largest store): a count limit, and a byte limit so low
+    // that every chunk holds one commit from the log, plus LSN 1 for LSN 4.
+    for (commits, bytes, expected) in [(2, 0, 2), (0, 1, 2)] {
+        let (storage, reader) = limited_reader(&fixture, commits, bytes);
+        reader.fetch_log(fixture.log.clone(), None, None).unwrap();
+        for lsn in 1..=5 {
+            let expected = if lsn == 4 {
+                Some(fourth.clone())
+            } else {
+                writer.get_commit(&fixture.log, LSN::new(lsn)).unwrap()
+            };
+            assert_eq!(
+                reader.get_commit(&fixture.log, LSN::new(lsn)).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(storage.largest_fetch_store_for_test(), expected);
+    }
+}
+
+/// A checkpoint list may only name commits that are themselves checkpoints,
+/// whether the target arrives in the same fetch or is already stored.
+#[test]
+fn checkpoint_reference_to_non_checkpoint_rejected() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    let first = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let second = writer
+        .get_commit(&fixture.log, LSN::new(2))
+        .unwrap()
+        .unwrap();
+    assert!(first.is_checkpoint());
+    assert!(!second.is_checkpoint());
+
+    // A reader that already stored LSN 1 and 2 before LSN 3 appeared.
+    let (stored_reader, _) = fixture.peer(false);
+    stored_reader
+        .fetch_log(fixture.log.clone(), None, None)
+        .unwrap();
+
+    push_pages(&writer, &volume, &[(2, 0x32)]);
+    let third = writer
+        .get_commit(&fixture.log, LSN::new(3))
+        .unwrap()
+        .unwrap()
+        .with_checkpoints([second.lsn].into_iter().collect());
+    fixture.replace(&third);
+
+    let (fresh_reader, _) = fixture.peer(false);
+    for reader in [&fresh_reader, &stored_reader] {
+        let result = reader.fetch_log(fixture.log.clone(), None, None);
+        assert!(
+            matches!(
+                &result,
+                Err(GraftErr::Logical(LogicalErr::InvalidCheckpoint { checkpoint }))
+                    if checkpoint.lsn == second.lsn
+            ),
+            "{result:?}"
+        );
+        assert!(
+            reader
+                .get_commit(&fixture.log, third.lsn)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+// Push path (work package C): soft truncate across a push, delete during a
+// push, and the commit-size check.
+
+/// Runs the soft-truncate regrow sequence: page 3 is written locally, a later
+/// local commit truncates below it, and a later one regrows past it. With
+/// `push_between`, a push lands after the truncate and before the regrow.
+/// Returns page 3 as read by the writer and by a fresh peer after a final
+/// push.
+fn regrow_after_hiding_truncate(seed: &[(u32, u8)], push_between: bool) -> (Page, Page) {
+    let fixture = Fixture::new();
+    let (runtime, volume) = fixture.peer(false);
+    let third = PageIdx::try_new(3).unwrap();
+    push_pages(&runtime, &volume, seed);
+
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.write_page(third, Page::test_filled(0x44)).unwrap();
+    writer.commit().unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.soft_truncate(PageCount::new(2)).unwrap();
+    writer.commit().unwrap();
+    if push_between {
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        // One push, split into two remote commits: the write, then the
+        // truncate.
+        let commit = |lsn| runtime.get_commit(&fixture.log, LSN::new(lsn)).unwrap();
+        assert_eq!(commit(2).unwrap().page_count, PageCount::new(3));
+        assert_eq!(commit(3).unwrap().page_count, PageCount::new(2));
+    }
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.soft_truncate(PageCount::new(3)).unwrap();
+    writer.commit().unwrap();
+
+    let local = runtime
+        .volume_reader(volume.vid.clone())
+        .unwrap()
+        .read_page(third)
+        .unwrap();
+    runtime.volume_push(volume.vid).unwrap();
+    let (peer, pulled) = fixture.peer(false);
+    peer.volume_pull(pulled.vid.clone()).unwrap();
+    let remote = peer
+        .volume_reader(pulled.vid)
+        .unwrap()
+        .read_page(third)
+        .unwrap();
+    (local, remote)
+}
+
+/// A push whose local commits end on a truncate that hides a page written
+/// earlier in the same push must keep that page visible on regrow, as it is
+/// without the push. Here the remote holds an older version of the page.
+#[test]
+fn push_across_hiding_truncate_preserves_soft_truncate() {
+    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11), (3, 0x33)], true);
+    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
+    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
+}
+
+/// The same, when the remote has no earlier version of the page.
+#[test]
+fn push_across_hiding_truncate_preserves_soft_truncate_without_remote_version() {
+    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11)], true);
+    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
+    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
+}
+
+/// Control: without the push in between, the regrown page is the local write.
+#[test]
+fn push_across_hiding_truncate_control_without_intermediate_push() {
+    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11), (3, 0x33)], false);
+    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
+    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
+}
+
+/// A filesystem remote in a fresh directory, with the given commit size limit.
+fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = RemoteConfig::Fs {
+        root: dir.path().to_str().unwrap().into(),
+    }
+    .build()
+    .unwrap();
+    let remote = match limit {
+        Some(limit) => remote.with_commit_size_limit_for_test(limit),
+        None => remote,
+    };
+    (dir, Arc::new(remote))
+}
+
+/// Pushes sparse pages on a fresh store and log through `remote`.
+fn push_sparse_pages(remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
+    const SPARSE: [u32; 5] = [1, 300, 5_000, 70_000, 1_000_000];
+    let runtime = Runtime::new(
+        remote,
+        Arc::new(FjallStorage::open_temporary().unwrap()),
+        None,
+        false,
+    )
+    .unwrap();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    for idx in SPARSE {
+        writer
+            .write_page(PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    let result = runtime.volume_push(volume.vid.clone());
+    (runtime, volume, result)
+}
+
+type GraftResult = Result<(), GraftErr>;
+
+/// The files under `dir` on a filesystem remote, if any.
+fn remote_files(root: &std::path::Path, dir: &str) -> Vec<std::path::PathBuf> {
+    let mut files = vec![];
+    let mut stack = vec![root.join(dir)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// A push whose commit would exceed the remote's commit size limit is
+/// refused before anything is uploaded or a pending commit is recorded. The
+/// check uses the exact encoded size: a commit of exactly the limit is
+/// pushed.
+#[test]
+fn oversized_commit_refused_before_upload() {
+    use graft::remote::RemoteErr;
+
+    // The exact size of this commit, as published without a limit.
+    let (dir, remote) = fs_remote_with_limit(None);
+    let (_, _, result) = push_sparse_pages(remote);
+    result.unwrap();
+    let commits = remote_files(dir.path(), "logs");
+    assert_eq!(commits.len(), 1);
+    let size = std::fs::metadata(&commits[0]).unwrap().len();
+
+    // One byte over the limit: refused, with nothing on the remote.
+    let (dir, remote) = fs_remote_with_limit(Some(size - 1));
+    let (runtime, volume, result) = push_sparse_pages(remote);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::CommitTooLarge { limit, .. })) if limit == size - 1
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        remote_files(dir.path(), "segments"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(
+        remote_files(dir.path(), "logs"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let after = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(after.pending_commit, None);
+    assert_eq!(after.sync, None);
+
+    // Exactly at the limit: pushed.
+    let (dir, remote) = fs_remote_with_limit(Some(size));
+    let (_, _, result) = push_sparse_pages(remote);
+    result.unwrap();
+    assert_eq!(remote_files(dir.path(), "logs").len(), 1);
+}
+
+/// A create-only commit write can report a conflict while a read of that LSN
+/// then finds nothing (a conflicting request that did not land, or an
+/// object that reads as absent). Recovery drops the pending commit; the
+/// push must not then report success with its batch unpushed.
+///
+/// Reproduced on a filesystem remote with a dangling symlink at the
+/// commit's name: `link` refuses to replace it, and a read finds no file.
+#[cfg(unix)]
+#[test]
+fn push_whose_conflict_reads_as_absent_is_retryable() {
+    let (dir, remote) = fs_remote_with_limit(None);
+    // The file name of LSN 1, from a push on another log.
+    let (_, _, result) = push_sparse_pages(remote.clone());
+    result.unwrap();
+    let commits = remote_files(dir.path(), "logs");
+    let name = commits[0].file_name().unwrap().to_owned();
+
+    let runtime = Runtime::new(
+        remote,
+        Arc::new(FjallStorage::open_temporary().unwrap()),
+        None,
+        false,
+    )
+    .unwrap();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let commit_dir = dir
+        .path()
+        .join("logs")
+        .join(volume.remote.serialize())
+        .join("commits");
+    std::fs::create_dir_all(&commit_dir).unwrap();
+    let link = commit_dir.join(&name);
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x42))
+        .unwrap();
+    writer.commit().unwrap();
+    let result = runtime.volume_push(volume.vid.clone());
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::VolumeConcurrentWrite(_)))
+        ),
+        "{result:?}"
+    );
+    let after = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(after.pending_commit, None);
+    assert_eq!(after.sync, None);
+
+    // Once the name is free, the same push succeeds.
+    std::fs::remove_file(&link).unwrap();
+    runtime.volume_push(volume.vid.clone()).unwrap();
+    assert_eq!(
+        runtime.volume_get(&volume.vid).unwrap().local_watermark(),
+        Some(LSN::FIRST)
     );
 }

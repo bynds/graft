@@ -35,9 +35,11 @@ impl Action for HydrateSnapshot {
             let stored = stored?;
             let commit = &stored.header;
             if !stored.verified {
-                // Old inline indexes may predate fetch-time validation. A
-                // strict reader may also be opening an existing permissive store.
-                commit.verify_leaf_index(reader.required_from(
+                // An unverified row has no leaf hashes. The log's policy
+                // decides whether it is acceptable; a strict reader may be
+                // opening an existing permissive store.
+                stored.refuse_inline_index()?;
+                commit.check_required_leaf_hashes(reader.required_from(
                     &self.snapshot,
                     &commit.log,
                     self.require_leaf_hashes,

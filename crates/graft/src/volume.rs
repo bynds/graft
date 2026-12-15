@@ -31,6 +31,11 @@ pub struct PendingCommit {
     /// while attempting to push.
     #[bilrost(3)]
     pub commit_hash: CommitHash,
+
+    /// True when the record was written by a writer that publishes Merkle
+    /// bindings. Records written by pre-Merkle writers decode as false.
+    #[bilrost(4)]
+    pub merkle: bool,
 }
 
 impl From<PendingCommit> for SyncPoint {

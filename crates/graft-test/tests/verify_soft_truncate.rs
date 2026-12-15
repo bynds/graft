@@ -48,6 +48,26 @@ fn test_soft_truncate() -> anyhow::Result<()> {
     let page = reader.read_page(pageidx!(3))?;
     assert!(page == Page::test_filled(3));
 
+    // A push that ends on a truncate hiding a page written in the same push
+    // must not lose that page: regrowing shows the newest write on both nodes.
+    let mut writer = runtime1.volume_writer(vid1.clone())?;
+    writer.write_page(pageidx!(3), Page::test_filled(4))?;
+    writer.commit()?;
+    let mut writer = runtime1.volume_writer(vid1.clone())?;
+    writer.soft_truncate(PageCount::new(2))?;
+    writer.commit()?;
+    runtime1.volume_push(vid1.clone())?;
+    let mut writer = runtime1.volume_writer(vid1.clone())?;
+    writer.soft_truncate(PageCount::new(3))?;
+    writer.commit()?;
+    runtime1.volume_push(vid1.clone())?;
+
+    let reader = runtime1.volume_reader(vid1)?;
+    assert!(reader.read_page(pageidx!(3))? == Page::test_filled(4));
+    runtime2.volume_pull(vid2.clone())?;
+    let reader = runtime2.volume_reader(vid2)?;
+    assert!(reader.read_page(pageidx!(3))? == Page::test_filled(4));
+
     // shutdown everything
     runtime1.shutdown().unwrap();
     runtime2.shutdown().unwrap();

@@ -367,7 +367,15 @@ The inline index is the wire form. A local store that has verified a
 commit's binding keeps each leaf hash, with the segment ID, in the row of
 its page-version index for that page and LSN, so a read finds the hash with
 the same seek that finds the page version (Section 6.3). Stores written
-before that change keep the inline index and use the binary search.
+before that change kept the inline index in an unverified commit row.
+Opening such a store migrates those rows once: a row whose inline index
+matches its commit hash is rewritten in the verified layout, and a row that
+does not match is left as it is and refused on every read with
+`UnverifiedLeafIndex`. The match walks the row's page set rather than its
+stored cardinality, and requires one leaf per page in order with none left
+over, so a page set that iterates more pages than it counts is refused
+rather than promoted. Rows with an empty index are left alone, since their
+acceptance depends on the log's policy. Reads never consult an inline index.
 
 #### 4.1.3 Read-Path Verification
 
@@ -391,20 +399,19 @@ Output: page or error
 10. header <- LoadCommitHeader(ref)
 11. If header has no nonempty page set:
 12.     return Error(InvalidMerkleCommit)
-13. If header is not marked verified:    // local, legacy, old store
-14.     VerifyLeafIndex(header, RequiredFrom(snapshot, header.log))
-15.     page <- ReadPageFromStorage(header.sid, pageidx)
-16.     If page is not None:
-17.         CheckPage(header, pageidx, page)
-18.         Return page
-19. Else if row.sid != header.sid: return Error(MissingLeafHash)
-20. frame <- the frame of header that contains pageidx
-21. If frame is None: return Error(PageNotFound)
-22. FetchSegmentVerified(frame, header)  // Algorithm 4
-23. page <- ReadPageFromStorage(header.sid, pageidx)
-24. If page is None: return Error(PageNotFound)
-25. CheckPage(header, pageidx, page)
-26. Return page
+13. If header is not marked verified:    // local or legacy: no leaves
+14.     If header has an inline index: return Error(UnverifiedLeafIndex)
+15.     VerifyLeafIndex(header, RequiredFrom(snapshot, header.log))
+16.     page <- ReadPageFromStorage(header.sid, pageidx)
+17.     If page is not None: return page
+18. Else if row.sid != header.sid: return Error(MissingLeafHash)
+19. frame <- the frame of header that contains pageidx
+20. If frame is None: return Error(PageNotFound)
+21. FetchSegmentVerified(frame, header)  // Algorithm 4
+22. page <- ReadPageFromStorage(header.sid, pageidx)
+23. If page is None: return Error(PageNotFound)
+24. CheckPage(header, pageidx, page)
+25. Return page
 ```
 
 `RequiredFrom` is the single policy used by fetch, reads, hydration, audit
@@ -413,22 +420,21 @@ is the first LSN in strict mode and the log's stored boundary otherwise
 (Section 4.3.2).
 
 `VerifyLeafIndex(commit, min)` recomputes the `CommitHash` from a nonempty
-inline index (Section 4.2.5). With an empty index, a commit that is flagged
+inline index (Section 4.2.5); on the read path the index is always empty
+(line 14). With an empty index, a commit that is flagged
 or lies at or above `min` must either have no pages and match the zero-page
 hash, or it fails with `MissingLeafHashes`. Any other commit with an empty
 index is accepted as local or legacy.
 
 `CheckPage` compares `ComputeLeafHash(pageidx, page)` with the expected leaf
-and fails with `PageIntegrity` on a difference. For a verified header the
-expected leaf is the one in the page-version row. For an inline index it is
-the entry for `pageidx`, and a nonempty index without that entry fails with
-`MissingLeafHash`. With an empty inline index there is nothing to compare,
-and the page is returned unchecked. This is the case for unpushed local
-writes and for legacy commits that the policy allows.
+in the page-version row and fails with `PageIntegrity` on a difference. A
+header that is not marked verified has no leaves, so there is nothing to
+compare, and the page is returned unchecked. This is the case for unpushed
+local writes and for legacy commits that the policy allows.
 
 Verification is performed both when pages are read from local storage
-(Algorithm 3, lines 7 and 17) and when pages are fetched from the remote
-(during `FetchSegmentVerified` at line 22, and again at line 25). This
+(Algorithm 3, line 7) and when pages are fetched from the remote
+(during `FetchSegmentVerified` at line 21, and again at line 24). This
 ensures that corruption is detected regardless of whether it occurs in
 transit from the remote, at rest in local storage, or during any
 intermediate processing.
@@ -459,6 +465,10 @@ The page indexes come from the expected page set of the commit, not from the
 segment, which stores pages in order without their indexes. A range that
 holds fewer pages than expected fails at line 7, and data after the expected
 pages fails at line 10. `CheckPage` is the comparison used in Algorithm 3.
+Line 1 itself fails, without decoding anything, when the store returns fewer
+bytes than the frame index gives for the range, as it does for a truncated
+segment object, or more (the response is read only until it exceeds the
+range). A range larger than 8 MiB is refused before it is requested.
 
 This verify-before-store pattern ensures that corrupted or tampered pages
 never enter the local storage layer. The writes are staged in one batch
@@ -476,9 +486,10 @@ then binding the Merkle root to commit metadata:
 ```
 Algorithm 5: BuildCommitHash
 Input:  log (LogId), lsn (LSN), vol_pages (PageCount),
-        commit_pages (PageCount), pages [(PageIdx, Page)]
+        pages [(PageIdx, Page)]
 Output: commit_hash (CommitHash)
 
+0.  commit_pages <- |pages|
 1.  metadata <- COMMIT_HASH_MAGIC || log || CBE64(lsn)
                 || vol_pages.to_be_bytes() || commit_pages.to_be_bytes()
     // CBE64(lsn) = (NOT lsn).to_be_bytes(), 8 bytes; metadata is 36 bytes
@@ -517,8 +528,11 @@ metadata   = 68 A4 19 30 || LogId || BE64(!lsn)
              || BE32(vol_pages) || BE32(commit_pages)
 ```
 
-Lines 9--10 state the tree rule of `rs_merkle` 1.5.0 [10], which the
-implementation calls (`MerkleTree::from_leaves`). The byte `'C'` replaces
+Lines 9--10 state the tree rule of `rs_merkle` 1.5.0 [10], which produced
+the hashes of existing commits. Graft now computes the tree itself (module
+`core::merkle`) with exactly that shape, reducing the node list in place;
+a differential test against `rs_merkle`, kept as a development dependency,
+checks roots, proof bytes and verification results. The byte `'C'` replaces
 `digest[0]`; it is not prepended to a 32-byte digest.
 
 The `LeafHashIndex` stores the leaf hash from line 4, not the node from
@@ -588,12 +602,11 @@ is never built. The ordering invariant ensures that the Merkle tree
 construction is deterministic: given the same set of pages, the tree is
 always built in the same order, producing the same root.
 
-**Declared counts.** The builder is given `vol_pages` and `commit_pages`
-before any page. Its `build` methods check only with a debug assertion that
-exactly `commit_pages` pages were written and that none lies beyond
-`vol_pages`. The checked `try_build`, `try_build_with_leaf_hashes` and
-`try_build_with_tree` variants return an error instead. The push path
-derives `commit_pages` from the pages it writes.
+**Counts.** The builder is given `vol_pages` before any page and derives
+`commit_pages` from the pages written, so the two cannot disagree. Every
+`build` method returns an error, in release builds too, if a page written
+lies beyond `vol_pages`. The hash of a commit with no pages is also
+available directly as `CommitHash::empty`.
 
 #### 4.2.2 CommitHash Encoding
 
@@ -703,8 +716,9 @@ Proof Wire Format:
 ```
 
 A proof of `k` pages with `h` helper hashes is exactly `12 + 8k + 32h`
-bytes. The helper hashes are in the order `rs_merkle` 1.5.0 emits them:
-layer by layer from the leaves up, left to right within a layer.
+bytes. The helper hashes are in the order `rs_merkle` 1.5.0 emits them,
+which Graft's own implementation reproduces: layer by layer from the leaves
+up, left to right within a layer.
 
 Decoding accepts only this canonical form. It rejects `num_positions` of
 zero or above `total_leaves`, positions or page indexes that are not
@@ -723,8 +737,25 @@ A commit read from the remote is treated as untrusted input. A commit
 object larger than 256 MiB is refused, on read and on write. The commit must
 name the requested log and LSN. Before anything else uses it, its structure
 is validated: the page set must be strictly increasing from 1, and the frame
-index must consist of non-empty frames that partition the page set, with
-sizes that sum without overflow. Decoding and validation run under
+index must consist of non-empty frames that partition the page set, each
+of at most 512 KiB compressed. Frame sizes are not covered by the Merkle
+binding and a page read downloads its whole frame; an honest frame holds at
+most 64 pages of 4 KiB, which zstd expands by at most about 1 KiB, and the
+writer asserts the same bound. Pages are counted while the set is read,
+since a compact encoding can describe billions of pages in a few bytes and
+its stored cardinality is not trusted; validation stops once the commit names
+more than about 7.46 million pages (256 MiB divided by 36 bytes of leaf index
+per page) or a frame holds more than 64 pages. The last page must lie within
+the commit's page count, a nonempty leaf index must have one entry per page,
+and the checkpoint list must be strictly increasing, at most 16 entries long
+and name no later LSN. A commit that lists itself as a checkpoint must
+contain every page of the volume. The checkpoint and frame limits (16
+entries, and one frame per 64 of the most pages a commit may name) are
+applied by a first decoding pass that keeps no more entries than the limit,
+before the commit itself is decoded, so an object of millions of tiny
+entries is refused without building them. The leaf index is copied out of
+the received object, so unknown fields padding a small commit are not kept
+alive. Decoding and validation run under
 `catch_unwind`, because the page-set library can panic on a malformed
 encoding, and a panic is reported as an invalid commit (Section 7.6).
 
@@ -772,14 +803,23 @@ breaking the cryptography but by preventing it from being applied.
 #### 4.3.2 Trust Boundary Establishment
 
 **Persisted log boundary.** The client records the earliest LSN at which it
-sees a nonempty leaf index or the in-band flag. Fetch stores the boundary
-and commits in one local transaction. A fetch that is rejected stores no
-commits but still records the earliest LSN in it whose binding verified,
-whether it was rejected by the storage step or failed earlier on a commit
-that could not be read or decoded.
+sees a nonempty leaf index or the in-band flag. Fetch reads the log in
+chunks of at most 256 commits or 8 MiB of encoded commits (never fewer than
+one commit), together with the older checkpoints the chunk names, and
+stores each chunk's boundary and commits in one local transaction. A chunk
+that is rejected stores no commits but still records the earliest LSN in it
+whose binding verified, whether it was rejected by the storage step or
+failed earlier on a commit that could not be read or decoded. Chunks stored
+before the rejected one are kept, so the local log remains an unbroken
+prefix of the remote log. A commit that a chunk has no room for is carried
+as read into the next chunk, never requested again, so the copy whose
+binding the client saw is the copy that is verified and stored. Storing
+chunk by chunk does not change what is accepted: a boundary found in a later chunk lies above every commit of the
+earlier chunks, and a boundary stored by a chunk applies to all later ones.
 All volumes following the log share this state. A re-fetch, including one
 requested by a checkpoint list, must match any commit already stored for
-that log and LSN.
+that log and LSN. A commit that a checkpoint list names must itself be a
+checkpoint.
 
 **In-band flag.** A commit with `leaf_hashes_required = true` establishes the
 boundary at its own LSN. At or above the boundary, a commit with a nonempty
@@ -803,25 +843,65 @@ A Merkle-aware writer sets the in-band flag on every push. The client records
 the observed boundary atomically with the local copy of the successful push,
 including a push that changes only the volume page count.
 
-Push and pull are serialized per volume, and a push re-checks its plan
+Push and pull are serialized per volume. Deleting a volume while a push or
+pull is in progress is refused with a busy error rather than racing it. A
+push re-checks its plan
 when it records the pending commit and when it completes: the volume must
 still name the planned logs, the remote head must be the planned one, and
 the pending record must be the one this push wrote. A stale plan is an
 error, not an assertion. A push whose commit would exceed the 256 MiB
 commit limit (36 bytes of leaf index per page, about 7 million changed
-pages) is refused before anything is uploaded.
+pages) is refused before anything is uploaded: first on a lower bound from
+its page count, before any page is read, then on the exact encoded length of
+the commit it would publish.
+
+Commits are published create-only, and a reader sees either no commit object
+or a complete one. On the filesystem remote the client writes and syncs a
+temporary file under the remote root and hard-links it to the commit path,
+which fails if the path already exists; a crash leaves only the temporary
+file, not a truncated commit occupying the LSN.
+
+A remote commit records only the final page count of the local commits it
+covers, so a push is split before any local commit that truncates below a
+page written earlier in the same batch. Each resulting remote commit covers
+every page it carries, and a later regrow shows the newest local write of a
+hidden page on every node, as soft truncation promises. One push call sends
+all the batches in turn while holding the volume's sync lock, up to the local
+head it saw when it started; later local writes wait for the next push. A
+batch that does not land (the remote refused the create-only write, and
+recovery found its LSN empty) fails the push with a retryable
+`VolumeConcurrentWrite` rather than reporting success. On the filesystem
+remote the commit is published on a blocking thread that outlives a
+cancelled push, for example when the runtime is dropped; it holds a share of
+the sync lock until it returns, so nothing acts on the volume while the
+commit may still appear.
 
 Before a push commits to source pages, it verifies them against the leaf
 hashes their local commits carry, and it first checks the claimed binding
-of any local commit not yet marked verified. Cached bytes that have changed
-therefore fail the push instead of receiving a fresh commitment.
+of every local commit it takes pages or its page count from that is not
+marked verified: such a commit must keep no inline leaf index, and if it is
+flagged as requiring leaf hashes it must have no pages and the zero-page
+hash of its identity. Cached bytes that have changed, or that no leaf hash
+covers in a commit that claims a binding, therefore fail the push instead of
+receiving a fresh commitment.
+
+The pending-commit record is synced to disk (one fsync per remote commit)
+before the commit is written to the remote, so neither a crash nor a power
+loss can leave a remote commit without the local record that lets recovery
+recognise it. Other local writes are buffered and survive a process crash but
+not power loss.
 
 If a push is interrupted after the
 writer has recorded its pending commit, recovery fetches the log and
 accepts the commit at the pending LSN only if it carries the pending hash
 and a valid Merkle binding. Equality of the hash field alone is not enough.
-A push left pending by a pre-Merkle writer has no binding and is reported
-as diverged after an upgrade.
+A push left pending by a pre-Merkle writer has no binding and is not
+completed after an upgrade; recovery reports it with a dedicated error, so
+operators should finish pending pushes with the old binary before upgrading.
+Where the log's policy refuses the legacy commit at fetch (strict mode),
+recovery reads the pending LSN directly from the remote, without storing
+it, so the same error is reported instead of a fetch failure on every
+attempt.
 
 Mixed-version writers on one log are unsupported. A pre-Merkle writer can
 publish a commit with pages and no leaves after the boundary, but Merkle-aware
@@ -955,8 +1035,8 @@ cannot identify the author of a previously unseen commit.
 A remote cannot remove leaves from a page-bearing commit and pass fetch
 once the client requires hashes at that LSN. The requirement comes from
 strict configuration, an already stored boundary, or evidence in the current
-fetch. The evidence of a rejected fetch is kept: the earliest LSN in it
-whose binding verified becomes the boundary. On first observation a remote
+fetch. The evidence of a rejected fetch is kept: the earliest LSN in the
+rejected chunk whose binding verified becomes the boundary. On first observation a remote
 can omit both the leaves and the flag
 if strict mode is disabled. Even in strict mode it can supply a different
 self-consistent, previously unseen commit.
@@ -1016,10 +1096,10 @@ For Graft's use case, the relevant inputs are short and fixed in size:
 
 We have not measured these operations in isolation. We expect the leaf hash
 to cost on the order of a microsecond on current hardware, which is an
-estimate and not a benchmark result. The only timing harness in the
-repository, the ignored `cached_read_timing` test, times whole warm reads
-through the volume reader. It cannot establish the incremental latency of
-verification or the cost of building a root.
+estimate and not a benchmark result. The ignored `cached_read_timing` test
+times whole warm reads through the volume reader. It cannot establish the
+incremental latency of verification. Section 6.6 gives the memory and proof
+costs of the Merkle tree, from two other ignored benchmarks.
 
 The node hash (20-byte domain string, 4-byte `PageIdx`, 32-byte leaf hash)
 adds one BLAKE3 call per page at push and again when fetch rebuilds the root.
@@ -1076,9 +1156,8 @@ verification overhead:
 1. **No separate lookup** for the leaf hash. The indexed seek that finds the
    page version visible to the snapshot returns a fixed-size row holding the
    segment ID and the hash, so the cost does not depend on the number of
-   pages in the commit. Stores written before this layout keep an inline
-   `LeafHashIndex` and use a binary search over it: `O(log n)` comparisons
-   over 4-byte keys, about 14 for a commit with 10,000 pages.
+   pages in the commit. Stores written before this layout are migrated to
+   it once, when they are opened (Section 4.1.2).
 
 2. **One BLAKE3 hash** computation over 4100 bytes.
 
@@ -1102,10 +1181,11 @@ commit metadata, which would require an additional fetch for the verification
 data before any page can be verified.
 
 The cost is paid in the metadata synchronization instead. Every fetched
-commit carries its whole leaf index (Section 6.2), and a fetch buffers all
-commits of the unseen log suffix in memory before it validates and stores
-them. A lazy page fetch downloads a whole frame of up to 64 pages, not a
-single page.
+commit carries its whole leaf index (Section 6.2), and a fetch holds up to
+one chunk of commits (256 commits or 8 MiB) in memory while it validates and
+stores them. A lazy page fetch downloads a whole frame of up to 64 pages
+(at most 512 KiB compressed), not a single page; hydration coalesces
+adjacent frames into reads of at most 8 MiB.
 
 ### 6.5 Merkle Proof Size
 
@@ -1128,10 +1208,36 @@ some leaves need fewer helpers: the last of ten leaves needs two, for an
 84-byte proof. `O(log n)` describes a single-page proof. A proof of all `n`
 pages needs no helpers and is `12 + 8n` bytes.
 
-Proof size is not the only cost. `rs_merkle` derives the helper positions
-with repeated linear scans, so generating or verifying a proof of `k` pages
-takes `O(k^2)` index comparisons. Graft's own checks are linear in `k` for
-sorted input. Large batches should be split.
+Generating or verifying a proof of `k` pages walks only the known nodes of
+each layer, so it costs `O(k log n)` steps besides hashing (plus
+`O(k log k)` to sort an unsorted request). The `rs_merkle` code used before
+derived helper positions with repeated linear scans, `O(k^2)` index
+comparisons. On one machine, in a release build, a proof of 100,000 random
+pages of a 200,000-page commit took 3.4 s to generate and 4.0 s to decode
+and verify with `rs_merkle`; see Section 6.6 for the current figures.
+
+### 6.6 Merkle Computation Cost
+
+The root is reduced in place over the list of nodes: `n - 1` interior
+hashes, 32 bytes per page and no allocation per hash. The builder keeps 68
+bytes per page written (page index, leaf hash and node). The `rs_merkle`
+code used before stored each node with its index and copied the layers
+several times, for roughly 300 bytes per page in transient allocations.
+
+We measured both with the ignored benchmarks `large_commit_hash_memory` and
+`large_multiproof_cost` in `core/commit_hash.rs`, in a release build on one
+x86_64 machine, taking peak resident memory from `/usr/bin/time -v`:
+
+| Measurement | `rs_merkle` | In-crate tree |
+|-------------|-------------|---------------|
+| Peak RSS, hashing a 1,000,000-page commit (`build_with_leaf_hashes`) | 347 MB | 106 MB |
+| Peak RSS of the same run before `build` (pages written) | 41 MB | 72 MB |
+| Generate a proof of 100,000 of 200,000 pages | 3.4 s | 7.5 ms |
+| Decode and verify that proof (hashes the 100,000 pages) | 4.0 s | 0.53 s |
+
+The builder holds more before `build` because it now computes each node as
+the page is written. The proof is 3,095,500 bytes in both cases; the bytes
+are identical.
 
 ---
 
@@ -1217,29 +1323,49 @@ similar to Certificate Transparency, would address this gap.
 
 The following limitations of the current implementation are known and open.
 
-- **Fetch memory.** A fetch buffers the whole unseen suffix of the log
-  before storing any of it. Each commit is limited to 256 MiB, but the
-  number of buffered commits is not bounded.
+- **Fetch memory.** A fetch holds one chunk at a time, closed at 256
+  commits or 8 MiB of encoded commits. The commit that crosses the byte
+  limit is kept, with up to 16 older checkpoints it names, and each can be
+  up to 256 MiB, so one chunk can reach about 8 MiB plus 17 commits of
+  256 MiB. This no longer grows with the length of the log. The budget
+  counts encoded lengths; a decoded commit retains about that much, since
+  its leaf index is copied out of the received object, but its frame index
+  can take up to about four times its encoded size in memory.
 
-- **Malformed page sets.** The page-set library can panic on a malformed
-  encoding. Containment relies on catching the unwinding panic. In a build
-  where panics abort, a malformed commit would terminate the process.
+- **Malformed page sets.** The page-set library panics on some malformed
+  encodings that pass its checksum, which a commit writer can compute.
+  Thirty minutes of fuzzing found five such panic sites reachable from a
+  commit object in a release build, and a sixth only with overflow checks.
+  Containment relies on catching the unwinding panic. In a build where
+  panics abort, each of these inputs terminates the process; a CI job
+  checks that they still do. Thirty minutes of fuzzing the rest of the
+  commit decoder (30 million inputs) found no panic, which is evidence, not
+  proof. Removing the remaining panics needs a page-set decoder that
+  validates the whole encoding.
 
-- **Filesystem remote.** The filesystem backend writes a commit object in
-  place, so a concurrent reader can observe a partially written commit.
+- **Frame lookup on wide frames.** A frame spanning 4096 page indexes or
+  more is found by reading the commit's page set in order up to the frame,
+  so one lookup costs time proportional to the pages before it (on the
+  order of 0.1 seconds at the page limit).
 
-- **Push across a soft truncate.** A push combines the unpushed local
-  commits and keeps only pages within the final page count. Pages beyond
-  it, hidden by a soft truncate, are dropped from the pushed commit, and
-  growing the volume afterwards no longer exposes them.
+- **Local commit durability.** Only the record of a pending push is
+  synced to disk. Local commits are buffered, so a power loss can drop the
+  most recent of them.
 
-- **Pending push durability.** The record of a pending push is not fsynced
-  before the commit is written to the remote. A crash in between can lose
-  the record while the remote commit exists.
+- **Validation cost.** Validating a commit reads and rebuilds its whole
+  page set: 1.4 to 1.8 seconds of CPU in a release build for a valid commit
+  at the page limit, on the task that fetches it.
 
-- **Proof cost.** Proof generation and verification are quadratic in the
-  number of proven pages (Section 6.5), and proofs are not used by any
-  fetch or read path (Section 7.1).
+- **Filesystem remote on non-Unix platforms.** The directory sync after a
+  commit is published runs only on Unix. That path has not been built or
+  tested on Windows.
+
+- **Untested failure cases.** No test simulates power loss. Dropping the
+  runtime while a push publishes on the filesystem remote is tested;
+  dropping it at other points of a push, or on the S3 remote, is not.
+
+- **Proofs unused.** Proofs are not used by any fetch or read path
+  (Section 7.1).
 
 ---
 

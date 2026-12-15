@@ -3,25 +3,27 @@ use std::ops::{Deref, DerefMut, Range, RangeInclusive};
 use bilrost::Message;
 use bytes::Bytes;
 use itertools::Itertools;
-use splinter_rs::{Optimizable, PartitionRead, PartitionWrite, Splinter};
+use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::ThinVec;
 
 use crate::LogicalErr;
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
-    commit_hash::{
-        Blake3Algorithm, CommitHash, CommitHashBuilder, CommitMetadata, compute_leaf_hash,
-        compute_merkle_node,
-    },
+    commit_hash::{CommitHash, CommitMetadata, compute_leaf_hash, compute_merkle_node},
     logref::LogRef,
     lsn::LSN,
+    merkle,
     page::Page,
     pageset::PageSet,
 };
 use crate::derive_newtype_proxy;
+use crate::remote::{
+    MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_FRAMES, MAX_COMMIT_PAGES,
+    segment::{FRAME_MAX_BYTES, FRAME_MAX_PAGES, SEGMENT_READ_MAX_BYTES},
+};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
-const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
+pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
 
 /// A compact sorted index of per-page leaf hashes.
 ///
@@ -176,6 +178,112 @@ derive_newtype_proxy!(
     }
 );
 
+/// A collection that keeps at most `N` entries while it is decoded and
+/// notes whether more arrived, so a decode never builds more than `N`.
+#[derive(Debug, Default)]
+struct Capped<T, const N: usize> {
+    items: Vec<T>,
+    overflowed: bool,
+}
+
+impl<T, const N: usize> bilrost::encoding::ForOverwrite<(), Capped<T, N>> for () {
+    fn for_overwrite() -> Capped<T, N> {
+        Capped { items: Vec::new(), overflowed: false }
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::EmptyState<(), Capped<T, N>> for () {
+    fn is_empty(val: &Capped<T, N>) -> bool {
+        val.items.is_empty() && !val.overflowed
+    }
+
+    fn clear(val: &mut Capped<T, N>) {
+        val.items.clear();
+        val.overflowed = false;
+    }
+}
+
+impl<T, const N: usize> bilrost::encoding::Collection for Capped<T, N> {
+    type Item = T;
+    type RefIter<'a>
+        = std::slice::Iter<'a, T>
+    where
+        T: 'a;
+    type ReverseIter<'a>
+        = std::iter::Rev<std::slice::Iter<'a, T>>
+    where
+        T: 'a;
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn iter(&self) -> Self::RefIter<'_> {
+        self.items.iter()
+    }
+
+    fn reversed(&self) -> Self::ReverseIter<'_> {
+        self.items.iter().rev()
+    }
+
+    fn insert(&mut self, item: T) -> Result<(), bilrost::DecodeErrorKind> {
+        if self.items.len() < N {
+            self.items.push(item);
+        } else {
+            self.overflowed = true;
+        }
+        Ok(())
+    }
+}
+
+/// The repeated fields of an encoded `Commit`, read with capped
+/// collections. Every other field is skipped as unknown.
+#[derive(Message, Default)]
+struct CommitShape {
+    #[bilrost(1)]
+    log: LogId,
+    #[bilrost(2)]
+    lsn: LSN,
+    #[bilrost(5)]
+    segment_idx: Option<SegmentIdxShape>,
+    #[bilrost(tag(7), encoding(unpacked))]
+    checkpoints: Capped<LSN, MAX_COMMIT_CHECKPOINTS>,
+}
+
+#[derive(Message, Default)]
+struct SegmentIdxShape {
+    #[bilrost(tag(3), encoding(unpacked))]
+    frames: Capped<FrameShape, MAX_COMMIT_FRAMES>,
+}
+
+/// A frame with its fields skipped: decoding it builds nothing.
+#[derive(Message, Default)]
+struct FrameShape {}
+
+/// Checks the entry counts of an untrusted commit's repeated fields before
+/// `Commit::decode` builds them.
+///
+/// An object within the size limit can encode millions of checkpoint LSNs
+/// or empty frames in a few bytes each, and decoding builds every one of
+/// them (16 bytes or more each) before `validate_untrusted` runs. This pass
+/// decodes only the log, the LSN and the repeated fields, into collections
+/// that keep at most their limit, so it allocates a bounded amount.
+/// Returns the commit's identity and the reason when a limit is exceeded.
+pub(crate) fn check_repeated_fields(
+    bytes: Bytes,
+) -> Result<Option<(LogRef, &'static str)>, bilrost::DecodeError> {
+    use bilrost::OwnedMessage;
+    let shape = CommitShape::decode(bytes)?;
+    let reason = if shape.checkpoints.overflowed {
+        "too many checkpoints"
+    } else if shape.segment_idx.is_some_and(|idx| idx.frames.overflowed) {
+        "too many frames"
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((LogRef::new(shape.log, shape.lsn), reason)))
+}
+
 /// A Commit tracks which pages have changed in a volume at a particular point in time (LSN).
 /// A commit's `SegmentIdx` may be omitted if only the Volume's `PageCount` has changed.
 #[derive(Debug, Clone, Message, PartialEq, Eq, Default)]
@@ -285,48 +393,67 @@ impl Commit {
     ///
     /// Callers at the remote boundary run this under `catch_unwind`, because
     /// the page set library can panic on a malformed encoding.
+    ///
+    /// The work done here is bounded by what a commit may describe, not by
+    /// what its encoding claims: pages are counted as they are read, and the
+    /// walk stops at `MAX_COMMIT_PAGES` pages or `FRAME_MAX_PAGES` pages in
+    /// one frame. A compact page set can name billions of pages in a few
+    /// bytes, so its encoded cardinality is never trusted.
     pub(crate) fn validate_untrusted(&mut self) -> Result<(), &'static str> {
-        let Some(idx) = self.segment_idx.as_mut() else {
-            return Ok(());
-        };
-        let mut owned = Splinter::default();
-        let mut previous = 0u32;
-        for value in idx.pageset.splinter().iter() {
-            if value <= previous {
-                return Err("page set is not strictly increasing from 1");
-            }
-            previous = value;
-            owned.insert(value);
-        }
-        owned.optimize();
-        idx.pageset = PageSet::from(owned);
+        self.validate_untrusted_with(MAX_COMMIT_PAGES)
+    }
 
-        if idx.pageset.is_empty() {
-            return if idx.frames.is_empty() {
-                Ok(())
-            } else {
-                Err("frames without pages")
-            };
+    fn validate_untrusted_with(&mut self, max_pages: usize) -> Result<(), &'static str> {
+        // The decoded index is a slice of the received object, which can be
+        // far larger than the commit (an unknown field is skipped, not
+        // rejected). A right-sized copy keeps only the index alive, so the
+        // commit's encoded length is what it retains.
+        if !self.leaf_hashes.is_empty() {
+            self.leaf_hashes.data = Bytes::copy_from_slice(&self.leaf_hashes.data);
         }
-        let mut total = 0u64;
-        let mut last = None;
-        for frame in &idx.frames {
-            if frame.frame_size == 0 {
-                return Err("empty frame");
-            }
-            total = total
-                .checked_add(frame.frame_size)
-                .ok_or("frame sizes overflow")?;
-            if last.is_some_and(|last| frame.last_pageidx <= last) {
-                return Err("frames are not strictly increasing");
-            }
-            if !idx.pageset.contains(frame.last_pageidx) {
-                return Err("frame ends on a page outside the page set");
-            }
-            last = Some(frame.last_pageidx);
+        self.validate_checkpoint_list()?;
+        let pages = match self.segment_idx.as_mut() {
+            Some(idx) => idx.rebuild_untrusted(max_pages)?,
+            None => 0,
+        };
+        let pageset = self.segment_idx.as_ref().map(|idx| &idx.pageset);
+        if let Some(last) = pageset.and_then(|set| set.last())
+            && !self.page_count.contains(last)
+        {
+            return Err("page set extends beyond the page count");
         }
-        if last != idx.pageset.last() {
-            return Err("frames do not cover the page set");
+        if !self.leaf_hashes.is_empty() {
+            if self.leaf_hashes.len() != pages {
+                return Err("leaf index does not have one entry per page");
+            }
+            let pageset = pageset.ok_or("leaf index without pages")?;
+            if !pageset
+                .iter()
+                .eq(self.leaf_hashes.iter().map(|(idx, _)| idx))
+            {
+                return Err("leaf index does not match the page set");
+            }
+        }
+        // The pages are strictly increasing from 1 and at most `page_count`,
+        // so `page_count` of them are exactly `1..=page_count`.
+        if self.is_checkpoint() && pages != self.page_count.to_usize() {
+            return Err("checkpoint does not contain every page");
+        }
+        Ok(())
+    }
+
+    /// A checkpoint list names older LSNs once each, in order, and at most
+    /// the commit's own LSN. Each entry costs a reader a re-fetch, so the list
+    /// is short.
+    fn validate_checkpoint_list(&self) -> Result<(), &'static str> {
+        if self.checkpoints.len() > MAX_COMMIT_CHECKPOINTS {
+            return Err("too many checkpoints");
+        }
+        if !self.checkpoints.iter().tuple_windows().all(|(a, b)| a < b) {
+            return Err("checkpoints are not strictly increasing");
+        }
+        if self.checkpoints.last().is_some_and(|&lsn| lsn > self.lsn) {
+            return Err("checkpoint after the commit");
         }
         Ok(())
     }
@@ -355,22 +482,27 @@ impl Commit {
         {
             return Err(invalid());
         }
+        // Walk the page set itself, not its stored cardinality: a decoded
+        // set can iterate more pages than it counts. Every page must have
+        // its leaf, in order, and none may be left over.
         let mut nodes = Vec::with_capacity(self.leaf_hashes.len());
-        for (pageidx, (leaf_idx, hash)) in segment.pageset.iter().zip(self.leaf_hashes.iter()) {
-            if pageidx != leaf_idx {
+        let mut pages = segment.pageset.iter();
+        for (leaf_idx, hash) in self.leaf_hashes.iter() {
+            if pages.next() != Some(leaf_idx) {
                 return Err(invalid());
             }
-            nodes.push(compute_merkle_node(pageidx, &hash));
+            nodes.push(compute_merkle_node(leaf_idx, &hash));
         }
-        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
-            .root()
-            .ok_or_else(invalid)?;
+        if pages.next().is_some() {
+            return Err(invalid());
+        }
+        let root = merkle::root_in_place(nodes).ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
         Ok(CommitHash::from_root(metadata.as_bytes(), &root))
     }
 
     fn empty_merkle_hash(&self) -> CommitHash {
-        CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO).build()
+        CommitHash::empty(self.log.clone(), self.lsn, self.page_count)
     }
 
     /// Moves this commit to a new log and LSN, as a fork does.
@@ -558,11 +690,16 @@ impl SegmentIdx {
         self.pageset.cardinality()
     }
 
+    /// Frames spanning fewer page indexes than this are cut from the page
+    /// set by intersection; wider ones by reading the set in order.
+    const NARROW_FRAME_SPAN: u32 = 4096;
+
     pub fn iter_frames(
         &self,
         mut filter: impl FnMut(&RangeInclusive<PageIdx>) -> bool,
     ) -> impl Iterator<Item = SegmentRangeRef> {
         let first_page = self.pageset.iter().next().unwrap_or(PageIdx::FIRST);
+        let mut walk = None;
         self.frames
             .iter()
             .scan((0u64, first_page), |(bytes_acc, pages_acc), frame| {
@@ -576,11 +713,119 @@ impl SegmentIdx {
                 Some((bytes, pages))
             })
             .filter(move |(_, pages)| filter(pages))
-            .map(|(bytes, pages)| {
+            .map(move |(bytes, pages)| {
                 let pages = pages.start().to_u32()..=pages.end().to_u32();
-                let pageset = (Splinter::from(pages) & self.pageset.splinter()).into();
+                let span = pages.end() - pages.start();
+                let pageset = if span < Self::NARROW_FRAME_SPAN {
+                    // Costs time proportional to the span.
+                    (Splinter::from(pages) & self.pageset.splinter()).into()
+                } else {
+                    // A remote controls the span (up to every page index),
+                    // so a wide frame's pages are read from the set instead.
+                    // One iterator serves all wide frames of this pass,
+                    // which therefore reads the set at most once.
+                    let walk = walk.get_or_insert_with(|| {
+                        let iter: Box<dyn Iterator<Item = u32> + '_> =
+                            Box::new(self.pageset.splinter().iter());
+                        iter.peekable()
+                    });
+                    while walk.next_if(|value| value < pages.start()).is_some() {}
+                    let mut values = Vec::new();
+                    while let Some(value) = walk.next_if(|value| value <= pages.end()) {
+                        values.push(value);
+                    }
+                    Splinter::from_iter(values).into()
+                };
                 SegmentRangeRef { sid: self.sid.clone(), bytes, pageset }
             })
+    }
+
+    /// Reads every page of an untrusted page set once, replaces the set with
+    /// an owned copy, and checks the frame index against it. Returns the
+    /// number of pages read.
+    ///
+    /// The frame index must partition the page set into non-empty frames of
+    /// at most `FRAME_MAX_PAGES` pages and `FRAME_MAX_BYTES` bytes. The
+    /// walk stops as soon as a page exceeds `max_pages` or a frame's limit,
+    /// so its cost is bounded whatever the encoding claims.
+    fn rebuild_untrusted(&mut self, max_pages: usize) -> Result<usize, &'static str> {
+        let mut total = 0u64;
+        let mut last = None;
+        for frame in &self.frames {
+            if frame.frame_size == 0 {
+                return Err("empty frame");
+            }
+            // Frame sizes are outside the Merkle binding, and a page read
+            // requests its whole frame.
+            if frame.frame_size > FRAME_MAX_BYTES {
+                return Err("frame is larger than a written frame");
+            }
+            total = total
+                .checked_add(frame.frame_size)
+                .ok_or("frame sizes overflow")?;
+            if last.is_some_and(|last| frame.last_pageidx <= last) {
+                return Err("frames are not strictly increasing");
+            }
+            last = Some(frame.last_pageidx);
+        }
+
+        // Collected and built in one step: inserting the pages one at a time
+        // costs about 2 to 7 µs each (15 s for `MAX_COMMIT_PAGES` contiguous
+        // pages, 51 s for as many sparse ones), building from the sorted
+        // list about 0.13 µs.
+        let mut values = Vec::new();
+        let mut previous = 0u32;
+        let mut count = 0usize;
+        let mut frames = self.frames.iter().peekable();
+        let mut frame_pages = 0usize;
+        for value in self.pageset.splinter().iter() {
+            if value <= previous {
+                return Err("page set is not strictly increasing from 1");
+            }
+            previous = value;
+            count += 1;
+            if count > max_pages {
+                return Err("page set is too large");
+            }
+            // Every page lies in a frame. This also rejects a segment with
+            // pages and no frames at its first page: otherwise only
+            // `max_pages` would limit the walk.
+            while frames
+                .peek()
+                .is_some_and(|frame| frame.last_pageidx.to_u32() < value)
+            {
+                frames.next();
+                frame_pages = 0;
+            }
+            if frames.peek().is_none() {
+                return Err("frames do not cover the page set");
+            }
+            frame_pages += 1;
+            if frame_pages > FRAME_MAX_PAGES.to_usize() {
+                return Err("frame has too many pages");
+            }
+            values.push(value);
+        }
+        let mut owned = Splinter::from_iter(values);
+        owned.optimize();
+        self.pageset = PageSet::from(owned);
+
+        if self.pageset.is_empty() {
+            return if self.frames.is_empty() {
+                Ok(0)
+            } else {
+                Err("frames without pages")
+            };
+        }
+        for frame in &self.frames {
+            if !self.pageset.contains(frame.last_pageidx) {
+                return Err("frame ends on a page outside the page set");
+            }
+        }
+        if last != self.pageset.last() {
+            return Err("frames do not cover the page set");
+        }
+        Ok(count)
     }
 
     pub fn frame_for_pageidx(&self, pageidx: PageIdx) -> Option<SegmentRangeRef> {
@@ -657,10 +902,13 @@ impl SegmentRangeRef {
     }
 
     /// Attempt to coalesce two frame refs together.
-    /// Returns the two frame refs unmodified if coalescing is impossible.
+    /// Returns the two frame refs unmodified if coalescing is impossible,
+    /// including when the result would exceed `SEGMENT_READ_MAX_BYTES`.
     #[allow(clippy::result_large_err)]
     pub fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
-        if self.sid != other.sid {
+        if self.sid != other.sid
+            || self.size().saturating_add(other.size()) > SEGMENT_READ_MAX_BYTES
+        {
             return Err((self, other));
         }
 
@@ -682,12 +930,154 @@ impl SegmentRangeRef {
     }
 }
 
+/// Counts the bytes allocated on the current thread, so a test can measure
+/// what a decode builds without allocating gigabytes.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static CURRENT: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    fn add(delta: isize) {
+        let _ = CURRENT.try_with(|current| {
+            let now = current.get() + delta;
+            current.set(now);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    // SAFETY: every call is forwarded unchanged to `System`; the counters
+    // are const-initialised thread locals without destructors, which an
+    // allocator may use.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            add(new_size as isize - layout.size() as isize);
+            // SAFETY: the caller's contract is passed on to `System`.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Runs `f` and returns its result with the most bytes allocated on this
+    /// thread at any point during it, beyond what was allocated before.
+    pub(crate) fn peak_during<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let start = CURRENT.with(Cell::get);
+        PEAK.with(|peak| peak.set(start));
+        let result = f();
+        let peak = PEAK.with(Cell::get);
+        (result, (peak - start).max(0) as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::pageidx;
     use test_log::test;
 
     use super::*;
+
+    fn one_page_commit(frame_size: u64) -> Commit {
+        let frames = [SegmentFrameIdx::new(frame_size, pageidx!(1))]
+            .into_iter()
+            .collect();
+        Commit::new(LogId::random(), LSN::FIRST, PageCount::new(1)).with_segment_idx(Some(
+            SegmentIdx::new(
+                SegmentId::random(),
+                PageSet::from_range(pageidx!(1)..=pageidx!(1)),
+            )
+            .with_frames(frames),
+        ))
+    }
+
+    /// A frame names the bytes one page read requests. Its size is outside
+    /// the Merkle binding, so validation bounds it by what a writer produces.
+    #[test]
+    fn frame_larger_than_any_written_frame_rejected() {
+        one_page_commit(FRAME_MAX_BYTES)
+            .validate_untrusted()
+            .unwrap();
+        for size in [FRAME_MAX_BYTES + 1, 4 << 30] {
+            assert_eq!(
+                one_page_commit(size).validate_untrusted(),
+                Err("frame is larger than a written frame"),
+                "{size} byte frame"
+            );
+        }
+    }
+
+    /// Coalescing adjacent frames stops before a read exceeds
+    /// `SEGMENT_READ_MAX_BYTES`.
+    #[test]
+    fn coalesced_read_is_bounded() {
+        let sid = SegmentId::random();
+        let range = |bytes: Range<u64>, page: u32| SegmentRangeRef {
+            sid: sid.clone(),
+            bytes,
+            pageset: PageSet::from_range(
+                PageIdx::try_new(page).unwrap()..=PageIdx::try_new(page).unwrap(),
+            ),
+        };
+        let half = SEGMENT_READ_MAX_BYTES / 2;
+        let fits = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES, 2));
+        assert_eq!(fits.unwrap().size(), SEGMENT_READ_MAX_BYTES);
+        let over = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES + 1, 2));
+        assert!(over.is_err());
+    }
+
+    /// A decoded leaf index is a slice of the received object. A small
+    /// commit padded with an unknown field must not keep the padding alive,
+    /// since fetch charges only the commit's encoded length.
+    #[test]
+    fn validated_leaf_index_does_not_retain_the_received_object() {
+        use bilrost::OwnedMessage;
+        #[derive(Message)]
+        struct Padding {
+            #[bilrost(100)]
+            pad: Bytes,
+        }
+        let commit =
+            one_page_commit(1).with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), [7; 32])]));
+        let mut buf = commit.encode_to_vec();
+        Padding { pad: Bytes::from(vec![0u8; 1 << 20]) }
+            .encode(&mut buf)
+            .unwrap();
+        let received = Bytes::from(buf);
+        let mut decoded = Commit::decode(received.clone()).expect("unknown fields are skipped");
+        assert_eq!(decoded, commit);
+        decoded.validate_untrusted().unwrap();
+        let object = received.as_ptr_range();
+        assert!(
+            !object.contains(&decoded.leaf_hashes.data.as_ptr()),
+            "the leaf index still points into the received object"
+        );
+        assert_eq!(decoded, commit);
+    }
 
     #[test]
     fn leaf_index_rejects_page_zero() {
@@ -696,6 +1086,25 @@ mod tests {
             data: Bytes::from_static(&[0; LEAF_HASH_ENTRY_SIZE]),
         });
         assert!(Commit::decode(commit.encode_to_bytes()).is_err());
+    }
+
+    #[test]
+    fn untrusted_page_limit_counts_pages_read() {
+        let pageset = PageSet::from_range(pageidx!(1)..=pageidx!(200));
+        let frames = (64..=200)
+            .step_by(64)
+            .chain([200])
+            .map(|last| SegmentFrameIdx::new(1, PageIdx::try_new(last).unwrap()))
+            .collect();
+        let mut commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(200))
+            .with_segment_idx(Some(
+                SegmentIdx::new(SegmentId::random(), pageset).with_frames(frames),
+            ));
+        commit.clone().validate_untrusted_with(200).unwrap();
+        assert_eq!(
+            commit.validate_untrusted_with(199),
+            Err("page set is too large")
+        );
     }
 
     #[test]
@@ -949,5 +1358,91 @@ mod tests {
 
         let frames: Vec<_> = segment_idx.iter_frames(|_| true).collect();
         assert_eq!(frames.len(), 0);
+    }
+    /// Found by fuzzing: looking up a frame cost time proportional to the
+    /// page indexes the frame spans (99 s in a release build for this one).
+    #[test]
+    fn frame_lookup_on_wide_frame_is_fast() {
+        let mut pageset = PageSet::EMPTY;
+        for pageidx in [PageIdx::FIRST, pageidx!(70000), PageIdx::LAST] {
+            pageset.insert(pageidx);
+        }
+        let mut frames = ThinVec::new();
+        frames.push(SegmentFrameIdx {
+            frame_size: 100,
+            last_pageidx: PageIdx::LAST,
+        });
+        let segment_idx = SegmentIdx {
+            sid: SegmentId::random(),
+            pageset: pageset.clone(),
+            frames,
+        };
+
+        let start = std::time::Instant::now();
+        let frame = segment_idx.frame_for_pageidx(pageidx!(70000)).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(frame.pageset, pageset);
+        assert_eq!(frame.bytes, 0..100);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "took {elapsed:?}"
+        );
+    }
+
+    /// Wide and narrow frames in one index give the same result as cutting
+    /// each frame's range out of the page set, in one pass or one by one.
+    #[test]
+    fn wide_and_narrow_frames_partition_the_page_set() {
+        let mut pageset = PageSet::EMPTY;
+        let mut frames = ThinVec::new();
+        let mut next = 1u32;
+        for (count, step) in [
+            (64u32, 1u32),
+            (64, 100),
+            (3, 1),
+            (64, 70_000),
+            (10, 1),
+            (2, 5000),
+        ] {
+            let mut last = next;
+            for _ in 0..count {
+                last = next;
+                pageset.insert(PageIdx::try_from(next).unwrap());
+                next += step;
+            }
+            frames.push(SegmentFrameIdx {
+                frame_size: 10,
+                last_pageidx: PageIdx::try_from(last).unwrap(),
+            });
+        }
+        let idx = SegmentIdx {
+            sid: SegmentId::random(),
+            pageset: pageset.clone(),
+            frames,
+        };
+
+        let all: Vec<_> = idx.iter_frames(|_| true).collect();
+        assert_eq!(all.len(), 6);
+        let mut seen = PageSet::EMPTY;
+        let mut total = 0;
+        for (frame, count) in all.iter().zip([64usize, 64, 3, 64, 10, 2]) {
+            assert_eq!(frame.pageset.cardinality().to_usize(), count);
+            total += count;
+            for pageidx in frame.pageset.iter() {
+                assert!(seen.insert(pageidx), "page in two frames");
+                assert_eq!(idx.frame_for_pageidx(pageidx).as_ref(), Some(frame));
+            }
+        }
+        assert_eq!(total, pageset.cardinality().to_usize());
+        assert_eq!(seen, pageset);
+
+        // Selecting only some frames skips the others' pages.
+        let some: Vec<_> = idx
+            .iter_frames(|pages| pages.contains(all[3].pageset.first().as_ref().unwrap()))
+            .chain(
+                idx.iter_frames(|pages| pages.contains(all[5].pageset.first().as_ref().unwrap())),
+            )
+            .collect();
+        assert_eq!(some, vec![all[3].clone(), all[5].clone()]);
     }
 }

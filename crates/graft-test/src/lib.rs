@@ -27,11 +27,37 @@ use tracing_subscriber::fmt::TestWriter;
 /// test running on a different thread of the same test binary. Tests that arm
 /// a fault, and tests sharing a binary with one, hold this guard for their
 /// whole body.
-pub fn fault_lock() -> MutexGuard<'static, ()> {
+///
+/// Every fault is disarmed when the lock is taken and again when the guard
+/// drops, so a fault armed by a test that failed before it fired cannot trip
+/// in the next test.
+pub fn fault_lock() -> FaultLockGuard {
     static FAULT_LOCK: Mutex<()> = Mutex::new(());
-    FAULT_LOCK
+    let guard = FAULT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    disarm_all_faults();
+    FaultLockGuard { _guard: guard }
+}
+
+/// Held for the body of a test that arms faults. See [`fault_lock`].
+pub struct FaultLockGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for FaultLockGuard {
+    fn drop(&mut self) {
+        // Runs before the mutex is released, including while unwinding.
+        disarm_all_faults();
+    }
+}
+
+/// Clears pending trips and disables random tripping for every fault.
+fn disarm_all_faults() {
+    for fault in precept::fault::FAULT_CATALOG {
+        fault.set_pending(0);
+        fault.disable();
+    }
 }
 
 /// This function should be run at the start of all integration tests in ./tests/*.
@@ -86,7 +112,9 @@ impl GraftTestRuntime {
             .unwrap();
 
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(
+        // The runtime is driven continuously by the thread spawned below,
+        // with a paused clock that advances whenever it is idle.
+        let runtime = Runtime::new_with_driven_handle(
             tokio_rt.handle().clone(),
             remote.clone(),
             storage,

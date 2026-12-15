@@ -38,6 +38,21 @@ pub enum LogicalErr {
     #[error("Volume {0} has diverged from the remote")]
     VolumeDiverged(VolumeId),
 
+    #[error("Volume {0} is busy: a push or pull is in progress")]
+    VolumeBusy(VolumeId),
+
+    #[error(
+        "Volume {vid} has a push left pending by a Graft version without Merkle verification, \
+         and the remote holds that commit at {commit}. This version cannot verify such a commit, \
+         so it will not complete the push; the volume's sync point is unchanged. Finish pending \
+         pushes with the previous version before upgrading, or open a new volume on the remote \
+         log, which holds the data of that push; later local commits are not on the remote."
+    )]
+    LegacyPendingCommit {
+        vid: VolumeId,
+        commit: crate::core::logref::LogRef,
+    },
+
     #[error(
         "Volume `{vid}` has a different remote Log than expected; expected={expected}, actual={actual}"
     )]
@@ -72,10 +87,20 @@ pub enum LogicalErr {
     )]
     InvalidMerkleCommit { commit: crate::core::logref::LogRef },
 
-    #[error("Checkpoint reference to a future or missing commit at {checkpoint}")]
+    #[error(
+        "Invalid checkpoint reference to {checkpoint}: the commit is missing, later than the referring commit, or not itself a checkpoint"
+    )]
     InvalidCheckpoint {
         checkpoint: crate::core::logref::LogRef,
     },
+
+    #[error(
+        "Commit {commit} is stored with a leaf index that was never verified. Rows like this \
+         were written by earlier builds of Graft; opening the store promotes those whose index \
+         matches the commit hash, so this one did not match or was written after that. It is \
+         not trusted"
+    )]
+    UnverifiedLeafIndex { commit: crate::core::logref::LogRef },
 
     #[error("Fetched commit differs from the stored commit at {commit}")]
     StoredCommitMismatch { commit: crate::core::logref::LogRef },
@@ -87,6 +112,17 @@ pub enum LogicalErr {
         expected: CommitHash,
         actual: CommitHash,
     },
+
+    #[error(
+        "A synchronous Graft call was made from inside the current-thread Tokio runtime that \
+         Graft runs on, where blocking would deadlock. Call it from a thread outside that \
+         runtime (for example std::thread::spawn), give Graft its own runtime with \
+         Runtime::new, or use a multi-thread runtime"
+    )]
+    BlockingCallInsideRuntime,
+
+    #[error("The Tokio runtime that Graft runs on has shut down")]
+    RuntimeShutDown,
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },

@@ -1,7 +1,7 @@
 use graft::{
     core::{
-        CommitHashBuilder, LogId, MerkleInclusionProof, commit_hash::CommitMetadata, page::Page,
-        page_count::PageCount,
+        CommitHashBuilder, LogId, MerkleInclusionProof, commit::Commit,
+        commit_hash::CommitMetadata, lsn::LSN, page::Page, page_count::PageCount,
     },
     lsn, pageidx,
     volume_reader::VolumeRead,
@@ -12,16 +12,38 @@ use graft_test::GraftTestRuntime;
 // Required by the lsn! and pageidx! macros.
 extern crate static_assertions;
 
+/// Fetches the commit at `lsn` straight from the remote object store.
+fn remote_commit(runtime: &GraftTestRuntime, log: &LogId, lsn: LSN) -> Commit {
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio
+        .block_on(runtime.remote().get_commit(log, lsn))
+        .unwrap()
+        .expect("the remote must hold the pushed commit")
+}
+
+/// The Merkle metadata of a commit, taken from the commit itself.
+fn commit_metadata(commit: &Commit) -> CommitMetadata {
+    let commit_pages = commit
+        .segment_idx()
+        .map_or(PageCount::ZERO, |idx| idx.page_count());
+    CommitMetadata::new(
+        commit.log.clone(),
+        commit.lsn(),
+        commit.page_count(),
+        commit_pages,
+    )
+}
+
 #[test]
 fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     graft_test::ensure_test_env();
 
     let remote = LogId::random();
     let runtime = GraftTestRuntime::with_memory_remote();
-
-    // Open two volumes on the same remote.
     let vid1 = runtime.volume_open(None, None, Some(remote.clone()))?.vid;
-    let vid2 = runtime.volume_open(None, None, Some(remote.clone()))?.vid;
 
     // Write pages to vid1.
     let page1 = Page::test_filled(0x11);
@@ -35,61 +57,72 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     writer.commit()?;
 
     // Push to remote.
-    runtime.volume_push(vid1.clone())?;
+    runtime.volume_push(vid1)?;
 
-    // Pull to vid2 and verify pages arrived.
-    runtime.volume_pull(vid2.clone())?;
-    let reader = runtime.volume_reader(vid2.clone())?;
-    assert_eq!(reader.read_page(pageidx!(1))?, page1);
-    assert_eq!(reader.read_page(pageidx!(5))?, page2);
-    assert_eq!(reader.read_page(pageidx!(9))?, page3);
+    // Pull on a peer with its own storage, so the pages it reads are
+    // downloaded from the remote segment rather than found in a local cache.
+    let peer = runtime.spawn_peer();
+    let vid2 = peer.volume_open(None, None, Some(remote.clone()))?.vid;
+    peer.volume_pull(vid2.clone())?;
+    let snapshot = peer.volume_snapshot(&vid2)?;
+    let missing = peer.snapshot_missing_pages(&snapshot)?;
+    assert_eq!(
+        missing.iter().collect::<Vec<_>>(),
+        vec![pageidx!(1), pageidx!(5), pageidx!(9)],
+        "the peer must not have the pages before it reads them"
+    );
 
-    // Build a CommitHashBuilder with the same pages to verify Merkle proofs.
-    // In a real integration, the runtime would expose the tree from build_segment.
-    // For now, we reconstruct it from the known page data.
-    let vol_info = runtime.volume_get(&vid1)?;
+    let reader = peer.volume_reader(vid2)?;
+    let fetched: Vec<_> = [pageidx!(1), pageidx!(5), pageidx!(9)]
+        .into_iter()
+        .map(|pidx| reader.read_page(pidx).map(|page| (pidx, page)))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        fetched,
+        vec![
+            (pageidx!(1), page1),
+            (pageidx!(5), page2),
+            (pageidx!(9), page3),
+        ]
+    );
+    assert!(peer.snapshot_missing_pages(&snapshot)?.is_empty());
+
+    // The proofs must hold against the hash in the remote object, which the
+    // peer stored unchanged.
     let lsn = lsn!(1);
-    let vol_pages = PageCount::new(9);
-    let commit_pages = PageCount::new(3);
+    let published = remote_commit(&runtime, &remote, lsn);
+    assert_eq!(peer.get_commit(&remote, lsn)?.as_ref(), Some(&published));
+    let commit_hash = published
+        .commit_hash()
+        .cloned()
+        .expect("a pushed commit has a hash");
+    let metadata = commit_metadata(&published);
+    assert_eq!(
+        metadata.as_bytes(),
+        CommitMetadata::new(remote, lsn, PageCount::new(9), PageCount::new(3)).as_bytes()
+    );
 
-    let mut builder = CommitHashBuilder::new(vol_info.remote.clone(), lsn, vol_pages, commit_pages);
-    builder.write_page(pageidx!(1), &page1);
-    builder.write_page(pageidx!(5), &page2);
-    builder.write_page(pageidx!(9), &page3);
-
-    let (commit_hash, tree) = builder.build_with_tree();
-
-    // The proof must hold against the hash that was actually published, not
-    // only against the one rebuilt here.
-    let published = runtime
-        .get_commit(&vol_info.remote, lsn)?
-        .expect("the pushed commit is stored locally");
-    assert_eq!(published.commit_hash.as_ref(), Some(&commit_hash));
-
-    let metadata = CommitMetadata::new(vol_info.remote, lsn, vol_pages, commit_pages);
-
-    // Verify the tree has the expected structure.
+    // Rebuild the tree from the bytes the peer downloaded.
+    let mut builder = CommitHashBuilder::new(published.log.clone(), lsn, published.page_count());
+    for (pidx, page) in &fetched {
+        builder.write_page(*pidx, page);
+    }
+    let (rebuilt_hash, tree) = builder.build_with_tree().unwrap();
+    assert_eq!(rebuilt_hash, commit_hash);
     assert_eq!(tree.total_leaves(), 3);
 
     // Generate and verify a proof for a single page.
     let proof = tree.proof(&[pageidx!(5)])?;
     assert!(
-        proof.verify(&commit_hash, &metadata, &[(pageidx!(5), &page2)]),
+        proof.verify(&commit_hash, &metadata, &[(pageidx!(5), &fetched[1].1)]),
         "single page proof should verify"
     );
 
     // Generate and verify a multi-page proof.
     let proof_all = tree.proof(&[pageidx!(1), pageidx!(5), pageidx!(9)])?;
+    let all: Vec<_> = fetched.iter().map(|(pidx, page)| (*pidx, page)).collect();
     assert!(
-        proof_all.verify(
-            &commit_hash,
-            &metadata,
-            &[
-                (pageidx!(1), &page1),
-                (pageidx!(5), &page2),
-                (pageidx!(9), &page3),
-            ]
-        ),
+        proof_all.verify(&commit_hash, &metadata, &all),
         "multi-page proof should verify"
     );
 
@@ -104,10 +137,11 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     let proof_bytes = proof.to_bytes();
     let proof_restored = MerkleInclusionProof::from_bytes(&proof_bytes)?;
     assert!(
-        proof_restored.verify(&commit_hash, &metadata, &[(pageidx!(5), &page2)]),
+        proof_restored.verify(&commit_hash, &metadata, &[(pageidx!(5), &fetched[1].1)]),
         "deserialized proof should still verify"
     );
 
+    peer.shutdown().unwrap();
     runtime.shutdown().unwrap();
     Ok(())
 }
@@ -126,12 +160,12 @@ fn test_merkle_proof_sparse_pages() -> anyhow::Result<()> {
     let page_b = Page::test_filled(0xBB);
     let page_c = Page::test_filled(0xCC);
 
-    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages, commit_pages);
+    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages);
     builder.write_page(pageidx!(1), &page_a);
     builder.write_page(pageidx!(100), &page_b);
     builder.write_page(pageidx!(1000), &page_c);
 
-    let (hash, tree) = builder.build_with_tree();
+    let (hash, tree) = builder.build_with_tree().unwrap();
     let metadata = CommitMetadata::new(remote, lsn, vol_pages, commit_pages);
 
     // Prove the middle page.
@@ -154,10 +188,10 @@ fn test_merkle_proof_single_page_commit() -> anyhow::Result<()> {
     let commit_pages = PageCount::new(1);
     let page = Page::test_filled(0x42);
 
-    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages, commit_pages);
+    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages);
     builder.write_page(pageidx!(1), &page);
 
-    let (hash, tree) = builder.build_with_tree();
+    let (hash, tree) = builder.build_with_tree().unwrap();
     let metadata = CommitMetadata::new(remote, lsn, vol_pages, commit_pages);
     assert_eq!(tree.total_leaves(), 1);
 
@@ -206,47 +240,58 @@ fn test_sqlite_corruption_detected_by_merkle_proof() -> anyhow::Result<()> {
 
     // Push to remote.
     sqlite.graft_pragma("push")?;
+    drop(sqlite);
 
-    // Get volume info to reconstruct the commit metadata.
-    let tag = runtime.tag_get("main")?.expect("tag should exist");
-    let vol_info = runtime.volume_get(&tag)?;
-    let snapshot = runtime.volume_snapshot(&tag)?;
+    // Pull on a peer with its own storage, so every page it reads is
+    // downloaded from the remote segment.
+    let peer = runtime.spawn_peer();
+    let vid = peer.volume_open(None, None, Some(remote.clone()))?.vid;
+    peer.volume_pull(vid.clone())?;
+    let volume = peer.volume_get(&vid)?;
+    let lsn = volume.sync().expect("the peer pulled the push").remote;
+    assert_eq!(lsn, lsn!(1), "the push is a single commit");
 
-    // Read all pages from the snapshot to build the Merkle tree.
-    let reader = runtime.volume_reader(tag.clone())?;
-    let page_count = snapshot.page_count;
+    // The hash to prove against is the one in the remote object.
+    let published = remote_commit(&runtime, &remote, lsn);
+    assert_eq!(peer.get_commit(&remote, lsn)?.as_ref(), Some(&published));
+    let commit_hash = published
+        .commit_hash()
+        .cloned()
+        .expect("a pushed commit has a hash");
+    let metadata = commit_metadata(&published);
+    let pageset = published
+        .segment_idx()
+        .expect("the push carries pages")
+        .pageset
+        .clone();
+
+    let snapshot = peer.volume_snapshot(&vid)?;
+    assert_eq!(
+        peer.snapshot_missing_pages(&snapshot)?.cardinality(),
+        pageset.cardinality(),
+        "the peer must not have any page before it reads them"
+    );
+
+    // Read every page of the commit through the peer.
+    let reader = peer.volume_reader(vid)?;
     let mut pages: Vec<(graft::core::PageIdx, Page)> = Vec::new();
-
-    for pidx_u32 in 1..=page_count.to_u32() {
-        let pidx = graft::core::PageIdx::try_new(pidx_u32).unwrap();
-        let page = reader.read_page(pidx)?;
-        // Only include non-empty pages (sparse volume).
-        if page != Page::EMPTY {
-            pages.push((pidx, page));
-        }
+    for pidx in pageset.iter() {
+        pages.push((pidx, reader.read_page(pidx)?));
     }
+    assert!(peer.snapshot_missing_pages(&snapshot)?.is_empty());
 
     assert!(!pages.is_empty(), "should have at least some pages");
     let num_pages = pages.len();
-    eprintln!("  read {num_pages} non-empty pages from SQLite volume");
+    eprintln!("  read {num_pages} pages of the pushed commit through a peer");
 
-    // Build the Merkle tree from the actual page data.
-    let mut builder = CommitHashBuilder::new(
-        vol_info.remote.clone(),
-        lsn!(1),
-        page_count,
-        PageCount::new(num_pages as u32),
-    );
+    // Build the Merkle tree from the downloaded page data. It must reproduce
+    // the published commitment.
+    let mut builder = CommitHashBuilder::new(remote, lsn, published.page_count());
     for (pidx, page) in &pages {
         builder.write_page(*pidx, page);
     }
-    let (commit_hash, tree) = builder.build_with_tree();
-    let metadata = CommitMetadata::new(
-        vol_info.remote,
-        lsn!(1),
-        page_count,
-        PageCount::new(num_pages as u32),
-    );
+    let (rebuilt_hash, tree) = builder.build_with_tree().unwrap();
+    assert_eq!(rebuilt_hash, commit_hash);
 
     // Verify a proof for the first page passes with clean data.
     let (first_pidx, first_page) = &pages[0];
@@ -286,6 +331,7 @@ fn test_sqlite_corruption_detected_by_merkle_proof() -> anyhow::Result<()> {
 
     eprintln!("  corruption detected for both single-byte-flip and full-zero scenarios");
 
+    peer.shutdown().unwrap();
     runtime.shutdown().unwrap();
     Ok(())
 }
