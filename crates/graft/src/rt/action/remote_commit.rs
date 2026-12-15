@@ -2,11 +2,11 @@ use std::{collections::BTreeMap, ops::RangeInclusive, sync::Arc};
 
 use crate::core::{
     CommitHashBuilder, LogId, PageCount, PageIdx, SegmentId, VolumeId,
-    commit::{Commit, LeafHashIndex, SegmentIdx},
-    commit_hash::CommitHash,
+    commit::{Commit, LEAF_HASH_ENTRY_SIZE, SegmentIdx},
     logref::LogRef,
     lsn::{LSN, LSNRangeExt},
 };
+use bilrost::Message;
 use bytes::Bytes;
 use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::thin_vec;
@@ -73,30 +73,34 @@ impl RemoteCommit {
     ) -> Result<(), GraftErr> {
         tracing::debug!(?plan, "RemoteCommit plan");
 
-        // build & upload segment
-        let (commit_hash, leaf_hashes, segment_idx, segment_chunks) = {
+        // Build the segment and the exact commit that will be published. The
+        // commit's size is checked there, before anything is uploaded.
+        let (commit, segment_chunks) = {
             let plan = plan.clone();
             let storage = storage.clone();
-            let limit = remote.segment_size_limit();
-            spawn_blocking(move || build_segment(storage, plan, limit))
+            let limits = SizeLimits {
+                segment: remote.segment_size_limit(),
+                commit: remote.commit_size_limit(),
+            };
+            spawn_blocking(move || build_segment(storage, plan, limits))
                 .await
                 .expect("build_segment task failed")?
         };
+        let commit_hash = commit
+            .commit_hash()
+            .cloned()
+            .expect("BUG: a built commit has a hash");
 
-        let segment_pages = segment_idx.page_count();
-        let segment_idx = if segment_pages == PageCount::ZERO {
-            None
-        } else {
+        if let Some(segment_idx) = commit.segment_idx() {
             remote
                 .put_segment(segment_idx.sid(), segment_chunks)
                 .await?;
             tracing::debug!(
                 sid = %segment_idx.sid(),
-                pages = %segment_pages,
+                pages = %segment_idx.page_count(),
                 "RemoteCommit: uploaded segment to the remote"
             );
-            Some(segment_idx)
-        };
+        }
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
@@ -115,28 +119,10 @@ impl RemoteCommit {
             PendingCommit {
                 local: *plan.lsns.end(),
                 commit: plan.commit_ref.lsn,
-                commit_hash: commit_hash.clone(),
+                commit_hash,
                 merkle: true,
             },
         )?;
-
-        // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
-        let maybe_checkpoint = if segment_pages == plan.page_count {
-            thin_vec![plan.commit_ref.lsn]
-        } else {
-            thin_vec![]
-        };
-
-        let commit = Commit::new(
-            plan.commit_ref.log().clone(),
-            plan.commit_ref.lsn(),
-            plan.page_count,
-        )
-        .with_commit_hash(Some(commit_hash.clone()))
-        .with_segment_idx(segment_idx)
-        .with_checkpoints(maybe_checkpoint)
-        .with_leaf_hashes(leaf_hashes)
-        .with_leaf_hashes_required(true);
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
@@ -287,24 +273,70 @@ fn batch_end(
     Ok(*lsns.end())
 }
 
+/// The remote's size limits for one push.
+#[derive(Debug, Clone, Copy)]
+struct SizeLimits {
+    /// Largest segment object, if the remote has a limit.
+    segment: Option<u64>,
+    /// Largest encoded commit object.
+    commit: u64,
+}
+
+/// Builds the segment for a planned batch and the exact commit that will be
+/// published for it, returning the commit and the segment's chunks.
+///
+/// Both size limits are checked before anything is uploaded or cached: the
+/// commit first against a lower bound from its page count, before any page
+/// is loaded, then against its exact encoded length.
 fn build_segment(
     storage: Arc<FjallStorage>,
     plan: CommitPlan,
-    size_limit: Option<u64>,
-) -> Result<(CommitHash, LeafHashIndex, SegmentIdx, Vec<Bytes>), GraftErr> {
+    limits: SizeLimits,
+) -> Result<(Commit, Vec<Bytes>), GraftErr> {
     let reader = storage.read();
 
     // built a snapshot which only matches the LSNs we want to
     // include in the segment
     let snapshot = Snapshot::new(plan.local.clone(), plan.lsns.clone(), plan.page_count);
-
-    // collect all of the segment pages, only keeping the newest (first) page
-    // for each unique pageidx
     let page_count = plan.page_count;
-    let mut pages = BTreeMap::new();
+    let too_large = || RemoteErr::CommitTooLarge {
+        commit: plan.commit_ref.clone(),
+        limit: limits.commit,
+    };
+
+    // First pass, headers only: the commits that contribute pages, newest
+    // first, and the set of pages the segment will hold.
+    let mut headers = Vec::new();
     let mut pageset = Splinter::default();
     let mut commits = reader.commit_headers(&snapshot);
     while let Some(stored) = commits.try_next()? {
+        if let Some(idx) = &stored.header.segment_idx {
+            let mut commit_pages = idx.pageset.clone();
+            // truncate any pages in this commit that extend beyond the page count
+            if commit_pages.last().map(|idx| idx.pages()) > Some(page_count) {
+                commit_pages.truncate(page_count);
+            }
+            pageset |= commit_pages.clone().inner();
+            headers.push((stored, commit_pages));
+        }
+        // we can early-terminate if we happen to see the entire volume.
+        // this can happen if this push includes a checkpoint.
+        if pageset.cardinality() == page_count.to_usize() {
+            break;
+        }
+    }
+
+    // The commit holds a leaf index entry per page, so this is a lower
+    // bound on its size, known before any page is read.
+    let index_bytes = (pageset.cardinality() as u64).saturating_mul(LEAF_HASH_ENTRY_SIZE as u64);
+    if index_bytes > limits.commit {
+        return Err(too_large().into());
+    }
+
+    // Second pass: load the newest version of each page.
+    let mut pages = BTreeMap::new();
+    let mut seen = Splinter::default();
+    for (stored, commit_pages) in headers {
         // A forked commit carries the leaf hashes of its source. Its pages
         // are checked against them before they are hashed again for the
         // remote, so changed bytes never receive a fresh commitment.
@@ -315,42 +347,27 @@ fn build_segment(
             stored.header.verify_leaf_index(None)?;
         }
         let hashes = stored.has_leaf_hashes().then(|| stored.page_hashes());
-        let commit = stored.header;
-        if let Some(idx) = commit.segment_idx {
-            let mut commit_pages = idx.pageset;
+        let sid = &stored
+            .header
+            .segment_idx
+            .as_ref()
+            .expect("first pass kept commits with a segment")
+            .sid;
 
-            // truncate any pages in this commit that extend beyond the page count
-            if commit_pages.last().map(|idx| idx.pages()) > Some(page_count) {
-                commit_pages.truncate(page_count);
+        // figure out which pages we haven't seen
+        let outstanding = commit_pages.inner() - &seen;
+        for pageidx in outstanding.iter() {
+            // SAFETY: outstanding is built from a set of valid PageIdxs
+            let pageidx = unsafe { PageIdx::new_unchecked(pageidx) };
+            let page = reader
+                .read_page(sid.clone(), pageidx)?
+                .ok_or_else(|| LogicalErr::PageNotFound { sid: sid.clone(), pageidx })?;
+            if let Some(hashes) = &hashes {
+                hashes.verify_page(&reader, sid, pageidx, &page)?;
             }
-
-            // figure out which pages we haven't seen
-            let outstanding = commit_pages.inner() - &pageset;
-            // load all of the outstanding pages
-            for pageidx in outstanding.iter() {
-                // SAFETY: outstanding is built from a set of valid PageIdxs
-                let pageidx = unsafe { PageIdx::new_unchecked(pageidx) };
-                assert!(
-                    plan.page_count.contains(pageidx),
-                    "BUG: page is out of range for volume"
-                );
-                let page = reader
-                    .read_page(idx.sid.clone(), pageidx)?
-                    .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
-                if let Some(hashes) = &hashes {
-                    hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
-                }
-                pages.insert(pageidx, page);
-            }
-            // update the pageset accordingly
-            pageset |= outstanding;
+            pages.insert(pageidx, page);
         }
-
-        // we can early-terminate if we happen to see the entire volume.
-        // this can happen if this push includes a checkpoint.
-        if pageset.cardinality() == page_count.to_usize() {
-            break;
-        }
+        seen |= outstanding;
     }
 
     // optimize the pageset
@@ -361,17 +378,6 @@ fn build_segment(
         pages.len(),
         "BUG: pageset cardinality doesn't match number of pages in segment"
     );
-
-    // The commit carries 36 bytes of leaf index per page. Refuse a push
-    // whose commit would exceed the size limit before uploading anything.
-    let index_bytes = (pages.len() as u64).saturating_mul(36);
-    if index_bytes.saturating_add(1024 * 1024) > crate::remote::MAX_COMMIT_BYTES {
-        return Err(RemoteErr::CommitTooLarge {
-            commit: plan.commit_ref,
-            limit: crate::remote::MAX_COMMIT_BYTES,
-        }
-        .into());
-    }
 
     let mut segment_builder = SegmentBuilder::new();
     let mut commithash_builder = CommitHashBuilder::new(
@@ -400,28 +406,53 @@ fn build_segment(
         batch.write_page(sid.clone(), pageidx, page);
     }
 
-    // Every page was checked against the plan's page count above, so this
+    // Every page is within the plan's page count (truncated above), so this
     // fails only on a bug. Refuse to publish rather than push a commit that
     // every reader would reject.
     let (commit_hash, leaf_hashes) = commithash_builder
         .build_with_leaf_hashes()
         .map_err(|_| LogicalErr::InvalidMerkleCommit { commit: plan.commit_ref.clone() })?;
     let (frames, chunks) = segment_builder.finish();
+
     // Refuse an oversized segment before caching its pages, so a push that
     // can never succeed does not leave a copy behind on every attempt.
     let size = chunks
         .iter()
         .fold(0u64, |n, chunk| n.saturating_add(chunk.len() as u64));
-    if let Some(limit) = size_limit
+    if let Some(limit) = limits.segment
         && size > limit
     {
         return Err(RemoteErr::SegmentTooLarge { sid, size, limit }.into());
     }
-    let idx = SegmentIdx::new(sid, pageset.into()).with_frames(frames);
+
+    let segment_pages = PageCount::new(pageset.cardinality() as u32);
+    let segment_idx = (segment_pages > PageCount::ZERO)
+        .then(|| SegmentIdx::new(sid, pageset.into()).with_frames(frames));
+    // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
+    let checkpoints = if segment_pages == plan.page_count {
+        thin_vec![plan.commit_ref.lsn]
+    } else {
+        thin_vec![]
+    };
+    let commit = Commit::new(
+        plan.commit_ref.log().clone(),
+        plan.commit_ref.lsn(),
+        plan.page_count,
+    )
+    .with_commit_hash(Some(commit_hash))
+    .with_segment_idx(segment_idx)
+    .with_checkpoints(checkpoints)
+    .with_leaf_hashes(leaf_hashes)
+    .with_leaf_hashes_required(true);
+
+    // The exact size of the object `put_commit` will write.
+    if commit.encoded_len() as u64 > limits.commit {
+        return Err(too_large().into());
+    }
 
     batch.commit()?;
 
-    Ok((commit_hash, leaf_hashes, idx, chunks))
+    Ok((commit, chunks))
 }
 
 /// Attempts to recover from a remote commit conflict by checking the remote
@@ -487,7 +518,11 @@ mod tests {
         let plan = plan_commit(&storage, &volume.vid)
             .unwrap()
             .expect("the local commit needs a push");
-        let result = build_segment(storage.clone(), plan, Some(1));
+        let limits = SizeLimits {
+            segment: Some(1),
+            commit: crate::remote::MAX_COMMIT_BYTES,
+        };
+        let result = build_segment(storage.clone(), plan, limits);
         let Err(GraftErr::Remote(RemoteErr::SegmentTooLarge { sid, size, limit })) = result else {
             panic!("expected SegmentTooLarge, got {result:?}");
         };
@@ -500,5 +535,53 @@ mod tests {
                 "page {idx} of the refused segment was cached"
             );
         }
+    }
+
+    /// The first commit size check runs before any page is loaded: with a
+    /// limit below the leaf index of the pages to push, a missing page is
+    /// never read.
+    #[test]
+    fn commit_size_bound_checked_before_pages_load() {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let volume = storage
+            .read_write()
+            .volume_open(None, None, None)
+            .unwrap();
+        let pages: BTreeMap<PageIdx, Page> = (1..=3)
+            .map(|idx| (PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8)))
+            .collect();
+        let snapshot = storage.read().snapshot(&volume.vid).unwrap();
+        storage
+            .read_write()
+            .commit(&volume.vid, snapshot, PageCount::new(3), pages)
+            .unwrap();
+        let local = storage
+            .read()
+            .get_commit(&volume.local, LSN::FIRST)
+            .unwrap()
+            .unwrap();
+        let sid = local.segment_idx().unwrap().sid().clone();
+        storage
+            .remove_page(sid, PageIdx::try_new(2).unwrap())
+            .unwrap();
+
+        let plan = plan_commit(&storage, &volume.vid).unwrap().unwrap();
+        let bound = 3 * LEAF_HASH_ENTRY_SIZE as u64;
+        let result = build_segment(
+            storage.clone(),
+            plan.clone(),
+            SizeLimits { segment: None, commit: bound - 1 },
+        );
+        assert!(
+            matches!(result, Err(GraftErr::Remote(RemoteErr::CommitTooLarge { .. }))),
+            "{result:?}"
+        );
+        // Control: at the bound the pages are loaded, and the missing one
+        // is found missing.
+        let result = build_segment(storage, plan, SizeLimits { segment: None, commit: bound });
+        assert!(
+            matches!(result, Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))),
+            "{result:?}"
+        );
     }
 }

@@ -1291,17 +1291,19 @@ impl<'a> ReadWriteGuard<'a> {
             return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
         }
 
-        assert!(
-            volume.pending_commit().is_none(),
-            "BUG: pending commit is present"
-        );
+        // Another push prepared since this one planned. The sync lock
+        // prevents this; refuse rather than overwrite its record.
+        if volume.pending_commit().is_some() {
+            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
+        }
 
-        // ensure LSN monotonicity
-        if let Some(local_watermark) = volume.local_watermark() {
-            assert!(
-                local_watermark < pending_commit.local,
-                "BUG: local_watermark monotonicity violation"
-            );
+        // ensure LSN monotonicity: the plan must start after the watermark,
+        // which a stale plan may not.
+        if volume
+            .local_watermark()
+            .is_some_and(|watermark| watermark >= pending_commit.local)
+        {
+            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
         }
         // Another volume on the same remote log may have fetched a newer
         // commit while this push was planning. The plan is stale; the next
@@ -1818,6 +1820,14 @@ mod tests {
         let prepared = record(&vid);
         assert_eq!(prepared.pending_commit, Some(pending_at(lsn2)));
 
+        // A second prepare while one is pending is refused, not a panic.
+        let twice =
+            storage
+                .read_write()
+                .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn2));
+        assert!(is_concurrent_write(&twice), "{twice:?}");
+        assert_eq!(record(&vid), prepared);
+
         // Completion without a pending commit.
         let idle = storage
             .read_write()
@@ -1863,6 +1873,15 @@ mod tests {
             })
         );
         assert!(storage.read().get_commit(&remote, lsn2)?.is_some());
+
+        // A plan that does not start after the local watermark is refused,
+        // not a panic.
+        let behind =
+            storage
+                .read_write()
+                .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn!(3)));
+        assert!(is_concurrent_write(&behind), "{behind:?}");
+        assert_eq!(record(&vid), done);
         Ok(())
     }
 

@@ -1449,3 +1449,108 @@ fn push_across_hiding_truncate_control_without_intermediate_push() {
     assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
     assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
 }
+
+/// A filesystem remote in a fresh directory, with the given commit size limit.
+fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = RemoteConfig::Fs {
+        root: dir.path().to_str().unwrap().into(),
+    }
+    .build()
+    .unwrap();
+    let remote = match limit {
+        Some(limit) => remote.with_commit_size_limit_for_test(limit),
+        None => remote,
+    };
+    (dir, Arc::new(remote))
+}
+
+/// Pushes sparse pages on a fresh store and log through `remote`.
+fn push_sparse_pages(fixture: &Fixture, remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
+    const SPARSE: [u32; 5] = [1, 300, 5_000, 70_000, 1_000_000];
+    let runtime = Runtime::new(
+        fixture.tokio.handle().clone(),
+        remote,
+        Arc::new(FjallStorage::open_temporary().unwrap()),
+        None,
+        false,
+    );
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    for idx in SPARSE {
+        writer
+            .write_page(PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    let result = runtime.volume_push(volume.vid.clone());
+    (runtime, volume, result)
+}
+
+type GraftResult = Result<(), GraftErr>;
+
+/// The files under `dir` on a filesystem remote, if any.
+fn remote_files(root: &std::path::Path, dir: &str) -> Vec<std::path::PathBuf> {
+    let mut files = vec![];
+    let mut stack = vec![root.join(dir)];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// A push whose commit would exceed the remote's commit size limit is
+/// refused before anything is uploaded or a pending commit is recorded. The
+/// check uses the exact encoded size: a commit of exactly the limit is
+/// pushed.
+#[test]
+fn oversized_commit_refused_before_upload() {
+    use graft::remote::RemoteErr;
+    let fixture = Fixture::new();
+
+    // The exact size of this commit, as published without a limit.
+    let (dir, remote) = fs_remote_with_limit(None);
+    let (_, _, result) = push_sparse_pages(&fixture, remote);
+    result.unwrap();
+    let commits = remote_files(dir.path(), "logs");
+    assert_eq!(commits.len(), 1);
+    let size = std::fs::metadata(&commits[0]).unwrap().len();
+
+    // One byte over the limit: refused, with nothing on the remote.
+    let (dir, remote) = fs_remote_with_limit(Some(size - 1));
+    let (runtime, volume, result) = push_sparse_pages(&fixture, remote);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::CommitTooLarge { limit, .. })) if limit == size - 1
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        remote_files(dir.path(), "segments"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    assert_eq!(
+        remote_files(dir.path(), "logs"),
+        Vec::<std::path::PathBuf>::new()
+    );
+    let after = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(after.pending_commit, None);
+    assert_eq!(after.sync, None);
+
+    // Exactly at the limit: pushed.
+    let (dir, remote) = fs_remote_with_limit(Some(size));
+    let (_, _, result) = push_sparse_pages(&fixture, remote);
+    result.unwrap();
+    assert_eq!(remote_files(dir.path(), "logs").len(), 1);
+}

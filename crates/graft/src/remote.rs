@@ -254,6 +254,9 @@ pub struct Remote {
     /// The root directory of a filesystem remote, where commits are
     /// published by Graft rather than through `opendal`.
     fs_root: Option<PathBuf>,
+    /// Largest commit object read or written, `MAX_COMMIT_BYTES` unless a
+    /// test lowers it.
+    commit_size_limit: u64,
 }
 
 impl Remote {
@@ -294,7 +297,11 @@ impl Remote {
             }
         };
 
-        Ok(Self { store, fs_root })
+        Ok(Self {
+            store,
+            fs_root,
+            commit_size_limit: MAX_COMMIT_BYTES,
+        })
     }
 
     /// Streams commits by LSN in the same order as the input iterator.
@@ -339,7 +346,7 @@ impl Remote {
             let mut size = 0u64;
             while let Some(part) = stream.try_next().await? {
                 size = size.saturating_add(part.len() as u64);
-                if size > MAX_COMMIT_BYTES {
+                if size > self.commit_size_limit {
                     return Ok(None);
                 }
                 parts.push(part);
@@ -351,7 +358,7 @@ impl Remote {
         match read.await {
             Ok(None) => Err(RemoteErr::CommitTooLarge {
                 commit: logref(),
-                limit: MAX_COMMIT_BYTES,
+                limit: self.commit_size_limit,
             }),
             Ok(Some(res)) => {
                 let commit = decode_untrusted_commit(res.to_bytes(), logref)?;
@@ -382,10 +389,10 @@ impl Remote {
         let path = RemotePath::Commit(commit.log(), commit.lsn()).build();
         let bytes = commit.encode_to_bytes();
         // Never publish a commit that readers would refuse.
-        if bytes.len() as u64 > MAX_COMMIT_BYTES {
+        if bytes.len() as u64 > self.commit_size_limit {
             return Err(RemoteErr::CommitTooLarge {
                 commit: commit.logref(),
-                limit: MAX_COMMIT_BYTES,
+                limit: self.commit_size_limit,
             });
         }
         if let Some(root) = &self.fs_root {
@@ -409,6 +416,19 @@ impl Remote {
             )
             .await?;
         Ok(())
+    }
+
+    /// The largest commit object this remote reads or writes.
+    pub fn commit_size_limit(&self) -> u64 {
+        self.commit_size_limit
+    }
+
+    /// Test-only: lower the commit size limit, which is otherwise
+    /// `MAX_COMMIT_BYTES` and too large to reach in a test.
+    #[cfg(feature = "testutil")]
+    pub fn with_commit_size_limit_for_test(mut self, limit: u64) -> Self {
+        self.commit_size_limit = limit;
+        self
     }
 
     /// The largest segment this remote accepts, if it has a limit.
@@ -607,7 +627,11 @@ mod tests {
             .unwrap()
             .layer(HttpClientLayer::new(HttpClient::with(transport)))
             .finish();
-        Remote { store, fs_root: None }
+        Remote {
+            store,
+            fs_root: None,
+            commit_size_limit: MAX_COMMIT_BYTES,
+        }
     }
 
     #[test]

@@ -412,11 +412,15 @@ then shows the newest local write of a hidden page on every node, whether or
 not a push fell between the truncate and the regrow. If a batch ends in a
 recovery that did not land it, the push stops there.
 
-Before anything is uploaded, a push is refused if its commit would exceed
-the 256 MiB commit limit. The estimate is 36 bytes of leaf index per pushed
-page plus 1 MiB, which allows about 7 million changed pages in one commit.
-A segment larger than the remote's limit is likewise refused before its
-pages are written to the local cache.
+Before anything is uploaded, a push is refused with `CommitTooLarge` if its
+commit would exceed the 256 MiB commit limit. The check runs twice. Before
+any page is read, the number of pages to push times 36 bytes of leaf index
+(a lower bound on the commit's size) is compared with the limit. After the
+segment is built, the push builds the exact commit it will publish and
+compares its encoded length with the limit, before the segment is uploaded
+and before the pending commit is recorded. About 7 million changed pages fit
+in one commit. A segment larger than the remote's limit is likewise refused
+before its pages are written to the local cache.
 
 A commit is published create-only, so two writers cannot both claim an LSN,
 and a reader sees either no object or the whole commit. On the filesystem

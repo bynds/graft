@@ -833,7 +833,9 @@ still name the planned logs, the remote head must be the planned one, and
 the pending record must be the one this push wrote. A stale plan is an
 error, not an assertion. A push whose commit would exceed the 256 MiB
 commit limit (36 bytes of leaf index per page, about 7 million changed
-pages) is refused before anything is uploaded.
+pages) is refused before anything is uploaded: first on a lower bound from
+its page count, before any page is read, then on the exact encoded length of
+the commit it would publish.
 
 Commits are published create-only, and a reader sees either no commit object
 or a complete one. On the filesystem remote the client writes and syncs a
