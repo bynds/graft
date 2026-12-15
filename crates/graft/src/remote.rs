@@ -1,9 +1,9 @@
 use std::{
-    fs::File,
     future,
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -128,68 +128,99 @@ fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     Ok(commit)
 }
 
-/// Publishes a commit object on a filesystem remote, atomically and only if
-/// no object exists at `path` (relative to `root`).
-///
-/// The bytes are written and synced to a temporary file under `root`, on the
-/// same filesystem, then hard-linked to the target. `link` fails if the target
-/// exists, and the target appears with its full contents or not at all. A
-/// crash leaves at most a temporary file behind. The parent directory is
-/// synced so the new name survives a crash. Filesystems without hard links
-/// return an error.
-fn publish_fs_commit(root: &Path, path: &str, bytes: &[u8]) -> opendal::Result<()> {
-    let io_err = |what: &'static str| {
-        move |err: std::io::Error| {
-            opendal::Error::new(ErrorKind::Unexpected, what)
-                .with_context("path", path)
-                .set_source(err)
-        }
-    };
-    let target = root.join(path);
-    let parent = target.parent().expect("commit path has a parent");
-    let tmp_dir = root.join(FS_TMP_DIR);
-    std::fs::create_dir_all(&tmp_dir).map_err(io_err("create temporary directory"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
-        .map_err(io_err("create temporary commit file"))?;
-    tmp.write_all(bytes)
-        .map_err(io_err("write temporary commit file"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_err("sync temporary commit file"))?;
+/// A filesystem remote's root and the directory syncs it issues.
+#[derive(Debug)]
+struct FsRemote {
+    /// The root directory, where commits are published by Graft rather
+    /// than through `opendal`.
+    root: PathBuf,
+    /// Every directory synced, in order, so tests can observe the syncs.
+    #[cfg(test)]
+    synced: std::sync::Mutex<Vec<PathBuf>>,
+}
 
-    let created = !parent.exists();
-    std::fs::create_dir_all(parent).map_err(io_err("create commit directory"))?;
-    let linked = std::fs::hard_link(tmp.path(), &target);
-    // The temporary file is removed when `tmp` is dropped.
-    drop(tmp);
-    match linked {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(
-                opendal::Error::new(ErrorKind::ConditionNotMatch, "commit already exists")
-                    .with_context("path", path)
-                    .set_source(err),
-            );
+impl FsRemote {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            #[cfg(test)]
+            synced: Default::default(),
         }
-        Err(err) => return Err(io_err("link commit file")(err)),
     }
-    // Sync the parent so the new entry is durable, and any directories
-    // created for it up to the root. Windows cannot open a directory as a
-    // file, and has no equivalent call, so this is done on Unix only.
+
+    /// Syncs a directory so its entries survive a crash.
     #[cfg(unix)]
-    let mut dir = Some(parent);
-    #[cfg(not(unix))]
-    let mut dir: Option<&Path> = None;
-    while let Some(d) = dir {
-        File::open(d)
-            .and_then(|f| f.sync_all())
-            .map_err(io_err("sync commit directory"))?;
-        if !created || d == root {
-            break;
-        }
-        dir = d.parent();
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.synced.lock().unwrap().push(dir.to_path_buf());
+        std::fs::File::open(dir).and_then(|f| f.sync_all())
     }
-    Ok(())
+
+    /// Publishes a commit object, atomically and only if no object exists at
+    /// `path` (relative to the root).
+    ///
+    /// The bytes are written and synced to a temporary file under the root,
+    /// on the same filesystem, then hard-linked to the target. `link` fails if
+    /// the target exists, and the target appears with its full contents or
+    /// not at all. A crash leaves at most a temporary file behind. The parent
+    /// directory is synced so the new name survives a crash. Filesystems
+    /// without hard links return an error.
+    fn publish_commit(&self, path: &str, bytes: &[u8]) -> opendal::Result<()> {
+        let root = self.root.as_path();
+        let io_err = |what: &'static str| {
+            move |err: std::io::Error| {
+                opendal::Error::new(ErrorKind::Unexpected, what)
+                    .with_context("path", path)
+                    .set_source(err)
+            }
+        };
+        let target = root.join(path);
+        let parent = target.parent().expect("commit path has a parent");
+        let tmp_dir = root.join(FS_TMP_DIR);
+        std::fs::create_dir_all(&tmp_dir).map_err(io_err("create temporary directory"))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+            .map_err(io_err("create temporary commit file"))?;
+        tmp.write_all(bytes)
+            .map_err(io_err("write temporary commit file"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(io_err("sync temporary commit file"))?;
+
+        let created = !parent.exists();
+        std::fs::create_dir_all(parent).map_err(io_err("create commit directory"))?;
+        let linked = std::fs::hard_link(tmp.path(), &target);
+        // The temporary file is removed when `tmp` is dropped.
+        drop(tmp);
+        match linked {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(opendal::Error::new(
+                    ErrorKind::ConditionNotMatch,
+                    "commit already exists",
+                )
+                .with_context("path", path)
+                .set_source(err));
+            }
+            Err(err) => return Err(io_err("link commit file")(err)),
+        }
+        // Sync the parent so the new entry is durable, and any directories
+        // created for it up to the root. Windows cannot open a directory as a
+        // file, and has no equivalent call, so this is done on Unix only.
+        #[cfg(unix)]
+        {
+            let mut dir = Some(parent);
+            while let Some(d) = dir {
+                self.sync_dir(d).map_err(io_err("sync commit directory"))?;
+                if !created || d == root {
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = created;
+        Ok(())
+    }
 }
 
 impl RemoteErr {
@@ -258,9 +289,8 @@ impl RemoteConfig {
 #[derive(Debug, Clone)]
 pub struct Remote {
     store: Operator,
-    /// The root directory of a filesystem remote, where commits are
-    /// published by Graft rather than through `opendal`.
-    fs_root: Option<PathBuf>,
+    /// Set for a filesystem remote, whose commits Graft publishes itself.
+    fs_root: Option<Arc<FsRemote>>,
     /// Largest commit object read or written, `MAX_COMMIT_BYTES` unless a
     /// test lowers it.
     commit_size_limit: u64,
@@ -272,7 +302,7 @@ impl Remote {
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
             RemoteConfig::Fs { root } => {
-                fs_root = Some(PathBuf::from(&root));
+                fs_root = Some(Arc::new(FsRemote::new(PathBuf::from(&root))));
                 Operator::new(Fs::default().root(&root))?.finish()
             }
             RemoteConfig::S3Compatible { bucket, prefix } => {
@@ -388,7 +418,7 @@ impl Remote {
     /// A reader sees either no object or the complete commit. On the
     /// filesystem remote `opendal` cannot give both that and create-only (it
     /// opens the target with `O_EXCL` and then writes into it), so Graft
-    /// publishes the commit itself with `publish_fs_commit`.
+    /// publishes the commit itself with `FsRemote::publish_commit`.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit),
         fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
     )]
@@ -402,11 +432,11 @@ impl Remote {
                 limit: self.commit_size_limit,
             });
         }
-        if let Some(root) = &self.fs_root {
-            let root = root.clone();
-            return tokio::task::spawn_blocking(move || publish_fs_commit(&root, &path, &bytes))
+        if let Some(fs) = &self.fs_root {
+            let fs = fs.clone();
+            return tokio::task::spawn_blocking(move || fs.publish_commit(&path, &bytes))
                 .await
-                .expect("publish_fs_commit task failed")
+                .expect("filesystem commit publish task failed")
                 .map_err(RemoteErr::from);
         }
         self.store
@@ -623,7 +653,6 @@ mod tests {
         Buffer,
         raw::{HttpBody, HttpFetch},
     };
-    use std::sync::Arc;
 
     fn s3_with_transport(transport: impl HttpFetch) -> Remote {
         let service = S3::default()
