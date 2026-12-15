@@ -262,15 +262,15 @@ impl Runtime {
             .ok_or(LogicalErr::InvalidMerkleCommit { commit: key })?;
         let hashes = stored.page_hashes();
         if !stored.verified {
-            // An unverified row was stored without a checked binding. Apply
-            // the log's policy and check any inline index before trusting it.
-            commit.verify_leaf_index(reader.required_from(
+            // An unverified row has no leaf hashes to check pages against.
+            // The log's policy decides whether such a commit is acceptable.
+            stored.refuse_inline_index()?;
+            commit.check_required_leaf_hashes(reader.required_from(
                 snapshot,
                 &commit.log,
                 self.inner.require_leaf_hashes,
             )?)?;
             if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
-                hashes.verify_page(&reader, &idx.sid, pageidx, &page)?;
                 return Ok(page);
             }
         } else if leaf.sid.as_ref() != Some(&idx.sid) {
@@ -500,8 +500,10 @@ impl Runtime {
             .last_pageidx()
             .map(|last| PageSet::from_range(PageIdx::FIRST..=last))
             .unwrap_or_default();
-        for commit in reader.commits(snapshot) {
-            let commit = commit?;
+        for stored in reader.commit_headers(snapshot) {
+            let stored = stored?;
+            stored.refuse_inline_index()?;
+            let commit = reader.full_commit(stored)?;
             // One policy for every commit: strict mode or the log's boundary
             // for remote logs, and any claimed binding on the local log.
             commit.verify_leaf_index(reader.required_from(
@@ -686,8 +688,8 @@ mod tests {
     }
 
     /// A stored row that lost its leaf index at or after the log's boundary is
-    /// refused by ordinary reads, hydrate and audit alike, in default mode. A
-    /// row whose inline index does not match its commit hash is not trusted.
+    /// refused by ordinary reads, hydrate and audit alike, in default mode. An
+    /// unverified row that keeps a leaf index inline is refused too.
     #[test]
     fn unverified_rows_follow_the_log_policy() {
         use crate::core::{commit::LeafHashIndex, compute_leaf_hash, lsn::LSN};
@@ -695,7 +697,7 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+        let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
         let log = LogId::random();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
@@ -743,17 +745,33 @@ mod tests {
         let leaf = compute_leaf_hash(pageidx!(1), &other);
         let sid = genuine.segment_idx().unwrap().sid().clone();
         let mut batch = storage.batch();
-        batch.write_commit(genuine.with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), leaf)])));
-        batch.write_page(sid, pageidx!(1), other);
-        batch.commit().unwrap();
-        let result = reader.read_page(pageidx!(1));
-        assert!(
-            matches!(
-                result,
-                Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
-            ),
-            "{result:?}"
+        batch.write_commit(
+            genuine
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::new(&[(pageidx!(1), leaf)])),
         );
+        batch.write_page(sid.clone(), pageidx!(1), other);
+        batch.commit().unwrap();
+        let unverified = |result: Result<(), GraftErr>| {
+            assert!(
+                matches!(
+                    result,
+                    Err(GraftErr::Logical(LogicalErr::UnverifiedLeafIndex { .. }))
+                ),
+                "{result:?}"
+            );
+        };
+        unverified(reader.read_page(pageidx!(1)).map(|_| ()));
+        unverified(runtime.snapshot_hydrate(snapshot.clone()));
+        unverified(runtime.verify_snapshot_commit_hashes(&snapshot));
+
+        // Inline rows are promoted only when the store is opened. One
+        // written later is refused even when its index is genuine.
+        let mut batch = storage.batch();
+        batch.write_commit(genuine);
+        batch.write_page(sid, pageidx!(1), Page::test_filled(0xAA));
+        batch.commit().unwrap();
+        unverified(reader.read_page(pageidx!(1)).map(|_| ()));
     }
 
     /// A synchronous pull waits for the volume's sync lock. When the holder
@@ -934,13 +952,8 @@ mod tests {
             .unwrap()
             .vid;
         let guard = storage_2.volume_sync_lock(&vid_2).try_lock_owned().unwrap();
-        let runtime_2 = Runtime::new(
-            remote,
-            storage_2.clone(),
-            Some(Duration::from_millis(10)),
-            false,
-        )
-        .unwrap();
+        let runtime_2 =
+            Runtime::new(remote, storage_2, Some(Duration::from_millis(10)), false).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while runtime_2.get_commit(&log, LSN::FIRST).unwrap().is_none() {
             assert!(

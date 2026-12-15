@@ -605,7 +605,7 @@ fn autosync_recovers_pending_push_after_fetch() {
     // Runtime B, created afterwards on the same store, runs autosync.
     let runtime_b = Runtime::new(
         remote.clone(),
-        storage.clone(),
+        storage,
         Some(Duration::from_millis(10)),
         false,
     )

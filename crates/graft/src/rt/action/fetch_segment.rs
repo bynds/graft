@@ -80,7 +80,7 @@ mod tests {
         };
         let result = FetchSegment {
             range,
-            leaf_hashes: PageHashes::Inline(Default::default()),
+            leaf_hashes: PageHashes::Unbound,
         }
         .run(storage.clone(), remote)
         .await;
@@ -109,7 +109,7 @@ mod tests {
         };
         let result = FetchSegment {
             range,
-            leaf_hashes: PageHashes::Inline(Default::default()),
+            leaf_hashes: PageHashes::Unbound,
         }
         .run(storage.clone(), remote)
         .await;

@@ -90,6 +90,7 @@ impl ErrCtx {
                 | LogicalErr::MissingLeafHash { .. }
                 | LogicalErr::InvalidMerkleCommit { .. }
                 | LogicalErr::StoredCommitMismatch { .. }
+                | LogicalErr::UnverifiedLeafIndex { .. }
                 | LogicalErr::InvalidCheckpoint { .. }
                 | LogicalErr::CommitHashMismatch { .. } => vars::SQLITE_IOERR_DATA,
                 LogicalErr::PageNotFound { .. } => SQLITE_IOERR,

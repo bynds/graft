@@ -350,12 +350,9 @@ fn build_segment(
         // A forked commit carries the leaf hashes of its source. Its pages
         // are checked against them before they are hashed again for the
         // remote, so changed bytes never receive a fresh commitment.
-        // An unverified row was stored without a checked binding. Any
-        // binding it claims must hold before its leaves are relied on.
-        // Ordinary local commits claim none.
-        if !stored.verified {
-            stored.header.verify_leaf_index(None)?;
-        }
+        // Ordinary local commits have none. An unverified row that keeps a
+        // leaf index inline is refused.
+        stored.refuse_inline_index()?;
         let hashes = stored.has_leaf_hashes().then(|| stored.page_hashes());
         let sid = &stored
             .header

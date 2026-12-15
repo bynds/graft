@@ -94,6 +94,14 @@ pub enum LogicalErr {
         checkpoint: crate::core::logref::LogRef,
     },
 
+    #[error(
+        "Commit {commit} is stored with a leaf index that was never verified. Rows like this \
+         were written by earlier builds of Graft; opening the store promotes those whose index \
+         matches the commit hash, so this one did not match or was written after that. It is \
+         not trusted"
+    )]
+    UnverifiedLeafIndex { commit: crate::core::logref::LogRef },
+
     #[error("Fetched commit differs from the stored commit at {commit}")]
     StoredCommitMismatch { commit: crate::core::logref::LogRef },
 

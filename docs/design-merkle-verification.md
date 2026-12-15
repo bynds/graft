@@ -293,8 +293,9 @@ expected page set, not from the segment, and looks up each expected leaf
 using the log, LSN and page index. It checks every page and stages the
 writes in one batch, so nothing reaches the cache unless the whole range
 verifies. A range with fewer pages than expected fails with `PageNotFound`,
-and data after the expected pages fails with `InvalidSegment`. Old stores
-with inline indexes continue to use those indexes.
+and data after the expected pages fails with `InvalidSegment`. A commit
+with no leaf hashes that the policy allows (a legacy commit) has nothing to
+check its pages against, and its frames are stored unchecked.
 
 ### 2. Cache-Hit Verification
 
@@ -304,16 +305,40 @@ read of a page that no commit in the snapshot covers.
 On a cache hit for a verified Merkle page, the page-version lookup supplies
 both the segment ID and the expected hash. The reader hashes the cached bytes
 together with the page index and compares the result with the expected hash.
-For an empty page-version row (an old store, a legacy commit or a local
-write), the reader loads the corresponding commit header. A header that is
-not marked verified is checked under the policy above before its page is
-returned: an inline index must match the commit hash, and a remote commit
-that the policy requires to have leaf hashes but has none is rejected with
-`LogicalErr::MissingLeafHashes`. If the inline index is not empty the page
-is checked against it, and a page it does not cover is rejected with
-`MissingLeafHash`. With an empty index (local writes, and legacy commits the
-policy allows) the page is returned unchecked. This dual-read path requires
-no migration at startup.
+For an empty page-version row (a legacy commit or a local write), the
+reader loads the corresponding commit header. A header that is not marked
+verified has no leaf hashes. It is checked under the policy above before its
+page is returned: a remote commit that the policy requires to have leaf
+hashes is rejected with `LogicalErr::MissingLeafHashes`. Otherwise (local
+writes, and legacy commits the policy allows) the page is returned
+unchecked.
+
+#### Rows Written by Earlier Builds
+
+Earlier builds of this branch stored a commit as an unverified row that kept
+its leaf index inline, and checked that index against the commit hash on
+every read, which cost work proportional to the whole commit per page read.
+Opening a store now migrates such rows once. Every unverified row with a
+nonempty inline index has its Merkle binding checked, with no policy (for a
+nonempty index the check depends only on the commit). A row that passes is
+rewritten in the verified layout, its leaves moved to the page-version index,
+so later reads take the fast path. A row that fails is left exactly as it
+is. A row with an empty index is never promoted, because whether it is
+acceptable depends on the log's policy.
+
+The migration rewrites rows in write batches of at most 64 rows or 262,144
+leaves, so its memory use is bounded by the batch and the largest single
+row. Each batch is atomic and a promoted row is skipped when the scan runs
+again; a marker in the `meta` keyspace is written after the last batch.
+A crash part way through therefore leaves a store that opens and resumes the
+migration. fjall locks the store directory while it is open, so two
+processes cannot migrate the same store at once.
+
+The read path, hydration, audit and push no longer read inline indexes. An
+unverified row that still has one, because its binding failed or because an
+older build wrote it after the migration, is refused with
+`LogicalErr::UnverifiedLeafIndex`. A fork checks each source commit's
+binding in full and so refuses a failed row with `CommitHashMismatch`.
 
 On a cache miss the reader downloads the frame as described above, then
 checks the requested page a second time before returning it.
@@ -372,10 +397,10 @@ its own unpushed writes, which have no remote binding to require.
 Pushing a fork reads each source page, verifies it against the leaf hash the
 fork carried over, and only then hashes it again for the remote commit.
 Changed cache bytes therefore fail the push instead of receiving a fresh
-commitment. A local source commit that is not marked verified first has its
-claimed binding checked, so an inline leaf index that does not match its
-commit hash cannot vouch for a page. A source page that is absent fails the
-push with `PageNotFound`.
+commitment. A local source commit that is not marked verified and still
+keeps a leaf index inline is refused with `UnverifiedLeafIndex`, so such an
+index cannot vouch for a page. A source page that is absent fails the push
+with `PageNotFound`.
 
 ## Trust Boundary
 
@@ -491,9 +516,11 @@ Binding the page index into each Merkle node changed the Merkle `CommitHash`
 in place, without a new prefix or version field. The Merkle format had not
 been merged or released, so there is no compatibility path: Merkle commits
 written by earlier builds of this branch fail at fetch with a commit-hash
-mismatch. Copies already held in a local store are not re-checked on read;
-they fail at audit, at fork, or when a checkpoint is fetched again, so local
-stores written by those builds should be discarded. Legacy commits with the
+mismatch. Copies held in a local store as inline rows fail the binding check
+when the store is opened, stay unverified, and are refused on read. Copies
+held in the verified layout are not re-checked on read; they fail at audit,
+at fork, or when a checkpoint is fetched again. Local stores written by those
+builds should be discarded. Legacy commits with the
 flat hash and an empty leaf index are unaffected. The zero-page hash is the
 same as in those earlier Merkle builds, because it uses the empty-tree
 sentinel and has no nodes. It is not the hash a pre-Merkle writer gave an

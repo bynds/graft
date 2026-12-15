@@ -367,7 +367,12 @@ The inline index is the wire form. A local store that has verified a
 commit's binding keeps each leaf hash, with the segment ID, in the row of
 its page-version index for that page and LSN, so a read finds the hash with
 the same seek that finds the page version (Section 6.3). Stores written
-before that change keep the inline index and use the binary search.
+before that change kept the inline index in an unverified commit row.
+Opening such a store migrates those rows once: a row whose inline index
+matches its commit hash is rewritten in the verified layout, and a row that
+does not match is left as it is and refused on every read with
+`UnverifiedLeafIndex`. Rows with an empty index are left alone, since their
+acceptance depends on the log's policy. Reads never consult an inline index.
 
 #### 4.1.3 Read-Path Verification
 
@@ -391,20 +396,19 @@ Output: page or error
 10. header <- LoadCommitHeader(ref)
 11. If header has no nonempty page set:
 12.     return Error(InvalidMerkleCommit)
-13. If header is not marked verified:    // local, legacy, old store
-14.     VerifyLeafIndex(header, RequiredFrom(snapshot, header.log))
-15.     page <- ReadPageFromStorage(header.sid, pageidx)
-16.     If page is not None:
-17.         CheckPage(header, pageidx, page)
-18.         Return page
-19. Else if row.sid != header.sid: return Error(MissingLeafHash)
-20. frame <- the frame of header that contains pageidx
-21. If frame is None: return Error(PageNotFound)
-22. FetchSegmentVerified(frame, header)  // Algorithm 4
-23. page <- ReadPageFromStorage(header.sid, pageidx)
-24. If page is None: return Error(PageNotFound)
-25. CheckPage(header, pageidx, page)
-26. Return page
+13. If header is not marked verified:    // local or legacy: no leaves
+14.     If header has an inline index: return Error(UnverifiedLeafIndex)
+15.     VerifyLeafIndex(header, RequiredFrom(snapshot, header.log))
+16.     page <- ReadPageFromStorage(header.sid, pageidx)
+17.     If page is not None: return page
+18. Else if row.sid != header.sid: return Error(MissingLeafHash)
+19. frame <- the frame of header that contains pageidx
+20. If frame is None: return Error(PageNotFound)
+21. FetchSegmentVerified(frame, header)  // Algorithm 4
+22. page <- ReadPageFromStorage(header.sid, pageidx)
+23. If page is None: return Error(PageNotFound)
+24. CheckPage(header, pageidx, page)
+25. Return page
 ```
 
 `RequiredFrom` is the single policy used by fetch, reads, hydration, audit
@@ -413,22 +417,21 @@ is the first LSN in strict mode and the log's stored boundary otherwise
 (Section 4.3.2).
 
 `VerifyLeafIndex(commit, min)` recomputes the `CommitHash` from a nonempty
-inline index (Section 4.2.5). With an empty index, a commit that is flagged
+inline index (Section 4.2.5); on the read path the index is always empty
+(line 14). With an empty index, a commit that is flagged
 or lies at or above `min` must either have no pages and match the zero-page
 hash, or it fails with `MissingLeafHashes`. Any other commit with an empty
 index is accepted as local or legacy.
 
 `CheckPage` compares `ComputeLeafHash(pageidx, page)` with the expected leaf
-and fails with `PageIntegrity` on a difference. For a verified header the
-expected leaf is the one in the page-version row. For an inline index it is
-the entry for `pageidx`, and a nonempty index without that entry fails with
-`MissingLeafHash`. With an empty inline index there is nothing to compare,
-and the page is returned unchecked. This is the case for unpushed local
-writes and for legacy commits that the policy allows.
+in the page-version row and fails with `PageIntegrity` on a difference. A
+header that is not marked verified has no leaves, so there is nothing to
+compare, and the page is returned unchecked. This is the case for unpushed
+local writes and for legacy commits that the policy allows.
 
 Verification is performed both when pages are read from local storage
-(Algorithm 3, lines 7 and 17) and when pages are fetched from the remote
-(during `FetchSegmentVerified` at line 22, and again at line 25). This
+(Algorithm 3, line 7) and when pages are fetched from the remote
+(during `FetchSegmentVerified` at line 21, and again at line 24). This
 ensures that corruption is detected regardless of whether it occurs in
 transit from the remote, at rest in local storage, or during any
 intermediate processing.
@@ -1122,9 +1125,8 @@ verification overhead:
 1. **No separate lookup** for the leaf hash. The indexed seek that finds the
    page version visible to the snapshot returns a fixed-size row holding the
    segment ID and the hash, so the cost does not depend on the number of
-   pages in the commit. Stores written before this layout keep an inline
-   `LeafHashIndex` and use a binary search over it: `O(log n)` comparisons
-   over 4-byte keys, about 14 for a commit with 10,000 pages.
+   pages in the commit. Stores written before this layout are migrated to
+   it once, when they are opened (Section 4.1.2).
 
 2. **One BLAKE3 hash** computation over 4100 bytes.
 
