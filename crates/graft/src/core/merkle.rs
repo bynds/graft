@@ -205,7 +205,7 @@ mod tests {
     /// the commit-level differential test cannot build a proof for.
     #[test]
     fn raw_nodes_match_rs_merkle() {
-        let mut state = 0x00DD_BA11_u64;
+        let mut state = 0x0123_4567_u64;
         let mut next = move || {
             state = state
                 .wrapping_mul(6364136223846793005)
