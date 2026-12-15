@@ -1,7 +1,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use graft::{
-    core::{LogId, PageIdx, page::Page},
+    core::{LogId, PageIdx, commit::Commit, lsn::LSN, page::Page},
+    fault::PowerlossPanic,
+    volume::{PendingCommit, SyncPoint},
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
 };
@@ -91,11 +93,20 @@ fn test_bank_balance_skip_seg_cache() {
     bank_validate(&mut env).unwrap();
 }
 
-#[test]
-fn test_crash_after_commit_recovery() {
-    let _fault_lock = graft_test::fault_lock();
-    graft_test::ensure_test_env();
+/// The state left by a push that crashed right after the remote accepted its
+/// commit, before the commit was recorded locally.
+struct CrashedPush {
+    runtime: GraftTestRuntime,
+    env: Env<rand::rngs::ThreadRng>,
+    pending: PendingCommit,
+    remote_commit: Commit,
+    tokio: tokio::runtime::Runtime,
+}
 
+/// Runs the bank workload, then crashes its final push right after
+/// `put_commit`, and checks that the crash left exactly a pending record
+/// whose commit the remote holds.
+fn crash_bank_push_after_commit() -> CrashedPush {
     let mut runtime = GraftTestRuntime::with_memory_remote();
 
     // setup the main tag
@@ -110,7 +121,7 @@ fn test_crash_after_commit_recovery() {
         cid: "client".to_string(),
         rng,
         runtime: runtime.clone(),
-        vid: volume.vid.clone(),
+        vid: volume.vid,
         log: log.clone(),
         sqlite,
     };
@@ -122,22 +133,141 @@ fn test_crash_after_commit_recovery() {
     // Do a first round of bank_tx (faults disabled) to establish some baseline transactions
     bank_tx(&mut env).unwrap();
     bank_validate(&mut env).unwrap();
+    let synced = runtime.volume_get(&env.vid).unwrap().sync().cloned();
 
     // cause a crash right after we commit to the remote but before we handle the commit
     let after_commit_fault =
         precept::fault::get_fault_by_name("RemoteCommit: after commit").unwrap();
     after_commit_fault.set_pending(1);
 
-    // This bank_tx should panic during its push due to the fault
+    // This bank_tx should panic during its push due to the fault. The mid
+    // loop push and pull faults are disabled, so the push that crashes is
+    // the final one.
     let err = catch_unwind(AssertUnwindSafe(|| bank_tx(&mut env)))
         .expect_err("expected bank_tx to panic during push");
-    tracing::info!("caught panic as expected: {:?}", err);
+    assert!(
+        err.downcast_ref::<PowerlossPanic>().is_some(),
+        "the panic must be the injected fault"
+    );
+    assert_eq!(after_commit_fault.count_pending(), 0, "the fault fired");
 
-    // The push failed. but the local state should be fine
-    bank_validate(&mut env).unwrap();
+    // The crash left the push pending, with the sync point untouched.
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    let pending = volume
+        .pending_commit
+        .clone()
+        .expect("the crashed push must leave a pending record");
+    assert_eq!(volume.sync().cloned(), synced);
+    let expected_lsn = synced
+        .as_ref()
+        .map_or(LSN::FIRST, |sync| sync.remote.next());
+    assert_eq!(pending.commit, expected_lsn);
 
-    // Now retry the push which should recover from the aborted push and re-use the remote commit
+    // The remote accepted the commit; it is not yet known locally.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote_commit = tokio
+        .block_on(runtime.remote().get_commit(&log, pending.commit))
+        .unwrap()
+        .expect("the remote must hold the pushed commit");
+    assert_eq!(remote_commit.commit_hash(), Some(&pending.commit_hash));
+    assert!(runtime.get_commit(&log, pending.commit).unwrap().is_none());
+
+    CrashedPush {
+        runtime,
+        env,
+        pending,
+        remote_commit,
+        tokio,
+    }
+}
+
+/// A push retried after the crash recovers the pending record itself and
+/// re-uses the commit already on the remote.
+#[test]
+fn test_crash_after_commit_recovery() {
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+    let CrashedPush {
+        runtime,
+        mut env,
+        pending,
+        remote_commit,
+        tokio,
+    } = crash_bank_push_after_commit();
+    let log = env.log.clone();
+
+    // Retry the push directly: no pull or validate first, so only the push
+    // path can recover the pending record.
     runtime.volume_push(env.vid.clone()).unwrap();
+
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    assert_eq!(volume.pending_commit, None);
+    assert_eq!(
+        volume.sync(),
+        Some(&SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    // The commit was re-used, not published again under the next LSN.
+    assert!(
+        tokio
+            .block_on(runtime.remote().get_commit(&log, pending.commit.next()))
+            .unwrap()
+            .is_none(),
+        "recovery must not republish the commit"
+    );
+    assert_eq!(
+        runtime.get_commit(&log, pending.commit).unwrap(),
+        Some(remote_commit)
+    );
+
+    // final validate should be ok
+    bank_validate(&mut env).unwrap();
+}
+
+/// A pull after the crash fetches the pushed commit and recovers the pending
+/// record, so the next push has nothing to recover.
+#[test]
+fn test_crash_after_commit_recovered_by_pull() {
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+    let CrashedPush {
+        runtime,
+        mut env,
+        pending,
+        remote_commit,
+        tokio,
+    } = crash_bank_push_after_commit();
+    let log = env.log.clone();
+
+    // bank_validate pulls, which recovers the pending commit.
+    bank_validate(&mut env).unwrap();
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    assert_eq!(volume.pending_commit, None);
+    assert_eq!(
+        volume.sync(),
+        Some(&SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    assert_eq!(
+        runtime.get_commit(&log, pending.commit).unwrap(),
+        Some(remote_commit)
+    );
+
+    // The push afterwards finds nothing to do.
+    runtime.volume_push(env.vid.clone()).unwrap();
+    assert!(
+        tokio
+            .block_on(runtime.remote().get_commit(&log, pending.commit.next()))
+            .unwrap()
+            .is_none()
+    );
 
     // final validate should be ok
     bank_validate(&mut env).unwrap();
