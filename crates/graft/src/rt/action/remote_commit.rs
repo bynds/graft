@@ -65,11 +65,13 @@ impl RemoteCommit {
             self.push_batch(storage, remote, plan).await?;
 
             // Continue only if this batch landed. A push that ended in a
-            // recovery which dropped the pending commit made no progress;
-            // stop rather than retry it here.
+            // recovery which found the LSN empty and dropped the pending
+            // commit made no progress: the remote refused the write but holds
+            // nothing there. Report it as a retryable conflict, as a stale
+            // plan is, rather than retry it here or report success.
             let watermark = storage.read().volume(&self.vid)?.local_watermark();
             if watermark != Some(pushed_through) {
-                return Ok(());
+                return Err(LogicalErr::VolumeConcurrentWrite(self.vid.clone()).into());
             }
         }
     }

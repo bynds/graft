@@ -1547,3 +1547,63 @@ fn oversized_commit_refused_before_upload() {
     result.unwrap();
     assert_eq!(remote_files(dir.path(), "logs").len(), 1);
 }
+
+/// A create-only commit write can report a conflict while a read of that LSN
+/// then finds nothing (a conflicting request that did not land, or an
+/// object that reads as absent). Recovery drops the pending commit; the
+/// push must not then report success with its batch unpushed.
+///
+/// Reproduced on a filesystem remote with a dangling symlink at the
+/// commit's name: `link` refuses to replace it, and a read finds no file.
+#[cfg(unix)]
+#[test]
+fn push_whose_conflict_reads_as_absent_is_retryable() {
+    let (dir, remote) = fs_remote_with_limit(None);
+    // The file name of LSN 1, from a push on another log.
+    let (_, _, result) = push_sparse_pages(remote.clone());
+    result.unwrap();
+    let commits = remote_files(dir.path(), "logs");
+    let name = commits[0].file_name().unwrap().to_owned();
+
+    let runtime = Runtime::new(
+        remote,
+        Arc::new(FjallStorage::open_temporary().unwrap()),
+        None,
+        false,
+    )
+    .unwrap();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let commit_dir = dir
+        .path()
+        .join("logs")
+        .join(volume.remote.serialize())
+        .join("commits");
+    std::fs::create_dir_all(&commit_dir).unwrap();
+    let link = commit_dir.join(&name);
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x42))
+        .unwrap();
+    writer.commit().unwrap();
+    let result = runtime.volume_push(volume.vid.clone());
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::VolumeConcurrentWrite(_)))
+        ),
+        "{result:?}"
+    );
+    let after = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(after.pending_commit, None);
+    assert_eq!(after.sync, None);
+
+    // Once the name is free, the same push succeeds.
+    std::fs::remove_file(&link).unwrap();
+    runtime.volume_push(volume.vid.clone()).unwrap();
+    assert_eq!(
+        runtime.volume_get(&volume.vid).unwrap().local_watermark(),
+        Some(LSN::FIRST)
+    );
+}
