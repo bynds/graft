@@ -1482,9 +1482,9 @@ mod tests {
         let pageidx = PageIdx::FIRST;
         let page = Page::test_filled(77);
         let count = pageidx.pages();
-        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, count, count);
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, count);
         builder.write_page(pageidx, &page);
-        let (hash, leaves) = builder.build_with_leaf_hashes();
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
         let commit = Commit::new(log.clone(), LSN::FIRST, count)
             .with_segment_idx(Some(SegmentIdx::new(
                 sid.clone(),
@@ -1545,9 +1545,9 @@ mod tests {
         let sid = SegmentId::random();
         let p = PageIdx::FIRST;
         let page = Page::test_filled(41);
-        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, p.pages(), p.pages());
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, p.pages());
         builder.write_page(p, &page);
-        let (hash, leaves) = builder.build_with_leaf_hashes();
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
         let commit = Commit::new(log.clone(), LSN::FIRST, p.pages())
             .with_segment_idx(Some(SegmentIdx::new(
                 sid.clone(),
@@ -1655,13 +1655,10 @@ mod tests {
             }
             let log = TypedKeyspace::open(&db, "log", Default::default)?;
             for (id, flagged) in [(commit_log.clone(), true), (legacy_log.clone(), false)] {
-                let hash = crate::core::CommitHashBuilder::new(
-                    id.clone(),
-                    LSN::FIRST,
-                    PageCount::ZERO,
-                    PageCount::ZERO,
-                )
-                .build();
+                let hash =
+                    crate::core::CommitHashBuilder::new(id.clone(), LSN::FIRST, PageCount::ZERO)
+                        .build()
+                        .unwrap();
                 let commit = Commit::new(id, LSN::FIRST, PageCount::ZERO)
                     .with_commit_hash(Some(hash))
                     .with_leaf_hashes_required(flagged);
@@ -1693,9 +1690,9 @@ mod tests {
     }
 
     fn empty_commit(log: &LogId, lsn: LSN) -> Commit {
-        let hash =
-            crate::core::CommitHashBuilder::new(log.clone(), lsn, PageCount::ZERO, PageCount::ZERO)
-                .build();
+        let hash = crate::core::CommitHashBuilder::new(log.clone(), lsn, PageCount::ZERO)
+            .build()
+            .unwrap();
         Commit::new(log.clone(), lsn, PageCount::ZERO).with_commit_hash(Some(hash))
     }
 

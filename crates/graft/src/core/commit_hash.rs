@@ -8,13 +8,13 @@ use crate::core::{
     cbe::CBE64,
     commit::LeafHashIndex,
     lsn::LSN,
+    merkle,
     page::Page,
     page_count::PageCount,
     pageidx::PageIdx,
     zerocopy_ext::{self, ZerocopyErr},
 };
 use crate::derive_zerocopy_encoding;
-use rs_merkle::{Hasher as MerkleHasher, MerkleTree};
 use thiserror::Error;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
@@ -35,15 +35,9 @@ const COMMIT_HASH_MAGIC: [u8; 4] = [0x68, 0xA4, 0x19, 0x30];
 // CommitHashPrefix occupying the most significant byte.
 const ENCODED_LEN: usize = 44;
 
-/// BLAKE3 hasher adapter for rs-merkle.
-#[derive(Clone)]
-pub struct Blake3Algorithm;
-
-impl MerkleHasher for Blake3Algorithm {
-    type Hash = [u8; 32];
-    fn hash(data: &[u8]) -> [u8; 32] {
-        blake3::hash(data).into()
-    }
+/// The Merkle root bound in place of a tree for a commit with no pages.
+fn empty_merkle_root() -> [u8; 32] {
+    blake3::hash(b"EMPTY_MERKLE").into()
 }
 
 /// Computes the leaf hash for a single page.
@@ -89,12 +83,10 @@ pub enum MerkleProofError {
     TooLarge,
 }
 
-/// Errors returned by the checked `CommitHashBuilder::try_build*` methods when
-/// the written pages disagree with the counts declared to `CommitHashBuilder::new`.
-#[derive(Debug, Error, PartialEq, Eq)]
+/// Errors returned by `CommitHashBuilder::build*` when the pages written are
+/// inconsistent with the volume page count given to `CommitHashBuilder::new`.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum CommitHashBuildErr {
-    #[error("commit declares {declared} changed pages but {written} were written")]
-    CommitPagesMismatch { declared: PageCount, written: usize },
     #[error("page {pageidx} is beyond the declared volume page count {vol_pages}")]
     PageOutOfRange {
         pageidx: PageIdx,
@@ -168,6 +160,13 @@ impl CommitHash {
         zerocopy::try_transmute!(bytes).expect("prefix byte manually set")
     }
 
+    /// The hash of a commit that changes no pages: it binds the metadata with
+    /// a `commit_pages` of zero to the empty-tree sentinel root.
+    pub fn empty(log: LogId, lsn: LSN, vol_pages: PageCount) -> Self {
+        let metadata = CommitMetadata::new(log, lsn, vol_pages, PageCount::ZERO);
+        Self::from_root(metadata.as_bytes(), &empty_merkle_root())
+    }
+
     /// Encodes the `CommitHash` to base58 and returns it as a string
     #[inline]
     pub fn pretty(&self) -> String {
@@ -226,8 +225,8 @@ derive_zerocopy_encoding!(
 
 /// Metadata needed to verify a Merkle inclusion proof against a commit hash.
 ///
-/// Contains the same fields fed to `CommitHashBuilder::new()`:
-/// magic + `LogId` + LSN + `vol_pages` + `commit_pages`.
+/// Contains the fields a commit hash binds: magic + `LogId` + LSN +
+/// `vol_pages` + `commit_pages`, the number of pages in the commit.
 #[derive(Clone, Debug)]
 pub struct CommitMetadata {
     commit_pages: PageCount,
@@ -235,7 +234,8 @@ pub struct CommitMetadata {
 }
 
 impl CommitMetadata {
-    /// Build metadata bytes from the same parameters as `CommitHashBuilder::new()`.
+    /// Build metadata bytes. `CommitHashBuilder` uses the volume page count
+    /// given to `new` and the number of pages written.
     pub fn new(log: LogId, lsn: LSN, vol_pages: PageCount, commit_pages: PageCount) -> Self {
         let mut bytes = Vec::with_capacity(4 + 16 + 8 + 4 + 4);
         bytes.extend_from_slice(&COMMIT_HASH_MAGIC);
@@ -257,27 +257,36 @@ impl CommitMetadata {
 /// The hash incorporates the Log ID, LSN, page count, and page data
 /// to ensure uniqueness and integrity verification. Each page becomes
 /// a leaf in the Merkle tree (see `compute_merkle_node`), enabling per-page
-/// inclusion proofs.
+/// inclusion proofs. The number of pages in the commit is the number of
+/// pages written. A commit that changes no pages can use `CommitHash::empty`.
+///
+/// The builder keeps 68 bytes per page written (the page index, its leaf
+/// hash and its tree node), and computes the root in place over the nodes.
 pub struct CommitHashBuilder {
+    log: LogId,
+    lsn: LSN,
     vol_pages: PageCount,
-    commit_pages: PageCount,
-    metadata_bytes: Vec<u8>,
-    leaves: Vec<[u8; 32]>,
-    leaf_page_indices: Vec<PageIdx>,
-    last_pageidx: Option<PageIdx>,
+    leaf_hashes: Vec<(PageIdx, [u8; 32])>,
+    nodes: Vec<merkle::Node>,
+}
+
+/// What every `build*` method needs once the builder has been checked.
+struct Finished {
+    metadata: CommitMetadata,
+    leaf_hashes: Vec<(PageIdx, [u8; 32])>,
+    nodes: Vec<merkle::Node>,
 }
 
 impl CommitHashBuilder {
-    /// Creates a new `CommitHashBuilder` initialized with the given metadata.
-    pub fn new(log: LogId, lsn: LSN, vol_pages: PageCount, commit_pages: PageCount) -> Self {
-        let metadata = CommitMetadata::new(log, lsn, vol_pages, commit_pages);
+    /// Creates a new `CommitHashBuilder` for a commit of `log` at `lsn` that
+    /// leaves the volume with `vol_pages` pages.
+    pub fn new(log: LogId, lsn: LSN, vol_pages: PageCount) -> Self {
         Self {
+            log,
+            lsn,
             vol_pages,
-            commit_pages,
-            metadata_bytes: metadata.bytes,
-            leaves: Vec::new(),
-            leaf_page_indices: Vec::new(),
-            last_pageidx: None,
+            leaf_hashes: Vec::new(),
+            nodes: Vec::new(),
         }
     }
 
@@ -287,164 +296,99 @@ impl CommitHashBuilder {
     /// This method will panic if pages are written out of order by pageidx
     pub fn write_page(&mut self, pageidx: PageIdx, page: &Page) {
         // Ensure pages are written in order
-        if let Some(last_pageidx) = self.last_pageidx.replace(pageidx) {
+        if let Some(&(last_pageidx, _)) = self.leaf_hashes.last() {
             assert!(
                 pageidx > last_pageidx,
                 "Pages must be written in order by pageidx. Last: {last_pageidx}, Current: {pageidx}"
             );
         }
 
-        self.leaves.push(compute_leaf_hash(pageidx, page));
-        self.leaf_page_indices.push(pageidx);
+        let leaf = compute_leaf_hash(pageidx, page);
+        self.nodes.push(compute_merkle_node(pageidx, &leaf));
+        self.leaf_hashes.push((pageidx, leaf));
     }
 
-    /// Checks the written pages against the counts declared to `new`: exactly
-    /// `commit_pages` pages must have been written, and none may lie beyond
-    /// `vol_pages`. A hash built from a builder that fails this check binds
-    /// metadata that disagrees with its own tree: either no proof verifies
-    /// against it, or commit ingestion rejects its page set.
-    pub fn validate(&self) -> Result<(), CommitHashBuildErr> {
-        if self.leaves.len() != self.commit_pages.to_usize() {
-            return Err(CommitHashBuildErr::CommitPagesMismatch {
-                declared: self.commit_pages,
-                written: self.leaves.len(),
-            });
-        }
-        // Pages are written in strictly increasing order, so only the last
-        // one needs to be checked against the volume size.
-        if let Some(pageidx) = self.last_pageidx
+    /// Checks the pages written against the volume page count and returns
+    /// the metadata the hash binds. Pages are written in strictly increasing
+    /// order, so only the last one needs to be checked: if it lies within
+    /// `vol_pages`, so do the others, and there are at most `vol_pages` of them.
+    fn finish(self) -> Result<Finished, CommitHashBuildErr> {
+        if let Some(&(pageidx, _)) = self.leaf_hashes.last()
             && !self.vol_pages.contains(pageidx)
         {
             return Err(CommitHashBuildErr::PageOutOfRange { pageidx, vol_pages: self.vol_pages });
         }
-        Ok(())
-    }
-
-    /// Internal method that computes the Merkle tree and commit hash.
-    ///
-    /// Constructs the tree once and reuses it, using the EMPTY_MERKLE sentinel
-    /// as the root for empty trees.
-    #[allow(clippy::type_complexity)]
-    fn build_inner(
-        self,
-    ) -> (
-        CommitHash,
-        MerkleTree<Blake3Algorithm>,
-        [u8; 32],
-        Vec<[u8; 32]>,
-        Vec<PageIdx>,
-        Vec<u8>,
-    ) {
-        debug_assert!(
-            self.validate().is_ok(),
-            "BUG: CommitHashBuilder finalized with inconsistent pages: {:?}",
-            self.validate()
-        );
-
-        let nodes: Vec<[u8; 32]> = self
-            .leaf_page_indices
-            .iter()
-            .zip(&self.leaves)
-            .map(|(pageidx, leaf)| compute_merkle_node(*pageidx, leaf))
-            .collect();
-        let tree = MerkleTree::<Blake3Algorithm>::from_leaves(&nodes);
-
-        let merkle_root: [u8; 32] = if self.leaves.is_empty() {
-            blake3::hash(b"EMPTY_MERKLE").into()
-        } else {
-            tree.root().expect("non-empty tree must have root")
-        };
-
-        let commit_hash = CommitHash::from_root(&self.metadata_bytes, &merkle_root);
-
-        (
-            commit_hash,
-            tree,
-            merkle_root,
-            self.leaves,
-            self.leaf_page_indices,
-            self.metadata_bytes,
-        )
+        let commit_pages = u32::try_from(self.leaf_hashes.len())
+            .map(PageCount::new)
+            .expect("at most vol_pages pages were written");
+        Ok(Finished {
+            metadata: CommitMetadata::new(self.log, self.lsn, self.vol_pages, commit_pages),
+            leaf_hashes: self.leaf_hashes,
+            nodes: self.nodes,
+        })
     }
 
     /// Finalizes the hash computation and returns the `CommitHash`.
     ///
-    /// The pages written must agree with the counts declared to `new` (see
-    /// `validate`). This is checked with a debug assertion only; use
-    /// `try_build` to get an error instead. The same applies to
-    /// `build_with_leaf_hashes` and `build_with_tree`.
-    pub fn build(self) -> CommitHash {
-        self.build_inner().0
-    }
-
-    /// Like `build`, but returns an error if the pages written disagree with
-    /// the declared counts.
-    pub fn try_build(self) -> Result<CommitHash, CommitHashBuildErr> {
-        self.validate()?;
-        Ok(self.build())
-    }
-
-    /// Like `build_with_leaf_hashes`, but returns an error if the pages
-    /// written disagree with the declared counts.
-    pub fn try_build_with_leaf_hashes(
-        self,
-    ) -> Result<(CommitHash, LeafHashIndex), CommitHashBuildErr> {
-        self.validate()?;
-        Ok(self.build_with_leaf_hashes())
-    }
-
-    /// Like `build_with_tree`, but returns an error if the pages written
-    /// disagree with the declared counts.
-    pub fn try_build_with_tree(self) -> Result<(CommitHash, CommitMerkleTree), CommitHashBuildErr> {
-        self.validate()?;
-        Ok(self.build_with_tree())
+    /// Returns an error if a page written lies beyond the volume page count.
+    /// The same applies to `build_with_leaf_hashes` and `build_with_tree`.
+    pub fn build(self) -> Result<CommitHash, CommitHashBuildErr> {
+        let Finished { metadata, leaf_hashes, nodes } = self.finish()?;
+        drop(leaf_hashes);
+        let root = merkle::root_in_place(nodes).unwrap_or_else(empty_merkle_root);
+        Ok(CommitHash::from_root(metadata.as_bytes(), &root))
     }
 
     /// Finalizes the hash computation and returns the `CommitHash` plus a
     /// `LeafHashIndex` mapping each page index to its leaf hash.
-    pub fn build_with_leaf_hashes(self) -> (CommitHash, LeafHashIndex) {
-        let (commit_hash, _tree, _root, leaves, indices, _metadata) = self.build_inner();
-        let entries: Vec<(PageIdx, [u8; 32])> =
-            indices.into_iter().zip(leaves.into_iter()).collect();
-        let leaf_hashes = LeafHashIndex::new(&entries);
-        (commit_hash, leaf_hashes)
+    pub fn build_with_leaf_hashes(self) -> Result<(CommitHash, LeafHashIndex), CommitHashBuildErr> {
+        let Finished { metadata, leaf_hashes, nodes } = self.finish()?;
+        let index = LeafHashIndex::new(&leaf_hashes);
+        drop(leaf_hashes);
+        let root = merkle::root_in_place(nodes).unwrap_or_else(empty_merkle_root);
+        Ok((CommitHash::from_root(metadata.as_bytes(), &root), index))
     }
 
     /// Finalizes the hash computation and returns both the `CommitHash`
     /// and a `CommitMerkleTree` for generating inclusion proofs.
-    pub fn build_with_tree(self) -> (CommitHash, CommitMerkleTree) {
-        let (hash, tree, merkle_root, leaves, indices, metadata_bytes) = self.build_inner();
-        (
+    pub fn build_with_tree(self) -> Result<(CommitHash, CommitMerkleTree), CommitHashBuildErr> {
+        let Finished { metadata, leaf_hashes, nodes } = self.finish()?;
+        let leaf_page_indices = leaf_hashes
+            .into_iter()
+            .map(|(pageidx, _)| pageidx)
+            .collect();
+        let tree = merkle::Tree::new(nodes);
+        let merkle_root = tree.root().unwrap_or_else(empty_merkle_root);
+        let hash = CommitHash::from_root(metadata.as_bytes(), &merkle_root);
+        Ok((
             hash,
             CommitMerkleTree {
                 tree,
                 merkle_root,
-                leaves,
-                leaf_page_indices: indices,
-                metadata_bytes,
+                leaf_page_indices,
+                metadata_bytes: metadata.bytes,
             },
-        )
+        ))
     }
 }
 
 /// A Merkle tree built from a commit's pages, used to generate inclusion proofs.
 pub struct CommitMerkleTree {
-    tree: MerkleTree<Blake3Algorithm>,
+    tree: merkle::Tree,
     merkle_root: [u8; 32],
-    leaves: Vec<[u8; 32]>,
     leaf_page_indices: Vec<PageIdx>,
     metadata_bytes: Vec<u8>,
 }
 
 impl CommitMerkleTree {
-    /// Returns the Merkle root hash (including the EMPTY_MERKLE sentinel for empty trees).
+    /// Returns the Merkle root hash (including the `EMPTY_MERKLE` sentinel for empty trees).
     pub fn root(&self) -> [u8; 32] {
         self.merkle_root
     }
 
     /// Returns the total number of leaves in the tree.
     pub fn total_leaves(&self) -> usize {
-        self.leaves.len()
+        self.leaf_page_indices.len()
     }
 
     /// Returns the metadata bytes used to bind the Merkle root to the commit hash.
@@ -461,19 +405,20 @@ impl CommitMerkleTree {
     /// Returns an error if the request is empty or if any of the requested
     /// page indices are not in the tree.
     ///
-    /// Note: `rs_merkle` computes the helper set with repeated linear scans,
-    /// so generating a proof for `k` pages costs `O(k^2)` index comparisons.
+    /// Generating a proof for `k` pages costs `O(k log k)` to sort the
+    /// request, `O(k log n)` to find the pages and walk the tree, and
+    /// `O(h)` to copy the `h` helper hashes.
     pub fn proof(
         &self,
         page_indices: &[PageIdx],
     ) -> Result<MerkleInclusionProof, MerkleProofError> {
-        if self.leaves.is_empty() {
+        if self.tree.is_empty() {
             return Err(MerkleProofError::EmptyTree);
         }
         if page_indices.is_empty() {
             return Err(MerkleProofError::EmptyRequest);
         }
-        let total_leaves = self.leaves.len();
+        let total_leaves = self.total_leaves();
         if u32::try_from(total_leaves).is_err() {
             return Err(MerkleProofError::TooLarge);
         }
@@ -488,19 +433,18 @@ impl CommitMerkleTree {
             paired.push((pos, *pidx));
         }
 
-        // Sort and deduplicate by position (rs-merkle requires sorted indices)
+        // Sort and deduplicate by position.
         paired.sort_unstable_by_key(|(pos, _)| *pos);
         paired.dedup_by_key(|(pos, _)| *pos);
 
         let (positions, leaf_page_indices): (Vec<usize>, Vec<PageIdx>) = paired.into_iter().unzip();
 
-        let proof = self.tree.proof(&positions);
+        let proof_bytes = self.tree.proof(&positions);
         debug_assert_eq!(
-            Ok(proof.proof_hashes().len()),
+            Ok(proof_bytes.len() / HELPER_HASH_SIZE),
             proof_shape(total_leaves, &positions, &leaf_page_indices),
-            "BUG: helper count disagrees with rs_merkle"
+            "BUG: helper count disagrees with the proof shape"
         );
-        let proof_bytes = proof.to_bytes();
         // The wire format carries the helper payload length as a u32.
         if u32::try_from(proof_bytes.len()).is_err() {
             return Err(MerkleProofError::TooLarge);
@@ -516,7 +460,7 @@ impl CommitMerkleTree {
 }
 
 /// The size in bytes of one Merkle helper hash in a proof.
-const HELPER_HASH_SIZE: usize = 32;
+const HELPER_HASH_SIZE: usize = merkle::NODE_SIZE;
 
 /// Validates the shape of a multiproof and returns the number of helper hashes
 /// it must carry.
@@ -608,10 +552,9 @@ impl MerkleInclusionProof {
     /// `page_entries` must contain exactly the pages the proof covers, each
     /// once, in any order. A `true` result authenticates every entry.
     ///
-    /// Graft's own work here is linear in the number of entries when they are
-    /// sorted by page index, and `O(k log k)` otherwise. `rs_merkle` still
-    /// derives the helper positions with repeated linear scans, so its part of
-    /// the reconstruction remains `O(k^2)` index comparisons for `k` pages.
+    /// Verification of `k` pages costs `k` leaf hashes plus `O(k log n)` for
+    /// the shape check and the walk up the tree, and `O(k log k)` more when
+    /// the entries are not sorted by page index.
     pub fn verify(
         &self,
         commit_hash: &CommitHash,
@@ -624,8 +567,8 @@ impl MerkleInclusionProof {
             return false;
         }
 
-        // Re-check the shape before handing anything to rs_merkle, which
-        // tolerates repeated positions and surplus helper hashes.
+        // Re-check the shape: every value of this type is well formed, but
+        // the reconstruction below relies on it.
         let Ok(helpers) = proof_shape(
             self.total_leaves,
             &self.leaf_positions,
@@ -653,27 +596,24 @@ impl MerkleInclusionProof {
             &sorted_entries
         };
 
-        let mut nodes: Vec<[u8; 32]> = Vec::with_capacity(entries.len());
-        for (expected_pidx, (pidx, page)) in self.leaf_page_indices.iter().zip(entries) {
+        let mut proven: Vec<(usize, merkle::Node)> = Vec::with_capacity(entries.len());
+        for ((&pos, expected_pidx), (pidx, page)) in self
+            .leaf_positions
+            .iter()
+            .zip(&self.leaf_page_indices)
+            .zip(entries)
+        {
             if pidx != expected_pidx {
                 return false;
             }
             let leaf = compute_leaf_hash(*pidx, page);
-            nodes.push(compute_merkle_node(*pidx, &leaf));
+            proven.push((pos, compute_merkle_node(*pidx, &leaf)));
         }
 
-        // Deserialize the proof
-        let proof = match rs_merkle::MerkleProof::<Blake3Algorithm>::try_from(
-            self.proof_bytes.as_slice(),
-        ) {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-
         // Compute the root from the proof
-        let computed_root = match proof.root(&self.leaf_positions, &nodes, self.total_leaves) {
-            Ok(root) => root,
-            Err(_) => return false,
+        let Some(computed_root) = merkle::proof_root(self.total_leaves, proven, &self.proof_bytes)
+        else {
+            return false;
         };
 
         // Bind metadata to the computed root, same as build_inner
@@ -854,19 +794,14 @@ mod tests {
         ];
 
         for test_case in test_cases {
-            let commit_pages = PageCount::new(test_case.pages.len() as u32);
-            let mut builder = CommitHashBuilder::new(
-                test_case.log,
-                test_case.lsn,
-                test_case.page_count,
-                commit_pages,
-            );
+            let mut builder =
+                CommitHashBuilder::new(test_case.log, test_case.lsn, test_case.page_count);
 
             for (pageidx, page) in test_case.pages {
                 builder.write_page(pageidx, &page);
             }
 
-            let hash = builder.build();
+            let hash = builder.build().unwrap();
             println!("hash for case {}: {}", test_case.name, hash.pretty());
             let expected_hash: CommitHash = test_case.expected_hash.parse().unwrap();
 
@@ -892,12 +827,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Pages must be written in order by pageidx")]
     fn test_commit_hash_builder_page_order_panic() {
-        let mut builder = CommitHashBuilder::new(
-            LogId::random(),
-            LSN::FIRST,
-            PageCount::ZERO,
-            PageCount::ZERO,
-        );
+        let mut builder = CommitHashBuilder::new(LogId::random(), LSN::FIRST, PageCount::ZERO);
         builder.write_page(pageidx!(2), &Page::test_filled(0x22));
         builder.write_page(pageidx!(1), &Page::test_filled(0x11)); // This should panic
     }
@@ -941,7 +871,6 @@ mod tests {
         let log = LogId::random();
         let lsn = lsn!(10);
         let vol_pages = PageCount::new(3);
-        let commit_pages = PageCount::new(3);
 
         let pages = vec![
             (pageidx!(1), Page::test_filled(0x01)),
@@ -950,18 +879,18 @@ mod tests {
         ];
 
         // Build with build()
-        let mut builder1 = CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+        let mut builder1 = CommitHashBuilder::new(log.clone(), lsn, vol_pages);
         for (idx, page) in &pages {
             builder1.write_page(*idx, page);
         }
-        let hash1 = builder1.build();
+        let hash1 = builder1.build().unwrap();
 
         // Build with build_with_tree()
-        let mut builder2 = CommitHashBuilder::new(log, lsn, vol_pages, commit_pages);
+        let mut builder2 = CommitHashBuilder::new(log, lsn, vol_pages);
         for (idx, page) in &pages {
             builder2.write_page(*idx, page);
         }
-        let (hash2, _tree) = builder2.build_with_tree();
+        let (hash2, _tree) = builder2.build_with_tree().unwrap();
 
         assert_eq!(
             hash1, hash2,
@@ -977,9 +906,9 @@ mod tests {
         let commit_pages = PageCount::new(1);
         let page = Page::test_filled(0xAB);
 
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages);
         builder.write_page(pageidx!(1), &page);
-        let (hash, tree) = builder.build_with_tree();
+        let (hash, tree) = builder.build_with_tree().unwrap();
 
         let proof = tree
             .proof(&[pageidx!(1)])
@@ -1000,9 +929,9 @@ mod tests {
         let metadata = CommitMetadata::new(log.clone(), LSN::FIRST, count, count);
         // The root and hash agree, but only one of the declared two leaves exists.
         // The builder refuses to produce this, so bind the root by hand.
-        let mut builder = CommitHashBuilder::new(log, LSN::FIRST, count, PageCount::ONE);
+        let mut builder = CommitHashBuilder::new(log, LSN::FIRST, count);
         builder.write_page(PageIdx::FIRST, &page);
-        let (_, tree) = builder.build_with_tree();
+        let (_, tree) = builder.build_with_tree().unwrap();
         let hash = CommitHash::from_root(metadata.as_bytes(), &tree.root());
         let proof = tree.proof(&[PageIdx::FIRST]).unwrap();
         assert!(!proof.verify(&hash, &metadata, &[(PageIdx::FIRST, &page)]));
@@ -1022,13 +951,13 @@ mod tests {
             (pageidx!(4), Page::test_filled(0x40)),
         ];
 
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages);
         for (idx, page) in &pages {
             builder.write_page(*idx, page);
         }
-        let (hash, tree) = builder.build_with_tree();
+        let (hash, tree) = builder.build_with_tree().unwrap();
 
-        let metadata = CommitMetadata::new(log.clone(), lsn, vol_pages, commit_pages);
+        let metadata = CommitMetadata::new(log, lsn, vol_pages, commit_pages);
 
         // Prove a subset (pages 2 and 4)
         let proof = tree
@@ -1066,11 +995,11 @@ mod tests {
             (pageidx!(2), Page::test_filled(0xBB)),
         ];
 
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages);
         for (idx, page) in &pages {
             builder.write_page(*idx, page);
         }
-        let (hash, tree) = builder.build_with_tree();
+        let (hash, tree) = builder.build_with_tree().unwrap();
 
         let proof = tree
             .proof(&[pageidx!(1)])
@@ -1100,11 +1029,11 @@ mod tests {
             (pageidx!(2), Page::test_filled(0xBB)),
         ];
 
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages, commit_pages);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, vol_pages);
         for (idx, page) in &pages {
             builder.write_page(*idx, page);
         }
-        let (hash, tree) = builder.build_with_tree();
+        let (hash, tree) = builder.build_with_tree().unwrap();
 
         // Generate proof for page 1
         let proof = tree
@@ -1126,9 +1055,7 @@ mod tests {
             .iter()
             .map(|(pageidx, leaf)| compute_merkle_node(*pageidx, leaf))
             .collect();
-        MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
-            .root()
-            .unwrap()
+        rs_merkle_reference::root(&nodes).unwrap()
     }
 
     #[test]
@@ -1154,10 +1081,10 @@ mod tests {
         let log = LogId::random();
         let (p1, p2) = (Page::test_filled(0x11), Page::test_filled(0x22));
         let count = PageCount::new(2);
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(3), count, count);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(3), count);
         builder.write_page(pageidx!(1), &p1);
         builder.write_page(pageidx!(2), &p2);
-        let (hash, leaves) = builder.build_with_leaf_hashes();
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
 
         // The leaf index keeps the inner leaf hashes.
         let l1 = compute_leaf_hash(pageidx!(1), &p1);
@@ -1193,9 +1120,7 @@ mod tests {
         // Same leaf values, one leaf moved to another page index.
         assert_ne!(genuine, node_root(&[(pageidx!(1), a), (pageidx!(3), b)]));
         // The raw-leaf tree cannot tell these apart.
-        let raw = MerkleTree::<Blake3Algorithm>::from_leaves(&[a, b])
-            .root()
-            .unwrap();
+        let raw = rs_merkle_reference::root(&[a, b]).unwrap();
         assert_ne!(genuine, raw);
     }
 
@@ -1207,11 +1132,11 @@ mod tests {
         let pages: Vec<(PageIdx, Page)> = (1..=3)
             .map(|i| (PageIdx::try_new(i).unwrap(), Page::test_filled(i as u8)))
             .collect();
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn, count, count);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, count);
         for (idx, page) in &pages {
             builder.write_page(*idx, page);
         }
-        let (hash, tree) = builder.build_with_tree();
+        let (hash, tree) = builder.build_with_tree().unwrap();
         let metadata = CommitMetadata::new(log, lsn, count, count);
         let page2 = &pages[1].1;
 
@@ -1247,11 +1172,11 @@ mod tests {
             .collect();
         let vol_pages = PageCount::new(n * 2);
         let commit_pages = PageCount::new(n);
-        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(7), vol_pages, commit_pages);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(7), vol_pages);
         for (idx, page) in &pages {
             builder.write_page(*idx, page);
         }
-        let (hash, tree) = builder.try_build_with_tree().unwrap();
+        let (hash, tree) = builder.build_with_tree().unwrap();
         let metadata = CommitMetadata::new(log, lsn!(7), vol_pages, commit_pages);
         (hash, tree, metadata, pages)
     }
@@ -1571,7 +1496,8 @@ mod tests {
         };
         for n in 1..=70usize {
             let leaves: Vec<[u8; 32]> = (0..n).map(|i| [i as u8; 32]).collect();
-            let tree = MerkleTree::<Blake3Algorithm>::from_leaves(&leaves);
+            let tree =
+                rs_merkle::MerkleTree::<rs_merkle_reference::Blake3Algorithm>::from_leaves(&leaves);
             for round in 0..40 {
                 // Vary the density so both sparse and nearly full sets occur.
                 let density = 1 + (round % 8) as u64;
@@ -1632,89 +1558,352 @@ mod tests {
         assert!(proof.verify(&hash, &metadata, &[(*idx, page)]));
         assert!(!proof.verify(&hash, &metadata, &[(*idx, page), (*idx, page)]));
 
-        let empty =
-            CommitHashBuilder::new(LogId::random(), lsn!(1), PageCount::ZERO, PageCount::ZERO)
-                .try_build_with_tree()
-                .unwrap()
-                .1;
+        let empty = CommitHashBuilder::new(LogId::random(), lsn!(1), PageCount::ZERO)
+            .build_with_tree()
+            .unwrap()
+            .1;
         assert!(matches!(empty.proof(&[]), Err(MerkleProofError::EmptyTree)));
     }
 
+    /// The commit page count is derived from the pages written, so it cannot
+    /// disagree with them. A volume page count that does not cover every page
+    /// written is an error from every `build*` method, in release builds too.
     #[test]
-    fn try_build_checks_declared_counts() {
+    fn build_rejects_miscounted_pages() {
         let log = LogId::random();
         let page = Page::test_filled(1);
-
-        // Fewer pages written than declared.
-        let mut builder =
-            CommitHashBuilder::new(log.clone(), lsn!(1), PageCount::new(2), PageCount::new(2));
-        builder.write_page(pageidx!(1), &page);
-        assert_eq!(
-            builder.try_build().unwrap_err(),
-            CommitHashBuildErr::CommitPagesMismatch { declared: PageCount::new(2), written: 1 }
-        );
-
-        // More pages written than declared.
-        let mut builder =
-            CommitHashBuilder::new(log.clone(), lsn!(1), PageCount::new(2), PageCount::ZERO);
-        builder.write_page(pageidx!(1), &page);
-        assert_eq!(
-            builder.try_build_with_leaf_hashes().unwrap_err(),
-            CommitHashBuildErr::CommitPagesMismatch { declared: PageCount::ZERO, written: 1 }
-        );
-
-        // A page beyond the declared volume size.
-        let mut builder =
-            CommitHashBuilder::new(log.clone(), lsn!(1), PageCount::new(2), PageCount::new(2));
-        builder.write_page(pageidx!(1), &page);
-        builder.write_page(pageidx!(3), &page);
-        assert_eq!(
-            builder.try_build_with_tree().err(),
-            Some(CommitHashBuildErr::PageOutOfRange {
-                pageidx: pageidx!(3),
-                vol_pages: PageCount::new(2)
-            })
-        );
-
-        // Consistent builders give the same hash through every entry point.
-        let build = || {
+        let builder = |vol_pages: u32, pages: &[u32]| {
             let mut builder =
-                CommitHashBuilder::new(log.clone(), lsn!(1), PageCount::new(2), PageCount::new(2));
-            builder.write_page(pageidx!(1), &page);
-            builder.write_page(pageidx!(2), &page);
+                CommitHashBuilder::new(log.clone(), lsn!(1), PageCount::new(vol_pages));
+            for &i in pages {
+                builder.write_page(PageIdx::try_new(i).unwrap(), &page);
+            }
             builder
         };
-        let hash = build().build();
-        assert_eq!(build().try_build(), Ok(hash.clone()));
-        assert_eq!(build().try_build_with_leaf_hashes().unwrap().0, hash);
-        assert_eq!(build().try_build_with_tree().unwrap().0, hash);
+
+        for (vol_pages, pages, last) in [
+            (2, &[1, 3][..], 3),
+            (0, &[1][..], 1),
+            (1, &[1, 2][..], 2),
+            (5, &[2, 4, 6][..], 6),
+        ] {
+            let err = CommitHashBuildErr::PageOutOfRange {
+                pageidx: PageIdx::try_new(last).unwrap(),
+                vol_pages: PageCount::new(vol_pages),
+            };
+            assert_eq!(builder(vol_pages, pages).build(), Err(err.clone()));
+            assert_eq!(
+                builder(vol_pages, pages).build_with_leaf_hashes().err(),
+                Some(err.clone())
+            );
+            assert_eq!(builder(vol_pages, pages).build_with_tree().err(), Some(err));
+        }
+
+        // Consistent builders give the same hash through every entry point,
+        // and it binds the number of pages written.
+        for (vol_pages, pages) in [(2, &[1, 2][..]), (9, &[3][..]), (3, &[][..])] {
+            let hash = builder(vol_pages, pages).build().unwrap();
+            assert_eq!(
+                builder(vol_pages, pages)
+                    .build_with_leaf_hashes()
+                    .unwrap()
+                    .0,
+                hash
+            );
+            assert_eq!(builder(vol_pages, pages).build_with_tree().unwrap().0, hash);
+            let nodes: Vec<[u8; 32]> = pages
+                .iter()
+                .map(|&i| {
+                    let i = PageIdx::try_new(i).unwrap();
+                    compute_merkle_node(i, &compute_leaf_hash(i, &page))
+                })
+                .collect();
+            let root = rs_merkle_reference::root(&nodes).unwrap_or_else(empty_merkle_root);
+            let metadata = CommitMetadata::new(
+                log.clone(),
+                lsn!(1),
+                PageCount::new(vol_pages),
+                PageCount::new(pages.len() as u32),
+            );
+            assert_eq!(hash, CommitHash::from_root(metadata.as_bytes(), &root));
+        }
     }
 
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "CommitHashBuilder finalized with inconsistent pages")]
-    fn build_asserts_declared_commit_pages_in_debug() {
-        let mut builder = CommitHashBuilder::new(
-            LogId::random(),
-            lsn!(1),
-            PageCount::new(1),
-            PageCount::new(2),
-        );
-        builder.write_page(pageidx!(1), &Page::test_filled(1));
-        builder.build();
+    fn empty_commit_hash_matches_an_empty_builder() {
+        let log = LogId::random();
+        for vol_pages in [0, 1, 1000] {
+            let vol_pages = PageCount::new(vol_pages);
+            assert_eq!(
+                CommitHash::empty(log.clone(), lsn!(4), vol_pages),
+                CommitHashBuilder::new(log.clone(), lsn!(4), vol_pages)
+                    .build()
+                    .unwrap()
+            );
+        }
     }
 
+    /// A small deterministic generator, so failures reproduce from the seed.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Random non-empty subsets of `0..n`, of varied density, plus the
+    /// singletons at both ends and the full set.
+    fn subsets(rng: &mut Lcg, n: usize, rounds: usize) -> Vec<Vec<usize>> {
+        let mut out = vec![vec![0], vec![n - 1], (0..n).collect()];
+        for round in 0..rounds {
+            let density = 1 + (round % 8) as u64;
+            let mut set: Vec<usize> = (0..n).filter(|_| rng.next() % 8 < density).collect();
+            if set.is_empty() {
+                set.push(rng.below(n));
+            }
+            out.push(set);
+        }
+        out
+    }
+
+    /// Guard for hash compatibility: the commit Merkle tree must agree with
+    /// `rs_merkle` (the implementation every stored hash was made with) on
+    /// roots, on the exact proof bytes, and on whether a proof verifies, for
+    /// genuine and tampered proofs alike.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "CommitHashBuilder finalized with inconsistent pages")]
-    fn build_asserts_declared_vol_pages_in_debug() {
-        let mut builder = CommitHashBuilder::new(
-            LogId::random(),
-            lsn!(1),
-            PageCount::new(1),
-            PageCount::new(1),
+    fn merkle_matches_rs_merkle_differential() {
+        use rs_merkle_reference as reference;
+
+        let mut rng = Lcg(0x05EE_D0F6_EAF7);
+        // Fixture pages repeat their fill byte every 256 pages, so pick a
+        // replacement that differs from the page it replaces.
+        let (tamper_a, tamper_b) = (Page::test_filled(0xEE), Page::test_filled(0xEF));
+        let mut sizes: Vec<u32> = (1..=65).collect();
+        sizes.extend([66, 100, 127, 128, 129, 200, 255, 256, 257, 300, 333, 384]);
+        for _ in 0..12 {
+            sizes.push(66 + rng.below(300) as u32);
+        }
+        let mut proofs_checked = 0usize;
+        for n in sizes {
+            let (hash, tree, metadata, pages) = fixture(n);
+            let nodes: Vec<[u8; 32]> = pages
+                .iter()
+                .map(|(i, p)| compute_merkle_node(*i, &compute_leaf_hash(*i, p)))
+                .collect();
+            assert_eq!(Some(tree.root()), reference::root(&nodes), "root, n={n}");
+
+            let rounds = if n <= 65 { 24 } else { 8 };
+            for positions in subsets(&mut rng, n as usize, rounds) {
+                let request: Vec<PageIdx> = positions.iter().map(|&p| pages[p].0).collect();
+                let entries: Vec<(PageIdx, &Page)> = positions
+                    .iter()
+                    .map(|&p| (pages[p].0, &pages[p].1))
+                    .collect();
+                let proven: Vec<[u8; 32]> = positions.iter().map(|&p| nodes[p]).collect();
+                let ctx = format!("n={n} positions={positions:?}");
+
+                // Proof bytes.
+                let bytes = tree.proof(&request).unwrap().to_bytes();
+                let helpers = helpers_of(&bytes, positions.len()).to_vec();
+                assert_eq!(helpers, reference::proof(&nodes, &positions), "{ctx}");
+
+                // Verification of the genuine proof.
+                let reference_accepts = |helpers: &[u8], proven: &[[u8; 32]]| {
+                    reference::verify_root(helpers, &positions, proven, n as usize).is_some_and(
+                        |root| CommitHash::from_root(metadata.as_bytes(), &root) == hash,
+                    )
+                };
+                assert!(reference_accepts(&helpers, &proven), "{ctx}");
+                assert!(accepted(&bytes, &hash, &metadata, &entries), "{ctx}");
+
+                // A tampered page.
+                let i = rng.below(entries.len());
+                let tampered_page = if *entries[i].1 == tamper_a {
+                    &tamper_b
+                } else {
+                    &tamper_a
+                };
+                let mut bad_entries = entries.clone();
+                bad_entries[i].1 = tampered_page;
+                let mut bad_nodes = proven.clone();
+                bad_nodes[i] = compute_merkle_node(
+                    entries[i].0,
+                    &compute_leaf_hash(entries[i].0, tampered_page),
+                );
+                assert_eq!(
+                    accepted(&bytes, &hash, &metadata, &bad_entries),
+                    reference_accepts(&helpers, &bad_nodes),
+                    "tampered page, {ctx}"
+                );
+                assert!(!accepted(&bytes, &hash, &metadata, &bad_entries), "{ctx}");
+
+                // A tampered helper, and two helpers swapped.
+                if !helpers.is_empty() {
+                    let mut bad = helpers.clone();
+                    let byte = rng.below(bad.len());
+                    bad[byte] ^= 1 << rng.below(8);
+                    let k = positions.len();
+                    let mut bad_bytes = bytes[..bytes.len() - helpers.len()].to_vec();
+                    bad_bytes.extend_from_slice(&bad);
+                    assert_eq!(
+                        accepted(&bad_bytes, &hash, &metadata, &entries),
+                        reference_accepts(&bad, &proven),
+                        "tampered helper, {ctx}"
+                    );
+                    assert!(!accepted(&bad_bytes, &hash, &metadata, &entries), "{ctx}");
+                    assert_eq!(helpers_of(&bad_bytes, k), &bad[..]);
+
+                    let count = helpers.len() / 32;
+                    if count > 1 {
+                        let (a, b) = (rng.below(count), rng.below(count));
+                        let mut swapped = helpers.clone();
+                        for j in 0..32 {
+                            swapped.swap(a * 32 + j, b * 32 + j);
+                        }
+                        let mut swapped_bytes = bytes[..bytes.len() - helpers.len()].to_vec();
+                        swapped_bytes.extend_from_slice(&swapped);
+                        assert_eq!(
+                            accepted(&swapped_bytes, &hash, &metadata, &entries),
+                            reference_accepts(&swapped, &proven),
+                            "swapped helpers {a} and {b}, {ctx}"
+                        );
+                    }
+                }
+                proofs_checked += 1;
+            }
+        }
+        assert!(
+            proofs_checked > 1500,
+            "only {proofs_checked} proofs checked"
         );
-        builder.write_page(pageidx!(9), &Page::test_filled(1));
-        builder.build_with_tree();
+    }
+    /// Proof generation and verification for a large tree and a large proven
+    /// set. Run in release with
+    /// `cargo test --release -p graft --lib large_multiproof_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn large_multiproof_cost() {
+        let n = 200_000u32;
+        let k = 100_000usize;
+        let log = LogId::random();
+        let vol_pages = PageCount::new(n);
+        let commit_pages = PageCount::new(n);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn!(1), vol_pages);
+        for i in 1..=n {
+            let mut page = [0u8; 4096];
+            page[..4].copy_from_slice(&i.to_le_bytes());
+            builder.write_page(PageIdx::try_new(i).unwrap(), &Page::from(&page));
+        }
+        let start = std::time::Instant::now();
+        let (hash, tree) = builder.build_with_tree().unwrap();
+        println!("build_with_tree n={n}: {:?}", start.elapsed());
+        let metadata = CommitMetadata::new(log, lsn!(1), vol_pages, commit_pages);
+
+        let mut rng = Lcg(42);
+        let mut request: Vec<u32> = (1..=n).collect();
+        for i in (1..request.len()).rev() {
+            request.swap(i, rng.below(i + 1));
+        }
+        request.truncate(k);
+        request.sort_unstable();
+        let request: Vec<PageIdx> = request
+            .into_iter()
+            .map(|i| PageIdx::try_new(i).unwrap())
+            .collect();
+        let pages: Vec<Page> = request
+            .iter()
+            .map(|i| {
+                let mut page = [0u8; 4096];
+                page[..4].copy_from_slice(&i.to_u32().to_le_bytes());
+                Page::from(&page)
+            })
+            .collect();
+        let entries: Vec<(PageIdx, &Page)> = request.iter().copied().zip(&pages).collect();
+
+        let start = std::time::Instant::now();
+        let proof = tree.proof(&request).unwrap();
+        let generate = start.elapsed();
+        let bytes = proof.to_bytes();
+        let start = std::time::Instant::now();
+        let decoded = MerkleInclusionProof::from_bytes(&bytes).unwrap();
+        assert!(decoded.verify(&hash, &metadata, &entries));
+        let verify = start.elapsed();
+        println!(
+            "n={n} k={k}: proof {} bytes, generate {generate:?}, decode+verify {verify:?}",
+            bytes.len()
+        );
+    }
+
+    /// Hashes a large commit, for measuring peak memory from outside the
+    /// process (for example with `/usr/bin/time -v`). With
+    /// `GRAFT_BENCH_SKIP_BUILD` set it writes the pages but does not build, to
+    /// measure the baseline.
+    #[test]
+    #[ignore = "benchmark"]
+    fn large_commit_hash_memory() {
+        let n = 1_000_000u32;
+        let mut builder = CommitHashBuilder::new(LogId::random(), lsn!(1), PageCount::new(n));
+        let page = Page::test_filled(7);
+        for i in 1..=n {
+            builder.write_page(PageIdx::try_new(i).unwrap(), &page);
+        }
+        if std::env::var_os("GRAFT_BENCH_SKIP_BUILD").is_some() {
+            std::hint::black_box(builder);
+            return;
+        }
+        let start = std::time::Instant::now();
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
+        println!("build_with_leaf_hashes n={n}: {:?}", start.elapsed());
+        std::hint::black_box((hash, leaves));
+    }
+}
+
+/// The `rs_merkle` code path every existing commit hash was produced with,
+/// kept for differential tests only.
+#[cfg(test)]
+pub(crate) mod rs_merkle_reference {
+    use rs_merkle::{Hasher, MerkleProof, MerkleTree};
+
+    /// BLAKE3 adapter for `rs_merkle`, exactly as production used it.
+    #[derive(Clone)]
+    pub struct Blake3Algorithm;
+
+    impl Hasher for Blake3Algorithm {
+        type Hash = [u8; 32];
+        fn hash(data: &[u8]) -> [u8; 32] {
+            blake3::hash(data).into()
+        }
+    }
+
+    /// The root over `nodes`, or `None` for an empty tree.
+    pub fn root(nodes: &[[u8; 32]]) -> Option<[u8; 32]> {
+        MerkleTree::<Blake3Algorithm>::from_leaves(nodes).root()
+    }
+
+    /// The serialized helper hashes of a multiproof for sorted `positions`.
+    pub fn proof(nodes: &[[u8; 32]], positions: &[usize]) -> Vec<u8> {
+        MerkleTree::<Blake3Algorithm>::from_leaves(nodes)
+            .proof(positions)
+            .to_bytes()
+    }
+
+    /// The root a multiproof reconstructs, or `None` if `rs_merkle` rejects it.
+    pub fn verify_root(
+        helpers: &[u8],
+        positions: &[usize],
+        proven: &[[u8; 32]],
+        total_leaves: usize,
+    ) -> Option<[u8; 32]> {
+        MerkleProof::<Blake3Algorithm>::try_from(helpers)
+            .ok()?
+            .root(positions, proven, total_leaves)
+            .ok()
     }
 }

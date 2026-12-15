@@ -9,6 +9,7 @@ pub mod pageset;
 
 pub mod commit;
 pub mod logref;
+pub mod merkle;
 
 pub mod bilrost_util;
 pub mod byte_unit;

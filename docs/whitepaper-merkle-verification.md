@@ -479,9 +479,10 @@ then binding the Merkle root to commit metadata:
 ```
 Algorithm 5: BuildCommitHash
 Input:  log (LogId), lsn (LSN), vol_pages (PageCount),
-        commit_pages (PageCount), pages [(PageIdx, Page)]
+        pages [(PageIdx, Page)]
 Output: commit_hash (CommitHash)
 
+0.  commit_pages <- |pages|
 1.  metadata <- COMMIT_HASH_MAGIC || log || CBE64(lsn)
                 || vol_pages.to_be_bytes() || commit_pages.to_be_bytes()
     // CBE64(lsn) = (NOT lsn).to_be_bytes(), 8 bytes; metadata is 36 bytes
@@ -520,8 +521,11 @@ metadata   = 68 A4 19 30 || LogId || BE64(!lsn)
              || BE32(vol_pages) || BE32(commit_pages)
 ```
 
-Lines 9--10 state the tree rule of `rs_merkle` 1.5.0 [10], which the
-implementation calls (`MerkleTree::from_leaves`). The byte `'C'` replaces
+Lines 9--10 state the tree rule of `rs_merkle` 1.5.0 [10], which produced
+the hashes of existing commits. Graft now computes the tree itself (module
+`core::merkle`) with exactly that shape, reducing the node list in place;
+a differential test against `rs_merkle`, kept as a development dependency,
+checks roots, proof bytes and verification results. The byte `'C'` replaces
 `digest[0]`; it is not prepended to a 32-byte digest.
 
 The `LeafHashIndex` stores the leaf hash from line 4, not the node from
@@ -591,12 +595,11 @@ is never built. The ordering invariant ensures that the Merkle tree
 construction is deterministic: given the same set of pages, the tree is
 always built in the same order, producing the same root.
 
-**Declared counts.** The builder is given `vol_pages` and `commit_pages`
-before any page. Its `build` methods check only with a debug assertion that
-exactly `commit_pages` pages were written and that none lies beyond
-`vol_pages`. The checked `try_build`, `try_build_with_leaf_hashes` and
-`try_build_with_tree` variants return an error instead. The push path
-derives `commit_pages` from the pages it writes.
+**Counts.** The builder is given `vol_pages` before any page and derives
+`commit_pages` from the pages written, so the two cannot disagree. Every
+`build` method returns an error, in release builds too, if a page written
+lies beyond `vol_pages`. The hash of a commit with no pages is also
+available directly as `CommitHash::empty`.
 
 #### 4.2.2 CommitHash Encoding
 
@@ -706,8 +709,9 @@ Proof Wire Format:
 ```
 
 A proof of `k` pages with `h` helper hashes is exactly `12 + 8k + 32h`
-bytes. The helper hashes are in the order `rs_merkle` 1.5.0 emits them:
-layer by layer from the leaves up, left to right within a layer.
+bytes. The helper hashes are in the order `rs_merkle` 1.5.0 emits them,
+which Graft's own implementation reproduces: layer by layer from the leaves
+up, left to right within a layer.
 
 Decoding accepts only this canonical form. It rejects `num_positions` of
 zero or above `total_leaves`, positions or page indexes that are not
@@ -1040,10 +1044,10 @@ For Graft's use case, the relevant inputs are short and fixed in size:
 
 We have not measured these operations in isolation. We expect the leaf hash
 to cost on the order of a microsecond on current hardware, which is an
-estimate and not a benchmark result. The only timing harness in the
-repository, the ignored `cached_read_timing` test, times whole warm reads
-through the volume reader. It cannot establish the incremental latency of
-verification or the cost of building a root.
+estimate and not a benchmark result. The ignored `cached_read_timing` test
+times whole warm reads through the volume reader. It cannot establish the
+incremental latency of verification. Section 6.6 gives the memory and proof
+costs of the Merkle tree, from two other ignored benchmarks.
 
 The node hash (20-byte domain string, 4-byte `PageIdx`, 32-byte leaf hash)
 adds one BLAKE3 call per page at push and again when fetch rebuilds the root.
@@ -1152,10 +1156,36 @@ some leaves need fewer helpers: the last of ten leaves needs two, for an
 84-byte proof. `O(log n)` describes a single-page proof. A proof of all `n`
 pages needs no helpers and is `12 + 8n` bytes.
 
-Proof size is not the only cost. `rs_merkle` derives the helper positions
-with repeated linear scans, so generating or verifying a proof of `k` pages
-takes `O(k^2)` index comparisons. Graft's own checks are linear in `k` for
-sorted input. Large batches should be split.
+Generating or verifying a proof of `k` pages walks only the known nodes of
+each layer, so it costs `O(k log n)` steps besides hashing (plus
+`O(k log k)` to sort an unsorted request). The `rs_merkle` code used before
+derived helper positions with repeated linear scans, `O(k^2)` index
+comparisons. On one machine, in a release build, a proof of 100,000 random
+pages of a 200,000-page commit took 3.4 s to generate and 4.0 s to decode
+and verify with `rs_merkle`; see Section 6.6 for the current figures.
+
+### 6.6 Merkle Computation Cost
+
+The root is reduced in place over the list of nodes: `n - 1` interior
+hashes, 32 bytes per page and no allocation per hash. The builder keeps 68
+bytes per page written (page index, leaf hash and node). The `rs_merkle`
+code used before stored each node with its index and copied the layers
+several times, for roughly 300 bytes per page in transient allocations.
+
+We measured both with the ignored benchmarks `large_commit_hash_memory` and
+`large_multiproof_cost` in `core/commit_hash.rs`, in a release build on one
+x86_64 machine, taking peak resident memory from `/usr/bin/time -v`:
+
+| Measurement | `rs_merkle` | In-crate tree |
+|-------------|-------------|---------------|
+| Peak RSS, hashing a 1,000,000-page commit (`build_with_leaf_hashes`) | 347 MB | 106 MB |
+| Peak RSS of the same run before `build` (pages written) | 41 MB | 72 MB |
+| Generate a proof of 100,000 of 200,000 pages | 3.4 s | 7.5 ms |
+| Decode and verify that proof (hashes the 100,000 pages) | 4.0 s | 0.53 s |
+
+The builder holds more before `build` because it now computes each node as
+the page is written. The proof is 3,095,500 bytes in both cases; the bytes
+are identical.
 
 ---
 
@@ -1260,9 +1290,8 @@ The following limitations of the current implementation are known and open.
   before the commit is written to the remote. A crash in between can lose
   the record while the remote commit exists.
 
-- **Proof cost.** Proof generation and verification are quadratic in the
-  number of proven pages (Section 6.5), and proofs are not used by any
-  fetch or read path (Section 7.1).
+- **Proofs unused.** Proofs are not used by any fetch or read path
+  (Section 7.1).
 
 ---
 

@@ -31,7 +31,6 @@ parking_lot = { workspace = true }
 precept = { workspace = true, optional = true }
 rand = { workspace = true }
 range-set-blaze = { workspace = true }
-rs_merkle = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 splinter-rs = { workspace = true }
@@ -53,6 +52,7 @@ http = { workspace = true }
 toml = { workspace = true }
 assert_matches = { workspace = true }
 rand = { workspace = true }
+rs_merkle = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 test-log = { workspace = true, features = ["trace"] }
 
