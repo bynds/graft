@@ -847,6 +847,42 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
     ));
 }
 
+/// A local segment has no frame index. A page missing from it is still
+/// reported as missing, even though it cannot be fetched again.
+#[test]
+fn missing_pages_reports_absent_local_page() {
+    let fixture = Fixture::new();
+    let (runtime, volume) = fixture.peer(false);
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    for (idx, fill) in [(1, 0x11), (2, 0x22)] {
+        writer
+            .write_page(PageIdx::try_new(idx).unwrap(), Page::test_filled(fill))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+
+    let commit = runtime
+        .get_commit(&volume.local, LSN::FIRST)
+        .unwrap()
+        .expect("the local commit");
+    let segment = commit.segment_idx().expect("the commit has pages");
+    assert!(segment.frames.is_empty(), "a local segment has no frames");
+    let snapshot = runtime.volume_snapshot(&volume.vid).unwrap();
+    assert!(
+        runtime
+            .snapshot_missing_pages(&snapshot)
+            .unwrap()
+            .is_empty()
+    );
+
+    runtime
+        .storage_for_test()
+        .remove_page(segment.sid().clone(), PageIdx::FIRST)
+        .unwrap();
+    let missing = runtime.snapshot_missing_pages(&snapshot).unwrap();
+    assert_eq!(missing.iter().collect::<Vec<_>>(), vec![PageIdx::FIRST]);
+}
+
 /// Pushing a fork hashes its pages again for the new remote log. The pages
 /// must first match the leaf hashes carried over from the source.
 #[test]

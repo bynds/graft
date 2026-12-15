@@ -459,3 +459,94 @@ fn first_push_recovery_rejects_stripped_commit() {
     // The stripped commit was not acknowledged as our push.
     assert_eq!(runtime.volume_get(&volume.vid).unwrap().sync(), None);
 }
+
+/// This writer pushes only commits with a Merkle binding, so recovering its
+/// own push establishes the log's boundary even when the copy fetched back
+/// from the remote does not claim one. Here the first commit is empty (page
+/// count only) and the remote copy has lost its `leaf_hashes_required` flag;
+/// its commit hash, the empty-tree hash, is unchanged.
+#[test]
+fn own_empty_push_recovery_establishes_boundary() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{GraftErr, LogicalErr, core::PageCount};
+    graft_test::ensure_test_env();
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+
+    // An empty first commit: page count only, no pages.
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.soft_truncate(PageCount::new(4)).unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: after commit")
+        .unwrap()
+        .set_pending(1);
+    let err = catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone())))
+        .expect_err("expected volume_push to panic");
+    assert!(err.downcast_ref::<PowerlossPanic>().is_some());
+    let pending = runtime
+        .volume_get(&volume.vid)
+        .unwrap()
+        .pending_commit
+        .expect("the push should be pending");
+    assert_eq!(pending.commit, LSN::FIRST);
+
+    // Drop the flag from the remote copy. Nothing else changes.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let genuine = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, LSN::FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(genuine.leaf_hashes_required);
+    assert!(genuine.leaf_hashes.is_empty());
+    assert!(genuine.segment_idx().is_none());
+    assert_eq!(genuine.commit_hash(), Some(&pending.commit_hash));
+    let stripped = genuine.with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped))
+        .unwrap();
+
+    // The retried push recovers the pending commit from the stripped copy.
+    runtime.volume_push(volume.vid.clone()).unwrap();
+    let recovered = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(recovered.pending_commit, None);
+    assert_eq!(recovered.sync().map(|sync| sync.remote), Some(LSN::FIRST));
+    assert_eq!(recovered.leaf_hash_min_lsn, Some(LSN::FIRST));
+
+    // A peer publishes LSN 2, and the remote copy is then stripped of its
+    // binding. The boundary makes this runtime refuse it.
+    let peer = runtime.spawn_peer();
+    let peer_volume = peer
+        .volume_open(None, None, Some(volume.remote.clone()))
+        .unwrap();
+    peer.volume_pull(peer_volume.vid.clone()).unwrap();
+    let mut writer = peer.volume_writer(peer_volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x22))
+        .unwrap();
+    writer.commit().unwrap();
+    peer.volume_push(peer_volume.vid).unwrap();
+    let lsn2 = LSN::FIRST.next();
+    let stripped2 = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, lsn2))
+        .unwrap()
+        .unwrap()
+        .with_leaf_hashes(Default::default())
+        .with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped2))
+        .unwrap();
+
+    let result = runtime.fetch_log(volume.remote.clone(), None, None);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { lsn, .. })) if lsn == lsn2
+        ),
+        "{result:?}"
+    );
+    assert!(runtime.get_commit(&volume.remote, lsn2).unwrap().is_none());
+}

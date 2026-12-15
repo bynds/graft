@@ -1614,4 +1614,177 @@ mod tests {
         }
         Ok(())
     }
+
+    fn is_concurrent_write<T: Debug>(result: &Result<T, FjallStorageErr>) -> bool {
+        matches!(
+            result,
+            Err(FjallStorageErr::LogicalErr(
+                LogicalErr::VolumeConcurrentWrite(_)
+            ))
+        )
+    }
+
+    fn empty_commit(log: &LogId, lsn: LSN) -> Commit {
+        let hash =
+            crate::core::CommitHashBuilder::new(log.clone(), lsn, PageCount::ZERO, PageCount::ZERO)
+                .build();
+        Commit::new(log.clone(), lsn, PageCount::ZERO).with_commit_hash(Some(hash))
+    }
+
+    /// A push plans without the storage lock. Prepare and completion must
+    /// refuse a plan that no longer matches the volume, with an error and
+    /// without changing anything.
+    #[test]
+    fn stale_plan_is_refused_at_prepare_and_success() -> Result<(), FjallStorageErr> {
+        let storage = FjallStorage::open_temporary()?;
+        let volume = storage.read_write().volume_open(None, None, None)?;
+        let vid = volume.vid.clone();
+        let (local, remote) = (volume.local, volume.remote);
+        let other = LogId::random();
+        let pending_at = |lsn: LSN| PendingCommit {
+            local: LSN::FIRST,
+            commit: lsn,
+            commit_hash: empty_commit(&remote, lsn).commit_hash.unwrap(),
+        };
+        let record = |vid: &VolumeId| storage.read().volume(vid).unwrap();
+        let before = record(&vid);
+
+        // Prepare against logs the volume no longer has.
+        let wrong_local = storage.read_write().remote_commit_prepare(
+            &vid,
+            &other,
+            &remote,
+            pending_at(LSN::FIRST),
+        );
+        assert!(is_concurrent_write(&wrong_local), "{wrong_local:?}");
+        assert_eq!(record(&vid), before);
+        let wrong_remote = storage.read_write().remote_commit_prepare(
+            &vid,
+            &local,
+            &other,
+            pending_at(LSN::FIRST),
+        );
+        assert!(is_concurrent_write(&wrong_remote), "{wrong_remote:?}");
+        assert_eq!(record(&vid), before);
+
+        // Prepare after another volume fetched LSN 1 of the same log.
+        storage.read_write().store_fetched_commits(
+            &remote,
+            vec![empty_commit(&remote, LSN::FIRST)],
+            None,
+        )?;
+        let stale = storage.read_write().remote_commit_prepare(
+            &vid,
+            &local,
+            &remote,
+            pending_at(LSN::FIRST),
+        );
+        assert!(is_concurrent_write(&stale), "{stale:?}");
+        assert_eq!(record(&vid), before);
+
+        // A current plan is accepted.
+        let lsn2 = lsn!(2);
+        storage
+            .read_write()
+            .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn2))?;
+        let prepared = record(&vid);
+        assert_eq!(prepared.pending_commit, Some(pending_at(lsn2)));
+
+        // Completion without a pending commit.
+        let idle = storage
+            .read_write()
+            .volume_open(None, None, Some(remote.clone()))?;
+        let idle_before = record(&idle.vid);
+        let no_pending = storage
+            .read_write()
+            .remote_commit_success(&idle.vid, empty_commit(&remote, lsn2));
+        assert!(is_concurrent_write(&no_pending), "{no_pending:?}");
+        assert_eq!(record(&idle.vid), idle_before);
+
+        // Completion with a commit that is not the prepared one.
+        let pending_hash = pending_at(lsn2).commit_hash;
+        let wrong_lsn = Commit::new(remote.clone(), lsn!(3), PageCount::ZERO)
+            .with_commit_hash(Some(pending_hash.clone()));
+        let wrong_hash = Commit::new(remote.clone(), lsn2, PageCount::ZERO)
+            .with_commit_hash(Some(empty_commit(&other, lsn2).commit_hash.unwrap()));
+        let wrong_log =
+            Commit::new(other, lsn2, PageCount::ZERO).with_commit_hash(Some(pending_hash));
+        for commit in [wrong_lsn, wrong_hash, wrong_log] {
+            let logref = commit.logref();
+            let result = storage.read_write().remote_commit_success(&vid, commit);
+            assert!(is_concurrent_write(&result), "{logref:?}: {result:?}");
+            assert_eq!(record(&vid), prepared, "{logref:?}");
+            assert_eq!(
+                storage.read().get_commit(&logref.log, logref.lsn)?,
+                None,
+                "{logref:?}"
+            );
+        }
+
+        // The prepared commit completes.
+        storage
+            .read_write()
+            .remote_commit_success(&vid, empty_commit(&remote, lsn2))?;
+        let done = record(&vid);
+        assert_eq!(done.pending_commit, None);
+        assert_eq!(
+            done.sync,
+            Some(SyncPoint {
+                remote: lsn2,
+                local_watermark: Some(LSN::FIRST),
+            })
+        );
+        assert!(storage.read().get_commit(&remote, lsn2)?.is_some());
+        Ok(())
+    }
+
+    /// The per-volume sync lock map keeps only the requested volume and
+    /// volumes whose lock is in use.
+    #[test]
+    fn sync_lock_map_prunes_idle_entries() -> Result<(), FjallStorageErr> {
+        let storage = FjallStorage::open_temporary()?;
+        for _ in 0..100 {
+            let lock = storage.volume_sync_lock(&VolumeId::random());
+            drop(lock);
+        }
+        let last = VolumeId::random();
+        drop(storage.volume_sync_lock(&last));
+        assert_eq!(storage.sync_locks.lock().len(), 1);
+
+        // A lock still referenced is kept, and shared by the next caller.
+        let held_vid = VolumeId::random();
+        let held = storage.volume_sync_lock(&held_vid);
+        drop(storage.volume_sync_lock(&VolumeId::random()));
+        {
+            let locks = storage.sync_locks.lock();
+            assert!(locks.contains_key(&held_vid));
+            assert!(!locks.contains_key(&last));
+        }
+        let again = storage.volume_sync_lock(&held_vid);
+        assert!(Arc::ptr_eq(&held, &again));
+        Ok(())
+    }
+
+    /// An older store kept a log's boundary only on volume records. Deleting
+    /// the last such volume must not lose it.
+    #[test]
+    fn delete_preserves_legacy_volume_boundary() -> Result<(), FjallStorageErr> {
+        let dir = tempfile::tempdir()?;
+        let log = LogId::random();
+        let mut volume = Volume::new_random();
+        volume.remote = log.clone();
+        volume.leaf_hash_min_lsn = Some(lsn!(3));
+        {
+            // Seed the old schema: no commits and no per-log record.
+            let db = Database::builder(dir.path()).open()?;
+            let volumes = TypedKeyspace::open(&db, "volumes", Default::default)?;
+            volumes.insert(volume.vid.clone(), volume.clone())?;
+        }
+        let storage = FjallStorage::open(dir.path())?;
+        storage.volume_delete(&volume.vid)?;
+        let read = storage.read();
+        assert!(read.iter_volumes().next().is_none());
+        assert_eq!(read.log_boundary(&log)?, Some(lsn!(3)));
+        Ok(())
+    }
 }

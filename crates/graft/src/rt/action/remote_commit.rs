@@ -400,3 +400,45 @@ async fn attempt_recovery(
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::page::Page;
+
+    /// A segment over the remote's size limit is refused before any of its
+    /// pages are cached under the new segment ID.
+    #[test]
+    fn oversized_segment_is_not_cached() {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let volume = storage
+            .read_write()
+            .volume_open(None, None, None)
+            .unwrap();
+        let pages: BTreeMap<PageIdx, Page> = (1..=3)
+            .map(|idx| (PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8)))
+            .collect();
+        let snapshot = storage.read().snapshot(&volume.vid).unwrap();
+        storage
+            .read_write()
+            .commit(&volume.vid, snapshot, PageCount::new(3), pages)
+            .unwrap();
+
+        let plan = plan_commit(&storage, &volume.vid)
+            .unwrap()
+            .expect("the local commit needs a push");
+        let result = build_segment(storage.clone(), plan, Some(1));
+        let Err(GraftErr::Remote(RemoteErr::SegmentTooLarge { sid, size, limit })) = result else {
+            panic!("expected SegmentTooLarge, got {result:?}");
+        };
+        assert!(size > limit);
+        let reader = storage.read();
+        for idx in 1..=3 {
+            let pageidx = PageIdx::try_new(idx).unwrap();
+            assert!(
+                !reader.has_page(sid.clone(), pageidx).unwrap(),
+                "page {idx} of the refused segment was cached"
+            );
+        }
+    }
+}
