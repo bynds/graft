@@ -31,6 +31,7 @@ macro_rules! derive_zerocopy_encoding {
     ) => {
         const _:() = {
             use $crate::core::bilrost_util::zerocopy_encoding::map_zerocopy_err;
+            use $crate::core::zerocopy_ext::ZerocopyErr;
             use ::bilrost::encoding::{
                 Wiretyped, WireType, ForOverwrite, GeneralGeneric, ValueEncoder,
                 PlainBytes, encoded_len_varint, ValueDecoder, Capped, DecodeContext,
@@ -129,6 +130,12 @@ macro_rules! derive_zerocopy_encoding {
                     _ctx: DecodeContext,
                 ) -> Result<(), DecodeError> {
                     let buf = buf.take_length_delimited()?;
+                    // The value can come from a remote. Copying a longer
+                    // field into the fixed buffer would panic, and a shorter
+                    // one would be zero-padded.
+                    if buf.remaining_before_cap() != $size {
+                        return Err(map_zerocopy_err::<$ty>(ZerocopyErr::InvalidSize));
+                    }
                     let mut bytes = [0u8; $size];
                     bytes.as_mut_slice().put(buf.take_all());
                     *value = <$ty>::try_read_from_bytes(&bytes)

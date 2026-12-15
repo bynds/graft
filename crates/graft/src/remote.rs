@@ -831,6 +831,56 @@ mod tests {
         );
     }
 
+    /// Asserts that production rejects `bytes` as a malformed commit with an
+    /// error from decoding or validation, not by containing a panic.
+    fn assert_rejected_without_panic(bytes: &[u8]) {
+        let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
+            LogRef::new(LogId::EMPTY, LSN::FIRST)
+        });
+        match result {
+            Err(RemoteErr::InvalidCommit { reason: "decoding panicked", .. }) => {
+                panic!("decoding {bytes:02x?} panicked")
+            }
+            Err(RemoteErr::Decode(_) | RemoteErr::InvalidCommit { .. }) => {}
+            other => panic!("decoding {bytes:02x?} returned {other:?}"),
+        }
+    }
+
+    /// Found by the `decode_abort` mutations (see /fuzz): a fixed-size field
+    /// (here the log ID) whose length prefix is larger than the field.
+    /// Copying it into the fixed buffer panicked in `bytes`
+    /// ("advance out of bounds"), which `panic = "abort"` turns into an
+    /// abort.
+    #[test]
+    fn oversized_fixed_size_field_rejected() {
+        // Field 1 (log ID), length 17 instead of 16.
+        let mut log_id = vec![0x05, 0x11];
+        log_id.extend([0u8; 17]);
+        assert_rejected_without_panic(&log_id);
+
+        // The same for the segment ID inside the segment index (field 5,
+        // then field 1) and for the commit hash (field 4, 32 bytes).
+        let mut sid = vec![0x15, 0x13, 0x05, 0x11];
+        sid.extend([0u8; 17]);
+        assert_rejected_without_panic(&sid);
+        let mut hash = vec![0x11, 0x21];
+        hash.extend([0u8; 33]);
+        assert_rejected_without_panic(&hash);
+    }
+
+    /// A fixed-size field shorter than its type was zero-padded and could be
+    /// accepted, so two encodings decoded to the same commit.
+    #[test]
+    fn undersized_fixed_size_field_rejected() {
+        let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
+        let mut bytes = commit.encode_to_vec();
+        assert_eq!(&bytes[..2], &[0x05, 0x10], "log ID is the first field");
+        // Drop the last byte of the log ID: a 15 byte field.
+        bytes[1] = 0x0f;
+        bytes.remove(17);
+        assert_rejected_without_panic(&bytes);
+    }
+
     #[test]
     fn frame_with_too_many_pages_rejected() {
         use crate::core::{PageCount, PageIdx, pageset::PageSet};
