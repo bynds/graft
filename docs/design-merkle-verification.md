@@ -437,9 +437,12 @@ of acknowledging the batch.
 When a push is interrupted, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
-without a binding is treated as divergence. This includes a push left
-pending by a pre-Merkle writer: after an upgrade it is reported as diverged
-and is not completed.
+without a binding is treated as divergence. A push left pending by a
+pre-Merkle writer whose commit landed is not completed either: the pending
+record is dropped and recovery returns `LegacyPendingCommit`, which names the
+volume and the remote commit. The pending record carries a flag set by
+Merkle-aware writers, so a Merkle writer's own commit stripped of its binding
+is still reported as divergence rather than as a legacy push.
 
 ### Enforcement in FetchLog
 
@@ -466,6 +469,15 @@ Existing local stores retain their commits. When the client first records
 integrity state for a log, it considers both older volume boundaries and
 already stored commits. New pushes set the in-band flag, including for
 page-count-only commits.
+
+**Upgrade note.** Finish or drain pending pushes with the old binary before
+upgrading: run a push (or pull) on every volume until none has a pending
+commit. A push left pending by a pre-Merkle writer cannot be completed after
+the upgrade. If its commit landed, recovery returns `LegacyPendingCommit` and
+the volume stays at its old sync point; its local commits then appear
+diverged from the remote. Open a new volume on the remote log to continue
+from what was pushed. If the commit did not land, the pending record is
+dropped and the next push proceeds normally.
 
 Mixed-version writers on one log are unsupported. If a pre-Merkle writer
 pushes a commit with pages after the log has a boundary, a Merkle-aware client

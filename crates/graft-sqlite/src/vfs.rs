@@ -81,6 +81,7 @@ impl ErrCtx {
                 LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
+                | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. } => SQLITE_INTERNAL,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.

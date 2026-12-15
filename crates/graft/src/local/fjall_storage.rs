@@ -1415,6 +1415,29 @@ impl<'a> ReadWriteGuard<'a> {
                     tracing::debug!("recovery success");
                     Ok(())
                 }
+                Some(commit)
+                    if !pending.merkle
+                        && commit.commit_hash() == Some(&pending.commit_hash)
+                        && commit.leaf_hashes.is_empty()
+                        && !commit.leaf_hashes_required =>
+                {
+                    // Case 2a: the commit landed, but it was prepared by a
+                    // pre-Merkle writer and has no binding this build can
+                    // check. Refuse it as divergence is refused, with an
+                    // error that says what happened.
+                    self.drop_pending_commit(&volume.vid)?;
+                    tracing::warn!(
+                        "volume {} has a pending push from a pre-Merkle writer that landed at {}/{}; not completing it",
+                        volume.vid,
+                        volume.remote,
+                        pending.commit
+                    );
+                    Err(LogicalErr::LegacyPendingCommit {
+                        vid: volume.vid,
+                        commit: commit.logref(),
+                    }
+                    .into())
+                }
                 Some(commit) => {
                     // Case 2: remote contains a different commit
                     #[cfg(feature = "precept")]
@@ -1749,6 +1772,7 @@ mod tests {
             local: LSN::FIRST,
             commit: lsn,
             commit_hash: empty_commit(&remote, lsn).commit_hash.unwrap(),
+            merkle: true,
         };
         let record = |vid: &VolumeId| storage.read().volume(vid).unwrap();
         let before = record(&vid);
@@ -1856,6 +1880,7 @@ mod tests {
             commit_hash: empty_commit(&volume.remote, LSN::FIRST)
                 .commit_hash
                 .unwrap(),
+            merkle: true,
         };
         let before = storage.synced_batches.load(Relaxed);
         storage.read_write().remote_commit_prepare(
@@ -1869,6 +1894,93 @@ mod tests {
             storage.read().volume(&volume.vid)?.pending_commit,
             Some(pending)
         );
+        Ok(())
+    }
+
+    /// A push left pending by a pre-Merkle writer, whose commit landed, is
+    /// refused after an upgrade with an error that says so. A different
+    /// legacy commit at that LSN is still divergence.
+    #[test]
+    fn legacy_pending_push_after_upgrade() -> Result<(), FjallStorageErr> {
+        use crate::core::pageset::PageSet;
+        // (landed commit has pages, same hash as the pending record, pending
+        // record written by a Merkle writer, expected LegacyPendingCommit)
+        let cases = [
+            (true, true, false, true),
+            (false, true, false, true),
+            // Another writer's commit at that LSN.
+            (true, false, false, false),
+            // A Merkle writer's own commit, stripped of its binding.
+            (true, true, true, false),
+        ];
+        for (with_pages, same_hash, merkle, legacy) in cases {
+            let storage = FjallStorage::open_temporary()?;
+            let log = LogId::random();
+            let volume = storage
+                .read_write()
+                .volume_open(None, None, Some(log.clone()))?;
+            let snapshot = storage.read().snapshot(&volume.vid)?;
+            let pages = BTreeMap::from([(PageIdx::FIRST, Page::test_filled(1))]);
+            storage
+                .read_write()
+                .commit(&volume.vid, snapshot, PageCount::new(1), pages)?;
+            // A legacy hash: any value, since this build cannot recompute it.
+            let pending_hash = CommitHash::testonly_random();
+            let mut batch = storage.batch();
+            batch.write_volume(
+                storage
+                    .read()
+                    .volume(&volume.vid)?
+                    .with_pending_commit(Some(PendingCommit {
+                        local: LSN::FIRST,
+                        commit: LSN::FIRST,
+                        commit_hash: pending_hash.clone(),
+                        merkle,
+                    })),
+            );
+            batch.commit()?;
+
+            let landed_hash = if same_hash {
+                pending_hash
+            } else {
+                CommitHash::testonly_random()
+            };
+            let mut landed = Commit::new(log.clone(), LSN::FIRST, PageCount::new(1))
+                .with_commit_hash(Some(landed_hash));
+            if with_pages {
+                let pageset = PageSet::from(Splinter::from_iter([1u32]));
+                landed =
+                    landed.with_segment_idx(Some(SegmentIdx::new(SegmentId::random(), pageset)));
+            }
+            assert!(landed.leaf_hashes.is_empty() && !landed.leaf_hashes_required);
+            storage
+                .read_write()
+                .store_fetched_commits(&log, vec![landed], None)?;
+
+            let result = storage.read_write().recover_pending_commit(&volume.vid);
+            if legacy {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(FjallStorageErr::LogicalErr(LogicalErr::LegacyPendingCommit {
+                            vid, commit
+                        })) if vid == &volume.vid && commit.lsn == LSN::FIRST
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(FjallStorageErr::LogicalErr(LogicalErr::VolumeDiverged(_)))
+                    ),
+                    "{result:?}"
+                );
+            }
+            // Either way the volume is not completed onto the legacy commit.
+            let after = storage.read().volume(&volume.vid)?;
+            assert_eq!(after.sync, None);
+        }
         Ok(())
     }
 

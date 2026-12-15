@@ -863,8 +863,9 @@ If a push is interrupted after the
 writer has recorded its pending commit, recovery fetches the log and
 accepts the commit at the pending LSN only if it carries the pending hash
 and a valid Merkle binding. Equality of the hash field alone is not enough.
-A push left pending by a pre-Merkle writer has no binding and is reported
-as diverged after an upgrade.
+A push left pending by a pre-Merkle writer has no binding and is not
+completed after an upgrade; recovery reports it with a dedicated error, so
+operators should finish pending pushes with the old binary before upgrading.
 
 Mixed-version writers on one log are unsupported. A pre-Merkle writer can
 publish a commit with pages and no leaves after the boundary, but Merkle-aware

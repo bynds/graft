@@ -42,6 +42,18 @@ pub enum LogicalErr {
     VolumeBusy(VolumeId),
 
     #[error(
+        "Volume {vid} has a push left pending by a Graft version without Merkle verification, \
+         and the remote holds that commit at {commit}. This version cannot verify such a commit, \
+         so it will not complete the push; the volume's sync point is unchanged. Finish pending \
+         pushes with the previous version before upgrading, or open a new volume on the remote \
+         log, which holds the data of that push; later local commits are not on the remote."
+    )]
+    LegacyPendingCommit {
+        vid: VolumeId,
+        commit: crate::core::logref::LogRef,
+    },
+
+    #[error(
         "Volume `{vid}` has a different remote Log than expected; expected={expected}, actual={actual}"
     )]
     VolumeRemoteMismatch {

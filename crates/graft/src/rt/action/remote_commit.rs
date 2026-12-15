@@ -116,6 +116,7 @@ impl RemoteCommit {
                 local: *plan.lsns.end(),
                 commit: plan.commit_ref.lsn,
                 commit_hash: commit_hash.clone(),
+                merkle: true,
             },
         )?;
 
