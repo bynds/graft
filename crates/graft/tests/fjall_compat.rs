@@ -52,10 +52,6 @@ fn store_written_by_fjall_3_0_1_opens_and_reads() {
     );
     let vid: VolumeId = "5rMKcm2XLF-32vLtFJxgRbPF".parse().unwrap();
     let log: LogId = "74ghU7TrEw-3PATvX3s3j3ZU".parse().unwrap();
-    let tokio = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let remote: Arc<Remote> = Arc::new(
         RemoteConfig::Fs {
             root: dir.path().join("remote").to_str().unwrap().into(),
@@ -63,9 +59,8 @@ fn store_written_by_fjall_3_0_1_opens_and_reads() {
         .build()
         .unwrap(),
     );
-    let runtime_on = |storage: Arc<FjallStorage>| {
-        Runtime::new(tokio.handle().clone(), remote.clone(), storage, None, false)
-    };
+    let runtime_on =
+        |storage: Arc<FjallStorage>| Runtime::new(remote.clone(), storage, None, false).unwrap();
     let filled =
         |fills: &[u8]| -> Vec<Page> { fills.iter().map(|&fill| Page::test_filled(fill)).collect() };
 

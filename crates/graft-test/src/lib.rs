@@ -112,7 +112,9 @@ impl GraftTestRuntime {
             .unwrap();
 
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(
+        // The runtime is driven continuously by the thread spawned below,
+        // with a paused clock that advances whenever it is idle.
+        let runtime = Runtime::new_with_driven_handle(
             tokio_rt.handle().clone(),
             remote.clone(),
             storage,

@@ -94,6 +94,14 @@ pub enum LogicalErr {
         checkpoint: crate::core::logref::LogRef,
     },
 
+    #[error(
+        "Commit {commit} is stored with a leaf index that was never verified. Rows like this \
+         were written by earlier builds of Graft; opening the store promotes those whose index \
+         matches the commit hash, so this one did not match or was written after that. It is \
+         not trusted"
+    )]
+    UnverifiedLeafIndex { commit: crate::core::logref::LogRef },
+
     #[error("Fetched commit differs from the stored commit at {commit}")]
     StoredCommitMismatch { commit: crate::core::logref::LogRef },
 
@@ -104,6 +112,17 @@ pub enum LogicalErr {
         expected: CommitHash,
         actual: CommitHash,
     },
+
+    #[error(
+        "A synchronous Graft call was made from inside the current-thread Tokio runtime that \
+         Graft runs on, where blocking would deadlock. Call it from a thread outside that \
+         runtime (for example std::thread::spawn), give Graft its own runtime with \
+         Runtime::new, or use a multi-thread runtime"
+    )]
+    BlockingCallInsideRuntime,
+
+    #[error("The Tokio runtime that Graft runs on has shut down")]
+    RuntimeShutDown,
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },

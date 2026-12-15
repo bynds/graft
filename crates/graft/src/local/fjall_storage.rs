@@ -54,6 +54,16 @@ pub enum FjallStorageErr {
     LogicalErr(#[from] LogicalErr),
 }
 
+/// Marks the one-time rewrite of rows that keep a leaf index inline. See
+/// `FjallStorage::migrate_inline_leaf_indexes`.
+const INLINE_MIGRATION_MARKER: &str = "migrated/inline-leaf-index";
+/// The most rows one write batch of that migration rewrites.
+const INLINE_MIGRATION_BATCH_ROWS: usize = 64;
+/// The most leaves one write batch of that migration moves to the
+/// page-version index (about 20 MiB of batch). A single larger row is
+/// rewritten in a batch of its own.
+const INLINE_MIGRATION_BATCH_LEAVES: usize = 1 << 18;
+
 struct Keyspaces {
     /// This keyspace maps tags to volumes
     tags: TypedKeyspace<ByteString, VolumeId>,
@@ -76,6 +86,9 @@ struct Keyspaces {
 
     /// This keyspace stores Pages
     pages: TypedKeyspace<PageKey, Page>,
+
+    /// Markers for one-time migrations that have completed.
+    meta: TypedKeyspace<ByteString, ()>,
 }
 
 impl Keyspaces {
@@ -91,6 +104,7 @@ impl Keyspaces {
                 KeyspaceCreateOptions::default()
                     .with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
+            meta: TypedKeyspace::open(db, "meta", Default::default)?,
         })
     }
 }
@@ -153,7 +167,7 @@ impl FjallStorage {
     ) -> Result<Self, FjallStorageErr> {
         let db = builder.open()?;
         let ks = Keyspaces::open(&db)?;
-        Ok(Self {
+        let storage = Self {
             db,
             ks,
             lock: Default::default(),
@@ -162,7 +176,75 @@ impl FjallStorage {
             fetch_test_hooks: Default::default(),
             #[cfg(test)]
             synced_batches: Default::default(),
-        })
+        };
+        storage.migrate_inline_leaf_indexes()?;
+        Ok(storage)
+    }
+
+    /// Rewrites, once, the rows of earlier builds of this fork that keep a
+    /// leaf index inline in an unverified commit row.
+    ///
+    /// Each such row whose index matches its commit hash is rewritten in the
+    /// verified layout, its leaves moved to the page-version index. The
+    /// binding check takes no policy: for a non-empty index it depends only
+    /// on the commit. A row that fails the check is left exactly as it is,
+    /// and every read of it fails closed. A row with an empty index is never
+    /// promoted: whether it is acceptable depends on the log's policy.
+    ///
+    /// Rows are rewritten in write batches of at most
+    /// `INLINE_MIGRATION_BATCH_ROWS` rows or `INLINE_MIGRATION_BATCH_LEAVES`
+    /// leaves, so memory stays bounded. Each batch is atomic, a promoted row
+    /// is skipped when the scan runs again, and the marker is written last,
+    /// so an interrupted migration resumes on the next open. fjall locks the
+    /// store directory while it is open, so no other process can open it
+    /// meanwhile, and nothing else in this process holds the store yet.
+    fn migrate_inline_leaf_indexes(&self) -> Result<(), FjallStorageErr> {
+        let marker = ByteString::from_static(INLINE_MIGRATION_MARKER);
+        let snapshot = self.db.snapshot();
+        if snapshot.contains_key(&self.ks.meta, &marker)? {
+            return Ok(());
+        }
+        let mut batch = self.batch();
+        let (mut rows, mut leaves) = (0usize, 0usize);
+        let (mut promoted, mut refused) = (0usize, 0usize);
+        for entry in snapshot.iter(&self.ks.log) {
+            let stored = match entry {
+                Ok((_, stored)) => stored,
+                // A row that does not decode is left for reads to refuse.
+                Err(FjallStorageErr::DecodeErr(err)) => {
+                    tracing::warn!(%err, "inline leaf index migration skipped an undecodable row");
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if stored.verified || stored.header.leaf_hashes.is_empty() {
+                continue;
+            }
+            if let Err(err) = stored.header.verify_leaf_index(None) {
+                tracing::warn!(
+                    commit = %stored.header.logref(),
+                    %err,
+                    "kept an inline leaf index that does not match its commit; reads of it fail"
+                );
+                refused += 1;
+                continue;
+            }
+            rows += 1;
+            leaves = leaves.saturating_add(stored.header.leaf_hashes.len());
+            promoted += 1;
+            batch.store_commit(stored.header, true);
+            if rows >= INLINE_MIGRATION_BATCH_ROWS || leaves >= INLINE_MIGRATION_BATCH_LEAVES {
+                batch.commit()?;
+                batch = self.batch();
+                (rows, leaves) = (0, 0);
+            }
+        }
+        batch.batch.insert_typed(&self.ks.meta, marker, ());
+        batch.commit()?;
+        if promoted + refused > 0 {
+            tracing::info!(promoted, refused, "migrated inline leaf indexes");
+        }
+        Ok(())
     }
 
     /// Test-only: the fetch chunk limits set for this store, as (commits,
@@ -354,9 +436,13 @@ impl FjallStorage {
     }
 }
 
+/// Where the leaf hashes of a stored commit's pages are, if anywhere.
 #[derive(Debug, Clone)]
 pub(crate) enum PageHashes {
-    Inline(LeafHashIndex),
+    /// A commit with no leaf hashes, accepted under the log's policy. Its
+    /// pages are not checked.
+    Unbound,
+    /// A verified commit: each page's leaf hash is in its page-version row.
     Indexed(LogRef),
 }
 
@@ -369,11 +455,24 @@ impl StoredCommit {
         }
     }
 
+    /// Refuses an unverified row that keeps a leaf index inline.
+    ///
+    /// Such rows were written by earlier builds of this fork. Opening the
+    /// store promotes every one whose index matches its commit hash, so one
+    /// still here failed that check, or was written by an older build after
+    /// the migration ran. Its index is never trusted.
+    pub(crate) fn refuse_inline_index(&self) -> Result<(), LogicalErr> {
+        if !self.verified && !self.header.leaf_hashes.is_empty() {
+            return Err(LogicalErr::UnverifiedLeafIndex { commit: self.header.logref() });
+        }
+        Ok(())
+    }
+
     pub(crate) fn page_hashes(&self) -> PageHashes {
         if self.verified {
             PageHashes::Indexed(self.header.logref())
         } else {
-            PageHashes::Inline(self.header.leaf_hashes.clone())
+            PageHashes::Unbound
         }
     }
 }
@@ -387,7 +486,7 @@ impl PageHashes {
         page: &Page,
     ) -> Result<(), FjallStorageErr> {
         match self {
-            Self::Inline(leaves) => leaves.verify_page(sid, pageidx, page)?,
+            Self::Unbound => {}
             Self::Indexed(commit) => {
                 let hash = reader.page_leaf(commit, sid, pageidx)?;
                 LeafHashIndex::verify_hash(sid, pageidx, page, hash)?;
@@ -597,7 +696,7 @@ impl<'a> ReadGuard<'a> {
             .ok_or_else(|| LogicalErr::MissingLeafHash { sid: sid.clone(), pageidx }.into())
     }
 
-    fn full_commit(&self, stored: StoredCommit) -> Result<Commit, FjallStorageErr> {
+    pub(crate) fn full_commit(&self, stored: StoredCommit) -> Result<Commit, FjallStorageErr> {
         let mut commit = stored.header;
         if stored.verified
             && let Some(idx) = commit.nonempty_segment()
@@ -1532,12 +1631,83 @@ mod tests {
     use super::*;
     use crate::lsn;
 
+    /// A one-page commit at LSN 1 of `log` with its Merkle binding. The leaf
+    /// index describes `indexed`; when that differs from `page` the index
+    /// does not match the commit hash.
+    fn inline_commit(log: &LogId, sid: &SegmentId, page: &Page, indexed: &Page) -> Commit {
+        use crate::core::{CommitHashBuilder, compute_leaf_hash};
+        let pageidx = PageIdx::FIRST;
+        let count = pageidx.pages();
+        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, count);
+        builder.write_page(pageidx, page);
+        let (hash, _) = builder.build_with_leaf_hashes().unwrap();
+        Commit::new(log.clone(), LSN::FIRST, count)
+            .with_segment_idx(Some(SegmentIdx::new(
+                sid.clone(),
+                PageSet::from_range(pageidx..=pageidx),
+            )))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(LeafHashIndex::new(&[(
+                pageidx,
+                compute_leaf_hash(pageidx, indexed),
+            )]))
+    }
+
+    /// Writes a row in the layout of earlier builds of this fork, bypassing
+    /// the current writer: a bare `Commit` that keeps its leaf index inline,
+    /// an empty page-version value, and the cached page.
+    fn seed_old_row(db: &Database, commit: &Commit, page: &Page) {
+        let sid = commit.segment_idx().unwrap().sid().clone();
+        let commits = TypedKeyspace::open(db, "log", Default::default).unwrap();
+        commits.insert(commit.logref(), commit.clone()).unwrap();
+        let versions = TypedKeyspace::open(db, "page_versions", Default::default).unwrap();
+        versions
+            .insert(
+                PageVersion::new(commit.log.clone(), PageIdx::FIRST, commit.lsn),
+                (),
+            )
+            .unwrap();
+        let pages = TypedKeyspace::open(db, "pages", Default::default).unwrap();
+        pages
+            .insert(PageKey::new(sid, PageIdx::FIRST), page.clone())
+            .unwrap();
+    }
+
+    /// Whether `commit`'s row is in the verified layout, with its leaves in
+    /// the page-version index.
+    fn is_promoted(storage: &FjallStorage, commit: &Commit) -> bool {
+        let read = storage.read();
+        let stored = read.commit_header(&commit.logref()).unwrap();
+        if !stored.verified {
+            assert_eq!(stored.header, *commit, "an unpromoted row is unchanged");
+            return false;
+        }
+        assert!(stored.header.leaf_hashes.is_empty());
+        let leaf = read
+            .snapshot
+            .get_owned(
+                &storage.ks.page_versions,
+                PageVersion::new(commit.log.clone(), PageIdx::FIRST, commit.lsn),
+            )
+            .unwrap()
+            .unwrap();
+        let idx = commit.segment_idx().unwrap();
+        assert_eq!(leaf.sid.as_ref(), Some(idx.sid()));
+        assert_eq!(Some(leaf.hash), commit.leaf_hashes.get(PageIdx::FIRST));
+        assert_eq!(
+            read.get_commit(&commit.log, commit.lsn).unwrap().as_ref(),
+            Some(commit)
+        );
+        true
+    }
+
+    /// A row written by an earlier build with an inline leaf index that
+    /// matches its commit hash is rewritten in the verified layout when the
+    /// store is opened. Reads, hydrate and audit work, and a changed cached
+    /// page is still detected.
     #[test]
-    fn read_existing_inline_index_after_reopen() {
-        use crate::{
-            core::CommitHashBuilder, remote::RemoteConfig, rt::runtime::Runtime,
-            volume_reader::VolumeRead,
-        };
+    fn inline_row_is_promoted_after_first_check() {
+        use crate::{remote::RemoteConfig, rt::runtime::Runtime, volume_reader::VolumeRead};
         use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1545,43 +1715,20 @@ mod tests {
         let sid = SegmentId::random();
         let pageidx = PageIdx::FIRST;
         let page = Page::test_filled(77);
-        let count = pageidx.pages();
-        let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, count);
-        builder.write_page(pageidx, &page);
-        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
-        let commit = Commit::new(log.clone(), LSN::FIRST, count)
-            .with_segment_idx(Some(SegmentIdx::new(
-                sid.clone(),
-                PageSet::from_range(pageidx..=pageidx),
-            )))
-            .with_commit_hash(Some(hash))
-            .with_leaf_hashes(leaves);
+        let commit = inline_commit(&log, &sid, &page, &page);
         {
-            // Use the exact key/value types of the old store, bypassing the new writer.
             let db = Database::builder(dir.path()).open().unwrap();
-            let commits = TypedKeyspace::open(&db, "log", Default::default).unwrap();
-            commits.insert(commit.logref(), commit.clone()).unwrap();
-            let versions = TypedKeyspace::open(&db, "page_versions", Default::default).unwrap();
-            versions
-                .insert(PageVersion::new(log.clone(), pageidx, LSN::FIRST), ())
-                .unwrap();
-            let pages = TypedKeyspace::open(&db, "pages", Default::default).unwrap();
-            pages
-                .insert(PageKey::new(sid.clone(), pageidx), page.clone())
-                .unwrap();
+            seed_old_row(&db, &commit, &page);
         }
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        assert!(is_promoted(&storage, &commit));
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             true,
-        );
+        )
+        .unwrap();
         let vol = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         let reader = runtime.volume_reader(vol.vid).unwrap();
         assert_eq!(runtime.get_commit(&log, LSN::FIRST).unwrap(), Some(commit));
@@ -1597,6 +1744,118 @@ mod tests {
             reader.read_page(pageidx),
             Err(crate::GraftErr::Logical(LogicalErr::PageIntegrity { .. }))
         ));
+    }
+
+    /// A row whose inline leaf index does not match its commit hash is left
+    /// exactly as it is, and every read of it fails closed. So is a legacy
+    /// row with an empty index, whose acceptance depends on policy.
+    #[test]
+    fn mismatched_inline_row_is_not_promoted() {
+        use crate::{GraftErr, remote::RemoteConfig, rt::runtime::Runtime};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = LogId::random();
+        let sid = SegmentId::random();
+        let page = Page::test_filled(0x11);
+        let forged = inline_commit(&log, &sid, &page, &Page::test_filled(0x77));
+        let legacy_log = LogId::random();
+        let legacy = inline_commit(&legacy_log, &SegmentId::random(), &page, &page)
+            .with_leaf_hashes(LeafHashIndex::default());
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            seed_old_row(&db, &forged, &page);
+            seed_old_row(&db, &legacy, &page);
+        }
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        assert!(!is_promoted(&storage, &forged));
+        assert!(!is_promoted(&storage, &legacy));
+
+        let runtime = Runtime::new(
+            Arc::new(RemoteConfig::Memory.build().unwrap()),
+            storage,
+            None,
+            false,
+        )
+        .unwrap();
+        let snapshot = Snapshot::new(log, LSN::FIRST..=LSN::FIRST, PageIdx::FIRST.pages());
+        let refused = |result: Result<(), GraftErr>| {
+            assert!(
+                matches!(
+                    &result,
+                    Err(GraftErr::Logical(LogicalErr::UnverifiedLeafIndex { commit }))
+                        if *commit == forged.logref()
+                ),
+                "{result:?}"
+            );
+        };
+        refused(runtime.read_page(&snapshot, PageIdx::FIRST).map(|_| ()));
+        refused(runtime.snapshot_hydrate(snapshot.clone()));
+        refused(runtime.verify_snapshot_commit_hashes(&snapshot));
+        // A fork checks the binding of each source commit, and this one
+        // does not hold.
+        let forked = runtime.volume_from_snapshot(&snapshot);
+        assert!(
+            matches!(
+                forked,
+                Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { .. }))
+            ),
+            "{forked:?}"
+        );
+    }
+
+    /// The migration resumes after an interruption and runs once. A store
+    /// left mid-migration (one row already promoted by an earlier batch, no
+    /// completion marker) finishes on the next open, across more than one
+    /// write batch; after that, a row in the old layout is no longer examined.
+    #[test]
+    fn inline_row_migration_resumes_and_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = Page::test_filled(0x33);
+        let commit = |log: &LogId| inline_commit(log, &SegmentId::random(), &page, &page);
+        let done = commit(&LogId::random());
+        let pending: Vec<Commit> = (0..INLINE_MIGRATION_BATCH_ROWS * 2 + 1)
+            .map(|_| commit(&LogId::random()))
+            .collect();
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            for row in &pending {
+                seed_old_row(&db, row, &page);
+            }
+            // An earlier, interrupted run promoted this row.
+            seed_old_row(&db, &done, &page);
+            let commits: TypedKeyspace<LogRef, StoredCommit> =
+                TypedKeyspace::open(&db, "log", Default::default).unwrap();
+            let mut header = done.clone();
+            let leaves = std::mem::take(&mut header.leaf_hashes);
+            commits
+                .insert(done.logref(), StoredCommit { header, verified: true })
+                .unwrap();
+            let versions: TypedKeyspace<PageVersion, PageLeaf> =
+                TypedKeyspace::open(&db, "page_versions", Default::default).unwrap();
+            versions
+                .insert(
+                    PageVersion::new(done.log.clone(), PageIdx::FIRST, done.lsn),
+                    PageLeaf {
+                        sid: Some(done.segment_idx().unwrap().sid().clone()),
+                        hash: leaves.get(PageIdx::FIRST).unwrap(),
+                    },
+                )
+                .unwrap();
+        }
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        assert!(is_promoted(&storage, &done));
+        assert!(pending.iter().all(|row| is_promoted(&storage, row)));
+        drop(storage);
+
+        let late = commit(&LogId::random());
+        {
+            let db = Database::builder(dir.path()).open().unwrap();
+            seed_old_row(&db, &late, &page);
+        }
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        assert!(!is_promoted(&storage, &late));
+        assert!(pending.iter().all(|row| is_promoted(&storage, row)));
     }
 
     #[test]
@@ -1637,18 +1896,13 @@ mod tests {
         assert!(stored.verified && stored.header.leaf_hashes.is_empty());
         stored.header.commit_hash = Some(CommitHash::ZERO);
         storage.ks.log.insert(key, stored).unwrap();
-
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let snapshot = Snapshot::new(log.clone(), LSN::FIRST..=LSN::FIRST, p.pages());
         runtime.snapshot_hydrate(snapshot.clone()).unwrap();
         assert!(matches!(
@@ -1676,17 +1930,13 @@ mod tests {
 
         let storage = Arc::new(FjallStorage::open_temporary()?);
         let log = LogId::random();
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
         let runtime = Runtime::new(
-            tokio.handle().clone(),
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
             false,
-        );
+        )
+        .unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         let read = storage.read();
         assert_eq!(read.log_boundary(&log)?, None);

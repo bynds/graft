@@ -550,3 +550,90 @@ fn own_empty_push_recovery_establishes_boundary() {
     );
     assert!(runtime.get_commit(&volume.remote, lsn2).unwrap().is_none());
 }
+
+/// Autosync recovers a push that crashed after the remote accepted its
+/// commit, even once that commit has been fetched and the volume looks
+/// diverged: a pending push is handled before the divergence check.
+#[test]
+fn autosync_recovers_pending_push_after_fetch() {
+    use graft::{local::fjall_storage::FjallStorage, remote::RemoteConfig, rt::runtime::Runtime};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+
+    // Runtime A has autosync off; real clock, so autosync ticks are timely.
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let runtime_a = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+    let volume = runtime_a.volume_open(None, None, None).unwrap();
+    let vid = volume.vid.clone();
+    let mut writer = runtime_a.volume_writer(vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x5a))
+        .unwrap();
+    writer.commit().unwrap();
+
+    let after_commit_fault =
+        precept::fault::get_fault_by_name("RemoteCommit: after commit").unwrap();
+    after_commit_fault.set_pending(1);
+    let err = catch_unwind(AssertUnwindSafe(|| runtime_a.volume_push(vid.clone())))
+        .expect_err("expected volume_push to panic");
+    assert!(err.downcast_ref::<PowerlossPanic>().is_some());
+    let pending = runtime_a
+        .volume_get(&vid)
+        .unwrap()
+        .pending_commit
+        .expect("the crashed push must leave a pending record");
+
+    // Fetch the pushed commit, so the volume has both local and remote
+    // changes, as a diverged volume does.
+    runtime_a
+        .fetch_log(volume.remote.clone(), None, None)
+        .unwrap();
+    assert!(
+        runtime_a
+            .get_commit(&volume.remote, pending.commit)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(runtime_a.volume_get(&vid).unwrap().sync(), None);
+
+    // Runtime B, created afterwards on the same store, runs autosync.
+    let runtime_b = Runtime::new(
+        remote.clone(),
+        storage,
+        Some(Duration::from_millis(10)),
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime_b.volume_get(&vid).unwrap().pending_commit.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "autosync did not recover the pending push"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        runtime_b.volume_get(&vid).unwrap().sync().cloned(),
+        Some(SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    // The remote commit was reused, not published again.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert!(
+        tokio
+            .block_on(remote.get_commit(&volume.remote, pending.commit.next()))
+            .unwrap()
+            .is_none()
+    );
+}

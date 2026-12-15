@@ -34,23 +34,35 @@ impl Action for RemoteCommit {
         // One push or pull at a time per volume. The lock is held across
         // every batch, so no pull or delete interleaves with this push.
         let sync_lock = storage.volume_sync_lock(&self.vid);
-        let _sync_guard = sync_lock.lock().await;
+        let sync_guard = sync_lock.lock_owned().await;
+        self.run_locked(&storage, &remote, sync_guard).await
+    }
+}
 
+impl RemoteCommit {
+    /// Runs the push while the caller holds the volume's sync lock, which
+    /// `_sync_guard` keeps held until the push returns.
+    pub(crate) async fn run_locked(
+        self,
+        storage: &Arc<FjallStorage>,
+        remote: &Arc<Remote>,
+        _sync_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(), GraftErr> {
         // A push may need several remote commits (see `plan_commit`). Each
         // iteration starts again from storage: recover any pending commit,
         // plan the next batch, push it.
         loop {
             // first, check if we need to recover from a pending commit
             // we do this *before* plan since this may modify storage
-            attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await?;
+            attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await?;
 
-            let Some(plan) = plan_commit(&storage, &self.vid)? else {
+            let Some(plan) = plan_commit(storage, &self.vid)? else {
                 // nothing to commit
                 return Ok(());
             };
             let pushed_through = *plan.lsns.end();
 
-            self.push_batch(&storage, &remote, plan).await?;
+            self.push_batch(storage, remote, plan).await?;
 
             // Continue only if this batch landed. A push that ended in a
             // recovery which dropped the pending commit made no progress;
@@ -61,9 +73,7 @@ impl Action for RemoteCommit {
             }
         }
     }
-}
 
-impl RemoteCommit {
     /// Builds, uploads and commits one planned batch of local commits.
     async fn push_batch(
         &self,
@@ -340,12 +350,9 @@ fn build_segment(
         // A forked commit carries the leaf hashes of its source. Its pages
         // are checked against them before they are hashed again for the
         // remote, so changed bytes never receive a fresh commitment.
-        // An unverified row was stored without a checked binding. Any
-        // binding it claims must hold before its leaves are relied on.
-        // Ordinary local commits claim none.
-        if !stored.verified {
-            stored.header.verify_leaf_index(None)?;
-        }
+        // Ordinary local commits have none. An unverified row that keeps a
+        // leaf index inline is refused.
+        stored.refuse_inline_index()?;
         let hashes = stored.has_leaf_hashes().then(|| stored.page_hashes());
         let sid = &stored
             .header
