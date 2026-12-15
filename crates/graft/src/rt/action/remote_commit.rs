@@ -54,15 +54,30 @@ impl RemoteCommit {
         sync_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), GraftErr> {
         let sync_guard = Arc::new(sync_guard);
+        // first, check if we need to recover from a pending commit
+        // we do this *before* plan since this may modify storage
+        attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await?;
+
+        // The push covers the local head as it is now. Local writes do not
+        // take the sync lock, so they can continue meanwhile; they wait for
+        // the next push rather than extend this one indefinitely.
+        let target = {
+            let reader = storage.read();
+            let local = reader.volume(&self.vid)?.local;
+            reader.latest_lsn(&local)?
+        };
+        let Some(target) = target else {
+            // nothing to push
+            return Ok(());
+        };
+
         // A push may need several remote commits (see `plan_commit`). Each
         // iteration starts again from storage: recover any pending commit,
         // plan the next batch, push it.
         loop {
-            // first, check if we need to recover from a pending commit
-            // we do this *before* plan since this may modify storage
             attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await?;
 
-            let Some(plan) = plan_commit(storage, &self.vid)? else {
+            let Some(plan) = plan_commit(storage, &self.vid, Some(target))? else {
                 // nothing to commit
                 return Ok(());
             };
@@ -209,8 +224,13 @@ struct CommitPlan {
 }
 
 /// Plans the next remote commit: the local commits after the sync point, up
-/// to the end of the first batch (see `batch_end`).
-fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPlan>, GraftErr> {
+/// to the end of the first batch (see `batch_end`), and no later than
+/// `through` when given.
+fn plan_commit(
+    storage: &FjallStorage,
+    vid: &VolumeId,
+    through: Option<LSN>,
+) -> Result<Option<CommitPlan>, GraftErr> {
     let reader = storage.read();
     let volume = reader.volume(vid)?;
 
@@ -223,6 +243,7 @@ fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPl
         // nothing to push
         return Ok(None);
     };
+    let latest_local = through.map_or(latest_local, |through| latest_local.min(through));
     let latest_remote = reader.latest_lsn(&volume.remote)?;
 
     let (local_lsns, commit_lsn) = match volume.sync() {
@@ -576,7 +597,7 @@ mod tests {
             .commit(&volume.vid, snapshot, PageCount::new(3), pages)
             .unwrap();
 
-        let plan = plan_commit(&storage, &volume.vid)
+        let plan = plan_commit(&storage, &volume.vid, None)
             .unwrap()
             .expect("the local commit needs a push");
         let limits = SizeLimits {
@@ -626,7 +647,7 @@ mod tests {
             .remove_page(sid, PageIdx::try_new(2).unwrap())
             .unwrap();
 
-        let plan = plan_commit(&storage, &volume.vid).unwrap().unwrap();
+        let plan = plan_commit(&storage, &volume.vid, None).unwrap().unwrap();
         let bound = 3 * LEAF_HASH_ENTRY_SIZE as u64;
         let result = build_segment(
             storage.clone(),
@@ -898,5 +919,65 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A push covers the local head as of its start. Commits written while
+    /// it runs wait for the next push, so a steady stream of local writes
+    /// cannot hold the volume's sync lock indefinitely. Here each commit
+    /// publication writes another local commit, five times in all.
+    #[test]
+    fn push_stops_at_the_head_it_started_with() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(
+            crate::remote::RemoteConfig::Fs {
+                root: dir.path().to_str().unwrap().into(),
+            }
+            .build()
+            .unwrap(),
+        );
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime =
+            crate::rt::runtime::Runtime::new(remote.clone(), storage.clone(), None, false)
+                .unwrap();
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        let write = {
+            let (storage, vid) = (storage.clone(), volume.vid.clone());
+            move |fill: u8| {
+                let snapshot = storage.read().snapshot(&vid).unwrap();
+                let pages = BTreeMap::from([(PageIdx::FIRST, Page::test_filled(fill))]);
+                storage
+                    .read_write()
+                    .commit(&vid, snapshot, PageCount::new(1), pages)
+                    .unwrap();
+            }
+        };
+        write(0);
+        let publications = Arc::new(AtomicUsize::new(0));
+        {
+            let publications = publications.clone();
+            let write = write.clone();
+            crate::remote::test_hooks::set_before_fs_publish(dir.path(), move || {
+                let n = publications.fetch_add(1, SeqCst) + 1;
+                if n <= 5 {
+                    write(n as u8);
+                }
+            });
+        }
+
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        assert_eq!(publications.load(SeqCst), 1, "the push chased later writes");
+        let after = runtime.volume_get(&volume.vid).unwrap();
+        assert_eq!(after.local_watermark(), Some(LSN::FIRST));
+        assert_eq!(
+            storage.read().latest_lsn(&volume.local).unwrap(),
+            Some(LSN::new(2))
+        );
+        // The next push covers the write made during the first.
+        runtime.volume_push(volume.vid.clone()).unwrap();
+        assert_eq!(publications.load(SeqCst), 2);
+        let after = runtime.volume_get(&volume.vid).unwrap();
+        assert_eq!(after.local_watermark(), Some(LSN::new(2)));
     }
 }
