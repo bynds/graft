@@ -822,6 +822,12 @@ error, not an assertion. A push whose commit would exceed the 256 MiB
 commit limit (36 bytes of leaf index per page, about 7 million changed
 pages) is refused before anything is uploaded.
 
+Commits are published create-only, and a reader sees either no commit object
+or a complete one. On the filesystem remote the client writes and syncs a
+temporary file under the remote root and hard-links it to the commit path,
+which fails if the path already exists; a crash leaves only the temporary
+file, not a truncated commit occupying the LSN.
+
 Before a push commits to source pages, it verifies them against the leaf
 hashes their local commits carry, and it first checks the claimed binding
 of any local commit not yet marked verified. Cached bytes that have changed
@@ -1235,9 +1241,6 @@ The following limitations of the current implementation are known and open.
 - **Malformed page sets.** The page-set library can panic on a malformed
   encoding. Containment relies on catching the unwinding panic. In a build
   where panics abort, a malformed commit would terminate the process.
-
-- **Filesystem remote.** The filesystem backend writes a commit object in
-  place, so a concurrent reader can observe a partially written commit.
 
 - **Push across a soft truncate.** A push combines the unpushed local
   commits and keeps only pages within the final page count. Pages beyond

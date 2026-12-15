@@ -1,4 +1,11 @@
-use std::{future, ops::Range, time::Duration};
+use std::{
+    fs::File,
+    future,
+    io::Write,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
 use bilrost::{Message, OwnedMessage};
@@ -20,6 +27,9 @@ use thiserror::Error;
 pub mod segment;
 
 const REMOTE_CONCURRENCY: usize = 5;
+/// Directory under a filesystem remote's root that holds commit objects
+/// while they are written. Nothing reads it; a crash can leave files here.
+const FS_TMP_DIR: &str = ".tmp";
 const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// Largest commit object this client reads or writes. A commit holds 36
 /// bytes of leaf index per changed page, so this allows about 7 million
@@ -111,6 +121,66 @@ fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<
     }
 }
 
+/// Publishes a commit object on a filesystem remote, atomically and only if
+/// no object exists at `path` (relative to `root`).
+///
+/// The bytes are written and synced to a temporary file under `root`, on the
+/// same filesystem, then hard-linked to the target. `link` fails if the target
+/// exists, and the target appears with its full contents or not at all. A
+/// crash leaves at most a temporary file behind. The parent directory is
+/// synced so the new name survives a crash. Filesystems without hard links
+/// return an error.
+fn publish_fs_commit(root: &Path, path: &str, bytes: &[u8]) -> opendal::Result<()> {
+    let io_err = |what: &'static str| {
+        move |err: std::io::Error| {
+            opendal::Error::new(ErrorKind::Unexpected, what)
+                .with_context("path", path)
+                .set_source(err)
+        }
+    };
+    let target = root.join(path);
+    let parent = target.parent().expect("commit path has a parent");
+    let tmp_dir = root.join(FS_TMP_DIR);
+    std::fs::create_dir_all(&tmp_dir).map_err(io_err("create temporary directory"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+        .map_err(io_err("create temporary commit file"))?;
+    tmp.write_all(bytes)
+        .map_err(io_err("write temporary commit file"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(io_err("sync temporary commit file"))?;
+
+    let created = !parent.exists();
+    std::fs::create_dir_all(parent).map_err(io_err("create commit directory"))?;
+    let linked = std::fs::hard_link(tmp.path(), &target);
+    // The temporary file is removed when `tmp` is dropped.
+    drop(tmp);
+    match linked {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(
+                opendal::Error::new(ErrorKind::ConditionNotMatch, "commit already exists")
+                    .with_context("path", path)
+                    .set_source(err),
+            );
+        }
+        Err(err) => return Err(io_err("link commit file")(err)),
+    }
+    // Sync the parent so the new entry is durable, and any directories
+    // created for it up to the root.
+    let mut dir = Some(parent);
+    while let Some(d) = dir {
+        File::open(d)
+            .and_then(|f| f.sync_all())
+            .map_err(io_err("sync commit directory"))?;
+        if !created || d == root {
+            break;
+        }
+        dir = d.parent();
+    }
+    Ok(())
+}
+
 impl RemoteErr {
     fn objectstore_err_kind(&self) -> Option<opendal::ErrorKind> {
         if let RemoteErr::ObjectStore(err) = self {
@@ -177,13 +247,20 @@ impl RemoteConfig {
 #[derive(Debug, Clone)]
 pub struct Remote {
     store: Operator,
+    /// The root directory of a filesystem remote, where commits are
+    /// published by Graft rather than through `opendal`.
+    fs_root: Option<PathBuf>,
 }
 
 impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
+        let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
-            RemoteConfig::Fs { root } => Operator::new(Fs::default().root(&root))?.finish(),
+            RemoteConfig::Fs { root } => {
+                fs_root = Some(PathBuf::from(&root));
+                Operator::new(Fs::default().root(&root))?.finish()
+            }
             RemoteConfig::S3Compatible { bucket, prefix } => {
                 let mut builder = S3::default().bucket(&bucket);
                 if let Some(prefix) = prefix {
@@ -213,7 +290,7 @@ impl Remote {
             }
         };
 
-        Ok(Self { store })
+        Ok(Self { store, fs_root })
     }
 
     /// Streams commits by LSN in the same order as the input iterator.
@@ -287,8 +364,13 @@ impl Remote {
         }
     }
 
-    /// Atomically write a commit to the remote, returning
-    /// `RemoteErr::ObjectStore(Error::AlreadyExists)` on a collision
+    /// Atomically write a commit to the remote, returning an error for which
+    /// `RemoteErr::precondition_failed` is true if the LSN is already taken.
+    ///
+    /// A reader sees either no object or the complete commit. On the
+    /// filesystem remote `opendal` cannot give both that and create-only (it
+    /// opens the target with `O_EXCL` and then writes into it), so Graft
+    /// publishes the commit itself with `publish_fs_commit`.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit),
         fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
     )]
@@ -301,6 +383,13 @@ impl Remote {
                 commit: commit.logref(),
                 limit: MAX_COMMIT_BYTES,
             });
+        }
+        if let Some(root) = &self.fs_root {
+            let root = root.clone();
+            return tokio::task::spawn_blocking(move || publish_fs_commit(&root, &path, &bytes))
+                .await
+                .expect("publish_fs_commit task failed")
+                .map_err(RemoteErr::from);
         }
         self.store
             .write_options(
@@ -443,6 +532,7 @@ impl Remote {
             .await
             .unwrap()
             .into_iter()
+            .filter(|entry| entry.path().trim_end_matches('/') != FS_TMP_DIR)
             .map(|entry| entry.path().split("/").map(|s| s.to_string()).collect_vec())
             .collect_vec();
 
@@ -513,7 +603,7 @@ mod tests {
             .unwrap()
             .layer(HttpClientLayer::new(HttpClient::with(transport)))
             .finish();
-        Remote { store }
+        Remote { store, fs_root: None }
     }
 
     #[test]
@@ -823,6 +913,102 @@ mod tests {
             root: dir.path().to_str().unwrap().to_owned(),
         };
         check_segment_range_past_end(config.build().unwrap()).await;
+    }
+
+    fn fs_remote() -> (tempfile::TempDir, Remote) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs {
+            root: dir.path().to_str().unwrap().to_owned(),
+        };
+        let remote = config.build().unwrap();
+        (dir, remote)
+    }
+
+    /// A reader polling the filesystem remote never sees a commit object
+    /// that is empty or partly written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_commit_appears_complete() {
+        use crate::core::{PageCount, PageIdx, commit::LeafHashIndex};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, remote) = fs_remote();
+        // About 72 MiB, so the object is written in many pieces. put_commit
+        // does not validate, so the commit needs no matching page set.
+        let entries: Vec<_> = (1..=2_000_000u32)
+            .map(|i| (PageIdx::try_new(i).unwrap(), [7u8; 32]))
+            .collect();
+        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX)
+            .with_leaf_hashes(LeafHashIndex::new(&entries));
+        drop(entries);
+        let expected = commit.encode_to_bytes();
+        let target = dir
+            .path()
+            .join(RemotePath::Commit(commit.log(), commit.lsn()).build());
+
+        let done = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                loop {
+                    // Read after checking `done`, so a file published just
+                    // before the put returned is still observed.
+                    let finished = done.load(Ordering::Acquire);
+                    if let Ok(bytes) = std::fs::read(&target) {
+                        return Some(bytes);
+                    }
+                    if finished {
+                        return None;
+                    }
+                }
+            })
+        };
+        let put = {
+            let remote = remote.clone();
+            let commit = commit.clone();
+            tokio::spawn(async move { remote.put_commit(&commit).await })
+        };
+        put.await.unwrap().unwrap();
+        done.store(true, Ordering::Release);
+        let first_seen = poller.join().unwrap().expect("commit was never seen");
+        assert_eq!(
+            first_seen.len(),
+            expected.len(),
+            "first observation of the commit object was partial"
+        );
+        assert!(first_seen == expected[..]);
+        // No temporary file is left behind.
+        let tmp = dir.path().join(FS_TMP_DIR);
+        assert_eq!(std::fs::read_dir(tmp).unwrap().count(), 0);
+    }
+
+    /// Two writers racing for the same LSN: exactly one wins and the other
+    /// gets a precondition failure. Guards against an overwriting publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fs_concurrent_put_commit_one_winner() {
+        use crate::core::PageCount;
+        let (_dir, remote) = fs_remote();
+        let log = LogId::random();
+        for round in 0..20 {
+            let lsn = LSN::new(round + 1);
+            let a = Commit::new(log.clone(), lsn, PageCount::new(1));
+            let b = Commit::new(log.clone(), lsn, PageCount::new(2));
+            let (ra, rb) = tokio::join!(
+                tokio::spawn({
+                    let (remote, a) = (remote.clone(), a.clone());
+                    async move { remote.put_commit(&a).await }
+                }),
+                tokio::spawn({
+                    let (remote, b) = (remote.clone(), b.clone());
+                    async move { remote.put_commit(&b).await }
+                }),
+            );
+            let (winner, loser) = match (ra.unwrap(), rb.unwrap()) {
+                (Ok(()), Err(err)) => (a, err),
+                (Err(err), Ok(())) => (b, err),
+                other => panic!("round {round}: expected one winner, got {other:?}"),
+            };
+            assert!(loser.precondition_failed(), "round {round}: {loser:?}");
+            assert_eq!(remote.get_commit(&log, lsn).await.unwrap(), Some(winner));
+        }
     }
 
     #[tokio::test]

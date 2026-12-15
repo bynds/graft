@@ -387,6 +387,14 @@ page plus 1 MiB, which allows about 7 million changed pages in one commit.
 A segment larger than the remote's limit is likewise refused before its
 pages are written to the local cache.
 
+A commit is published create-only, so two writers cannot both claim an LSN,
+and a reader sees either no object or the whole commit. On the filesystem
+remote Graft publishes commits itself: it writes and syncs a temporary file
+under `root/.tmp`, hard-links it to the commit path (which fails if the path
+exists, reported as a precondition failure), removes the temporary file and
+syncs the directory. A crash leaves at most a temporary file, never a
+truncated commit that would block the LSN. Reads still go through OpenDAL.
+
 When a push is interrupted, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
@@ -581,8 +589,6 @@ Signed commits and independently pinned log heads are future work.
 - **Malformed page sets** -- the page set library can panic on a malformed
   encoding. Containment relies on `catch_unwind`, which works only when
   panics unwind. A build with `panic = "abort"` would terminate instead.
-- **Filesystem remote** -- the filesystem backend writes a commit object in
-  place, so a reader can observe a partially written commit.
 - **Push across a soft truncate** -- a push combines the unpushed local
   commits and keeps only pages within the final page count. Pages beyond it,
   hidden by a soft truncate, are dropped from the pushed commit. Growing the
