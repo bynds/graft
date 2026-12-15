@@ -166,9 +166,11 @@ struct FsRemote {
     /// to the root, this remote has synced. Who created a directory does not
     /// matter: one created by another writer that stopped before syncing it
     /// is synced here on first use.
+    #[cfg_attr(not(unix), allow(dead_code))]
     durable_dirs: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Every directory synced, in order, so tests can observe the syncs.
     #[cfg(test)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     synced: std::sync::Mutex<Vec<PathBuf>>,
 }
 
