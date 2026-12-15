@@ -1955,7 +1955,7 @@ mod tests {
         }
         let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
         let commit = Commit::new(log.clone(), LSN::FIRST, page_count)
-            .with_segment_idx(Some(SegmentIdx::new(sid.clone(), pageset)))
+            .with_segment_idx(Some(SegmentIdx::new(sid, pageset)))
             .with_commit_hash(Some(hash))
             .with_leaf_hashes(leaves);
         {

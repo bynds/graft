@@ -812,7 +812,7 @@ mod tests {
         let fork = runtime.volume_from_snapshot(&snapshot).unwrap();
         runtime.volume_push(fork.vid.clone()).unwrap();
         assert!(on_remote(&remote, &fork.remote, LSN::FIRST));
-        let reader = runtime.volume_reader(fork.vid.clone()).unwrap();
+        let reader = runtime.volume_reader(fork.vid).unwrap();
         use crate::volume_reader::VolumeRead;
         assert_eq!(
             reader.read_page(PageIdx::must_new(2)).unwrap(),
@@ -939,7 +939,7 @@ mod tests {
         );
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime =
-            crate::rt::runtime::Runtime::new(remote.clone(), storage.clone(), None, false)
+            crate::rt::runtime::Runtime::new(remote, storage.clone(), None, false)
                 .unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         let write = {
@@ -957,7 +957,6 @@ mod tests {
         let publications = Arc::new(AtomicUsize::new(0));
         {
             let publications = publications.clone();
-            let write = write.clone();
             crate::remote::test_hooks::set_before_fs_publish(dir.path(), move || {
                 let n = publications.fetch_add(1, SeqCst) + 1;
                 if n <= 5 {
