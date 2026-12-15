@@ -1200,6 +1200,146 @@ mod tests {
         assert!(polled <= 2, "read {polled} parts of {PART} bytes");
     }
 
+    /// A fetch chunk that cannot take a commit carries it into the next
+    /// chunk instead of requesting it again. Otherwise a remote can serve a
+    /// Merkle-bearing copy that never reaches verification, then a stripped
+    /// copy that is stored as legacy.
+    #[cfg(feature = "testutil")]
+    #[test]
+    fn deferred_commit_is_not_requested_again() {
+        use crate::{
+            core::{PageIdx, commit::LeafHashIndex, page::Page},
+            local::fjall_storage::FjallStorage,
+            rt::runtime::Runtime,
+            volume_writer::VolumeWrite,
+        };
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::Mutex;
+
+        /// Serves each object's versions in turn, keeping the last.
+        #[derive(Clone, Default)]
+        struct VersionedS3 {
+            objects: Arc<Mutex<HashMap<String, VecDeque<Bytes>>>>,
+            gets: Arc<Mutex<Vec<String>>>,
+        }
+        impl HttpFetch for VersionedS3 {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::GET);
+                let path = req.uri().path().to_owned();
+                self.gets.lock().unwrap().push(path.clone());
+                let mut objects = self.objects.lock().unwrap();
+                let found = objects
+                    .iter_mut()
+                    .find(|(key, _)| path.ends_with(key.as_str()))
+                    .map(|(_, versions)| {
+                        if versions.len() > 1 {
+                            versions.pop_front().unwrap()
+                        } else {
+                            versions[0].clone()
+                        }
+                    });
+                let response = http::Response::builder();
+                Ok(match found {
+                    Some(bytes) => {
+                        let len = bytes.len() as u64;
+                        response
+                            .status(http::StatusCode::OK)
+                            .header(http::header::CONTENT_LENGTH, len)
+                            .body(HttpBody::new(
+                                stream::once(future::ready(Ok(Buffer::from(bytes)))),
+                                Some(len),
+                            ))
+                            .unwrap()
+                    }
+                    None => response
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(HttpBody::new(stream::empty(), Some(0)))
+                        .unwrap(),
+                })
+            }
+        }
+
+        // Four commits from an honest writer.
+        let source = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let writer = Runtime::new(
+            source,
+            Arc::new(FjallStorage::open_temporary().unwrap()),
+            None,
+            false,
+        )
+        .unwrap();
+        let volume = writer.volume_open(None, None, None).unwrap();
+        for fill in 1..=4u8 {
+            let mut tx = writer.volume_writer(volume.vid.clone()).unwrap();
+            tx.write_page(PageIdx::FIRST, Page::test_filled(fill))
+                .unwrap();
+            tx.commit().unwrap();
+            writer.volume_push(volume.vid.clone()).unwrap();
+        }
+        let log = volume.remote;
+        let commit = |lsn| writer.get_commit(&log, LSN::new(lsn)).unwrap().unwrap();
+        let strip = |commit: Commit| {
+            commit
+                .with_leaf_hashes(LeafHashIndex::default())
+                .with_leaf_hashes_required(false)
+        };
+        assert!(commit(1).is_checkpoint());
+
+        // LSN 1 to 3 are legacy, so the log has no boundary. LSN 4 names the
+        // checkpoint at LSN 1. Its first copy carries a valid Merkle binding,
+        // and any later one is stripped.
+        let fourth = commit(4).with_checkpoints([LSN::FIRST].into_iter().collect());
+        let fake = VersionedS3::default();
+        {
+            let mut objects = fake.objects.lock().unwrap();
+            for lsn in 1..=3 {
+                objects.insert(
+                    RemotePath::Commit(&log, LSN::new(lsn)).build(),
+                    [strip(commit(lsn)).encode_to_bytes()].into(),
+                );
+            }
+            objects.insert(
+                RemotePath::Commit(&log, LSN::new(4)).build(),
+                [
+                    fourth.encode_to_bytes(),
+                    strip(fourth.clone()).encode_to_bytes(),
+                ]
+                .into(),
+            );
+        }
+
+        // Two commits per chunk: LSN 1 and 2, then LSN 3, which leaves no
+        // room for LSN 4 and its re-fetched checkpoint.
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        storage.set_fetch_chunk_limits_for_test(2, 0);
+        let reader = Runtime::new(
+            Arc::new(s3_with_transport(fake.clone())),
+            storage,
+            None,
+            false,
+        )
+        .unwrap();
+        reader.fetch_log(log.clone(), None, None).unwrap();
+
+        let fourth_path = RemotePath::Commit(&log, LSN::new(4)).build();
+        let requests = fake
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with(&fourth_path))
+            .count();
+        assert_eq!(requests, 1, "LSN 4 was requested {requests} times");
+        assert_eq!(
+            reader.get_commit(&log, LSN::new(4)).unwrap(),
+            Some(fourth),
+            "the Merkle copy of LSN 4 is stored"
+        );
+    }
+
     #[tokio::test]
     async fn get_commit_checks_requested_identity() {
         let remote = RemoteConfig::Memory.build().unwrap();

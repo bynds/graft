@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, ops::Bound, sync::Arc};
 
 use crate::core::{
     LogId,
@@ -68,12 +68,21 @@ impl Action for FetchLog {
         let end = self.max_lsn.unwrap_or(LSN::LAST);
         // The next LSN after the last chunk this fetch stored.
         let mut resume: Option<LSN> = None;
+        // A commit the last chunk had no room for. The next chunk starts
+        // with it instead of requesting the LSN again, so the copy that was
+        // read is the copy that is verified.
+        let mut carried: Option<Commit> = None;
         loop {
-            let stored_next = storage
-                .read()
-                .latest_lsn(&self.log)?
-                .map_or(LSN::FIRST, |lsn| lsn.next());
-            let start = resume.map_or(stored_next, |resume| resume.max(stored_next));
+            let start = match &carried {
+                Some(commit) => commit.lsn,
+                None => {
+                    let stored_next = storage
+                        .read()
+                        .latest_lsn(&self.log)?
+                        .map_or(LSN::FIRST, |lsn| lsn.next());
+                    resume.map_or(stored_next, |resume| resume.max(stored_next))
+                }
+            };
             // The LSNs this chunk may hold at most. With `start` past `end`
             // the range is empty and the chunk only records the boundary.
             let range_end = start
@@ -83,7 +92,7 @@ impl Action for FetchLog {
 
             let mut chunk = Chunk::default();
             let fetched = self
-                .fetch_chunk(&remote, start, range_end, limits, &mut chunk)
+                .fetch_chunk(&remote, start, range_end, limits, &mut chunk, &mut carried)
                 .await;
             let stopped_early = match fetched {
                 Ok(stopped_early) => stopped_early,
@@ -129,6 +138,10 @@ impl FetchLog {
     /// with every older checkpoint they refer to. Returns whether the chunk
     /// was closed by a limit rather than by the end of the range or the log.
     /// On error, `chunk` holds what was fetched before it.
+    ///
+    /// A commit in `carried` (at `start`) was read by the previous chunk and
+    /// is used instead of requesting its LSN again. A commit read that this
+    /// chunk has no room for is left in `carried` for the next chunk.
     async fn fetch_chunk(
         &self,
         remote: &Remote,
@@ -136,14 +149,29 @@ impl FetchLog {
         range_end: LSN,
         (max_commits, max_bytes): (usize, usize),
         chunk: &mut Chunk,
+        carried: &mut Option<Commit>,
     ) -> Result<bool> {
         let invalid = |lsn| LogicalErr::InvalidCheckpoint {
             checkpoint: LogRef::new(self.log.clone(), lsn),
         };
         let mut targets = BTreeSet::new();
         let mut bytes = 0usize;
-        let mut commits = remote.stream_commits_ordered(&self.log, (start..=range_end).iter());
-        while let Some(commit) = commits.try_next().await? {
+        let mut next = carried.take();
+        debug_assert!(next.as_ref().is_none_or(|commit| commit.lsn == start));
+        let first = match &next {
+            Some(commit) => Bound::Excluded(commit.lsn),
+            None => Bound::Included(start),
+        };
+        let mut commits =
+            remote.stream_commits_ordered(&self.log, (first, Bound::Included(range_end)).iter());
+        loop {
+            let commit = match next.take() {
+                Some(commit) => commit,
+                None => match commits.try_next().await? {
+                    Some(commit) => commit,
+                    None => break,
+                },
+            };
             let mut new_targets = Vec::new();
             for &lsn in commit.checkpoints() {
                 if lsn > commit.lsn {
@@ -156,9 +184,10 @@ impl FetchLog {
                     new_targets.push(lsn);
                 }
             }
-            // Re-fetched checkpoints count toward the limit. Leave this
-            // commit to the next chunk if it would take this one past it.
+            // Re-fetched checkpoints count toward the limit. Carry this
+            // commit into the next chunk if it would take this one past it.
             if !chunk.commits.is_empty() && chunk.len() + 1 + new_targets.len() > max_commits {
+                *carried = Some(commit);
                 return Ok(true);
             }
             bytes = bytes.saturating_add(commit.encoded_len());
