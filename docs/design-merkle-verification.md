@@ -263,6 +263,13 @@ fetch fails before the storage step, for example on a later commit that is
 malformed, too large or unreadable: the commits read up to that point are
 checked and the boundary is recorded from them.
 
+A frame is read as a byte range of its segment. If the store returns fewer
+bytes than the frame index says, the read fails with `InvalidSegment` (on
+the filesystem backend OpenDAL reports the short read first, as an object
+store error). The in-memory backend's length is checked before the read,
+because OpenDAL's memory service panics on a range past the end of an
+object.
+
 When the client downloads a frame, it takes the page indexes from the
 expected page set, not from the segment, and looks up each expected leaf
 using the log, LSN and page index. It checks every page and stages the

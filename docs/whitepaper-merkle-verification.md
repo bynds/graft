@@ -459,6 +459,9 @@ The page indexes come from the expected page set of the commit, not from the
 segment, which stores pages in order without their indexes. A range that
 holds fewer pages than expected fails at line 7, and data after the expected
 pages fails at line 10. `CheckPage` is the comparison used in Algorithm 3.
+Line 1 itself fails, without decoding anything, when the store returns fewer
+bytes than the frame index gives for the range, as it does for a truncated
+segment object.
 
 This verify-before-store pattern ensures that corrupted or tampered pages
 never enter the local storage layer. The writes are staged in one batch

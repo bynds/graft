@@ -1152,3 +1152,49 @@ fn strict_checkout_of_unpushed_local_log() {
         Page::test_filled(0x11)
     );
 }
+
+/// A segment object shorter than its frame index says is reported as an
+/// error on read, never as a panic, and nothing from it is cached.
+#[test]
+fn truncated_segment_read_errors_without_panic() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 0x11);
+    let commit = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let seg = commit.segment_idx().unwrap();
+    let size = seg.frames[0].frame_size() as usize;
+    let full = fixture
+        .tokio
+        .block_on(fixture.remote.get_segment_range(seg.sid(), 0..size as u64))
+        .unwrap();
+    fixture
+        .tokio
+        .block_on(
+            fixture
+                .remote
+                .testonly_replace_segment(seg.sid(), full.slice(..size / 2)),
+        )
+        .unwrap();
+
+    let (reader, volume) = fixture.peer(false);
+    reader.volume_pull(volume.vid.clone()).unwrap();
+    let pages = reader.volume_reader(volume.vid).unwrap();
+    for _ in 0..2 {
+        // The second read would succeed if the first had cached anything.
+        let result = catch_unwind(AssertUnwindSafe(|| pages.read_page(PageIdx::FIRST)));
+        let result = result.expect("reading a truncated segment panicked");
+        assert!(
+            matches!(
+                result,
+                Err(GraftErr::Remote(
+                    graft::remote::RemoteErr::InvalidSegment { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+}

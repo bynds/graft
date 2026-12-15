@@ -798,13 +798,13 @@ mod tests {
             .chain([200])
             .map(|last| SegmentFrameIdx::new(1, PageIdx::try_new(last).unwrap()))
             .collect();
-        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(200))
+        let mut commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(200))
             .with_segment_idx(Some(
                 SegmentIdx::new(SegmentId::random(), pageset).with_frames(frames),
             ));
         commit.clone().validate_untrusted_with(200).unwrap();
         assert_eq!(
-            commit.clone().validate_untrusted_with(199),
+            commit.validate_untrusted_with(199),
             Err("page set is too large")
         );
     }

@@ -12,7 +12,7 @@ use opendal::{
     layers::{HttpClientLayer, RetryLayer},
     options::{ReadOptions, WriteOptions},
     raw::HttpClient,
-    services::{Fs, Memory, S3, S3_SCHEME},
+    services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -372,21 +372,43 @@ impl Remote {
         Ok(())
     }
 
-    /// Reads a byte range of a segment
+    /// Reads a byte range of a segment.
+    ///
+    /// Returns `InvalidSegment` unless exactly the requested bytes are read,
+    /// so a segment shorter than its frame index says is an error on every
+    /// backend.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self))]
     pub async fn get_segment_range(&self, sid: &SegmentId, bytes: Range<u64>) -> Result<Bytes> {
         let path = RemotePath::Segment(sid).build();
+        let short = |len: u64| RemoteErr::InvalidSegment {
+            sid: sid.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("requested bytes {bytes:?} of a segment, got {len}"),
+            ),
+        };
+        // OpenDAL's memory backend panics on a range past the end of the
+        // object instead of returning an error, so check the length first.
+        if self.store.info().scheme() == MEMORY_SCHEME {
+            let len = self.store.stat(&path).await?.content_length();
+            if bytes.end > len {
+                return Err(short(len.saturating_sub(bytes.start)));
+            }
+        }
         let buffer = self
             .store
             .read_options(
                 &path,
                 ReadOptions {
-                    range: bytes.into(),
+                    range: bytes.clone().into(),
                     concurrent: REMOTE_CONCURRENCY,
                     ..ReadOptions::default()
                 },
             )
             .await?;
+        if buffer.len() as u64 != bytes.end.saturating_sub(bytes.start) {
+            return Err(short(buffer.len() as u64));
+        }
         Ok(buffer.to_bytes())
     }
 
@@ -703,7 +725,7 @@ mod tests {
         );
 
         // A leaf index must have exactly one entry for each page.
-        let base = commit_with_pages(LSN::FIRST, PageCount::new(3), pages.clone(), 64);
+        let base = commit_with_pages(LSN::FIRST, PageCount::new(3), pages, 64);
         let entries = |n: u32| {
             (1..=n)
                 .map(|i| (PageIdx::try_new(i).unwrap(), [0u8; 32]))
@@ -770,6 +792,37 @@ mod tests {
             b"abcdef"
         );
         assert!(second.unwrap_err().precondition_failed());
+    }
+
+    async fn check_segment_range_past_end(remote: Remote) {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let sid = SegmentId::random();
+        remote
+            .put_segment(&sid, [Bytes::from_static(b"abcdef")])
+            .await
+            .unwrap();
+        assert_eq!(
+            &remote.get_segment_range(&sid, 2..6).await.unwrap()[..],
+            b"cdef"
+        );
+        for range in [0..10, 4..7, 8..10] {
+            let result = AssertUnwindSafe(remote.get_segment_range(&sid, range.clone()))
+                .catch_unwind()
+                .await;
+            let result = result.unwrap_or_else(|_| panic!("range {range:?} panicked"));
+            assert!(result.is_err(), "range {range:?}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn segment_range_past_end_is_an_error() {
+        check_segment_range_past_end(RemoteConfig::Memory.build().unwrap()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = RemoteConfig::Fs {
+            root: dir.path().to_str().unwrap().to_owned(),
+        };
+        check_segment_range_past_end(config.build().unwrap()).await;
     }
 
     #[tokio::test]
