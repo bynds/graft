@@ -384,7 +384,15 @@ impl Runtime {
         let sync_lock = self.storage().volume_sync_lock(&vid);
         let _sync_guard = self.block_on(sync_lock.lock_owned())?;
         let volume = self.inner.storage.read().volume(&vid)?;
-        self.fetch_log(volume.remote.clone(), None, None)?;
+        if let Err(err) = self.fetch_log(volume.remote.clone(), None, None) {
+            if volume.pending_commit.is_none() {
+                return Err(err);
+            }
+            let (storage, remote) = (self.inner.storage.clone(), self.inner.remote.clone());
+            return Err(self.block_on(async move {
+                RemoteCommit::diagnose_failed_recovery_fetch(&storage, &remote, &vid, err).await
+            })?);
+        }
 
         if volume.pending_commit.is_some() {
             self.storage().read_write().recover_pending_commit(&vid)?;

@@ -489,19 +489,57 @@ async fn attempt_recovery(
     if volume.pending_commit.is_some() {
         // If we have a pending commit, we need to fetch the remote log to see
         // if our pending commit already landed.
-        FetchLog {
+        let fetched = FetchLog {
             log: volume.remote.clone(),
             max_lsn: None,
             leaf_hash_min_lsn: require_leaf_hashes.then_some(LSN::FIRST),
         }
         .run(storage.clone(), remote.clone())
-        .await?;
+        .await;
+        if let Err(err) = fetched {
+            return Err(RemoteCommit::diagnose_failed_recovery_fetch(storage, remote, vid, err).await);
+        }
 
         storage.read_write().recover_pending_commit(vid)?;
         Ok(())
     } else {
         // recovery not needed
         Ok(())
+    }
+}
+
+/// Explains a fetch that failed while a pending commit awaits recovery.
+///
+/// A push left pending by a pre-Merkle writer may have landed a legacy
+/// commit that the log's policy refuses (strict mode, or a later boundary),
+/// so the fetch fails before recovery can see it. The pending LSN is read
+/// directly from the remote, for diagnosis only: if it holds that legacy
+/// push, the pending commit is dropped and `LegacyPendingCommit` returned,
+/// as recovery would after a permissive fetch. The commit is never stored.
+/// Any other case returns `err` unchanged.
+impl RemoteCommit {
+    pub(crate) async fn diagnose_failed_recovery_fetch(
+        storage: &Arc<FjallStorage>,
+        remote: &Arc<Remote>,
+        vid: &VolumeId,
+        err: GraftErr,
+    ) -> GraftErr {
+        let Ok(volume) = storage.read().volume(vid) else {
+            return err;
+        };
+        let Some(pending) = volume.pending_commit.filter(|pending| !pending.merkle) else {
+            return err;
+        };
+        match remote.get_commit(&volume.remote, pending.commit).await {
+            Ok(Some(landed)) => match storage
+                .read_write()
+                .refuse_landed_legacy_pending(vid, &landed)
+            {
+                Ok(()) => err,
+                Err(diagnosis) => diagnosis.into(),
+            },
+            _ => err,
+        }
     }
 }
 
@@ -778,5 +816,77 @@ mod tests {
             runtime.volume_snapshot(&fork.vid).unwrap().page_count,
             PageCount::new(1)
         );
+    }
+
+    /// A push left pending by a pre-Merkle writer whose commit landed, seen
+    /// by a strict runtime before that commit was fetched. Recovery and pull
+    /// cannot admit the legacy commit to strict history, but they still
+    /// recognise it and report `LegacyPendingCommit`, dropping the pending
+    /// record, instead of failing the fetch on every attempt.
+    #[test]
+    fn strict_recovery_reports_landed_legacy_push() {
+        use crate::{core::commit_hash::CommitHash, volume::PendingCommit};
+
+        type Call = fn(&crate::rt::runtime::Runtime, VolumeId) -> Result<(), GraftErr>;
+        let calls: [(&str, Call); 2] = [
+            ("push", |runtime, vid| runtime.volume_push(vid)),
+            ("pull", |runtime, vid| runtime.volume_pull(vid)),
+        ];
+        let mut failures = vec![];
+        for (name, call) in calls {
+            let (storage, remote, runtime, volume) = runtime_and_volume(true);
+            let snapshot = storage.read().snapshot(&volume.vid).unwrap();
+            let pages = BTreeMap::from([(PageIdx::FIRST, Page::test_filled(1))]);
+            storage
+                .read_write()
+                .commit(&volume.vid, snapshot, PageCount::new(1), pages)
+                .unwrap();
+            // The pre-Merkle writer's record, and its commit on the remote.
+            let hash = CommitHash::testonly_random();
+            let mut batch = storage.batch();
+            batch.write_volume(
+                storage
+                    .read()
+                    .volume(&volume.vid)
+                    .unwrap()
+                    .with_pending_commit(Some(PendingCommit {
+                        local: LSN::FIRST,
+                        commit: LSN::FIRST,
+                        commit_hash: hash.clone(),
+                        merkle: false,
+                    })),
+            );
+            batch.commit().unwrap();
+            let landed = Commit::new(volume.remote.clone(), LSN::FIRST, PageCount::new(1))
+                .with_commit_hash(Some(hash));
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(remote.testonly_replace_commit(&landed))
+                .unwrap();
+
+            let result = call(&runtime, volume.vid.clone());
+            let after = storage.read().volume(&volume.vid).unwrap();
+            let stored = storage
+                .read()
+                .get_commit(&volume.remote, LSN::FIRST)
+                .unwrap();
+            let reported = matches!(
+                &result,
+                Err(GraftErr::Logical(LogicalErr::LegacyPendingCommit { vid, commit }))
+                    if *vid == volume.vid && commit.lsn == LSN::FIRST
+            );
+            if !reported || after.pending_commit.is_some() || after.sync.is_some() || stored.is_some()
+            {
+                failures.push(format!(
+                    "{name}: {result:?}, pending={:?}, sync={:?}, stored={}",
+                    after.pending_commit,
+                    after.sync,
+                    stored.is_some()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

@@ -436,6 +436,15 @@ impl FjallStorage {
     }
 }
 
+/// Whether `landed` is the commit a pre-Merkle writer prepared as `pending`:
+/// its hash, and no Merkle binding this build could check.
+fn is_legacy_landing(pending: &PendingCommit, landed: &Commit) -> bool {
+    !pending.merkle
+        && landed.commit_hash() == Some(&pending.commit_hash)
+        && landed.leaf_hashes.is_empty()
+        && !landed.leaf_hashes_required
+}
+
 /// Where the leaf hashes of a stored commit's pages are, if anywhere.
 #[derive(Debug, Clone)]
 pub(crate) enum PageHashes {
@@ -1507,6 +1516,37 @@ impl<'a> ReadWriteGuard<'a> {
             .insert(volume.vid.clone(), volume.with_pending_commit(None))
     }
 
+    /// Recognises a pending push of a pre-Merkle writer that landed as
+    /// `landed`, read directly from the remote because the log's policy will
+    /// not admit it to fetched history. If it is that push, the pending
+    /// commit is dropped and `LegacyPendingCommit` returned, as recovery does
+    /// for a fetched copy. `landed` is never stored. Otherwise nothing
+    /// changes and this returns `Ok`.
+    pub fn refuse_landed_legacy_pending(
+        self,
+        vid: &VolumeId,
+        landed: &Commit,
+    ) -> Result<(), FjallStorageErr> {
+        let volume = self.read.volume(vid)?;
+        let Some(pending) = &volume.pending_commit else {
+            return Ok(());
+        };
+        if landed.log != volume.remote
+            || landed.lsn != pending.commit
+            || !is_legacy_landing(pending, landed)
+        {
+            return Ok(());
+        }
+        self.drop_pending_commit(&volume.vid)?;
+        tracing::warn!(
+            "volume {} has a pending push from a pre-Merkle writer that landed at {}/{}; not completing it",
+            volume.vid,
+            volume.remote,
+            pending.commit
+        );
+        Err(LogicalErr::LegacyPendingCommit { vid: volume.vid, commit: landed.logref() }.into())
+    }
+
     /// Attempt to recover a pending commit by checking to see if it's included in the remote log.
     /// There are three outcomes:
     /// 1. the remote log contains a commit with the pending LSN and commit hash -> `remote_commit_success`
@@ -1534,12 +1574,7 @@ impl<'a> ReadWriteGuard<'a> {
                     tracing::debug!("recovery success");
                     Ok(())
                 }
-                Some(commit)
-                    if !pending.merkle
-                        && commit.commit_hash() == Some(&pending.commit_hash)
-                        && commit.leaf_hashes.is_empty()
-                        && !commit.leaf_hashes_required =>
-                {
+                Some(commit) if is_legacy_landing(&pending, &commit) => {
                     // Case 2a: the commit landed, but it was prepared by a
                     // pre-Merkle writer and has no binding this build can
                     // check. Refuse it as divergence is refused, with an
