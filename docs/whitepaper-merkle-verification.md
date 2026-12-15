@@ -724,7 +724,15 @@ object larger than 256 MiB is refused, on read and on write. The commit must
 name the requested log and LSN. Before anything else uses it, its structure
 is validated: the page set must be strictly increasing from 1, and the frame
 index must consist of non-empty frames that partition the page set, with
-sizes that sum without overflow. Decoding and validation run under
+sizes that sum without overflow. Pages are counted while the set is read,
+since a compact encoding can describe billions of pages in a few bytes and
+its stored cardinality is not trusted; validation stops once the commit names
+more than about 7.46 million pages (256 MiB divided by 36 bytes of leaf index
+per page) or a frame holds more than 64 pages. The last page must lie within
+the commit's page count, a nonempty leaf index must have one entry per page,
+and the checkpoint list must be strictly increasing, at most 16 entries long
+and name no later LSN. A commit that lists itself as a checkpoint must
+contain every page of the volume. Decoding and validation run under
 `catch_unwind`, because the page-set library can panic on a malformed
 encoding, and a panic is reported as an invalid commit (Section 7.6).
 

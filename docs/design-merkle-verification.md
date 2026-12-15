@@ -229,9 +229,19 @@ A commit object larger than 256 MiB is refused on read and on write
 (`CommitTooLarge`). A commit read from the remote must name the requested log
 and LSN. It is structurally validated before use (`validate_untrusted`): the
 page set is strictly increasing from 1, and the frames are non-empty,
-partition the page set, and have sizes that sum without overflow. Decoding
-and validation run under `catch_unwind`, and a panic is reported as
-`InvalidCommit`.
+partition the page set, and have sizes that sum without overflow. Pages are
+counted as they are read, because a compact page set can name billions of
+pages in a few bytes and its encoded cardinality is not trusted. The walk
+stops with `InvalidCommit` as soon as the commit names more than
+`MAX_COMMIT_PAGES` pages (256 MiB / 36, about 7.46 million, the most a
+commit within the size limit can carry leaf hashes for) or a frame holds
+more than 64 pages (the writer's frame size). The last page must be within
+the commit's page count, and a nonempty leaf index must have exactly one
+entry for each page, in the same order. The checkpoint list is strictly
+increasing, names no LSN after the commit's own, and has at most 16
+entries; a commit that lists its own LSN must contain every page from 1 to
+its page count. Decoding and validation run under `catch_unwind`, and a
+panic is reported as `InvalidCommit`.
 
 When a client fetches commit metadata, it validates the leaf indexes, page
 sets and commit bindings before storing the batch. The page indexes in the

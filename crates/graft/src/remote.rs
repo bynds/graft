@@ -25,6 +25,14 @@ const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// bytes of leaf index per changed page, so this allows about 7 million
 /// changed pages in one commit.
 pub(crate) const MAX_COMMIT_BYTES: u64 = 256 * 1024 * 1024;
+/// Most pages one commit may name. A commit published by this client holds
+/// a 36 byte leaf index entry per page, so no commit within
+/// `MAX_COMMIT_BYTES` can name more.
+pub(crate) const MAX_COMMIT_PAGES: usize =
+    (MAX_COMMIT_BYTES / crate::core::commit::LEAF_HASH_ENTRY_SIZE as u64) as usize;
+/// Most entries in a commit's checkpoint list. Writers list at most the
+/// commit's own LSN; each entry costs a reader one re-fetch.
+pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
 
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
@@ -546,6 +554,183 @@ mod tests {
             assert_eq!(stored.leaf_hashes.is_empty(), !with_pages);
             assert_eq!(stored.is_checkpoint(), with_pages);
         }
+    }
+
+    fn decode_local(commit: &Commit) -> Result<Commit> {
+        let logref = commit.logref();
+        decode_untrusted_commit(commit.encode_to_bytes(), move || logref.clone())
+    }
+
+    fn commit_with_pages(
+        lsn: LSN,
+        page_count: crate::core::PageCount,
+        pages: crate::core::pageset::PageSet,
+        frame_pages: usize,
+    ) -> Commit {
+        use crate::core::commit::{SegmentFrameIdx, SegmentIdx};
+        let values: Vec<_> = pages.iter().collect();
+        let frames = values
+            .chunks(frame_pages)
+            .map(|chunk| SegmentFrameIdx::new(1, *chunk.last().unwrap()))
+            .collect();
+        Commit::new(LogId::random(), lsn, page_count).with_segment_idx(Some(
+            SegmentIdx::new(SegmentId::random(), pages).with_frames(frames),
+        ))
+    }
+
+    #[test]
+    fn huge_compact_pageset_rejected_quickly() {
+        use crate::core::{
+            PageCount, PageIdx,
+            commit::{SegmentFrameIdx, SegmentIdx},
+            pageset::PageSet,
+        };
+        let commit =
+            Commit::new(LogId::random(), LSN::FIRST, PageCount::MAX).with_segment_idx(Some(
+                SegmentIdx::new(
+                    SegmentId::random(),
+                    PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST),
+                )
+                .with_frames(
+                    [SegmentFrameIdx::new(1, PageIdx::LAST)]
+                        .into_iter()
+                        .collect(),
+                ),
+            ));
+        let bytes = commit.encode_to_bytes();
+        assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
+        let logref = commit.logref();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(decode_untrusted_commit(bytes, move || logref.clone()));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("decoding a compact page set of 4 billion pages did not finish in 5s");
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn frame_with_too_many_pages_rejected() {
+        use crate::core::{PageCount, PageIdx, pageset::PageSet};
+        let range = |n| PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(n).unwrap());
+        // A frame of exactly 64 pages is what the writer produces.
+        let ok = commit_with_pages(LSN::FIRST, PageCount::new(128), range(128), 64);
+        decode_local(&ok).unwrap();
+        let bad = commit_with_pages(LSN::FIRST, PageCount::new(65), range(65), 65);
+        let result = decode_local(&bad);
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_list_structure_rejected() {
+        use crate::core::{PageCount, PageIdx, pageset::PageSet};
+        use thin_vec::ThinVec;
+        let lsn = LSN::new(3);
+        let full = || {
+            commit_with_pages(
+                lsn,
+                PageCount::new(3),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(3).unwrap()),
+                64,
+            )
+        };
+        let partial = || {
+            commit_with_pages(
+                lsn,
+                PageCount::new(3),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(2).unwrap()),
+                64,
+            )
+        };
+        let lsns = |v: &[u64]| v.iter().map(|&n| LSN::new(n)).collect::<ThinVec<_>>();
+
+        // What writers produce, and an announcement of older checkpoints.
+        let accepted = [
+            full().with_checkpoints(lsns(&[3])),
+            full().with_checkpoints(lsns(&[1, 3])),
+            partial(),
+            partial().with_checkpoints(lsns(&[1, 2])),
+            Commit::new(LogId::random(), lsn, PageCount::ZERO).with_checkpoints(lsns(&[3])),
+        ];
+        for commit in accepted {
+            decode_local(&commit).unwrap_or_else(|err| panic!("{commit:?}: {err}"));
+        }
+
+        let too_long: Vec<u64> = (1..=MAX_COMMIT_CHECKPOINTS as u64 + 1).collect();
+        let rejected = [
+            ("not increasing", partial().with_checkpoints(lsns(&[2, 1]))),
+            ("duplicate", partial().with_checkpoints(lsns(&[2, 2]))),
+            ("forward reference", partial().with_checkpoints(lsns(&[4]))),
+            ("too long", partial().with_checkpoints(lsns(&too_long))),
+            (
+                "self checkpoint with missing page",
+                partial().with_checkpoints(lsns(&[3])),
+            ),
+            (
+                "self checkpoint without pages",
+                Commit::new(LogId::random(), lsn, PageCount::new(3)).with_checkpoints(lsns(&[3])),
+            ),
+        ];
+        for (case, commit) in rejected {
+            let result = decode_local(&commit);
+            assert!(
+                matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+                "{case}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_beyond_page_count_rejected() {
+        use crate::core::{PageCount, PageIdx, commit::LeafHashIndex, pageset::PageSet};
+        let pages = PageSet::from_range(PageIdx::FIRST..=PageIdx::try_new(3).unwrap());
+        let result = decode_local(&commit_with_pages(
+            LSN::FIRST,
+            PageCount::new(2),
+            pages.clone(),
+            64,
+        ));
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+            "{result:?}"
+        );
+
+        // A leaf index must have exactly one entry for each page.
+        let base = commit_with_pages(LSN::FIRST, PageCount::new(3), pages.clone(), 64);
+        let entries = |n: u32| {
+            (1..=n)
+                .map(|i| (PageIdx::try_new(i).unwrap(), [0u8; 32]))
+                .collect::<Vec<_>>()
+        };
+        decode_local(
+            &base
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::new(&entries(3))),
+        )
+        .unwrap();
+        for n in [2, 4] {
+            let commit = base
+                .clone()
+                .with_leaf_hashes(LeafHashIndex::new(&entries(n)));
+            let result = decode_local(&commit);
+            assert!(
+                matches!(result, Err(RemoteErr::InvalidCommit { .. })),
+                "{n} entries: {result:?}"
+            );
+        }
+        let no_pages = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(3))
+            .with_leaf_hashes(LeafHashIndex::new(&entries(1)));
+        assert!(matches!(
+            decode_local(&no_pages),
+            Err(RemoteErr::InvalidCommit { .. })
+        ));
     }
 
     #[tokio::test]

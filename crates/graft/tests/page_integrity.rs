@@ -312,9 +312,11 @@ fn flagged_empty_commit_checks_hash_and_establishes_boundary() {
         .get_commit(&fixture.log, LSN::FIRST)
         .unwrap()
         .unwrap();
+    // Without its pages the commit is no longer a checkpoint.
     let empty = with_pages
         .clone()
         .with_segment_idx(None)
+        .with_checkpoints(Default::default())
         .with_leaf_hashes(Default::default());
     fixture.replace(&empty);
     let (reader, _) = fixture.peer(false);
@@ -365,7 +367,8 @@ fn checkpoint_refetch_preserves_stored_commit() {
         .get_commit(&fixture.log, first.lsn.next())
         .unwrap()
         .unwrap();
-    second.checkpoints.push(first.lsn);
+    // Checkpoint lists are strictly increasing.
+    second.checkpoints.insert(0, first.lsn);
     fixture.replace(&second);
 
     let mut changed_segment = first.clone();
@@ -422,9 +425,12 @@ fn invalid_checkpoint_reference_rolls_back_fetch() {
     first.checkpoints.push(first.lsn.next());
     fixture.replace(&first);
     let (reader, volume) = fixture.peer(false);
+    // A forward reference is refused when the commit is decoded.
     assert!(matches!(
         reader.fetch_log(fixture.log.clone(), None, None),
-        Err(GraftErr::Logical(LogicalErr::InvalidCheckpoint { .. }))
+        Err(GraftErr::Remote(
+            graft::remote::RemoteErr::InvalidCommit { .. }
+        ))
     ));
     assert!(
         reader
@@ -452,7 +458,8 @@ fn strict_hydration_checks_previously_cached_empty_commit() {
         .unwrap()
         .with_leaf_hashes_required(false)
         .with_leaf_hashes(Default::default())
-        .with_segment_idx(None);
+        .with_segment_idx(None)
+        .with_checkpoints(Default::default());
     fixture.replace(&legacy);
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
     let permissive = fixture.runtime(storage.clone(), false);
@@ -670,13 +677,19 @@ fn relabel_beyond_page_count_rejected_at_pull() {
     let (writer, volume) = fixture.peer(false);
     push_pages(&writer, &volume, &[(1, 0x11)]);
     push_pages(&writer, &volume, &[(1, 0x22)]);
-    // Page 2 is beyond the page count of 1, so it is never read.
+    // Page 2 is beyond the page count of 1, so it is never read. Such a
+    // commit is refused when it is decoded, before the Merkle check.
     fixture.replace(&relabel_second_commit(&fixture, &writer, 2));
-    let err = pull_rejected(&fixture, 2);
+    let (reader, volume) = fixture.peer(true);
+    let result = reader.volume_pull(volume.vid);
     assert!(
-        matches!(err, LogicalErr::InvalidMerkleCommit { ref commit } if commit.lsn() == LSN::FIRST.next()),
-        "{err:?}"
+        matches!(result, Err(GraftErr::Remote(graft::remote::RemoteErr::InvalidCommit { ref commit, .. }))
+            if commit.lsn() == LSN::FIRST.next()),
+        "{result:?}"
     );
+    for lsn in [LSN::FIRST, LSN::FIRST.next()] {
+        assert!(reader.get_commit(&fixture.log, lsn).unwrap().is_none());
+    }
 }
 
 #[test]
