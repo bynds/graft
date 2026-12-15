@@ -17,7 +17,7 @@ use futures::{
 use opendal::{
     ErrorKind, Operator,
     layers::{HttpClientLayer, RetryLayer},
-    options::{ReadOptions, WriteOptions},
+    options::{ReaderOptions, WriteOptions},
     raw::HttpClient,
     services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
 };
@@ -88,6 +88,13 @@ pub enum RemoteErr {
     SegmentTooLarge {
         sid: SegmentId,
         size: u64,
+        limit: u64,
+    },
+
+    #[error("Read of bytes {bytes:?} of segment {sid} exceeds the {limit} byte limit")]
+    SegmentReadTooLarge {
+        sid: SegmentId,
+        bytes: Range<u64>,
         limit: u64,
     },
 
@@ -499,6 +506,15 @@ impl Remote {
     /// backend.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self))]
     pub async fn get_segment_range(&self, sid: &SegmentId, bytes: Range<u64>) -> Result<Bytes> {
+        // A commit validated on fetch names frames of at most
+        // `FRAME_MAX_BYTES`, but a row stored by an older build may not.
+        if bytes.end.saturating_sub(bytes.start) > segment::SEGMENT_READ_MAX_BYTES {
+            return Err(RemoteErr::SegmentReadTooLarge {
+                sid: sid.clone(),
+                bytes,
+                limit: segment::SEGMENT_READ_MAX_BYTES,
+            });
+        }
         let path = RemotePath::Segment(sid).build();
         let short = |len: u64| RemoteErr::InvalidSegment {
             sid: sid.clone(),
@@ -515,21 +531,44 @@ impl Remote {
                 return Err(short(len.saturating_sub(bytes.start)));
             }
         }
-        let buffer = self
+        // Read the parts as they arrive and stop as soon as they exceed the
+        // range, so a response larger than requested is never collected.
+        let expected = bytes.end.saturating_sub(bytes.start);
+        let mut stream = self
             .store
-            .read_options(
+            .reader_options(
                 &path,
-                ReadOptions {
-                    range: bytes.clone().into(),
+                ReaderOptions {
                     concurrent: REMOTE_CONCURRENCY,
-                    ..ReadOptions::default()
+                    ..ReaderOptions::default()
                 },
             )
+            .await?
+            .into_stream(bytes.clone())
             .await?;
-        if buffer.len() as u64 != bytes.end.saturating_sub(bytes.start) {
-            return Err(short(buffer.len() as u64));
+        let mut parts = Vec::new();
+        let mut len = 0u64;
+        while let Some(part) = stream.try_next().await? {
+            len = len.saturating_add(part.len() as u64);
+            if len > expected {
+                return Err(RemoteErr::InvalidSegment {
+                    sid: sid.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("requested bytes {bytes:?} of a segment, got more"),
+                    ),
+                });
+            }
+            parts.push(part);
         }
-        Ok(buffer.to_bytes())
+        if len != expected {
+            return Err(short(len));
+        }
+        Ok(parts
+            .into_iter()
+            .flatten()
+            .collect::<opendal::Buffer>()
+            .to_bytes())
     }
 
     /// Test-only: replace a segment's raw bytes in remote storage.
@@ -1055,6 +1094,65 @@ mod tests {
             decode_local(&no_pages),
             Err(RemoteErr::InvalidCommit { .. })
         ));
+    }
+
+    /// A read never requests more than `SEGMENT_READ_MAX_BYTES`, whatever a
+    /// stored commit's frame index says.
+    #[tokio::test]
+    async fn segment_read_beyond_the_limit_refused() {
+        use segment::SEGMENT_READ_MAX_BYTES;
+        let remote = RemoteConfig::Memory.build().unwrap();
+        let sid = SegmentId::random();
+        let len = SEGMENT_READ_MAX_BYTES + 1;
+        remote
+            .put_segment(&sid, [Bytes::from(vec![0u8; len as usize])])
+            .await
+            .unwrap();
+        let fits = remote.get_segment_range(&sid, 1..len).await.unwrap();
+        assert_eq!(fits.len() as u64, SEGMENT_READ_MAX_BYTES);
+        let result = remote.get_segment_range(&sid, 0..len).await;
+        assert!(
+            matches!(result, Err(RemoteErr::SegmentReadTooLarge { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A server that answers a range request with more than the range is
+    /// read only until it exceeds the range.
+    #[tokio::test]
+    async fn oversized_segment_response_not_collected() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const PART: usize = 64 * 1024;
+        const PARTS: usize = 64;
+        struct IgnoresRange(Arc<AtomicUsize>);
+        impl HttpFetch for IgnoresRange {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::GET);
+                let polled = self.0.clone();
+                let body = stream::iter(0..PARTS).map(move |_| {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                    Ok(Buffer::from(vec![0u8; PART]))
+                });
+                Ok(http::Response::builder()
+                    .status(http::StatusCode::PARTIAL_CONTENT)
+                    .body(HttpBody::new(body, None))
+                    .unwrap())
+            }
+        }
+        let polled = Arc::new(AtomicUsize::new(0));
+        let remote = s3_with_transport(IgnoresRange(polled.clone()));
+        let result = remote
+            .get_segment_range(&SegmentId::random(), 0..PART as u64)
+            .await;
+        assert!(
+            matches!(result, Err(RemoteErr::InvalidSegment { .. })),
+            "{result:?}"
+        );
+        let polled = polled.load(Ordering::SeqCst);
+        assert!(polled <= 2, "read {polled} parts of {PART} bytes");
     }
 
     #[tokio::test]

@@ -17,7 +17,10 @@ use crate::core::{
     pageset::PageSet,
 };
 use crate::derive_newtype_proxy;
-use crate::remote::{MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_PAGES, segment::FRAME_MAX_PAGES};
+use crate::remote::{
+    MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_PAGES,
+    segment::{FRAME_MAX_BYTES, FRAME_MAX_PAGES, SEGMENT_READ_MAX_BYTES},
+};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
 pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
@@ -601,7 +604,7 @@ impl SegmentIdx {
     /// number of pages read.
     ///
     /// The frame index must partition the page set into non-empty frames of
-    /// at most `FRAME_MAX_PAGES` pages whose sizes sum without overflow. The
+    /// at most `FRAME_MAX_PAGES` pages and `FRAME_MAX_BYTES` bytes. The
     /// walk stops as soon as a page exceeds `max_pages` or a frame's limit,
     /// so its cost is bounded whatever the encoding claims.
     fn rebuild_untrusted(&mut self, max_pages: usize) -> Result<usize, &'static str> {
@@ -610,6 +613,11 @@ impl SegmentIdx {
         for frame in &self.frames {
             if frame.frame_size == 0 {
                 return Err("empty frame");
+            }
+            // Frame sizes are outside the Merkle binding, and a page read
+            // requests its whole frame.
+            if frame.frame_size > FRAME_MAX_BYTES {
+                return Err("frame is larger than a written frame");
             }
             total = total
                 .checked_add(frame.frame_size)
@@ -753,10 +761,13 @@ impl SegmentRangeRef {
     }
 
     /// Attempt to coalesce two frame refs together.
-    /// Returns the two frame refs unmodified if coalescing is impossible.
+    /// Returns the two frame refs unmodified if coalescing is impossible,
+    /// including when the result would exceed `SEGMENT_READ_MAX_BYTES`.
     #[allow(clippy::result_large_err)]
     pub fn coalesce(self, other: Self) -> Result<Self, (Self, Self)> {
-        if self.sid != other.sid {
+        if self.sid != other.sid
+            || self.size().saturating_add(other.size()) > SEGMENT_READ_MAX_BYTES
+        {
             return Err((self, other));
         }
 
@@ -784,6 +795,54 @@ mod tests {
     use test_log::test;
 
     use super::*;
+
+    fn one_page_commit(frame_size: u64) -> Commit {
+        let frames = [SegmentFrameIdx::new(frame_size, pageidx!(1))]
+            .into_iter()
+            .collect();
+        Commit::new(LogId::random(), LSN::FIRST, PageCount::new(1)).with_segment_idx(Some(
+            SegmentIdx::new(
+                SegmentId::random(),
+                PageSet::from_range(pageidx!(1)..=pageidx!(1)),
+            )
+            .with_frames(frames),
+        ))
+    }
+
+    /// A frame names the bytes one page read requests. Its size is outside
+    /// the Merkle binding, so validation bounds it by what a writer produces.
+    #[test]
+    fn frame_larger_than_any_written_frame_rejected() {
+        one_page_commit(FRAME_MAX_BYTES)
+            .validate_untrusted()
+            .unwrap();
+        for size in [FRAME_MAX_BYTES + 1, 4 << 30] {
+            assert_eq!(
+                one_page_commit(size).validate_untrusted(),
+                Err("frame is larger than a written frame"),
+                "{size} byte frame"
+            );
+        }
+    }
+
+    /// Coalescing adjacent frames stops before a read exceeds
+    /// `SEGMENT_READ_MAX_BYTES`.
+    #[test]
+    fn coalesced_read_is_bounded() {
+        let sid = SegmentId::random();
+        let range = |bytes: Range<u64>, page: u32| SegmentRangeRef {
+            sid: sid.clone(),
+            bytes,
+            pageset: PageSet::from_range(
+                PageIdx::try_new(page).unwrap()..=PageIdx::try_new(page).unwrap(),
+            ),
+        };
+        let half = SEGMENT_READ_MAX_BYTES / 2;
+        let fits = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES, 2));
+        assert_eq!(fits.unwrap().size(), SEGMENT_READ_MAX_BYTES);
+        let over = range(0..half, 1).coalesce(range(half..SEGMENT_READ_MAX_BYTES + 1, 2));
+        assert!(over.is_err());
+    }
 
     #[test]
     fn leaf_index_rejects_page_zero() {
