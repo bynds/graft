@@ -9,12 +9,10 @@ use thin_vec::ThinVec;
 use crate::LogicalErr;
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
-    commit_hash::{
-        Blake3Algorithm, CommitHash, CommitHashBuilder, CommitMetadata, compute_leaf_hash,
-        compute_merkle_node,
-    },
+    commit_hash::{CommitHash, CommitMetadata, compute_leaf_hash, compute_merkle_node},
     logref::LogRef,
     lsn::LSN,
+    merkle,
     page::Page,
     pageset::PageSet,
 };
@@ -375,15 +373,13 @@ impl Commit {
             }
             nodes.push(compute_merkle_node(pageidx, &hash));
         }
-        let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&nodes)
-            .root()
-            .ok_or_else(invalid)?;
+        let root = merkle::root_in_place(nodes).ok_or_else(invalid)?;
         let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
         Ok(CommitHash::from_root(metadata.as_bytes(), &root))
     }
 
     fn empty_merkle_hash(&self) -> CommitHash {
-        CommitHashBuilder::new(self.log.clone(), self.lsn, self.page_count, PageCount::ZERO).build()
+        CommitHash::empty(self.log.clone(), self.lsn, self.page_count)
     }
 
     /// Moves this commit to a new log and LSN, as a fork does.

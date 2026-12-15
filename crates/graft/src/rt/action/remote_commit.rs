@@ -322,7 +322,6 @@ fn build_segment(
         plan.commit_ref.log().clone(),
         plan.commit_ref.lsn(),
         plan.page_count,
-        PageCount::new(pages.len() as u32),
     );
 
     let sid = SegmentId::random();
@@ -345,7 +344,12 @@ fn build_segment(
         batch.write_page(sid.clone(), pageidx, page);
     }
 
-    let (commit_hash, leaf_hashes) = commithash_builder.build_with_leaf_hashes();
+    // Every page was checked against the plan's page count above, so this
+    // fails only on a bug. Refuse to publish rather than push a commit that
+    // every reader would reject.
+    let (commit_hash, leaf_hashes) = commithash_builder
+        .build_with_leaf_hashes()
+        .map_err(|_| LogicalErr::InvalidMerkleCommit { commit: plan.commit_ref.clone() })?;
     let (frames, chunks) = segment_builder.finish();
     // Refuse an oversized segment before caching its pages, so a push that
     // can never succeed does not leave a copy behind on every attempt.

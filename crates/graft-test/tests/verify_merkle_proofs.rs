@@ -103,16 +103,11 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     );
 
     // Rebuild the tree from the bytes the peer downloaded.
-    let mut builder = CommitHashBuilder::new(
-        published.log.clone(),
-        lsn,
-        published.page_count(),
-        PageCount::new(fetched.len() as u32),
-    );
+    let mut builder = CommitHashBuilder::new(published.log.clone(), lsn, published.page_count());
     for (pidx, page) in &fetched {
         builder.write_page(*pidx, page);
     }
-    let (rebuilt_hash, tree) = builder.build_with_tree();
+    let (rebuilt_hash, tree) = builder.build_with_tree().unwrap();
     assert_eq!(rebuilt_hash, commit_hash);
     assert_eq!(tree.total_leaves(), 3);
 
@@ -165,12 +160,12 @@ fn test_merkle_proof_sparse_pages() -> anyhow::Result<()> {
     let page_b = Page::test_filled(0xBB);
     let page_c = Page::test_filled(0xCC);
 
-    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages, commit_pages);
+    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages);
     builder.write_page(pageidx!(1), &page_a);
     builder.write_page(pageidx!(100), &page_b);
     builder.write_page(pageidx!(1000), &page_c);
 
-    let (hash, tree) = builder.build_with_tree();
+    let (hash, tree) = builder.build_with_tree().unwrap();
     let metadata = CommitMetadata::new(remote, lsn, vol_pages, commit_pages);
 
     // Prove the middle page.
@@ -193,10 +188,10 @@ fn test_merkle_proof_single_page_commit() -> anyhow::Result<()> {
     let commit_pages = PageCount::new(1);
     let page = Page::test_filled(0x42);
 
-    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages, commit_pages);
+    let mut builder = CommitHashBuilder::new(remote.clone(), lsn, vol_pages);
     builder.write_page(pageidx!(1), &page);
 
-    let (hash, tree) = builder.build_with_tree();
+    let (hash, tree) = builder.build_with_tree().unwrap();
     let metadata = CommitMetadata::new(remote, lsn, vol_pages, commit_pages);
     assert_eq!(tree.total_leaves(), 1);
 
@@ -291,16 +286,11 @@ fn test_sqlite_corruption_detected_by_merkle_proof() -> anyhow::Result<()> {
 
     // Build the Merkle tree from the downloaded page data. It must reproduce
     // the published commitment.
-    let mut builder = CommitHashBuilder::new(
-        remote,
-        lsn,
-        published.page_count(),
-        PageCount::new(num_pages as u32),
-    );
+    let mut builder = CommitHashBuilder::new(remote, lsn, published.page_count());
     for (pidx, page) in &pages {
         builder.write_page(*pidx, page);
     }
-    let (rebuilt_hash, tree) = builder.build_with_tree();
+    let (rebuilt_hash, tree) = builder.build_with_tree().unwrap();
     assert_eq!(rebuilt_hash, commit_hash);
 
     // Verify a proof for the first page passes with clean data.

@@ -329,13 +329,9 @@ fn flagged_empty_commit_checks_hash_and_establishes_boundary() {
         reader.fetch_log(fixture.log.clone(), None, None),
         Err(GraftErr::Logical(LogicalErr::InvalidMerkleCommit { .. }))
     ));
-    let hash = CommitHashBuilder::new(
-        fixture.log.clone(),
-        LSN::FIRST,
-        empty.page_count,
-        PageCount::ZERO,
-    )
-    .build();
+    let hash = CommitHashBuilder::new(fixture.log.clone(), LSN::FIRST, empty.page_count)
+        .build()
+        .unwrap();
     fixture.replace(&empty.with_commit_hash(Some(hash)));
     reader.fetch_log(fixture.log.clone(), None, None).unwrap();
     fixture.replace(
@@ -373,14 +369,9 @@ fn checkpoint_refetch_preserves_stored_commit() {
 
     let mut changed_segment = first.clone();
     changed_segment.segment_idx.as_mut().unwrap().sid = SegmentId::random();
-    let mut builder = CommitHashBuilder::new(
-        fixture.log.clone(),
-        first.lsn,
-        first.page_count,
-        PageIdx::FIRST.pages(),
-    );
+    let mut builder = CommitHashBuilder::new(fixture.log.clone(), first.lsn, first.page_count);
     builder.write_page(PageIdx::FIRST, &Page::test_filled(3));
-    let (hash, leaves) = builder.build_with_leaf_hashes();
+    let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
     let changed_pages = changed_segment
         .clone()
         .with_commit_hash(Some(hash))
@@ -726,7 +717,10 @@ fn relabel_to_visible_index_rejected_at_pull() {
 /// leaf hashes, without page-index binding) no longer verifies.
 #[test]
 fn raw_leaf_root_commit_hash_rejected_at_fetch() {
-    use graft::core::commit_hash::{Blake3Algorithm, CommitHash, CommitMetadata};
+    use graft::core::{
+        commit_hash::{CommitHash, CommitMetadata},
+        merkle,
+    };
     let fixture = Fixture::new();
     let (writer, volume) = fixture.peer(false);
     push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12), (3, 0x13)]);
@@ -735,9 +729,7 @@ fn raw_leaf_root_commit_hash_rejected_at_fetch() {
         .unwrap()
         .unwrap();
     let leaves: Vec<[u8; 32]> = genuine.leaf_hashes.iter().map(|(_, leaf)| leaf).collect();
-    let root = rs_merkle::MerkleTree::<Blake3Algorithm>::from_leaves(&leaves)
-        .root()
-        .unwrap();
+    let root = merkle::root(&leaves).unwrap();
     let metadata = CommitMetadata::new(
         fixture.log.clone(),
         LSN::FIRST,
@@ -804,13 +796,9 @@ fn fork_of_pushed_volume_hydrates_audits_and_pushes() {
     assert_eq!(
         empty.commit_hash,
         Some(
-            CommitHashBuilder::new(
-                fork.local.clone(),
-                newest,
-                empty.page_count,
-                PageCount::ZERO
-            )
-            .build()
+            CommitHashBuilder::new(fork.local.clone(), newest, empty.page_count)
+                .build()
+                .unwrap()
         )
     );
 
