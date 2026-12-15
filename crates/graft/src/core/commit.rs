@@ -567,11 +567,16 @@ impl SegmentIdx {
         self.pageset.cardinality()
     }
 
+    /// Frames spanning fewer page indexes than this are cut from the page
+    /// set by intersection; wider ones by reading the set in order.
+    const NARROW_FRAME_SPAN: u32 = 4096;
+
     pub fn iter_frames(
         &self,
         mut filter: impl FnMut(&RangeInclusive<PageIdx>) -> bool,
     ) -> impl Iterator<Item = SegmentRangeRef> {
         let first_page = self.pageset.iter().next().unwrap_or(PageIdx::FIRST);
+        let mut walk = None;
         self.frames
             .iter()
             .scan((0u64, first_page), |(bytes_acc, pages_acc), frame| {
@@ -585,13 +590,29 @@ impl SegmentIdx {
                 Some((bytes, pages))
             })
             .filter(move |(_, pages)| filter(pages))
-            .map(|(bytes, pages)| {
+            .map(move |(bytes, pages)| {
                 let pages = pages.start().to_u32()..=pages.end().to_u32();
-                // Collect the frame's pages from the set. Intersecting with
-                // a range set costs time proportional to the page indexes
-                // the frame spans, which a remote controls (99 s for a
-                // frame spanning every index), not to its pages.
-                let pageset = Splinter::from_iter(self.pageset.splinter().range(pages)).into();
+                let span = pages.end() - pages.start();
+                let pageset = if span < Self::NARROW_FRAME_SPAN {
+                    // Costs time proportional to the span.
+                    (Splinter::from(pages) & self.pageset.splinter()).into()
+                } else {
+                    // A remote controls the span (up to every page index),
+                    // so a wide frame's pages are read from the set instead.
+                    // One iterator serves all wide frames of this pass,
+                    // which therefore reads the set at most once.
+                    let walk = walk.get_or_insert_with(|| {
+                        let iter: Box<dyn Iterator<Item = u32> + '_> =
+                            Box::new(self.pageset.splinter().iter());
+                        iter.peekable()
+                    });
+                    while walk.next_if(|value| value < pages.start()).is_some() {}
+                    let mut values = Vec::new();
+                    while let Some(value) = walk.next_if(|value| value <= pages.end()) {
+                        values.push(value);
+                    }
+                    Splinter::from_iter(values).into()
+                };
                 SegmentRangeRef { sid: self.sid.clone(), bytes, pageset }
             })
     }
@@ -1093,5 +1114,62 @@ mod tests {
             elapsed < std::time::Duration::from_secs(1),
             "took {elapsed:?}"
         );
+    }
+
+    /// Wide and narrow frames in one index give the same result as cutting
+    /// each frame's range out of the page set, in one pass or one by one.
+    #[test]
+    fn wide_and_narrow_frames_partition_the_page_set() {
+        let mut pageset = PageSet::EMPTY;
+        let mut frames = ThinVec::new();
+        let mut next = 1u32;
+        for (count, step) in [
+            (64u32, 1u32),
+            (64, 100),
+            (3, 1),
+            (64, 70_000),
+            (10, 1),
+            (2, 5000),
+        ] {
+            let mut last = next;
+            for _ in 0..count {
+                last = next;
+                pageset.insert(PageIdx::try_from(next).unwrap());
+                next += step;
+            }
+            frames.push(SegmentFrameIdx {
+                frame_size: 10,
+                last_pageidx: PageIdx::try_from(last).unwrap(),
+            });
+        }
+        let idx = SegmentIdx {
+            sid: SegmentId::random(),
+            pageset: pageset.clone(),
+            frames,
+        };
+
+        let all: Vec<_> = idx.iter_frames(|_| true).collect();
+        assert_eq!(all.len(), 6);
+        let mut seen = PageSet::EMPTY;
+        let mut total = 0;
+        for (frame, count) in all.iter().zip([64usize, 64, 3, 64, 10, 2]) {
+            assert_eq!(frame.pageset.cardinality().to_usize(), count);
+            total += count;
+            for pageidx in frame.pageset.iter() {
+                assert!(seen.insert(pageidx), "page in two frames");
+                assert_eq!(idx.frame_for_pageidx(pageidx).as_ref(), Some(frame));
+            }
+        }
+        assert_eq!(total, pageset.cardinality().to_usize());
+        assert_eq!(seen, pageset);
+
+        // Selecting only some frames skips the others' pages.
+        let some: Vec<_> = idx
+            .iter_frames(|pages| pages.contains(all[3].pageset.first().as_ref().unwrap()))
+            .chain(
+                idx.iter_frames(|pages| pages.contains(all[5].pageset.first().as_ref().unwrap())),
+            )
+            .collect();
+        assert_eq!(some, vec![all[3].clone(), all[5].clone()]);
     }
 }
