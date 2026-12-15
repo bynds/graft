@@ -256,12 +256,26 @@ commit, Fjall stores a marked commit header and writes the segment ID and
 A page-count-only commit needs just the header. The remote encoding is the
 same for all clients.
 
-A fetch is accepted or rejected as a whole. A rejected fetch still records
-the earliest LSN in it whose binding verified, so a later fetch cannot
-accept a commit without one at or above that LSN. This also holds when the
-fetch fails before the storage step, for example on a later commit that is
-malformed, too large or unreadable: the commits read up to that point are
-checked and the boundary is recorded from them.
+A fetch reads the log in chunks. A chunk closes at 256 commits or 8 MiB of
+encoded commits, whichever comes first, and always holds at least one
+commit. The older checkpoints that a chunk's commits name are fetched again
+with the chunk and count toward both limits. Each chunk, with those
+checkpoints, is verified and stored in one batch before the next chunk is
+read, and is accepted or rejected as a whole. When a commit is invalid, the
+chunks before it stay stored and nothing from its own chunk is, so the
+local copy is still an unbroken prefix of the remote log. A fetch reports
+success only once the remote has no further commit up to the requested LSN.
+
+A rejected chunk still records the earliest LSN in it whose binding
+verified, so a later fetch cannot accept a commit without one at or above
+that LSN. This also holds when the chunk fails before the storage step, for
+example on a later commit that is malformed, too large or unreadable: the
+commits read up to that point are checked and the boundary is recorded from
+them. A boundary stored by one chunk applies to every later chunk. Storing
+the chunks one at a time gives the same result as one batch would: a
+boundary found in a later chunk lies above every commit of the earlier
+chunks, and a checkpoint fetched again from below the start of the fetch
+is already stored locally, with its boundary already recorded.
 
 A frame is read as a byte range of its segment. If the store returns fewer
 bytes than the frame index says, the read fails with `InvalidSegment` (on
@@ -415,7 +429,10 @@ Strict mode applies these rules to every fetched LSN.
 The in-band flag signals the writer's intent. It is outside the `CommitHash`
 preimage, so removing it leaves the hash unchanged. Once the client has
 observed the flag or leaf hashes, its local boundary survives later omissions.
-A checkpoint re-fetch must match the entire previously stored commit.
+A checkpoint re-fetch must match the entire previously stored commit. A
+commit that a checkpoint list names, whether it is in the same chunk, fetched
+again or already stored, must itself be a checkpoint (list its own LSN);
+otherwise the chunk is rejected with `InvalidCheckpoint`.
 
 ## Backward Compatibility
 
@@ -459,8 +476,9 @@ empty commit.
 - **Hydration** -- reads commit headers and checks visible cached pages and
   downloaded frames. Full commit reconstruction is reserved for audit, fork
   and callers that request the complete commit.
-- **Fetch** -- buffers every commit of the unseen log suffix in memory
-  before validating and storing them in one batch.
+- **Fetch** -- holds one chunk of the log in memory at a time (256 commits
+  or 8 MiB of encoded commits, with the checkpoints it names) and validates
+  and stores each chunk in one batch.
 
 ### Storage Overhead
 
@@ -583,9 +601,11 @@ Signed commits and independently pinned log heads are future work.
 
 ### Other Known Limitations
 
-- **Fetch memory** -- a fetch buffers the whole unseen suffix of the log
-  before storing any of it. Each commit is at most 256 MiB, but the number
-  of commits is not bounded.
+- **Fetch memory** -- a fetch holds one chunk at a time, closed at 256
+  commits or 8 MiB. The commit that crosses the byte limit is kept, with up
+  to 16 older checkpoints it names, and each of these can be up to 256 MiB.
+  The worst case for one chunk is therefore about 8 MiB plus 17 commits of
+  256 MiB, not a size proportional to the log.
 - **Malformed page sets** -- the page set library can panic on a malformed
   encoding. Containment relies on `catch_unwind`, which works only when
   panics unwind. A build with `panic = "abort"` would terminate instead.

@@ -111,6 +111,21 @@ pub struct FjallStorage {
     /// interleave: a pull could otherwise treat a push that is still in
     /// flight as failed and clear its pending record.
     sync_locks: Mutex<std::collections::HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+
+    #[cfg(feature = "testutil")]
+    fetch_test_hooks: FetchTestHooks,
+}
+
+/// Test-only: lower the fetch chunk limits for one store, and observe how
+/// many commits a single `store_fetched_commits` call received.
+#[cfg(feature = "testutil")]
+#[derive(Default)]
+struct FetchTestHooks {
+    /// Zero keeps the production limit.
+    chunk_commits: std::sync::atomic::AtomicUsize,
+    /// Zero keeps the production limit.
+    chunk_bytes: std::sync::atomic::AtomicUsize,
+    largest_store: std::sync::atomic::AtomicUsize,
 }
 
 impl Debug for FjallStorage {
@@ -139,7 +154,39 @@ impl FjallStorage {
             ks,
             lock: Default::default(),
             sync_locks: Default::default(),
+            #[cfg(feature = "testutil")]
+            fetch_test_hooks: Default::default(),
         })
+    }
+
+    /// Test-only: the fetch chunk limits set for this store, as (commits,
+    /// bytes). Zero means the production limit.
+    #[cfg(feature = "testutil")]
+    pub(crate) fn fetch_chunk_limits_for_test(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let hooks = &self.fetch_test_hooks;
+        (
+            hooks.chunk_commits.load(Relaxed),
+            hooks.chunk_bytes.load(Relaxed),
+        )
+    }
+
+    /// Test-only: lower the fetch chunk limits for this store. Zero keeps the
+    /// production limit.
+    #[cfg(feature = "testutil")]
+    pub fn set_fetch_chunk_limits_for_test(&self, commits: usize, bytes: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.fetch_test_hooks.chunk_commits.store(commits, Relaxed);
+        self.fetch_test_hooks.chunk_bytes.store(bytes, Relaxed);
+    }
+
+    /// Test-only: the most commits any single `store_fetched_commits` call
+    /// on this store has received.
+    #[cfg(feature = "testutil")]
+    pub fn largest_fetch_store_for_test(&self) -> usize {
+        self.fetch_test_hooks
+            .largest_store
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The lock serialising push and pull for one volume.
@@ -1005,12 +1052,21 @@ impl<'a> ReadWriteGuard<'a> {
         Ok(())
     }
 
+    /// Verifies and stores one fetched batch: a chunk of the log followed by
+    /// the older checkpoints it names. The batch is stored whole or not at
+    /// all; a boundary that verified is kept either way.
     pub(crate) fn store_fetched_commits(
         &self,
         log: &LogId,
         commits: Vec<Commit>,
         required_from: Option<LSN>,
     ) -> Result<(), FjallStorageErr> {
+        #[cfg(feature = "testutil")]
+        self.read
+            .storage
+            .fetch_test_hooks
+            .largest_store
+            .fetch_max(commits.len(), std::sync::atomic::Ordering::Relaxed);
         let mut batch = self.read.storage.batch();
         let observed = commits
             .iter()
@@ -1019,6 +1075,12 @@ impl<'a> ReadWriteGuard<'a> {
             .min();
         let boundary = self.stage_log_boundary(&mut batch, log, observed)?;
         let required_from = boundary.into_iter().chain(required_from).min();
+        // Every LSN a checkpoint list in this batch names. A fetch carries
+        // each such commit in the batch, re-fetched if it is older.
+        let referenced: std::collections::BTreeSet<LSN> = commits
+            .iter()
+            .flat_map(|c| c.checkpoints().iter().copied())
+            .collect();
         // The earliest commit in this fetch whose Merkle binding verified.
         let mut verified_from: Option<LSN> = None;
         let store = |batch: &mut WriteBatch<'_>| -> Result<(), FjallStorageErr> {
@@ -1028,6 +1090,12 @@ impl<'a> ReadWriteGuard<'a> {
                 // operation that rewrites an existing commit, even its segment ID.
                 if existing.as_ref().is_some_and(|stored| stored != &commit) {
                     return Err(LogicalErr::StoredCommitMismatch { commit: commit.logref() }.into());
+                }
+                // A commit named as a checkpoint must say so itself.
+                if referenced.contains(&commit.lsn) && !commit.is_checkpoint() {
+                    return Err(
+                        LogicalErr::InvalidCheckpoint { checkpoint: commit.logref() }.into(),
+                    );
                 }
                 commit.verify_leaf_index(required_from)?;
                 if commit.establishes_leaf_hash_boundary() {
@@ -1044,7 +1112,7 @@ impl<'a> ReadWriteGuard<'a> {
         match store(&mut batch) {
             Ok(()) => batch.commit(),
             Err(err) => {
-                // The fetch is rejected as a whole, but a binding that
+                // The batch is rejected as a whole, but a binding that
                 // verified has been observed. Keep that boundary so a later
                 // fetch cannot accept a commit without one at that LSN.
                 if verified_from.is_some() {

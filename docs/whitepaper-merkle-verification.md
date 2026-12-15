@@ -783,14 +783,21 @@ breaking the cryptography but by preventing it from being applied.
 #### 4.3.2 Trust Boundary Establishment
 
 **Persisted log boundary.** The client records the earliest LSN at which it
-sees a nonempty leaf index or the in-band flag. Fetch stores the boundary
-and commits in one local transaction. A fetch that is rejected stores no
-commits but still records the earliest LSN in it whose binding verified,
-whether it was rejected by the storage step or failed earlier on a commit
-that could not be read or decoded.
+sees a nonempty leaf index or the in-band flag. Fetch reads the log in
+chunks of at most 256 commits or 8 MiB of encoded commits (never fewer than
+one commit), together with the older checkpoints the chunk names, and
+stores each chunk's boundary and commits in one local transaction. A chunk
+that is rejected stores no commits but still records the earliest LSN in it
+whose binding verified, whether it was rejected by the storage step or
+failed earlier on a commit that could not be read or decoded. Chunks stored
+before the rejected one are kept, so the local log remains an unbroken
+prefix of the remote log. Storing chunk by chunk does not change what is
+accepted: a boundary found in a later chunk lies above every commit of the
+earlier chunks, and a boundary stored by a chunk applies to all later ones.
 All volumes following the log share this state. A re-fetch, including one
 requested by a checkpoint list, must match any commit already stored for
-that log and LSN.
+that log and LSN. A commit that a checkpoint list names must itself be a
+checkpoint.
 
 **In-band flag.** A commit with `leaf_hashes_required = true` establishes the
 boundary at its own LSN. At or above the boundary, a commit with a nonempty
@@ -972,8 +979,8 @@ cannot identify the author of a previously unseen commit.
 A remote cannot remove leaves from a page-bearing commit and pass fetch
 once the client requires hashes at that LSN. The requirement comes from
 strict configuration, an already stored boundary, or evidence in the current
-fetch. The evidence of a rejected fetch is kept: the earliest LSN in it
-whose binding verified becomes the boundary. On first observation a remote
+fetch. The evidence of a rejected fetch is kept: the earliest LSN in the
+rejected chunk whose binding verified becomes the boundary. On first observation a remote
 can omit both the leaves and the flag
 if strict mode is disabled. Even in strict mode it can supply a different
 self-consistent, previously unseen commit.
@@ -1119,9 +1126,9 @@ commit metadata, which would require an additional fetch for the verification
 data before any page can be verified.
 
 The cost is paid in the metadata synchronization instead. Every fetched
-commit carries its whole leaf index (Section 6.2), and a fetch buffers all
-commits of the unseen log suffix in memory before it validates and stores
-them. A lazy page fetch downloads a whole frame of up to 64 pages, not a
+commit carries its whole leaf index (Section 6.2), and a fetch holds up to
+one chunk of commits (256 commits or 8 MiB) in memory while it validates and
+stores them. A lazy page fetch downloads a whole frame of up to 64 pages, not a
 single page.
 
 ### 6.5 Merkle Proof Size
@@ -1234,9 +1241,11 @@ similar to Certificate Transparency, would address this gap.
 
 The following limitations of the current implementation are known and open.
 
-- **Fetch memory.** A fetch buffers the whole unseen suffix of the log
-  before storing any of it. Each commit is limited to 256 MiB, but the
-  number of buffered commits is not bounded.
+- **Fetch memory.** A fetch holds one chunk at a time, closed at 256
+  commits or 8 MiB. The commit that crosses the byte limit is kept, with up
+  to 16 older checkpoints it names, and each can be up to 256 MiB, so one
+  chunk can reach about 8 MiB plus 17 commits of 256 MiB. This no longer
+  grows with the length of the log.
 
 - **Malformed page sets.** The page-set library can panic on a malformed
   encoding. Containment relies on catching the unwinding panic. In a build
