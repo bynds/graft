@@ -87,7 +87,9 @@ pub enum LogicalErr {
     )]
     InvalidMerkleCommit { commit: crate::core::logref::LogRef },
 
-    #[error("Checkpoint reference to a future or missing commit at {checkpoint}")]
+    #[error(
+        "Invalid checkpoint reference to {checkpoint}: the commit is missing, later than the referring commit, or not itself a checkpoint"
+    )]
     InvalidCheckpoint {
         checkpoint: crate::core::logref::LogRef,
     },
