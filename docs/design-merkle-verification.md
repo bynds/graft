@@ -388,7 +388,10 @@ commits accepted by a fetch or successful push. A rejected fetch records the
 earliest verified boundary it observed on its own.
 
 Push and pull are serialised per volume by an in-memory lock that both hold
-for their whole duration, network I/O included. The push plan is checked
+for their whole duration, network I/O included. Deleting a volume tries the
+same lock without waiting: while a push or pull holds it, `volume_delete`
+returns `VolumeBusy` (`SQLITE_BUSY` through the SQLite VFS) and changes
+nothing, and the delete holds the lock while it runs. The push plan is checked
 again when the pending commit is recorded and when the push completes: the
 volume must still name the planned local and remote logs, the remote head
 must still be the planned one, and the pending record must be exactly the

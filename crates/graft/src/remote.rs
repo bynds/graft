@@ -672,6 +672,84 @@ mod tests {
         }
     }
 
+    /// Deleting a volume while a push holds its sync lock is refused, and
+    /// the push completes.
+    #[test]
+    fn delete_during_push_is_refused() {
+        use crate::{
+            GraftErr, LogicalErr,
+            core::{PageIdx, VolumeId, page::Page},
+            local::fjall_storage::{FjallStorage, FjallStorageErr},
+            rt::runtime::Runtime,
+            volume_writer::VolumeWrite,
+        };
+        use std::sync::Mutex;
+
+        type DeleteResult = Option<std::result::Result<(), FjallStorageErr>>;
+        struct DeleteDuringPush {
+            storage: Arc<FjallStorage>,
+            vid: VolumeId,
+            result: Arc<Mutex<DeleteResult>>,
+        }
+        impl HttpFetch for DeleteDuringPush {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                assert_eq!(req.method(), http::Method::PUT);
+                if req.uri().path().contains("/commits/") {
+                    let result = self.storage.volume_delete(&self.vid);
+                    *self.result.lock().unwrap() = Some(result);
+                }
+                Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
+            }
+        }
+
+        let tokio = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let volume = storage.read_write().volume_open(None, None, None).unwrap();
+        let result = Arc::new(Mutex::new(None));
+        let remote = s3_with_transport(DeleteDuringPush {
+            storage: storage.clone(),
+            vid: volume.vid.clone(),
+            result: result.clone(),
+        });
+        let runtime = Runtime::new(
+            tokio.handle().clone(),
+            Arc::new(remote),
+            storage,
+            None,
+            false,
+        );
+        let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
+        tx.write_page(PageIdx::FIRST, Page::test_filled(7)).unwrap();
+        tx.commit().unwrap();
+
+        let pushed = runtime.volume_push(volume.vid.clone());
+        let deleted = result.lock().unwrap().take().expect("the commit was put");
+        assert!(
+            matches!(
+                &deleted,
+                Err(FjallStorageErr::LogicalErr(LogicalErr::VolumeBusy(vid))) if vid == &volume.vid
+            ),
+            "delete during push: {deleted:?}"
+        );
+        assert!(pushed.is_ok(), "push: {pushed:?}");
+        let after = runtime.volume_get(&volume.vid).unwrap();
+        assert_eq!(after.sync().unwrap().remote, LSN::FIRST);
+        assert_eq!(after.pending_commit, None);
+
+        // Once the push is done, the delete goes through.
+        runtime.volume_delete(&volume.vid).unwrap();
+        assert!(matches!(
+            runtime.volume_get(&volume.vid),
+            Err(GraftErr::Logical(LogicalErr::VolumeNotFound(_)))
+        ));
+    }
+
     fn decode_local(commit: &Commit) -> Result<Commit> {
         let logref = commit.logref();
         decode_untrusted_commit(commit.encode_to_bytes(), move || logref.clone())

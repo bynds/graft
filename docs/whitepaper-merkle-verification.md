@@ -825,7 +825,9 @@ A Merkle-aware writer sets the in-band flag on every push. The client records
 the observed boundary atomically with the local copy of the successful push,
 including a push that changes only the volume page count.
 
-Push and pull are serialized per volume, and a push re-checks its plan
+Push and pull are serialized per volume. Deleting a volume while a push or
+pull is in progress is refused with a busy error rather than racing it. A
+push re-checks its plan
 when it records the pending commit and when it completes: the volume must
 still name the planned logs, the remote head must be the planned one, and
 the pending record must be the one this push wrote. A stale plan is an

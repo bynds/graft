@@ -38,6 +38,9 @@ pub enum LogicalErr {
     #[error("Volume {0} has diverged from the remote")]
     VolumeDiverged(VolumeId),
 
+    #[error("Volume {0} is busy: a push or pull is in progress")]
+    VolumeBusy(VolumeId),
+
     #[error(
         "Volume `{vid}` has a different remote Log than expected; expected={expected}, actual={actual}"
     )]

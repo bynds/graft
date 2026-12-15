@@ -78,6 +78,7 @@ impl ErrCtx {
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
+                LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::VolumeRemoteMismatch { .. } => SQLITE_INTERNAL,

@@ -274,7 +274,14 @@ impl FjallStorage {
         self.ks.tags.remove(tag.into())
     }
 
+    /// Deletes a volume. Refused with `VolumeBusy` while a push or pull
+    /// holds the volume's sync lock; the lock is held for the delete, so
+    /// neither can start until it is done.
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<(), FjallStorageErr> {
+        let sync_lock = self.volume_sync_lock(vid);
+        let Ok(_sync_guard) = sync_lock.try_lock() else {
+            return Err(LogicalErr::VolumeBusy(vid.clone()).into());
+        };
         // An older store may hold a log's boundary only on a volume record.
         // Move it to the per-log record in the same batch as the delete.
         let writer = self.read_write();
