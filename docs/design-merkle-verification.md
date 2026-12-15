@@ -233,7 +233,11 @@ A commit object larger than 256 MiB is refused on read and on write
 (`CommitTooLarge`). A commit read from the remote must name the requested log
 and LSN. It is structurally validated before use (`validate_untrusted`): the
 page set is strictly increasing from 1, and the frames are non-empty,
-partition the page set, and have sizes that sum without overflow. Pages are
+partition the page set, and have sizes that sum without overflow. A frame's
+compressed size is at most 512 KiB (`FRAME_MAX_BYTES`): frame sizes are
+outside the Merkle binding and a page read requests its whole frame, and an
+honest frame holds at most 64 pages of 4 KiB, which zstd expands by at most
+about 1 KiB (`ZSTD_compressBound`); the writer asserts the same bound. Pages are
 counted as they are read, because a compact page set can name billions of
 pages in a few bytes and its encoded cardinality is not trusted. The walk
 stops with `InvalidCommit` as soon as the commit names more than
@@ -246,7 +250,14 @@ increasing, names no LSN after the commit's own, and has at most 16
 entries; a commit that lists its own LSN must contain every page from 1 to
 its page count. A segment with pages must have frames; without them the
 walk stops at the first page. Fixed-size fields (log ID, segment ID, commit
-hash) must have exactly their size. Decoding and validation run under
+hash) must have exactly their size. Before the commit is decoded, a first
+pass reads only its log, LSN, checkpoint list and frame index into
+collections that keep at most 16 checkpoints and `MAX_COMMIT_FRAMES` frames
+(`MAX_COMMIT_PAGES / 64`, about 116,500, since the writer fills every frame
+but the last), so an object of millions of tiny checkpoint or frame entries
+is refused before they are built. A decoded leaf index is copied out of the
+received object, so a small commit padded with unknown fields does not keep
+the padding alive. Decoding and validation run under
 `catch_unwind`, and a panic is reported as `InvalidCommit`.
 
 When a client fetches commit metadata, it validates the leaf indexes, page
@@ -265,7 +276,10 @@ same for all clients.
 A fetch reads the log in chunks. A chunk closes at 256 commits or 8 MiB of
 encoded commits, whichever comes first, and always holds at least one
 commit. The older checkpoints that a chunk's commits name are fetched again
-with the chunk and count toward both limits. Each chunk, with those
+with the chunk and count toward both limits. A commit that would take a
+chunk past the commit limit with its checkpoints is carried, as read, into
+the next chunk rather than requested again, so a remote cannot show one copy
+of an LSN and have a different one verified. Each chunk, with those
 checkpoints, is verified and stored in one batch before the next chunk is
 read, and is accepted or rejected as a whole. When a commit is invalid, the
 chunks before it stay stored and nothing from its own chunk is, so the
@@ -288,7 +302,11 @@ bytes than the frame index says, the read fails with `InvalidSegment` (on
 the filesystem backend OpenDAL reports the short read first, as an object
 store error). The in-memory backend's length is checked before the read,
 because OpenDAL's memory service panics on a range past the end of an
-object.
+object. A read is refused before any request when it spans more than 8 MiB
+(`SEGMENT_READ_MAX_BYTES`, 16 frames at the size bound; this also covers a
+frame index stored by an older build), hydration stops coalescing adjacent
+frames at that size, and the response is consumed as it arrives and
+rejected with `InvalidSegment` as soon as it exceeds the requested range.
 
 When the client downloads a frame, it takes the page indexes from the
 expected page set, not from the segment, and looks up each expected leaf
@@ -684,10 +702,16 @@ Signed commits and independently pinned log heads are future work.
 ### Other Known Limitations
 
 - **Fetch memory** -- a fetch holds one chunk at a time, closed at 256
-  commits or 8 MiB. The commit that crosses the byte limit is kept, with up
-  to 16 older checkpoints it names, and each of these can be up to 256 MiB.
-  The worst case for one chunk is therefore about 8 MiB plus 17 commits of
-  256 MiB, not a size proportional to the log.
+  commits or 8 MiB of encoded commits. The commit that crosses the byte
+  limit is kept, with up to 16 older checkpoints it names, and each of these
+  can be up to 256 MiB. The worst case for one chunk is therefore about
+  8 MiB plus 17 commits of 256 MiB, not a size proportional to the log. The
+  budget counts each commit's encoded length, which tracks what the commit
+  retains: the leaf index is copied out of the received object, the page
+  set is rebuilt, and the repeated fields are capped before decoding. The
+  in-memory frame index (16 bytes a frame, plus vector growth) can still
+  take up to about four times its encoded size. While one object is
+  decoded, the whole object (up to 256 MiB) is held.
 - **Malformed page sets** -- the page set library (splinter-rs 0.12.1)
   panics on some malformed encodings that pass its checksum, and a commit
   writer can compute that checksum. Fuzzing on 2026-12-15 found five panic
