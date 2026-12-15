@@ -94,3 +94,34 @@ jobs:
         uses: auguwu/clippy-action@94a9ff2f6920180b89e5c03d121d0af04a9d3e03 # 1.4.0
         with:
           token: ${{secrets.GITHUB_TOKEN}}
+
+  # Production contains page set decoder panics with catch_unwind, which an
+  # embedder building with panic = "abort" loses. This job decodes seed,
+  # adversarial and regression commits in such a build, where any panic
+  # aborts the process and fails the job. It also checks that each known
+  # panicking input (graft::remote::fuzzing::KNOWN_PANICS) still aborts a
+  # child process, so the list stays current. See fuzz/README.md.
+  decode-panic-abort:
+    name: commit decoding under panic = "abort"
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: panic-abort
+
+      - name: Decode malformed commits with panic = "abort"
+        env:
+          CARGO_PROFILE_DEV_PANIC: abort
+        run: cargo run --package graft --features fuzzing --example decode_abort -- fuzz/seeds/decode_commit fuzz/seeds/decode_pageset
