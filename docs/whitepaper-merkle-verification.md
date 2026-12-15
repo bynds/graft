@@ -839,6 +839,13 @@ temporary file under the remote root and hard-links it to the commit path,
 which fails if the path already exists; a crash leaves only the temporary
 file, not a truncated commit occupying the LSN.
 
+A remote commit records only the final page count of the local commits it
+covers, so a push is split before any local commit that truncates below a
+page written earlier in the same batch. Each resulting remote commit covers
+every page it carries, and a later regrow shows the newest local write of a
+hidden page on every node, as soft truncation promises. One push call sends
+all the batches in turn while holding the volume's sync lock.
+
 Before a push commits to source pages, it verifies them against the leaf
 hashes their local commits carry, and it first checks the claimed binding
 of any local commit not yet marked verified. Cached bytes that have changed
@@ -1280,11 +1287,6 @@ The following limitations of the current implementation are known and open.
 - **Malformed page sets.** The page-set library can panic on a malformed
   encoding. Containment relies on catching the unwinding panic. In a build
   where panics abort, a malformed commit would terminate the process.
-
-- **Push across a soft truncate.** A push combines the unpushed local
-  commits and keeps only pages within the final page count. Pages beyond
-  it, hidden by a soft truncate, are dropped from the pushed commit, and
-  growing the volume afterwards no longer exposes them.
 
 - **Pending push durability.** The record of a pending push is not fsynced
   before the commit is written to the remote. A crash in between can lose

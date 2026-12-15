@@ -5,7 +5,7 @@ use crate::core::{
     commit::{Commit, LeafHashIndex, SegmentIdx},
     commit_hash::CommitHash,
     logref::LogRef,
-    lsn::LSN,
+    lsn::{LSN, LSNRangeExt},
 };
 use bytes::Bytes;
 use splinter_rs::{Optimizable, PartitionRead, Splinter};
@@ -15,7 +15,7 @@ use tryiter::TryIteratorExt;
 
 use crate::{
     GraftErr, LogicalErr,
-    local::fjall_storage::FjallStorage,
+    local::fjall_storage::{FjallStorage, ReadGuard},
     remote::{Remote, RemoteErr, segment::SegmentBuilder},
     rt::action::{Action, FetchLog},
     snapshot::Snapshot,
@@ -31,19 +31,46 @@ pub struct RemoteCommit {
 
 impl Action for RemoteCommit {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
-        // One push or pull at a time per volume.
+        // One push or pull at a time per volume. The lock is held across
+        // every batch, so no pull or delete interleaves with this push.
         let sync_lock = storage.volume_sync_lock(&self.vid);
         let _sync_guard = sync_lock.lock().await;
 
-        // first, check if we need to recover from a pending commit
-        // we do this *before* plan since this may modify storage
-        attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await?;
+        // A push may need several remote commits (see `plan_commit`). Each
+        // iteration starts again from storage: recover any pending commit,
+        // plan the next batch, push it.
+        loop {
+            // first, check if we need to recover from a pending commit
+            // we do this *before* plan since this may modify storage
+            attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await?;
 
-        let Some(plan) = plan_commit(&storage, &self.vid)? else {
-            // nothing to commit
-            return Ok(());
-        };
+            let Some(plan) = plan_commit(&storage, &self.vid)? else {
+                // nothing to commit
+                return Ok(());
+            };
+            let pushed_through = *plan.lsns.end();
 
+            self.push_batch(&storage, &remote, plan).await?;
+
+            // Continue only if this batch landed. A push that ended in a
+            // recovery which dropped the pending commit made no progress;
+            // stop rather than retry it here.
+            let watermark = storage.read().volume(&self.vid)?.local_watermark();
+            if watermark != Some(pushed_through) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl RemoteCommit {
+    /// Builds, uploads and commits one planned batch of local commits.
+    async fn push_batch(
+        &self,
+        storage: &Arc<FjallStorage>,
+        remote: &Arc<Remote>,
+        plan: CommitPlan,
+    ) -> Result<(), GraftErr> {
         tracing::debug!(?plan, "RemoteCommit plan");
 
         // build & upload segment
@@ -151,7 +178,7 @@ impl Action for RemoteCommit {
                 // The commit already exists on the remote. This could be because:
                 // 1. Someone (including us) pushed the same commit (idempotency)
                 // 2. Someone (including us) pushed a DIFFERENT commit (divergence)
-                attempt_recovery(&storage, &remote, &self.vid, self.require_leaf_hashes).await
+                attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await
             }
             Err(err) => {
                 // if any other error occurs, we leave the pending_commit in place and fail the job.
@@ -172,6 +199,8 @@ struct CommitPlan {
     page_count: PageCount,
 }
 
+/// Plans the next remote commit: the local commits after the sync point, up
+/// to the end of the first batch (see `batch_end`).
 fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPlan>, GraftErr> {
     let reader = storage.read();
     let volume = reader.volume(vid)?;
@@ -187,48 +216,74 @@ fn plan_commit(storage: &FjallStorage, vid: &VolumeId) -> Result<Option<CommitPl
     };
     let latest_remote = reader.latest_lsn(&volume.remote)?;
 
-    let page_count = reader
-        .page_count(&volume.local, latest_local)?
-        .expect("BUG: no page count for commit");
-
-    let Some(sync) = volume.sync() else {
-        // this is the first time we are pushing this volume to the remote.
-        // Another volume may have fetched this log since this one opened, in
-        // which case the remote already has commits this volume never saw.
-        if latest_remote.is_some() {
-            return Err(LogicalErr::VolumeDiverged(volume.vid).into());
+    let (local_lsns, commit_lsn) = match volume.sync() {
+        None => {
+            // this is the first time we are pushing this volume to the remote.
+            // Another volume may have fetched this log since this one opened, in
+            // which case the remote already has commits this volume never saw.
+            if latest_remote.is_some() {
+                return Err(LogicalErr::VolumeDiverged(volume.vid).into());
+            }
+            (LSN::FIRST..=latest_local, LSN::FIRST)
         }
-        return Ok(Some(CommitPlan {
-            local: volume.local.clone(),
-            lsns: LSN::FIRST..=latest_local,
-            commit_ref: LogRef::new(volume.remote, LSN::FIRST),
-            page_count,
-        }));
+        Some(sync) => {
+            // calculate which LSNs we need to sync
+            let Some(local_lsns) = volume.local_changes(Some(latest_local)) else {
+                // nothing to push
+                return Ok(None);
+            };
+
+            // check for divergence
+            if volume.remote_changes(latest_remote).is_some() {
+                // the remote and local logs have diverged
+                let status = volume.status(Some(latest_local), latest_remote);
+                tracing::debug!(%status, "volume {} has diverged", volume.local);
+                return Err(LogicalErr::VolumeDiverged(volume.vid).into());
+            }
+            (local_lsns, sync.remote.next())
+        }
     };
 
-    // calculate which LSNs we need to sync
-    let Some(local_lsns) = volume.local_changes(Some(latest_local)) else {
-        // nothing to push
-        return Ok(None);
-    };
-
-    // check for divergence
-    if volume.remote_changes(latest_remote).is_some() {
-        // the remote and local logs have diverged
-        let status = volume.status(Some(latest_local), latest_remote);
-        tracing::debug!(%status, "volume {} has diverged", volume.local);
-        return Err(LogicalErr::VolumeDiverged(volume.vid).into());
-    }
-
-    // calculate the commit lsn
-    let commit_lsn = sync.remote.next();
+    let end = batch_end(&reader, &volume.local, &local_lsns)?;
+    let page_count = reader
+        .page_count(&volume.local, end)?
+        .expect("BUG: no page count for commit");
 
     Ok(Some(CommitPlan {
         local: volume.local.clone(),
-        lsns: local_lsns,
-        commit_ref: LogRef::new(volume.remote.clone(), commit_lsn),
+        lsns: *local_lsns.start()..=end,
+        commit_ref: LogRef::new(volume.remote, commit_lsn),
         page_count,
     }))
+}
+
+/// The last local LSN of the next batch to push.
+///
+/// A remote commit keeps only the final page count of the local commits it
+/// covers. If one of them truncates below a page an earlier one wrote, that
+/// page would be dropped from the remote commit, and a later regrow would
+/// show an older remote version of it instead of the local write. So a batch
+/// ends just before the first commit whose page count is below the highest
+/// page written earlier in the batch, and every batch's final page count
+/// covers every page it wrote. The rest is pushed as further commits.
+fn batch_end(
+    reader: &ReadGuard<'_>,
+    local: &LogId,
+    lsns: &RangeInclusive<LSN>,
+) -> Result<LSN, GraftErr> {
+    let mut written = PageCount::ZERO;
+    for lsn in lsns.iter() {
+        let header = reader.commit_header(&LogRef::new(local.clone(), lsn))?.header;
+        if lsn != *lsns.start() && header.page_count < written {
+            return Ok(lsn
+                .checked_prev()
+                .expect("BUG: a later LSN in the range has a predecessor"));
+        }
+        if let Some(last) = header.segment_idx.as_ref().and_then(|idx| idx.pageset.last()) {
+            written = written.max(last.pages());
+        }
+    }
+    Ok(*lsns.end())
 }
 
 fn build_segment(

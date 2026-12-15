@@ -399,6 +399,16 @@ is an assertion any more.
 A writer's own successful push always records the boundary at the pushed
 LSN, including a push that changes only the page count.
 
+A remote commit keeps only the final page count of the local commits it
+covers. A push is therefore split before the first local commit whose page
+count is below the highest page written earlier in the same batch, so each
+remote commit's page count covers every page it carries. One `volume_push`
+pushes the batches in turn, under one hold of the sync lock, recovering and
+planning again from storage before each. A soft truncate followed by a regrow
+then shows the newest local write of a hidden page on every node, whether or
+not a push fell between the truncate and the regrow. If a batch ends in a
+recovery that did not land it, the push stops there.
+
 Before anything is uploaded, a push is refused if its commit would exceed
 the 256 MiB commit limit. The estimate is 36 bytes of leaf index per pushed
 page plus 1 MiB, which allows about 7 million changed pages in one commit.
@@ -625,11 +635,6 @@ Signed commits and independently pinned log heads are future work.
 - **Malformed page sets** -- the page set library can panic on a malformed
   encoding. Containment relies on `catch_unwind`, which works only when
   panics unwind. A build with `panic = "abort"` would terminate instead.
-- **Push across a soft truncate** -- a push combines the unpushed local
-  commits and keeps only pages within the final page count. Pages beyond it,
-  hidden by a soft truncate, are dropped from the pushed commit. Growing the
-  volume afterwards does not expose them again, as it would have before the
-  push.
 - **Pending push durability** -- the pending-commit record is not fsynced
   before the commit is written to the remote. A crash in between can lose
   the record while the remote commit exists.
