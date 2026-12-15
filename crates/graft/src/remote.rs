@@ -167,8 +167,12 @@ fn publish_fs_commit(root: &Path, path: &str, bytes: &[u8]) -> opendal::Result<(
         Err(err) => return Err(io_err("link commit file")(err)),
     }
     // Sync the parent so the new entry is durable, and any directories
-    // created for it up to the root.
+    // created for it up to the root. Windows cannot open a directory as a
+    // file, and has no equivalent call, so this is done on Unix only.
+    #[cfg(unix)]
     let mut dir = Some(parent);
+    #[cfg(not(unix))]
+    let mut dir: Option<&Path> = None;
     while let Some(d) = dir {
         File::open(d)
             .and_then(|f| f.sync_all())
