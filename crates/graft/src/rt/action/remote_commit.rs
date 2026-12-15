@@ -41,13 +41,19 @@ impl Action for RemoteCommit {
 
 impl RemoteCommit {
     /// Runs the push while the caller holds the volume's sync lock, which
-    /// `_sync_guard` keeps held until the push returns.
+    /// `sync_guard` keeps held until the push returns.
+    ///
+    /// If this future is dropped (the runtime shuts down) while a commit is
+    /// being published on a blocking thread, that thread keeps a share of
+    /// the guard until it finishes, so no pull or delete acts on the volume
+    /// while the commit may still appear.
     pub(crate) async fn run_locked(
         self,
         storage: &Arc<FjallStorage>,
         remote: &Arc<Remote>,
-        _sync_guard: tokio::sync::OwnedMutexGuard<()>,
+        sync_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), GraftErr> {
+        let sync_guard = Arc::new(sync_guard);
         // A push may need several remote commits (see `plan_commit`). Each
         // iteration starts again from storage: recover any pending commit,
         // plan the next batch, push it.
@@ -62,7 +68,7 @@ impl RemoteCommit {
             };
             let pushed_through = *plan.lsns.end();
 
-            self.push_batch(storage, remote, plan).await?;
+            self.push_batch(storage, remote, plan, &sync_guard).await?;
 
             // Continue only if this batch landed. A push that ended in a
             // recovery which found the LSN empty and dropped the pending
@@ -82,6 +88,7 @@ impl RemoteCommit {
         storage: &Arc<FjallStorage>,
         remote: &Arc<Remote>,
         plan: CommitPlan,
+        sync_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), GraftErr> {
         tracing::debug!(?plan, "RemoteCommit plan");
 
@@ -143,8 +150,11 @@ impl RemoteCommit {
             { "vid": self.vid }
         );
 
-        // issue the remote commit!
-        let result = remote.put_commit(&commit).await;
+        // issue the remote commit! The publication holds the sync lock
+        // until it finishes, even if this push is cancelled meanwhile.
+        let result = remote
+            .put_commit_holding(&commit, sync_guard.clone())
+            .await;
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
