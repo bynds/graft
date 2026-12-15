@@ -457,6 +457,18 @@ exists, reported as a precondition failure), removes the temporary file and
 syncs the directory. A crash leaves at most a temporary file, never a
 truncated commit that would block the LSN. Reads still go through OpenDAL.
 
+Segments on the filesystem remote are written through OpenDAL, which syncs
+the file but not its directory, so `put_segment` then syncs `segments/`
+itself before it returns. The segment's name is therefore durable before
+the commit that references it is published. Each directory sync, for a
+segment or a commit, also syncs the ancestors up to the root the first time
+the remote uses a directory, whoever created it: a writer that created the
+directories may have stopped before syncing them. Later publishes sync only
+the parent. The root is created if missing and canonicalised once, when the
+remote is built, and OpenDAL and Graft both use that absolute path, so a
+relative root cannot name two directories after a change of working
+directory.
+
 The pending-commit record is written with a synced batch (the journal is
 fsynced) before the commit is written to the remote, so a crash or power loss
 after that point cannot lose the record while the remote commit exists. This
@@ -710,11 +722,15 @@ Signed commits and independently pinned log heads are future work.
 - **Local commit durability** -- only the pending-commit record is synced.
   Local commits and fetched commits use fjall's buffered durability, so a
   power loss can drop the most recent of them.
-- **Filesystem remote on non-Unix platforms** -- the directory sync after
-  a commit is published runs only on Unix, where a directory can be opened
-  and synced. Elsewhere the publish is still create-only and atomic, but
-  the new directory entry is not synced. That path has not been built or
-  tested on Windows.
+- **Filesystem remote on non-Unix platforms** -- the directory syncs after
+  a segment is written and a commit is published run only on Unix, where a
+  directory can be opened and synced. Elsewhere the publish is still
+  create-only and atomic, but new directory entries are not synced. That
+  path has not been built or tested on Windows.
+- **Filesystem remote root** -- the root's own entry in its parent is not
+  synced, including when Graft creates the root. Which directories a remote
+  has synced is remembered per process; a directory removed and recreated
+  by another process while this one runs is not synced again.
 - **Untested failure cases** -- power loss is not simulated by any test;
   the durability claims above rest on what is synced, not on a fault
   test. Dropping the `Runtime` (which shuts down the runtime it owns)
