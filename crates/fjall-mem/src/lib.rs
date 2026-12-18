@@ -366,3 +366,358 @@ impl OwnedWriteBatch {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> Database {
+        Database::builder("ignored").temporary(true).open().unwrap()
+    }
+
+    fn ks(db: &Database, name: &str) -> Keyspace {
+        db.keyspace(name, KeyspaceCreateOptions::default).unwrap()
+    }
+
+    fn fill(ks: &Keyspace, keys: &[&[u8]]) {
+        for key in keys {
+            ks.insert(*key, *key).unwrap();
+        }
+    }
+
+    fn keys(iter: impl Iterator<Item = Guard>) -> Vec<Vec<u8>> {
+        iter.map(|guard| guard.key().unwrap().to_vec()).collect()
+    }
+
+    fn owned(keys: &[&[u8]]) -> Vec<Vec<u8>> {
+        keys.iter().map(|k| k.to_vec()).collect()
+    }
+
+    #[test]
+    fn keys_are_ordered_lexicographically_as_bytes() {
+        let db = db();
+        let ks = ks(&db, "a");
+        // Inserted out of order. A shorter key sorts before its extensions,
+        // and bytes compare unsigned (0x80 and 0xFF after 0x7F).
+        fill(
+            &ks,
+            &[b"b", &[0xFF], b"a\x00", b"", &[0x80], b"ab", b"a", &[0x7F]],
+        );
+        let want = owned(&[b"", b"a", b"a\x00", b"ab", b"b", &[0x7F], &[0x80], &[0xFF]]);
+        assert_eq!(keys(db.snapshot().iter(&ks)), want);
+    }
+
+    #[test]
+    fn get_contains_overwrite_and_remove() {
+        let db = db();
+        let ks = ks(&db, "a");
+        ks.insert(b"k".as_slice(), b"v1".as_slice()).unwrap();
+        ks.insert(b"k".as_slice(), b"v2".as_slice()).unwrap();
+        let snapshot = db.snapshot();
+        assert_eq!(&*snapshot.get(&ks, b"k").unwrap().unwrap(), b"v2");
+        assert!(snapshot.contains_key(&ks, b"k").unwrap());
+        assert!(snapshot.get(&ks, b"missing").unwrap().is_none());
+        assert!(!snapshot.contains_key(&ks, b"missing").unwrap());
+        assert_eq!(snapshot.iter(&ks).count(), 1);
+
+        // Removing a key that is not there is not an error and changes nothing.
+        ks.remove(b"missing".as_slice()).unwrap();
+        ks.remove(b"k".as_slice()).unwrap();
+        ks.remove(b"k".as_slice()).unwrap();
+        let snapshot = db.snapshot();
+        assert!(snapshot.get(&ks, b"k").unwrap().is_none());
+        assert_eq!(snapshot.iter(&ks).count(), 0);
+    }
+
+    #[test]
+    fn guard_accessors_return_the_entry() {
+        let db = db();
+        let ks = ks(&db, "a");
+        ks.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
+        let snapshot = db.snapshot();
+        let (k, v) = snapshot.iter(&ks).next().unwrap().into_inner().unwrap();
+        assert_eq!((&*k, &*v), (b"k".as_slice(), b"v".as_slice()));
+        assert_eq!(&*snapshot.iter(&ks).next().unwrap().key().unwrap(), b"k");
+        assert_eq!(&*snapshot.iter(&ks).next().unwrap().value().unwrap(), b"v");
+    }
+
+    #[test]
+    fn keyspaces_are_independent_and_shared_by_name() {
+        let db = db();
+        let (a, b) = (ks(&db, "a"), ks(&db, "b"));
+        a.insert(b"k".as_slice(), b"in a".as_slice()).unwrap();
+        let snapshot = db.snapshot();
+        assert!(snapshot.contains_key(&a, b"k").unwrap());
+        assert!(!snapshot.contains_key(&b, b"k").unwrap());
+        // Opening the same name again gives the same keyspace.
+        let again = ks(&db, "a");
+        assert_eq!(&*snapshot.get(&again, b"k").unwrap().unwrap(), b"in a");
+    }
+
+    #[test]
+    fn range_bounds() {
+        let db = db();
+        let ks = ks(&db, "a");
+        fill(&ks, &[b"a", b"b", b"c", b"d", b"e"]);
+        let s = db.snapshot();
+        let (b, d): (&[u8], &[u8]) = (b"b", b"d");
+
+        assert_eq!(keys(s.range(&ks, b..=d)), owned(&[b"b", b"c", b"d"]));
+        assert_eq!(keys(s.range(&ks, b..d)), owned(&[b"b", b"c"]));
+        assert_eq!(keys(s.range(&ks, b..)), owned(&[b"b", b"c", b"d", b"e"]));
+        assert_eq!(keys(s.range(&ks, ..d)), owned(&[b"a", b"b", b"c"]));
+        assert_eq!(keys(s.range(&ks, ..=d)), owned(&[b"a", b"b", b"c", b"d"]));
+        assert_eq!(keys(s.range::<&[u8], _>(&ks, ..)).len(), 5);
+        assert_eq!(
+            keys(s.range::<&[u8], _>(&ks, (Bound::Excluded(b), Bound::Included(d)))),
+            owned(&[b"c", b"d"])
+        );
+        assert_eq!(
+            keys(s.range::<&[u8], _>(&ks, (Bound::Excluded(b), Bound::Excluded(d)))),
+            owned(&[b"c"])
+        );
+        // Bounds that are not keys themselves.
+        let (lo, hi): (&[u8], &[u8]) = (b"aa", b"dd");
+        assert_eq!(keys(s.range(&ks, lo..=hi)), owned(&[b"b", b"c", b"d"]));
+        // A single key.
+        assert_eq!(keys(s.range(&ks, b..=b)), owned(&[b"b"]));
+    }
+
+    #[test]
+    fn inverted_and_empty_ranges_are_empty() {
+        let db = db();
+        let ks = ks(&db, "a");
+        fill(&ks, &[b"a", b"b", b"c", b"d"]);
+        let s = db.snapshot();
+        let (b, c, d): (&[u8], &[u8], &[u8]) = (b"b", b"c", b"d");
+
+        assert_eq!(s.range(&ks, d..=b).count(), 0);
+        assert_eq!(s.range(&ks, d..b).count(), 0);
+        assert_eq!(s.range(&ks, b..b).count(), 0);
+        for (start, end) in [
+            (Bound::Excluded(b), Bound::Excluded(b)),
+            (Bound::Excluded(b), Bound::Included(b)),
+            (Bound::Excluded(b), Bound::Excluded(c)),
+            (Bound::Excluded(d), Bound::Included(b)),
+            (Bound::Excluded(d), Bound::Excluded(b)),
+        ] {
+            let range = || s.range::<&[u8], _>(&ks, (start, end));
+            assert_eq!(range().count(), 0, "{start:?} {end:?}");
+            assert_eq!(range().rev().count(), 0);
+        }
+        // A range outside the stored keys, and any range of an empty keyspace.
+        let (y, z): (&[u8], &[u8]) = (b"y", b"z");
+        assert_eq!(s.range(&ks, y..=z).count(), 0);
+        let empty = super::tests::ks(&db, "empty");
+        let s = db.snapshot();
+        assert_eq!(s.range(&empty, b..=d).count(), 0);
+        assert_eq!(s.iter(&empty).count(), 0);
+        assert_eq!(s.prefix(&empty, b).count(), 0);
+        assert!(s.iter(&empty).next_back().is_none());
+    }
+
+    #[test]
+    fn prefix_scans() {
+        let db = db();
+        let ks = ks(&db, "a");
+        fill(
+            &ks,
+            &[
+                b"a",
+                b"ab",
+                b"ab\x00",
+                b"ab\xff",
+                b"ab\xff\xff",
+                b"ac",
+                b"b",
+                &[0xFE, 0xFF],
+                &[0xFF],
+                &[0xFF, 0x00],
+                &[0xFF, 0xFF],
+                &[0xFF, 0xFF, 0x01],
+            ],
+        );
+        let s = db.snapshot();
+        assert_eq!(
+            keys(s.prefix(&ks, b"ab")),
+            owned(&[b"ab", b"ab\x00", b"ab\xff", b"ab\xff\xff"])
+        );
+        assert_eq!(keys(s.prefix(&ks, b"ac")), owned(&[b"ac"]));
+        assert_eq!(s.prefix(&ks, b"ad").count(), 0);
+        // The prefix itself need not be a key.
+        assert_eq!(
+            keys(s.prefix(&ks, b"ab\xff")),
+            owned(&[b"ab\xff", b"ab\xff\xff"])
+        );
+        // A prefix ending in 0xFF: its successor carries into the byte before.
+        assert_eq!(keys(s.prefix(&ks, [0xFE, 0xFF])), owned(&[&[0xFE, 0xFF]]));
+        // A prefix of only 0xFF bytes has no successor: the scan runs to the
+        // end of the keyspace.
+        assert_eq!(
+            keys(s.prefix(&ks, [0xFF])),
+            owned(&[&[0xFF], &[0xFF, 0x00], &[0xFF, 0xFF], &[0xFF, 0xFF, 0x01]])
+        );
+        assert_eq!(
+            keys(s.prefix(&ks, [0xFF, 0xFF])),
+            owned(&[&[0xFF, 0xFF], &[0xFF, 0xFF, 0x01]])
+        );
+        assert_eq!(
+            keys(s.prefix(&ks, [0xFF, 0xFF]).rev()),
+            owned(&[&[0xFF, 0xFF, 0x01], &[0xFF, 0xFF]])
+        );
+        // The empty prefix matches everything.
+        assert_eq!(s.prefix(&ks, b"").count(), 12);
+        // Reverse prefix scan: last match first.
+        assert_eq!(
+            keys(s.prefix(&ks, b"ab").rev()),
+            owned(&[b"ab\xff\xff", b"ab\xff", b"ab\x00", b"ab"])
+        );
+        assert_eq!(
+            &*s.prefix(&ks, b"a").next_back().unwrap().key().unwrap(),
+            b"ac"
+        );
+    }
+
+    #[test]
+    fn reverse_and_double_ended_iteration() {
+        let db = db();
+        let ks = ks(&db, "a");
+        fill(&ks, &[b"a", b"b", b"c", b"d", b"e"]);
+        let s = db.snapshot();
+        assert_eq!(
+            keys(s.iter(&ks).rev()),
+            owned(&[b"e", b"d", b"c", b"b", b"a"])
+        );
+        let (b, d): (&[u8], &[u8]) = (b"b", b"d");
+        assert_eq!(keys(s.range(&ks, b..=d).rev()), owned(&[b"d", b"c", b"b"]));
+        assert_eq!(keys(s.range(&ks, b..d).rev()), owned(&[b"c", b"b"]));
+
+        // Both ends, meeting in the middle: every entry exactly once.
+        let mut iter = s.iter(&ks);
+        let mut seen = Vec::new();
+        seen.push(iter.next().unwrap().key().unwrap().to_vec());
+        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
+        seen.push(iter.next().unwrap().key().unwrap().to_vec());
+        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
+        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
+        assert_eq!(seen, owned(&[b"a", b"e", b"b", b"d", b"c"]));
+        // Exhausted from both ends, and it stays exhausted.
+        assert!(iter.next().is_none());
+        assert!(iter.next_back().is_none());
+        assert!(iter.next().is_none());
+
+        // The last entry taken from the front leaves nothing at the back.
+        let mut iter = s.range(&ks, b..=b);
+        assert!(iter.next().is_some());
+        assert!(iter.next_back().is_none());
+        let mut iter = s.range(&ks, b..=b);
+        assert!(iter.next_back().is_some());
+        assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_does_not_see_later_writes() {
+        let db = db();
+        let ks = ks(&db, "a");
+        fill(&ks, &[b"a", b"b"]);
+        let before = db.snapshot();
+        // An iterator opened before the writes keeps its view too.
+        let mut open_iter = before.iter(&ks);
+
+        ks.insert(b"c".as_slice(), b"new".as_slice()).unwrap();
+        ks.insert(b"a".as_slice(), b"overwritten".as_slice())
+            .unwrap();
+        ks.remove(b"b".as_slice()).unwrap();
+        let mut batch = db.batch();
+        batch.insert(&ks, b"d".as_slice(), b"batched".as_slice());
+        batch.remove(&ks, b"a".as_slice());
+        batch.commit().unwrap();
+
+        assert_eq!(keys(before.iter(&ks)), owned(&[b"a", b"b"]));
+        assert_eq!(&*before.get(&ks, b"a").unwrap().unwrap(), b"a");
+        assert!(before.contains_key(&ks, b"b").unwrap());
+        assert!(!before.contains_key(&ks, b"c").unwrap());
+        assert!(!before.contains_key(&ks, b"d").unwrap());
+        assert_eq!(keys(before.prefix(&ks, b"")), owned(&[b"a", b"b"]));
+        assert_eq!(&*open_iter.next().unwrap().value().unwrap(), b"a");
+        assert_eq!(&*open_iter.next().unwrap().key().unwrap(), b"b");
+        assert!(open_iter.next().is_none());
+
+        let after = db.snapshot();
+        assert_eq!(keys(after.iter(&ks)), owned(&[b"c", b"d"]));
+    }
+
+    #[test]
+    fn a_batch_is_applied_in_order_across_keyspaces_and_only_on_commit() {
+        let db = db();
+        let (a, b) = (ks(&db, "a"), ks(&db, "b"));
+        a.insert(b"gone".as_slice(), b"x".as_slice()).unwrap();
+
+        let mut batch = db.batch();
+        batch.insert(&a, b"k".as_slice(), b"first".as_slice());
+        batch.insert(&a, b"k".as_slice(), b"second".as_slice());
+        batch.insert(&b, b"k".as_slice(), b"other".as_slice());
+        batch.remove(&a, b"gone".as_slice());
+        batch.remove(&a, b"never existed".as_slice());
+        batch.insert(&b, b"temp".as_slice(), b"x".as_slice());
+        batch.remove(&b, b"temp".as_slice());
+
+        // Nothing is visible until the batch commits.
+        let pending = db.snapshot();
+        assert!(!pending.contains_key(&a, b"k").unwrap());
+        assert!(!pending.contains_key(&b, b"k").unwrap());
+        assert!(pending.contains_key(&a, b"gone").unwrap());
+
+        batch
+            .durability(Some(PersistMode::SyncAll))
+            .commit()
+            .unwrap();
+
+        // A snapshot taken before the commit sees none of it; one taken
+        // after sees all of it, in both keyspaces.
+        assert!(!pending.contains_key(&a, b"k").unwrap());
+        assert!(pending.contains_key(&a, b"gone").unwrap());
+        let done = db.snapshot();
+        assert_eq!(&*done.get(&a, b"k").unwrap().unwrap(), b"second");
+        assert_eq!(&*done.get(&b, b"k").unwrap().unwrap(), b"other");
+        assert!(!done.contains_key(&a, b"gone").unwrap());
+        assert!(!done.contains_key(&b, b"temp").unwrap());
+
+        // A batch that is dropped without commit changes nothing.
+        let mut dropped = db.batch();
+        dropped.insert(&a, b"dropped".as_slice(), b"x".as_slice());
+        drop(dropped);
+        assert!(!db.snapshot().contains_key(&a, b"dropped").unwrap());
+    }
+
+    /// A snapshot never observes part of a batch: with a writer committing
+    /// batches that keep two keyspaces equal, every snapshot sees them equal.
+    #[test]
+    fn snapshots_see_whole_batches_under_concurrent_commits() {
+        let db = db();
+        let (a, b) = (ks(&db, "a"), ks(&db, "b"));
+        let writer = {
+            let (db, a, b) = (db.clone(), a.clone(), b.clone());
+            std::thread::spawn(move || {
+                for i in 0u32..2000 {
+                    let mut batch = db.batch();
+                    batch.insert(&a, i.to_be_bytes().as_slice(), b"x".as_slice());
+                    batch.insert(&b, i.to_be_bytes().as_slice(), b"x".as_slice());
+                    if i >= 10 {
+                        batch.remove(&a, (i - 10).to_be_bytes().as_slice());
+                        batch.remove(&b, (i - 10).to_be_bytes().as_slice());
+                    }
+                    batch.commit().unwrap();
+                }
+            })
+        };
+        while !writer.is_finished() {
+            let s = db.snapshot();
+            assert_eq!(keys(s.iter(&a)), keys(s.iter(&b)));
+        }
+        writer.join().unwrap();
+        let s = db.snapshot();
+        assert_eq!(s.iter(&a).count(), 10);
+        assert_eq!(keys(s.iter(&a)), keys(s.iter(&b)));
+    }
+}
