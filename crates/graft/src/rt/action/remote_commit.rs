@@ -31,6 +31,7 @@ pub struct RemoteCommit {
 
 impl Action for RemoteCommit {
     async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
+        Self::check_supported()?;
         // One push or pull at a time per volume. The lock is held across
         // every batch, so no pull or delete interleaves with this push.
         let sync_lock = storage.volume_sync_lock(&self.vid);
@@ -40,6 +41,18 @@ impl Action for RemoteCommit {
 }
 
 impl RemoteCommit {
+    /// Refuses a push on targets that cannot run one, before any work.
+    ///
+    /// A push builds its segment on a blocking thread (`spawn_blocking`).
+    /// wasm has no threads, so there the attempt would panic part way
+    /// through; it is refused up front instead.
+    pub(crate) fn check_supported() -> Result<(), GraftErr> {
+        if cfg!(target_family = "wasm") {
+            return Err(LogicalErr::PushUnsupported.into());
+        }
+        Ok(())
+    }
+
     /// Runs the push while the caller holds the volume's sync lock, which
     /// `sync_guard` keeps held until the push returns.
     ///
@@ -53,6 +66,7 @@ impl RemoteCommit {
         remote: &Arc<Remote>,
         sync_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), GraftErr> {
+        Self::check_supported()?;
         let sync_guard = Arc::new(sync_guard);
         // first, check if we need to recover from a pending commit
         // we do this *before* plan since this may modify storage

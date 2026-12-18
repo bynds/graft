@@ -36,8 +36,10 @@ use thiserror::Error;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod segment;
-#[cfg(target_family = "wasm")]
-pub mod wasi_fs;
+// Needs only `std::fs`: compiled for WASI, and for native test builds so its
+// unit tests run in CI.
+#[cfg(any(test, target_os = "wasi"))]
+pub(crate) mod wasi_fs;
 
 const REMOTE_CONCURRENCY: usize = 5;
 /// Directory under a filesystem remote's root that holds commit objects
@@ -382,11 +384,21 @@ impl Remote {
         let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
-            // wasm: a read-only std::fs service over a preopened directory.
-            // Commits cannot be published by this build (see `wasi_fs`).
-            #[cfg(target_family = "wasm")]
+            // WASI: a read-only std::fs service over a directory the host
+            // preopened. Commits cannot be published by this build (see
+            // `wasi_fs`).
+            #[cfg(target_os = "wasi")]
             RemoteConfig::Fs { root } => {
                 Operator::new(wasi_fs::WasiFsBuilder::default().root(root))?.finish()
+            }
+            // Other wasm targets (the browser) have no filesystem.
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+            RemoteConfig::Fs { .. } => {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unsupported,
+                    "the filesystem remote is not available on this wasm target",
+                )
+                .into());
             }
             #[cfg(not(target_family = "wasm"))]
             RemoteConfig::Fs { root } => {
@@ -396,8 +408,8 @@ impl Remote {
                 fs_root = Some(Arc::new(FsRemote::new(root)));
                 store
             }
-            // wasm: no S3 service and no HTTP client. Fails loudly at
-            // configuration time; the host's fetch-backed service is future work.
+            // wasm: no S3 service and no HTTP client, so this fails at
+            // configuration time (see docs/wasm.md).
             #[cfg(target_family = "wasm")]
             RemoteConfig::S3Compatible { .. } => {
                 return Err(opendal::Error::new(
@@ -1586,22 +1598,21 @@ mod tests {
             .with_leaf_hashes_required(flag)
     }
 
-    /// The wasm corruption harness found single-bit flips in a commit object
-    /// that the reader accepted. They are all in the last two
-    /// bytes, `04 01`, the encoding of `leaf_hashes_required` (bilrost tag 9,
-    /// a bool, the last field written). This pins exactly which flips are
-    /// accepted and what they change, on native: the decoder is the same
-    /// code the wasm reader runs.
+    /// `leaf_hashes_required` (bilrost tag 9, a bool, the last field
+    /// written) is not covered by the commit hash, so a commit object whose
+    /// flag has been changed still decodes and validates. This pins which
+    /// single-bit changes to its two encoded bytes, `04 01`, are accepted and
+    /// what they change.
     ///
     /// Accepted: bit 0 of the value (true becomes false), and bits 3 to 6 of
     /// the key byte, which move the tag to 11, 13, 17 or 25: an unknown
     /// field, skipped like any other unknown field, so the flag reads false.
-    /// Everything else (wire type bits, the key's continuation bit, any
+    /// Every other flip (wire type bits, the key's continuation bit, any
     /// other value bit) is refused at decode.
     ///
-    /// What the change is: the flag, and nothing else. For a commit with a
-    /// leaf index the flag is redundant: the checks key on the index being
-    /// present, and the commit hash does not cover the flag.
+    /// For a commit that has a leaf index the flag is redundant: the checks
+    /// key on the index being present. Clearing the flag changes nothing
+    /// that is verified.
     #[test]
     fn leaf_hashes_required_flag_flips_are_inert_with_a_leaf_index() {
         let original = merkle_commit_with_flag(true);
@@ -1648,14 +1659,15 @@ mod tests {
         cleared.verify_leaf_index(None).unwrap();
     }
 
-    /// Where the flag does matter: a commit with no leaf index (a page count
-    /// only commit). Its hash is checked only if the flag is set or the log
-    /// already has a boundary at or before it. Clearing the flag on such a
-    /// commit, with no earlier boundary, makes the reader treat it as a
-    /// legacy commit and skip the hash check, so a changed page count is
-    /// accepted. Strict mode (`require_leaf_hashes`, boundary at the first
-    /// LSN) closes this. This test pins the behavior; it is not a change to
-    /// verification.
+    /// The flag matters for a commit with no leaf index (a page count only
+    /// commit). Its hash is checked only if the flag is set or the log
+    /// already has a leaf hash boundary at or before it. With the flag
+    /// cleared and no earlier boundary, the reader treats it as a legacy
+    /// commit and does not check the hash, so a changed page count is
+    /// accepted. This is the trust-on-first-use gap of a fresh client
+    /// described in `docs/design-merkle-verification.md`, "TOFU Gap for
+    /// Fresh Clients"; strict mode (`require_leaf_hashes`, a boundary at the
+    /// first LSN) closes it.
     #[test]
     fn leaf_hashes_required_flag_gates_the_hash_of_a_page_count_only_commit() {
         use crate::core::{PageCount, commit_hash::CommitHash};

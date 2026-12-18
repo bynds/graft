@@ -1,33 +1,44 @@
-//! EXPERIMENT (wasm only): a minimal, **read-only** `OpenDAL` service backed by
-//! blocking `std::fs` calls, for hosts (`WASI` preview1) where `OpenDAL`'s own `Fs`
-//! service cannot be used because it needs `tokio::fs` (a blocking thread
-//! pool) and `tokio` refuses to build `fs` on wasm.
+//! A minimal, **read-only** `OpenDAL` service backed by blocking `std::fs`
+//! calls, for hosts (`WASI` preview 1) where `OpenDAL`'s own `Fs` service
+//! cannot be used: it needs `tokio::fs`, a blocking thread pool, which
+//! `tokio` does not build on wasm.
 //!
-//! `WASI` preview1 file I/O is synchronous, so doing the reads inline in the
-//! (single-threaded) executor is what a wasm build has to do anyway.
+//! `WASI` preview 1 file I/O is synchronous, so doing the reads inline in the
+//! single-threaded executor is what a wasm build has to do anyway.
 //!
 //! Only `stat` and `read` exist. Every other operation (write, delete, list,
 //! ...) is left at `OpenDAL`'s default, which fails with
-//! `ErrorKind::Unsupported`: a wasm client built this way cannot push.
+//! `ErrorKind::Unsupported`: a client built on this service cannot push.
+//!
+//! The module only needs `std::fs`, so it is also compiled for native test
+//! builds, where its unit tests run. See `docs/wasm.md`.
 
 use std::{
+    fs::File,
     io::{Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
 use opendal::{
     Buffer, Builder, Capability, EntryMode, Error, ErrorKind, Metadata, Result,
-    raw::{Access, AccessorInfo, OpRead, OpStat, RpRead, RpStat},
+    raw::{Access, AccessorInfo, OpRead, OpStat, RpRead, RpStat, oio},
 };
 
+/// Most bytes one call to the reader returns. A caller that streams an
+/// object (as `Remote::get_commit` does, to enforce its size limit) holds at
+/// most this much beyond what it decided to keep.
+const READ_CHUNK_BYTES: u64 = 1024 * 1024;
+
 #[derive(Debug, Default)]
-pub struct WasiFsBuilder {
+pub(crate) struct WasiFsBuilder {
     root: PathBuf,
+    #[cfg(test)]
+    bytes_read: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WasiFsBuilder {
-    pub fn root(mut self, root: impl Into<PathBuf>) -> Self {
+    pub(crate) fn root(mut self, root: impl Into<PathBuf>) -> Self {
         self.root = root.into();
         self
     }
@@ -36,7 +47,28 @@ impl WasiFsBuilder {
 impl Builder for WasiFsBuilder {
     type Config = ();
 
+    /// Fails unless the root exists and is a directory. A missing root (for
+    /// example a path the WASI host did not preopen) would otherwise make
+    /// every lookup `NotFound`, which reads as an empty remote.
     fn build(self) -> Result<impl Access> {
+        let invalid = |message: &'static str| {
+            Error::new(ErrorKind::ConfigInvalid, message)
+                .with_context("root", self.root.to_string_lossy())
+        };
+        if self.root.as_os_str().is_empty() {
+            return Err(invalid("the filesystem remote has no root"));
+        }
+        match std::fs::metadata(&self.root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(invalid("the filesystem remote's root is not a directory")),
+            Err(err) => {
+                return Err(invalid(
+                    "the filesystem remote's root cannot be read; on WASI it must be a \
+                     directory the host preopened",
+                )
+                .set_source(err));
+            }
+        }
         let info = AccessorInfo::default();
         info.set_scheme("wasi-fs")
             .set_root(&self.root.to_string_lossy())
@@ -46,14 +78,22 @@ impl Builder for WasiFsBuilder {
                 stat: true,
                 ..Default::default()
             });
-        Ok(WasiFs { root: self.root, info: Arc::new(info) })
+        Ok(WasiFs {
+            root: self.root,
+            info: Arc::new(info),
+            #[cfg(test)]
+            bytes_read: self.bytes_read,
+        })
     }
 }
 
 #[derive(Debug, Clone)]
-pub struct WasiFs {
+pub(crate) struct WasiFs {
     root: PathBuf,
     info: Arc<AccessorInfo>,
+    /// Test-only: total bytes read from files by this service.
+    #[cfg(test)]
+    bytes_read: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn io_err(what: &'static str, path: &str, err: std::io::Error) -> Error {
@@ -68,13 +108,34 @@ fn io_err(what: &'static str, path: &str, err: std::io::Error) -> Error {
 }
 
 impl WasiFs {
-    fn resolve(&self, path: &str) -> PathBuf {
-        self.root.join(path.trim_start_matches('/'))
+    /// Maps an object path to a file under the root.
+    ///
+    /// Only plain names are accepted. `..`, `.`, an absolute path or a
+    /// prefix could name a file outside the root; Graft's own keys never
+    /// contain them, so such a path is refused rather than resolved.
+    fn resolve(&self, path: &str) -> Result<PathBuf> {
+        let mut resolved = self.root.clone();
+        for component in Path::new(path).components() {
+            match component {
+                Component::Normal(name) => resolved.push(name),
+                Component::ParentDir
+                | Component::CurDir
+                | Component::RootDir
+                | Component::Prefix(_) => {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "object path must be relative and must not contain `.` or `..`",
+                    )
+                    .with_context("path", path));
+                }
+            }
+        }
+        Ok(resolved)
     }
 }
 
 impl Access for WasiFs {
-    type Reader = Buffer;
+    type Reader = WasiFsReader;
     type Writer = ();
     type Lister = ();
     type Deleter = ();
@@ -84,7 +145,7 @@ impl Access for WasiFs {
     }
 
     async fn stat(&self, path: &str, _: OpStat) -> Result<RpStat> {
-        let meta = std::fs::metadata(self.resolve(path)).map_err(|e| io_err("stat", path, e))?;
+        let meta = std::fs::metadata(self.resolve(path)?).map_err(|e| io_err("stat", path, e))?;
         let mode = if meta.is_dir() {
             EntryMode::DIR
         } else {
@@ -96,19 +157,385 @@ impl Access for WasiFs {
     }
 
     async fn read(&self, path: &str, args: OpRead) -> Result<(RpRead, Self::Reader)> {
-        let mut file =
-            std::fs::File::open(self.resolve(path)).map_err(|e| io_err("open", path, e))?;
-        let range = args.range();
-        file.seek(SeekFrom::Start(range.offset()))
-            .map_err(|e| io_err("seek", path, e))?;
-        let mut buf = Vec::new();
-        match range.size() {
-            // A short read is returned as-is, like OpenDAL's own Fs service;
-            // Graft checks that it got exactly the bytes it asked for.
-            Some(size) => file.take(size).read_to_end(&mut buf),
-            None => file.read_to_end(&mut buf),
+        let mut file = File::open(self.resolve(path)?).map_err(|e| io_err("open", path, e))?;
+        let meta = file.metadata().map_err(|e| io_err("stat", path, e))?;
+        if meta.is_dir() {
+            return Err(Error::new(ErrorKind::IsADirectory, "read").with_context("path", path));
         }
-        .map_err(|e| io_err("read", path, e))?;
-        Ok((RpRead::new(), Buffer::from(bytes::Bytes::from(buf))))
+        let range = args.range();
+        // The bytes of the requested range that exist. A range that starts
+        // at or past the end of the file is empty, and one that runs past
+        // the end is cut short, like OpenDAL's own Fs service; Graft checks
+        // that it got exactly the bytes it asked for.
+        let available = meta.len().saturating_sub(range.offset());
+        let remaining = range.size().map_or(available, |size| size.min(available));
+        if remaining > 0 {
+            file.seek(SeekFrom::Start(range.offset()))
+                .map_err(|e| io_err("seek", path, e))?;
+        }
+        let reader = WasiFsReader {
+            file,
+            remaining,
+            path: path.to_string(),
+            #[cfg(test)]
+            bytes_read: self.bytes_read.clone(),
+        };
+        Ok((RpRead::new(), reader))
+    }
+}
+
+/// Reads a range of a file in chunks of at most `READ_CHUNK_BYTES`.
+pub(crate) struct WasiFsReader {
+    file: File,
+    /// Bytes of the requested range not yet returned.
+    remaining: u64,
+    path: String,
+    #[cfg(test)]
+    bytes_read: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl oio::Read for WasiFsReader {
+    /// Returns the next chunk, or an empty buffer at the end of the range.
+    async fn read(&mut self) -> Result<Buffer> {
+        let want = self.remaining.min(READ_CHUNK_BYTES) as usize;
+        if want == 0 {
+            return Ok(Buffer::new());
+        }
+        let mut chunk = vec![0u8; want];
+        let mut filled = 0;
+        // Fill the chunk unless the file ends first (it was truncated after
+        // it was opened); then the range ends there.
+        while filled < want {
+            match self.file.read(&mut chunk[filled..]) {
+                Ok(0) => {
+                    self.remaining = 0;
+                    break;
+                }
+                Ok(n) => {
+                    filled += n;
+                    self.remaining -= n as u64;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(io_err("read", &self.path, err)),
+            }
+        }
+        chunk.truncate(filled);
+        #[cfg(test)]
+        self.bytes_read
+            .fetch_add(filled as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(Buffer::from(bytes::Bytes::from(chunk)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use opendal::{Operator, raw::BytesRange};
+
+    use super::*;
+    use crate::{
+        core::{LogId, lsn::LSN},
+        remote::{Remote, RemoteErr, RemotePath},
+    };
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        bytes_read: Arc<AtomicU64>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Fixture {
+                dir: tempfile::tempdir().unwrap(),
+                bytes_read: Arc::default(),
+            }
+        }
+
+        fn builder(&self) -> WasiFsBuilder {
+            WasiFsBuilder {
+                root: self.dir.path().to_path_buf(),
+                bytes_read: self.bytes_read.clone(),
+            }
+        }
+
+        fn operator(&self) -> Operator {
+            Operator::new(self.builder()).unwrap().finish()
+        }
+
+        fn write(&self, path: &str, data: &[u8]) {
+            let path = self.dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        }
+
+        fn bytes_read(&self) -> u64 {
+            self.bytes_read.load(Ordering::Relaxed)
+        }
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn build_err(root: impl Into<PathBuf>) -> Error {
+        match Operator::new(WasiFsBuilder::default().root(root)) {
+            Ok(_) => panic!("the root was accepted"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn build_requires_an_existing_directory_root() {
+        let fx = Fixture::new();
+        fx.write("file", b"x");
+
+        let missing = build_err(fx.dir.path().join("missing"));
+        assert_eq!(missing.kind(), ErrorKind::ConfigInvalid);
+        let not_a_dir = build_err(fx.dir.path().join("file"));
+        assert_eq!(not_a_dir.kind(), ErrorKind::ConfigInvalid);
+        assert!(not_a_dir.to_string().contains("not a directory"));
+        let empty = build_err("");
+        assert_eq!(empty.kind(), ErrorKind::ConfigInvalid);
+
+        Operator::new(WasiFsBuilder::default().root(fx.dir.path())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_object_is_not_found() {
+        let op = Fixture::new().operator();
+        assert_eq!(
+            op.stat("a/b").await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            op.read("a/b").await.unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        let reader = op.reader("a/b").await.unwrap();
+        let err = reader.read(..).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn stat_and_full_read() {
+        let fx = Fixture::new();
+        let data = pattern(5000);
+        fx.write("dir/object", &data);
+        fx.write("empty", b"");
+        let op = fx.operator();
+
+        let meta = op.stat("dir/object").await.unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.content_length(), 5000);
+        assert!(op.stat("dir").await.unwrap().is_dir());
+        assert_eq!(op.read("dir/object").await.unwrap().to_vec(), data);
+        assert_eq!(op.read("empty").await.unwrap().len(), 0);
+        assert_eq!(fx.bytes_read(), 5000);
+    }
+
+    /// Reads `range` straight from the service, as OpenDAL does for one
+    /// request, and returns the chunks the reader yields.
+    async fn read_chunks(fs: &impl Access, path: &str, range: BytesRange) -> Vec<Vec<u8>> {
+        let (_, mut reader) = fs
+            .read(path, OpRead::new().with_range(range))
+            .await
+            .unwrap();
+        let mut chunks = Vec::new();
+        loop {
+            let chunk = oio::Read::read(&mut reader).await.unwrap();
+            if chunk.is_empty() {
+                // The end is stable: reading again yields nothing more.
+                assert!(oio::Read::read(&mut reader).await.unwrap().is_empty());
+                return chunks;
+            }
+            chunks.push(chunk.to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn ranged_reads() {
+        let fx = Fixture::new();
+        let data = pattern(1000);
+        fx.write("object", &data);
+        let fs = fx.builder().build().unwrap();
+        let read = async |offset: u64, size: Option<u64>| {
+            read_chunks(&fs, "object", BytesRange::new(offset, size))
+                .await
+                .concat()
+        };
+
+        assert_eq!(read(0, Some(10)).await, &data[..10], "start");
+        assert_eq!(read(400, Some(200)).await, &data[400..600], "middle");
+        assert_eq!(read(900, Some(100)).await, &data[900..], "exactly to EOF");
+        assert_eq!(read(900, None).await, &data[900..], "open ended");
+        assert_eq!(read(0, None).await, data, "whole object");
+        // A range that runs past the end is cut short at the end.
+        assert_eq!(read(900, Some(500)).await, &data[900..], "past EOF");
+        // A range that starts at or past the end is empty.
+        assert!(read(1000, Some(10)).await.is_empty(), "starts at EOF");
+        assert!(read(5000, Some(10)).await.is_empty(), "starts past EOF");
+        assert!(read(5000, None).await.is_empty(), "open ended past EOF");
+        assert!(read(100, Some(0)).await.is_empty(), "zero length");
+
+        // The same through an Operator.
+        let op = fx.operator();
+        let got = op.read_with("object").range(400..600).await.unwrap();
+        assert_eq!(got.to_vec(), &data[400..600]);
+        let got = op.read_with("object").range(900..).await.unwrap();
+        assert_eq!(got.to_vec(), &data[900..]);
+    }
+
+    #[tokio::test]
+    async fn the_reader_yields_bounded_chunks() {
+        let fx = Fixture::new();
+        let chunk = READ_CHUNK_BYTES as usize;
+        let data = pattern(2 * chunk + chunk / 2);
+        fx.write("object", &data);
+        let fs = fx.builder().build().unwrap();
+
+        let chunks = read_chunks(&fs, "object", BytesRange::new(0, None)).await;
+        let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [chunk, chunk, chunk / 2]);
+        assert_eq!(chunks.concat(), data);
+
+        // A range is chunked from its own start and ends at its own end.
+        let chunks = read_chunks(&fs, "object", BytesRange::new(10, Some(chunk as u64 + 5))).await;
+        let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [chunk, 5]);
+        assert_eq!(chunks.concat(), &data[10..chunk + 15]);
+
+        // Opening a reader reads nothing; each call reads one chunk.
+        let before = fx.bytes_read();
+        let (_, mut reader) = fs.read("object", OpRead::new()).await.unwrap();
+        assert_eq!(fx.bytes_read(), before);
+        oio::Read::read(&mut reader).await.unwrap();
+        assert_eq!(fx.bytes_read(), before + READ_CHUNK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_file_truncated_while_it_is_read_ends_the_range() {
+        let fx = Fixture::new();
+        fx.write("object", &pattern(3000));
+        let fs = fx.builder().build().unwrap();
+        let (_, mut reader) = fs.read("object", OpRead::new()).await.unwrap();
+        std::fs::write(fx.dir.path().join("object"), pattern(100)).unwrap();
+        assert_eq!(oio::Read::read(&mut reader).await.unwrap().len(), 100);
+        assert!(oio::Read::read(&mut reader).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paths_that_could_leave_the_root_are_refused() {
+        let fx = Fixture::new();
+        std::fs::create_dir(fx.dir.path().join("root")).unwrap();
+        fx.write("outside", b"secret");
+        fx.write("root/inside", b"ok");
+        let fs = WasiFsBuilder::default()
+            .root(fx.dir.path().join("root"))
+            .build()
+            .unwrap();
+
+        let outside = fx.dir.path().join("outside");
+        for path in [
+            "../outside",
+            "a/../../outside",
+            "a/..",
+            "..",
+            "./inside",
+            "/inside",
+            outside.to_str().unwrap(),
+        ] {
+            let err = fs.stat(path, OpStat::new()).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "stat {path}");
+            let Err(err) = fs.read(path, OpRead::new()).await else {
+                panic!("read {path} was accepted");
+            };
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied, "read {path}");
+        }
+        // A plain relative path, with or without repeated separators, names
+        // a file under the root.
+        fx.write("root/a/b", b"ok");
+        for path in ["inside", "a/b", "a//b"] {
+            fs.stat(path, OpStat::new()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reading_a_directory_is_an_error() {
+        let fx = Fixture::new();
+        fx.write("dir/object", b"x");
+        let err = fx.operator().read("dir").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::IsADirectory);
+    }
+
+    #[tokio::test]
+    async fn writes_deletes_and_lists_are_refused() {
+        let fx = Fixture::new();
+        fx.write("object", b"data");
+        let op = fx.operator();
+        let capability = op.info().full_capability();
+        assert!(capability.read && capability.stat);
+        assert!(!capability.write && !capability.delete && !capability.list);
+
+        for path in ["object", "new"] {
+            let err = op.write(path, "changed").await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Unsupported, "write {path}");
+        }
+        let err = op.delete("object").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = op.list("/").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        let err = op.create_dir("d/").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+        assert_eq!(
+            std::fs::read(fx.dir.path().join("object")).unwrap(),
+            b"data"
+        );
+        assert!(!fx.dir.path().join("new").exists());
+    }
+
+    /// `Remote::get_commit` streams a commit object so that one larger than
+    /// its limit is refused without being read whole. That only works if the
+    /// service hands the object over in chunks: for an object many times the
+    /// limit, the service reads no more than the limit plus one chunk.
+    #[tokio::test]
+    async fn an_oversized_commit_is_refused_without_reading_it_whole() {
+        let fx = Fixture::new();
+        let (log, lsn) = (LogId::random(), LSN::FIRST);
+        let limit = 3 * READ_CHUNK_BYTES + 17;
+        let size = 64 * READ_CHUNK_BYTES;
+        let path = fx.dir.path().join(RemotePath::Commit(&log, lsn).build());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A sparse file: large, without writing its bytes.
+        File::create(&path).unwrap().set_len(size).unwrap();
+
+        let remote = Remote {
+            store: fx.operator(),
+            fs_root: None,
+            commit_size_limit: limit,
+        };
+        let err = remote.get_commit(&log, lsn).await.unwrap_err();
+        assert!(
+            matches!(err, RemoteErr::CommitTooLarge { limit: l, .. } if l == limit),
+            "{err}"
+        );
+        let read = fx.bytes_read();
+        assert!(read > limit, "read {read} bytes, the limit is {limit}");
+        assert!(
+            read <= limit + READ_CHUNK_BYTES,
+            "read {read} of {size} bytes; the limit is {limit}"
+        );
+
+        // An object within the limit is still read completely (and then
+        // fails to decode: it is all zeroes).
+        File::create(&path).unwrap().set_len(limit).unwrap();
+        let before = fx.bytes_read();
+        let err = remote.get_commit(&log, lsn).await.unwrap_err();
+        assert!(!matches!(err, RemoteErr::CommitTooLarge { .. }), "{err}");
+        assert_eq!(fx.bytes_read() - before, limit);
+
+        // A missing commit is still the end of the log, not an error.
+        assert!(remote.get_commit(&log, lsn.next()).await.unwrap().is_none());
     }
 }
