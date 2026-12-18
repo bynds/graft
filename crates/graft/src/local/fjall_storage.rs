@@ -158,6 +158,11 @@ impl FjallStorage {
     }
 
     pub fn open_temporary() -> Result<Self, FjallStorageErr> {
+        // On wasm the store is in memory (fjall-mem); the path is never used,
+        // so there is no temporary directory to create.
+        #[cfg(target_family = "wasm")]
+        let path = std::path::PathBuf::from("/graft-in-memory");
+        #[cfg(not(target_family = "wasm"))]
         let path = tempfile::tempdir()?.keep();
         Self::open_from_builder(Database::builder(path).temporary(true))
     }

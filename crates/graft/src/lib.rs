@@ -1,3 +1,7 @@
+// On wasm, an in-memory stand-in replaces fjall (see crates/fjall-mem).
+#[cfg(target_family = "wasm")]
+extern crate fjall_mem as fjall;
+
 pub mod local {
     pub mod fjall_storage;
 }

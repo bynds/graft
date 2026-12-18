@@ -1,0 +1,289 @@
+diff --git a/vendor/opendal-core/Cargo.toml b/vendor/opendal-core/Cargo.toml
+index c97c8ee..1d96554 100644
+--- a/vendor/opendal-core/Cargo.toml
++++ b/vendor/opendal-core/Cargo.toml
+@@ -22,13 +22,13 @@ exclude = ["/tests/"]
+ keywords = ["storage", "fs", "s3", "azblob", "gcs"]
+ name = "opendal-core"
+ 
+-authors = { workspace = true }
+-edition = { workspace = true }
+-homepage = { workspace = true }
+-license = { workspace = true }
+-repository = { workspace = true }
+-rust-version = { workspace = true }
+-version = { workspace = true }
++authors = ["Apache OpenDAL <dev@opendal.apache.org>"]
++edition = "2024"
++homepage = "https://opendal.apache.org/"
++license = "Apache-2.0"
++repository = "https://github.com/apache/opendal"
++rust-version = "1.85"
++version = "0.55.0"
+ 
+ [lints.clippy]
+ unused_async = "warn"
+@@ -64,38 +64,41 @@ doctest = false
+ [dependencies]
+ # Required dependencies
+ anyhow = { version = "1.0.100", features = ["std"] }
+-base64 = { workspace = true }
+-bytes = { workspace = true }
+-futures = { workspace = true, features = ["std", "async-await"] }
+-http = { workspace = true }
++base64 = { version = "0.22" }
++bytes = { version = "1.10" }
++futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
++http = { version = "1.1" }
+ http-body = "1"
+ jiff = { version = "0.2.17", features = ["serde"] }
+-log = { workspace = true }
++log = { version = "0.4.29" }
+ md-5 = "0.10"
+-mea = { workspace = true }
++mea = { version = "0.6" }
+ percent-encoding = "2"
+-quick-xml = { workspace = true, features = ["serialize", "overlapped-lists"] }
++quick-xml = { version = "0.38", default-features = false, features = ["serialize", "overlapped-lists"] }
+ reqwest = { version = "0.12.24", features = [
+   "stream",
+ ], default-features = false }
+-serde = { workspace = true, features = ["derive"] }
+-serde_json = { workspace = true }
+-tokio = { workspace = true, features = ["macros", "io-util"] }
++serde = { version = "1", default-features = false, features = ["derive"] }
++serde_json = { version = "1" }
++tokio = { version = "1.48", default-features = false, features = ["macros", "io-util"] }
+ url = "2.5"
+-uuid = { workspace = true, features = ["serde", "v4"] }
++uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
+ 
+ # Optional dependencies
+ moka = { version = "0.12", optional = true, features = ["sync"] }
+ 
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
++tokio = { version = "1.48", default-features = false, features = ["time"] }
++
++# Browser wasm only (wasm-bindgen based); wasm32-wasi* has native clocks/rng.
++[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
+ jiff = { version = "0.2.15", features = ["serde", "js"] }
+-tokio = { workspace = true, features = ["time"] }
+-uuid = { workspace = true, features = ["serde", "v4", "js"] }
++uuid = { version = "1", default-features = false, features = ["serde", "v4", "js"] }
+ web-time = { version = "1.1.0" }
+ 
+ [dev-dependencies]
+-logforth = { workspace = true }
++logforth = { version = "0.29.1", features = ["starter-log"] }
+ pretty_assertions = "1"
+-rand = { workspace = true }
+-sha2 = { workspace = true }
+-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
++rand = { version = "0.8" }
++sha2 = { version = "0.10" }
++tokio = { version = "1.48", default-features = false, features = ["fs", "macros", "rt-multi-thread"] }
+diff --git a/vendor/opendal-core/src/raw/futures_util.rs b/vendor/opendal-core/src/raw/futures_util.rs
+index 17134f1..4f33cca 100644
+--- a/vendor/opendal-core/src/raw/futures_util.rs
++++ b/vendor/opendal-core/src/raw/futures_util.rs
+@@ -25,16 +25,16 @@ use futures::FutureExt;
+ use crate::*;
+ 
+ /// BoxedFuture is the type alias of [`futures::future::BoxFuture`].
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+ pub type BoxedFuture<'a, T> = futures::future::BoxFuture<'a, T>;
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+ /// BoxedFuture is the type alias of [`futures::future::LocalBoxFuture`].
+ pub type BoxedFuture<'a, T> = futures::future::LocalBoxFuture<'a, T>;
+ 
+ /// BoxedStaticFuture is the type alias of [`futures::future::BoxFuture`].
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+ pub type BoxedStaticFuture<T> = futures::future::BoxFuture<'static, T>;
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+ /// BoxedStaticFuture is the type alias of [`futures::future::LocalBoxFuture`].
+ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
+ 
+@@ -45,7 +45,7 @@ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
+ ///
+ /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
+ /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+ pub trait MaybeSend: Send {}
+ 
+ /// MaybeSend is a marker to determine whether a type is `Send` or not.
+@@ -55,12 +55,12 @@ pub trait MaybeSend: Send {}
+ ///
+ /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
+ /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+ pub trait MaybeSend {}
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+ impl<T: Send> MaybeSend for T {}
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+ impl<T> MaybeSend for T {}
+ 
+ /// ConcurrentTasks is used to execute tasks concurrently.
+diff --git a/vendor/opendal-core/src/raw/http_util/body.rs b/vendor/opendal-core/src/raw/http_util/body.rs
+index f694633..1ecab1f 100644
+--- a/vendor/opendal-core/src/raw/http_util/body.rs
++++ b/vendor/opendal-core/src/raw/http_util/body.rs
+@@ -29,9 +29,9 @@ use crate::*;
+ /// We implement [`oio::Read`] for the `HttpBody`. Services can use `HttpBody` as
+ /// [`Access::Read`].
+ pub struct HttpBody {
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+     stream: Box<dyn Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static>,
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+     stream: Box<dyn Stream<Item = Result<Buffer>> + Unpin + 'static>,
+     size: Option<u64>,
+     consumed: u64,
+@@ -49,7 +49,7 @@ unsafe impl Sync for HttpBody {}
+ 
+ impl HttpBody {
+     /// Create a new `HttpBody` with given stream and optional size.
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+     pub fn new<S>(stream: S, size: Option<u64>) -> Self
+     where
+         S: Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static,
+@@ -62,7 +62,7 @@ impl HttpBody {
+     }
+ 
+     /// Create a new `HttpBody` with given stream and optional size.
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+     pub fn new<S>(stream: S, size: Option<u64>) -> Self
+     where
+         S: Stream<Item = Result<Buffer>> + Unpin + 'static,
+@@ -75,7 +75,7 @@ impl HttpBody {
+     }
+ 
+     /// Map the inner stream.
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+     pub fn map_inner(
+         mut self,
+         f: impl FnOnce(
+@@ -88,7 +88,7 @@ impl HttpBody {
+     }
+ 
+     /// Map the inner stream.
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+     pub fn map_inner(
+         mut self,
+         f: impl FnOnce(
+diff --git a/vendor/opendal-core/src/raw/http_util/client.rs b/vendor/opendal-core/src/raw/http_util/client.rs
+index 4c69cb8..8d4695b 100644
+--- a/vendor/opendal-core/src/raw/http_util/client.rs
++++ b/vendor/opendal-core/src/raw/http_util/client.rs
+@@ -15,6 +15,8 @@
+ // specific language governing permissions and limitations
+ // under the License.
+ 
++#![cfg_attr(target_os = "wasi", allow(unused_imports))]
++
+ use std::convert::Infallible;
+ use std::fmt::Debug;
+ use std::fmt::Formatter;
+@@ -141,6 +143,24 @@ impl<T: HttpFetchDyn + ?Sized> HttpFetch for Arc<T> {
+     }
+ }
+ 
++/// On wasm32-wasi* reqwest selects its browser (wasm-bindgen) backend, which
++/// can neither be linked nor run under plain WASI. HTTP is therefore not
++/// available there and every request fails loudly.
++#[cfg(target_os = "wasi")]
++impl HttpFetch for reqwest::Client {
++    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
++        Err(
++            Error::new(
++                ErrorKind::Unsupported,
++                "HTTP requests are not supported on wasm32-wasi targets",
++            )
++            .with_operation("http_util::Client::send")
++            .with_context("url", req.uri().to_string()),
++        )
++    }
++}
++
++#[cfg(not(target_os = "wasi"))]
+ impl HttpFetch for reqwest::Client {
+     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+         // Uri stores all string alike data in `Bytes` which means
+@@ -229,6 +249,7 @@ impl HttpFetch for reqwest::Client {
+     }
+ }
+ 
++#[cfg(not(target_os = "wasi"))]
+ #[inline]
+ fn is_temporary_error(err: &reqwest::Error) -> bool {
+     // error sending request
+@@ -239,8 +260,10 @@ fn is_temporary_error(err: &reqwest::Error) -> bool {
+     err.is_decode()
+ }
+ 
++#[cfg(not(target_os = "wasi"))]
+ struct HttpBufferBody(Buffer);
+ 
++#[cfg(not(target_os = "wasi"))]
+ impl http_body::Body for HttpBufferBody {
+     type Data = Bytes;
+     type Error = Infallible;
+diff --git a/vendor/opendal-core/src/raw/time.rs b/vendor/opendal-core/src/raw/time.rs
+index b43f61a..27972f3 100644
+--- a/vendor/opendal-core/src/raw/time.rs
++++ b/vendor/opendal-core/src/raw/time.rs
+@@ -24,9 +24,9 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
+ use std::str::FromStr;
+ 
+ pub use std::time::{Duration, UNIX_EPOCH};
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+ pub use std::time::{Instant, SystemTime};
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+ pub use web_time::{Instant, SystemTime};
+ 
+ /// An instant in time represented as the number of nanoseconds since the Unix epoch.
+@@ -179,12 +179,12 @@ impl From<jiff::Timestamp> for Timestamp {
+ 
+ impl From<Timestamp> for SystemTime {
+     fn from(ts: Timestamp) -> Self {
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+         {
+             SystemTime::from(ts.0)
+         }
+ 
+-        #[cfg(target_arch = "wasm32")]
++        #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+         {
+             use std::time::SystemTime as StdSystemTime;
+ 
+@@ -199,12 +199,12 @@ impl TryFrom<SystemTime> for Timestamp {
+ 
+     fn try_from(t: SystemTime) -> Result<Self> {
+         let t = {
+-            #[cfg(not(target_arch = "wasm32"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+             {
+                 t
+             }
+ 
+-            #[cfg(target_arch = "wasm32")]
++            #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+             {
+                 <web_time::SystemTime as web_time::web::SystemTimeExt>::to_std(t)
+             }

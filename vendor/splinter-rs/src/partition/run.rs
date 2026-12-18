@@ -167,7 +167,7 @@ impl<L: Level> RunPartition<L> {
     pub const fn encoded_size(runs: usize) -> usize {
         let vsize = size_of::<L::ValueUnaligned>();
         // runs + len
-        (runs * vsize * 2) + vsize
+        runs.saturating_mul(vsize * 2).saturating_add(vsize)
     }
 
     /// Construct an `RunPartition` from an iterator of sorted and disjoint ranges

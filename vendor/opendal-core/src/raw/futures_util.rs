@@ -25,16 +25,16 @@ use futures::FutureExt;
 use crate::*;
 
 /// BoxedFuture is the type alias of [`futures::future::BoxFuture`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub type BoxedFuture<'a, T> = futures::future::BoxFuture<'a, T>;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 /// BoxedFuture is the type alias of [`futures::future::LocalBoxFuture`].
 pub type BoxedFuture<'a, T> = futures::future::LocalBoxFuture<'a, T>;
 
 /// BoxedStaticFuture is the type alias of [`futures::future::BoxFuture`].
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub type BoxedStaticFuture<T> = futures::future::BoxFuture<'static, T>;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 /// BoxedStaticFuture is the type alias of [`futures::future::LocalBoxFuture`].
 pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
 
@@ -45,7 +45,7 @@ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
 ///
 /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
 /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 pub trait MaybeSend: Send {}
 
 /// MaybeSend is a marker to determine whether a type is `Send` or not.
@@ -55,12 +55,12 @@ pub trait MaybeSend: Send {}
 ///
 /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
 /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub trait MaybeSend {}
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 impl<T: Send> MaybeSend for T {}
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 impl<T> MaybeSend for T {}
 
 /// ConcurrentTasks is used to execute tasks concurrently.

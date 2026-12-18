@@ -77,7 +77,16 @@ pub trait Level: Sized + Clone + Copy {
         + Copy;
 
     const BITS: usize;
-    const MAX_LEN: usize = 1 << Self::BITS;
+    // Saturates where `1 << BITS` does not fit in usize (the 32-bit High level
+    // on 32-bit targets); such a set can only be reached with 2^32 members.
+    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1 << Self::BITS
+    };
+    /// True where `1 << BITS` does not fit in usize, so `MAX_LEN` saturates
+    /// and `cardinality == MAX_LEN` no longer proves a set is full.
+    const MAX_LEN_SATURATES: bool = Self::BITS >= usize::BITS as usize;
     const ALLOW_TREE: bool = Self::BITS > 8;
 }
 

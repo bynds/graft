@@ -1,0 +1,253 @@
+diff --git a/vendor/splinter-rs/src/codec/encoder.rs b/vendor/splinter-rs/src/codec/encoder.rs
+index e9ae20d..923ce7a 100644
+--- a/vendor/splinter-rs/src/codec/encoder.rs
++++ b/vendor/splinter-rs/src/codec/encoder.rs
+@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
+ use bitvec::{boxed::BitBox, order::Lsb0};
+ use bytes::BufMut;
+ use crc64fast_nvme::Digest;
+-use zerocopy::{IntoBytes, transmute_ref};
++use zerocopy::IntoBytes;
+ 
+ use crate::{
+     PartitionRead,
+@@ -62,7 +62,7 @@ impl<B: BufMut> Encoder<B> {
+     }
+ 
+     /// Encode a Bitmap partition into the buffer.
+-    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<u64, Lsb0>) {
++    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
+         self.put_bitmap_raw(bitmap);
+     }
+ 
+@@ -131,11 +131,12 @@ impl<B: BufMut> Encoder<B> {
+         self.put_slice(L::ValueUnaligned::from(v).as_bytes());
+     }
+ 
+-    fn put_bitmap_raw(&mut self, bitmap: &BitBox<u64, Lsb0>) {
++    fn put_bitmap_raw(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
+         let raw = bitmap.as_raw_slice();
+         static_assertions::assert_cfg!(target_endian = "little");
+-        let raw: &[zerocopy::U64<zerocopy::LittleEndian>] = transmute_ref!(raw);
+-        self.put_slice(raw.as_bytes());
++        // Words are little-endian, so this is the same byte sequence whether
++        // the word is u64 or u32 (see `BitmapWord`).
++        self.put_slice(zerocopy::IntoBytes::as_bytes(raw));
+     }
+ 
+     fn put_slice(&mut self, data: &[u8]) {
+diff --git a/vendor/splinter-rs/src/level.rs b/vendor/splinter-rs/src/level.rs
+index 247c222..d413e25 100644
+--- a/vendor/splinter-rs/src/level.rs
++++ b/vendor/splinter-rs/src/level.rs
+@@ -77,7 +77,16 @@ pub trait Level: Sized + Clone + Copy {
+         + Copy;
+ 
+     const BITS: usize;
+-    const MAX_LEN: usize = 1 << Self::BITS;
++    // Saturates where `1 << BITS` does not fit in usize (the 32-bit High level
++    // on 32-bit targets); such a set can only be reached with 2^32 members.
++    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
++        usize::MAX
++    } else {
++        1 << Self::BITS
++    };
++    /// True where `1 << BITS` does not fit in usize, so `MAX_LEN` saturates
++    /// and `cardinality == MAX_LEN` no longer proves a set is full.
++    const MAX_LEN_SATURATES: bool = Self::BITS >= usize::BITS as usize;
+     const ALLOW_TREE: bool = Self::BITS > 8;
+ }
+ 
+diff --git a/vendor/splinter-rs/src/partition.rs b/vendor/splinter-rs/src/partition.rs
+index 824a615..80dcdbb 100644
+--- a/vendor/splinter-rs/src/partition.rs
++++ b/vendor/splinter-rs/src/partition.rs
+@@ -5,7 +5,7 @@ use std::{
+ 
+ use bytes::BufMut;
+ use itertools::Itertools;
+-use num::traits::{AsPrimitive, Bounded};
++use num::traits::{AsPrimitive, Bounded, ConstZero};
+ 
+ use crate::{
+     MultiIter,
+@@ -116,7 +116,13 @@ impl<L: Level> Partition<L> {
+     fn optimize_kind(&self, fast: bool) -> PartitionKind {
+         let cardinality = self.cardinality();
+ 
+-        if cardinality == L::MAX_LEN {
++        if cardinality == L::MAX_LEN
++            // Where MAX_LEN saturates (32-bit High level), one fewer than
++            // every value also has this cardinality, so check for real.
++            && (!L::MAX_LEN_SATURATES
++                || matches!(self, Partition::Full)
++                || self.contains_all(L::Value::ZERO..=L::Value::max_value()))
++        {
+             return PartitionKind::Full;
+         }
+ 
+@@ -133,11 +139,12 @@ impl<L: Level> Partition<L> {
+                 if !fast && let Partition::Tree(tree) = self {
+                     // if we are already a tree, then we should only stay a tree
+                     // if we are the smallest option
+-                    tree.encoded_size() + 1
++                    tree.encoded_size().saturating_add(1)
+                 } else if L::ALLOW_TREE {
+                     // switch to tree if this level prefers it and the
+                     // estimated size is the smallest option
+-                    TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality) + 1
++                    TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality)
++                        .saturating_add(1)
+                 } else {
+                     // otherwise we don't want to be a tree
+                     usize::MAX
+@@ -145,7 +152,7 @@ impl<L: Level> Partition<L> {
+             }),
+             (
+                 PartitionKind::Vec,
+-                VecPartition::<L>::encoded_size(cardinality) + 1,
++                VecPartition::<L>::encoded_size(cardinality).saturating_add(1),
+             ),
+             (
+                 PartitionKind::Bitmap,
+@@ -156,13 +163,13 @@ impl<L: Level> Partition<L> {
+                 if let Partition::Run(run) = self {
+                     // if we are already a run partition, make sure we stay there
+                     // until a more optimal choice presents itself
+-                    run.encoded_size() + 1
++                    run.encoded_size().saturating_add(1)
+                 } else if fast {
+                     // if we are optimizing fast, avoid switching to run
+                     // partitions as counting runs can be slow
+                     usize::MAX
+                 } else {
+-                    RunPartition::<L>::encoded_size(self.count_runs()) + 1
++                    RunPartition::<L>::encoded_size(self.count_runs()).saturating_add(1)
+                 },
+             ),
+         ];
+diff --git a/vendor/splinter-rs/src/partition/bitmap.rs b/vendor/splinter-rs/src/partition/bitmap.rs
+index 5a9c5ed..c682680 100644
+--- a/vendor/splinter-rs/src/partition/bitmap.rs
++++ b/vendor/splinter-rs/src/partition/bitmap.rs
+@@ -25,9 +25,18 @@ use crate::{
+     util::RangeExt,
+ };
+ 
++/// Storage word of the bitmap. `bitvec` only implements `BitStore` for
++/// integers up to the target's native word (`usize`), so 64-bit words are not
++/// available on 32-bit targets such as wasm32. Words are little-endian and the
++/// order is `Lsb0`, so the serialised bytes are identical for either width.
++#[cfg(target_pointer_width = "64")]
++pub(crate) type BitmapWord = u64;
++#[cfg(not(target_pointer_width = "64"))]
++pub(crate) type BitmapWord = u32;
++
+ #[derive(Clone, Eq)]
+ pub struct BitmapPartition<L: Level> {
+-    bitmap: BitBox<u64, Lsb0>,
++    bitmap: BitBox<BitmapWord, Lsb0>,
+     cardinality: usize,
+     _marker: std::marker::PhantomData<L>,
+ }
+@@ -46,7 +55,7 @@ impl<L: Level> BitmapPartition<L> {
+     }
+ 
+     #[inline]
+-    pub(crate) fn as_bitbox(&self) -> &BitBox<u64, Lsb0> {
++    pub(crate) fn as_bitbox(&self) -> &BitBox<BitmapWord, Lsb0> {
+         &self.bitmap
+     }
+ 
+@@ -63,7 +72,7 @@ impl<L: Level> BitmapPartition<L> {
+ 
+     /// iterate over the unique segments in the bitmap along with their
+     /// corresponding bitslice
+-    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<u64, Lsb0>)> {
++    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<BitmapWord, Lsb0>)> {
+         let chunks = self.bitmap.chunks_exact(Self::SEGMENT_SIZE);
+         assert!(
+             chunks.remainder().is_empty(),
+@@ -77,7 +86,7 @@ impl<L: Level> BitmapPartition<L> {
+ impl<L: Level> Default for BitmapPartition<L> {
+     fn default() -> Self {
+         Self {
+-            bitmap: bitbox![u64, Lsb0; 0; L::MAX_LEN],
++            bitmap: bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN],
+             cardinality: 0,
+             _marker: std::marker::PhantomData,
+         }
+@@ -108,7 +117,7 @@ impl<L: Level> Encodable for BitmapPartition<L> {
+ 
+ impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
+     fn from_iter<I: IntoIterator<Item = L::Value>>(iter: I) -> Self {
+-        let mut bitmap = bitbox![u64, Lsb0; 0; L::MAX_LEN];
++        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN];
+         for v in iter {
+             bitmap.set(v.as_(), true);
+         }
+diff --git a/vendor/splinter-rs/src/partition/run.rs b/vendor/splinter-rs/src/partition/run.rs
+index ce91dc4..9277834 100644
+--- a/vendor/splinter-rs/src/partition/run.rs
++++ b/vendor/splinter-rs/src/partition/run.rs
+@@ -167,7 +167,7 @@ impl<L: Level> RunPartition<L> {
+     pub const fn encoded_size(runs: usize) -> usize {
+         let vsize = size_of::<L::ValueUnaligned>();
+         // runs + len
+-        (runs * vsize * 2) + vsize
++        runs.saturating_mul(vsize * 2).saturating_add(vsize)
+     }
+ 
+     /// Construct an `RunPartition` from an iterator of sorted and disjoint ranges
+diff --git a/vendor/splinter-rs/src/partition/tree.rs b/vendor/splinter-rs/src/partition/tree.rs
+index 65d423b..66bb32d 100644
+--- a/vendor/splinter-rs/src/partition/tree.rs
++++ b/vendor/splinter-rs/src/partition/tree.rs
+@@ -52,7 +52,10 @@ impl<L: Level> TreePartition<L> {
+     }
+ 
+     fn refresh_cardinality(&mut self) {
+-        self.cardinality = self.children.values().map(|c| c.cardinality()).sum();
++        self.cardinality = self
++            .children
++            .values()
++            .fold(0usize, |acc, c| acc.saturating_add(c.cardinality()));
+     }
+ 
+     /// estimate the encoded size of a `TreePartition` based on the number of
+@@ -256,7 +259,7 @@ impl<L: Level> PartitionWrite<L> for TreePartition<L> {
+     fn insert(&mut self, value: L::Value) -> bool {
+         let (segment, value) = value.split();
+         if self.children.entry(segment).or_default().insert(value) {
+-            self.cardinality += 1;
++            self.cardinality = self.cardinality.saturating_add(1);
+             true
+         } else {
+             false
+diff --git a/vendor/splinter-rs/src/partition/vec.rs b/vendor/splinter-rs/src/partition/vec.rs
+index 310a743..1173244 100644
+--- a/vendor/splinter-rs/src/partition/vec.rs
++++ b/vendor/splinter-rs/src/partition/vec.rs
+@@ -42,7 +42,8 @@ impl<L: Level> VecPartition<L> {
+     pub const fn encoded_size(cardinality: usize) -> usize {
+         // values + length
+         let vsize = size_of::<L::ValueUnaligned>();
+-        (cardinality * vsize) + vsize
++        // saturating: on 32-bit targets a huge High-level set overflows usize
++        cardinality.saturating_mul(vsize).saturating_add(vsize)
+     }
+ 
+     /// Construct an `VecPartition` from a sorted iter of unique values
+diff --git a/vendor/splinter-rs/src/splinter.rs b/vendor/splinter-rs/src/splinter.rs
+index 70345c3..99a0f29 100644
+--- a/vendor/splinter-rs/src/splinter.rs
++++ b/vendor/splinter-rs/src/splinter.rs
+@@ -55,6 +55,8 @@ use crate::{
+ #[derive(Clone, PartialEq, Eq, Default, Debug)]
+ pub struct Splinter(Partition<High>);
+ 
++// The layout differs on 32-bit targets (usize is 4 bytes).
++#[cfg(target_pointer_width = "64")]
+ static_assertions::const_assert_eq!(std::mem::size_of::<Splinter>(), 40);
+ 
+ impl Splinter {

@@ -25,9 +25,18 @@ use crate::{
     util::RangeExt,
 };
 
+/// Storage word of the bitmap. `bitvec` only implements `BitStore` for
+/// integers up to the target's native word (`usize`), so 64-bit words are not
+/// available on 32-bit targets such as wasm32. Words are little-endian and the
+/// order is `Lsb0`, so the serialised bytes are identical for either width.
+#[cfg(target_pointer_width = "64")]
+pub(crate) type BitmapWord = u64;
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) type BitmapWord = u32;
+
 #[derive(Clone, Eq)]
 pub struct BitmapPartition<L: Level> {
-    bitmap: BitBox<u64, Lsb0>,
+    bitmap: BitBox<BitmapWord, Lsb0>,
     cardinality: usize,
     _marker: std::marker::PhantomData<L>,
 }
@@ -46,7 +55,7 @@ impl<L: Level> BitmapPartition<L> {
     }
 
     #[inline]
-    pub(crate) fn as_bitbox(&self) -> &BitBox<u64, Lsb0> {
+    pub(crate) fn as_bitbox(&self) -> &BitBox<BitmapWord, Lsb0> {
         &self.bitmap
     }
 
@@ -63,7 +72,7 @@ impl<L: Level> BitmapPartition<L> {
 
     /// iterate over the unique segments in the bitmap along with their
     /// corresponding bitslice
-    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<u64, Lsb0>)> {
+    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<BitmapWord, Lsb0>)> {
         let chunks = self.bitmap.chunks_exact(Self::SEGMENT_SIZE);
         assert!(
             chunks.remainder().is_empty(),
@@ -77,7 +86,7 @@ impl<L: Level> BitmapPartition<L> {
 impl<L: Level> Default for BitmapPartition<L> {
     fn default() -> Self {
         Self {
-            bitmap: bitbox![u64, Lsb0; 0; L::MAX_LEN],
+            bitmap: bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN],
             cardinality: 0,
             _marker: std::marker::PhantomData,
         }
@@ -108,7 +117,7 @@ impl<L: Level> Encodable for BitmapPartition<L> {
 
 impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
     fn from_iter<I: IntoIterator<Item = L::Value>>(iter: I) -> Self {
-        let mut bitmap = bitbox![u64, Lsb0; 0; L::MAX_LEN];
+        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN];
         for v in iter {
             bitmap.set(v.as_(), true);
         }

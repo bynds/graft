@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Vendored third-party crates (see vendor/*.patch); not workspace members.
+exclude = ["vendor"]
 
 [workspace.package]
 authors = ["orbitinghail <hello@orbitinghail.dev>"]
@@ -63,7 +65,11 @@ zstd = "0.13.3"
 
 [workspace.dependencies.opendal]
 # version = "0.55.0"
-features = ["services-s3", "services-fs"]
+# Services are selected per target by the crates that use opendal: S3 and Fs
+# on native, none on wasm (where Graft ships its own read-only fs service).
+# Default features are off here and spelled out by each user: the defaults
+# include layers and a TLS stack that do not build for wasm32.
+default-features = false
 git = "https://github.com/apache/opendal"
 branch = "main"
 
@@ -81,3 +87,11 @@ redundant_imports = "warn"
 redundant_lifetimes = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
+
+# wasm32 support (see docs/experiment-wasm32-wasip1.md). Both are vendored
+# with small patches; vendor/*.patch show the diff against upstream.
+[patch.crates-io]
+splinter-rs = { path = "vendor/splinter-rs" }
+
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "vendor/opendal-core" }

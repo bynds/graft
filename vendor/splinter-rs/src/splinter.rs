@@ -55,6 +55,8 @@ use crate::{
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Splinter(Partition<High>);
 
+// The layout differs on 32-bit targets (usize is 4 bytes).
+#[cfg(target_pointer_width = "64")]
 static_assertions::const_assert_eq!(std::mem::size_of::<Splinter>(), 40);
 
 impl Splinter {

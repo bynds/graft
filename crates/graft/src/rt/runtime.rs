@@ -6,7 +6,9 @@ use crate::core::{
 };
 use bytestring::ByteString;
 use futures::FutureExt;
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::runtime::Handle;
+#[cfg(not(target_family = "wasm"))]
+use tokio::runtime::RuntimeFlavor;
 use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
@@ -64,6 +66,21 @@ struct Driver {
 
 impl Driver {
     fn start() -> std::io::Result<(Handle, Driver)> {
+        // WASI has no threads, so there is nothing to drive the runtime in
+        // the background. Fail with a clear error rather than whatever the
+        // OS reports for the failed thread spawn.
+        #[cfg(target_family = "wasm")]
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Runtime::new needs a background thread, which this target does not have; \
+             use Runtime::new_with_driven_handle",
+        ));
+        #[cfg(not(target_family = "wasm"))]
+        Self::start_threaded()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn start_threaded() -> std::io::Result<(Handle, Driver)> {
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -212,6 +229,8 @@ impl Runtime {
         let Ok(ambient) = Handle::try_current() else {
             return Ok(graft.block_on(future));
         };
+        // There is no multi-thread runtime (nor `block_in_place`) on wasm.
+        #[cfg(not(target_family = "wasm"))]
         if ambient.runtime_flavor() == RuntimeFlavor::MultiThread {
             return Ok(tokio::task::block_in_place(|| graft.block_on(future)));
         }

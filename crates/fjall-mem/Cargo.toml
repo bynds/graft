@@ -1,0 +1,14 @@
+[package]
+name = "fjall-mem"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+description = "In-memory stand-in for the subset of the fjall 3.x API that Graft uses. For targets fjall cannot build for (wasm32). Not durable."
+publish = false
+
+[dependencies]
+bytes = { workspace = true }

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#![cfg_attr(target_os = "wasi", allow(unused_imports))]
+
 use std::convert::Infallible;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -141,6 +143,24 @@ impl<T: HttpFetchDyn + ?Sized> HttpFetch for Arc<T> {
     }
 }
 
+/// On wasm32-wasi* reqwest selects its browser (wasm-bindgen) backend, which
+/// can neither be linked nor run under plain WASI. HTTP is therefore not
+/// available there and every request fails loudly.
+#[cfg(target_os = "wasi")]
+impl HttpFetch for reqwest::Client {
+    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        Err(
+            Error::new(
+                ErrorKind::Unsupported,
+                "HTTP requests are not supported on wasm32-wasi targets",
+            )
+            .with_operation("http_util::Client::send")
+            .with_context("url", req.uri().to_string()),
+        )
+    }
+}
+
+#[cfg(not(target_os = "wasi"))]
 impl HttpFetch for reqwest::Client {
     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
         // Uri stores all string alike data in `Bytes` which means
@@ -229,6 +249,7 @@ impl HttpFetch for reqwest::Client {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[inline]
 fn is_temporary_error(err: &reqwest::Error) -> bool {
     // error sending request
@@ -239,8 +260,10 @@ fn is_temporary_error(err: &reqwest::Error) -> bool {
     err.is_decode()
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct HttpBufferBody(Buffer);
 
+#[cfg(not(target_os = "wasi"))]
 impl http_body::Body for HttpBufferBody {
     type Data = Bytes;
     type Error = Infallible;

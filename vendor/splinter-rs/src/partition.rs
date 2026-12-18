@@ -5,7 +5,7 @@ use std::{
 
 use bytes::BufMut;
 use itertools::Itertools;
-use num::traits::{AsPrimitive, Bounded};
+use num::traits::{AsPrimitive, Bounded, ConstZero};
 
 use crate::{
     MultiIter,
@@ -116,7 +116,13 @@ impl<L: Level> Partition<L> {
     fn optimize_kind(&self, fast: bool) -> PartitionKind {
         let cardinality = self.cardinality();
 
-        if cardinality == L::MAX_LEN {
+        if cardinality == L::MAX_LEN
+            // Where MAX_LEN saturates (32-bit High level), one fewer than
+            // every value also has this cardinality, so check for real.
+            && (!L::MAX_LEN_SATURATES
+                || matches!(self, Partition::Full)
+                || self.contains_all(L::Value::ZERO..=L::Value::max_value()))
+        {
             return PartitionKind::Full;
         }
 
@@ -133,11 +139,12 @@ impl<L: Level> Partition<L> {
                 if !fast && let Partition::Tree(tree) = self {
                     // if we are already a tree, then we should only stay a tree
                     // if we are the smallest option
-                    tree.encoded_size() + 1
+                    tree.encoded_size().saturating_add(1)
                 } else if L::ALLOW_TREE {
                     // switch to tree if this level prefers it and the
                     // estimated size is the smallest option
-                    TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality) + 1
+                    TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality)
+                        .saturating_add(1)
                 } else {
                     // otherwise we don't want to be a tree
                     usize::MAX
@@ -145,7 +152,7 @@ impl<L: Level> Partition<L> {
             }),
             (
                 PartitionKind::Vec,
-                VecPartition::<L>::encoded_size(cardinality) + 1,
+                VecPartition::<L>::encoded_size(cardinality).saturating_add(1),
             ),
             (
                 PartitionKind::Bitmap,
@@ -156,13 +163,13 @@ impl<L: Level> Partition<L> {
                 if let Partition::Run(run) = self {
                     // if we are already a run partition, make sure we stay there
                     // until a more optimal choice presents itself
-                    run.encoded_size() + 1
+                    run.encoded_size().saturating_add(1)
                 } else if fast {
                     // if we are optimizing fast, avoid switching to run
                     // partitions as counting runs can be slow
                     usize::MAX
                 } else {
-                    RunPartition::<L>::encoded_size(self.count_runs()) + 1
+                    RunPartition::<L>::encoded_size(self.count_runs()).saturating_add(1)
                 },
             ),
         ];

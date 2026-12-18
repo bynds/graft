@@ -52,7 +52,10 @@ impl<L: Level> TreePartition<L> {
     }
 
     fn refresh_cardinality(&mut self) {
-        self.cardinality = self.children.values().map(|c| c.cardinality()).sum();
+        self.cardinality = self
+            .children
+            .values()
+            .fold(0usize, |acc, c| acc.saturating_add(c.cardinality()));
     }
 
     /// estimate the encoded size of a `TreePartition` based on the number of
@@ -256,7 +259,7 @@ impl<L: Level> PartitionWrite<L> for TreePartition<L> {
     fn insert(&mut self, value: L::Value) -> bool {
         let (segment, value) = value.split();
         if self.children.entry(segment).or_default().insert(value) {
-            self.cardinality += 1;
+            self.cardinality = self.cardinality.saturating_add(1);
             true
         } else {
             false

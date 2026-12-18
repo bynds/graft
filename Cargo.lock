@@ -800,6 +800,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fjall-mem"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+]
+
+[[package]]
 name = "flume"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1012,6 +1019,7 @@ dependencies = [
  "circular-buffer",
  "crc64fast-nvme",
  "fjall",
+ "fjall-mem",
  "foldhash 0.2.0",
  "futures",
  "hashbrown 0.16.1",
@@ -1112,6 +1120,16 @@ version = "0.0.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "graft-wasm-smoke"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "graft",
+ "splinter-rs",
+ "tokio",
 ]
 
 [[package]]
@@ -1930,7 +1948,6 @@ dependencies = [
 [[package]]
 name = "opendal-core"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "anyhow",
  "base64",
@@ -2886,8 +2903,6 @@ dependencies = [
 [[package]]
 name = "splinter-rs"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec260c3b3c366b149ba8cc264497b5d03ef38a9efd14923dffd931a641365096"
 dependencies = [
  "assert_matches",
  "bitvec",

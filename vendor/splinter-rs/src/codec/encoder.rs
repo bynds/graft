@@ -3,7 +3,7 @@ use std::ops::RangeInclusive;
 use bitvec::{boxed::BitBox, order::Lsb0};
 use bytes::BufMut;
 use crc64fast_nvme::Digest;
-use zerocopy::{IntoBytes, transmute_ref};
+use zerocopy::IntoBytes;
 
 use crate::{
     PartitionRead,
@@ -62,7 +62,7 @@ impl<B: BufMut> Encoder<B> {
     }
 
     /// Encode a Bitmap partition into the buffer.
-    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<u64, Lsb0>) {
+    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
         self.put_bitmap_raw(bitmap);
     }
 
@@ -131,11 +131,12 @@ impl<B: BufMut> Encoder<B> {
         self.put_slice(L::ValueUnaligned::from(v).as_bytes());
     }
 
-    fn put_bitmap_raw(&mut self, bitmap: &BitBox<u64, Lsb0>) {
+    fn put_bitmap_raw(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
         let raw = bitmap.as_raw_slice();
         static_assertions::assert_cfg!(target_endian = "little");
-        let raw: &[zerocopy::U64<zerocopy::LittleEndian>] = transmute_ref!(raw);
-        self.put_slice(raw.as_bytes());
+        // Words are little-endian, so this is the same byte sequence whether
+        // the word is u64 or u32 (see `BitmapWord`).
+        self.put_slice(zerocopy::IntoBytes::as_bytes(raw));
     }
 
     fn put_slice(&mut self, data: &[u8]) {

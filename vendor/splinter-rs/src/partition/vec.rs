@@ -42,7 +42,8 @@ impl<L: Level> VecPartition<L> {
     pub const fn encoded_size(cardinality: usize) -> usize {
         // values + length
         let vsize = size_of::<L::ValueUnaligned>();
-        (cardinality * vsize) + vsize
+        // saturating: on 32-bit targets a huge High-level set overflows usize
+        cardinality.saturating_mul(vsize).saturating_add(vsize)
     }
 
     /// Construct an `VecPartition` from a sorted iter of unique values

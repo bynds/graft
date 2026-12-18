@@ -29,9 +29,9 @@ use crate::*;
 /// We implement [`oio::Read`] for the `HttpBody`. Services can use `HttpBody` as
 /// [`Access::Read`].
 pub struct HttpBody {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     stream: Box<dyn Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static>,
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     stream: Box<dyn Stream<Item = Result<Buffer>> + Unpin + 'static>,
     size: Option<u64>,
     consumed: u64,
@@ -49,7 +49,7 @@ unsafe impl Sync for HttpBody {}
 
 impl HttpBody {
     /// Create a new `HttpBody` with given stream and optional size.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     pub fn new<S>(stream: S, size: Option<u64>) -> Self
     where
         S: Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static,
@@ -62,7 +62,7 @@ impl HttpBody {
     }
 
     /// Create a new `HttpBody` with given stream and optional size.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     pub fn new<S>(stream: S, size: Option<u64>) -> Self
     where
         S: Stream<Item = Result<Buffer>> + Unpin + 'static,
@@ -75,7 +75,7 @@ impl HttpBody {
     }
 
     /// Map the inner stream.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     pub fn map_inner(
         mut self,
         f: impl FnOnce(
@@ -88,7 +88,7 @@ impl HttpBody {
     }
 
     /// Map the inner stream.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
     pub fn map_inner(
         mut self,
         f: impl FnOnce(

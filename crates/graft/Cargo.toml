@@ -23,12 +23,10 @@ bytestring = { workspace = true }
 # Only for the `fuzzing` feature; splinter-rs already depends on it.
 crc64fast-nvme = { version = "1.2.1", optional = true }
 circular-buffer = { workspace = true }
-fjall = { workspace = true }
 foldhash = { workspace = true }
 futures = { workspace = true }
 hashbrown = { workspace = true }
 itertools = { workspace = true }
-opendal = { workspace = true }
 parking_lot = { workspace = true }
 precept = { workspace = true, optional = true }
 rand = { workspace = true }
@@ -41,13 +39,26 @@ tempfile = { workspace = true }
 text_trees = { workspace = true }
 thin-vec = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "parking_lot"] }
+tokio = { workspace = true, features = ["sync", "rt", "time", "parking_lot"] }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 tryiter = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 zerocopy = { workspace = true }
 zstd = { workspace = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fjall = { workspace = true }
+opendal = { workspace = true, features = ["services-s3", "services-fs", "reqwest-rustls-tls", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout"] }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+# wasm: no fjall (lsm-tree does not build there) and no opendal services. The
+# in-memory `fjall-mem` crate stands in; lib.rs aliases it to `fjall`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+fjall-mem = { path = "../fjall-mem" }
+# No retry layer (backon sleeps via browser-only gloo-timers on wasm32), no
+# rustls, no service crates.
+opendal = { workspace = true, features = ["executors-tokio"] }
 
 [dev-dependencies]
 crc64fast-nvme = "1.2.1"

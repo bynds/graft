@@ -1,0 +1,17 @@
+[package]
+name = "graft-wasm-smoke"
+version = "0.1.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Smoke test: write a volume natively, read and verify it from wasm32-wasip1 under node:wasi."
+
+[dependencies]
+graft = { path = "../graft" }
+bytes = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+splinter-rs = { workspace = true }
