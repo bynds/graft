@@ -1555,6 +1555,143 @@ mod tests {
         }
     }
 
+    /// A commit that really commits one page: segment, leaf index and a
+    /// Merkle commit hash that covers them.
+    fn merkle_commit_with_flag(flag: bool) -> Commit {
+        use crate::core::{
+            PageCount, PageIdx,
+            commit::{SegmentFrameIdx, SegmentIdx},
+            commit_hash::CommitHashBuilder,
+            page::Page,
+            pageset::PageSet,
+        };
+        let (log, lsn, pages) = (LogId::random(), LSN::FIRST, PageCount::new(1));
+        let page = Page::test_filled(0x42);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, pages);
+        builder.write_page(PageIdx::FIRST, &page);
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
+        let idx = SegmentIdx::new(
+            SegmentId::random(),
+            PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
+        )
+        .with_frames(
+            [SegmentFrameIdx::new(1, PageIdx::FIRST)]
+                .into_iter()
+                .collect(),
+        );
+        Commit::new(log, lsn, pages)
+            .with_segment_idx(Some(idx))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves)
+            .with_leaf_hashes_required(flag)
+    }
+
+    /// The wasm corruption harness found single-bit flips in a commit object
+    /// that the reader accepted. They are all in the last two
+    /// bytes, `04 01`, the encoding of `leaf_hashes_required` (bilrost tag 9,
+    /// a bool, the last field written). This pins exactly which flips are
+    /// accepted and what they change, on native: the decoder is the same
+    /// code the wasm reader runs.
+    ///
+    /// Accepted: bit 0 of the value (true becomes false), and bits 3 to 6 of
+    /// the key byte, which move the tag to 11, 13, 17 or 25: an unknown
+    /// field, skipped like any other unknown field, so the flag reads false.
+    /// Everything else (wire type bits, the key's continuation bit, any
+    /// other value bit) is refused at decode.
+    ///
+    /// What the change is: the flag, and nothing else. For a commit with a
+    /// leaf index the flag is redundant: the checks key on the index being
+    /// present, and the commit hash does not cover the flag.
+    #[test]
+    fn leaf_hashes_required_flag_flips_are_inert_with_a_leaf_index() {
+        let original = merkle_commit_with_flag(true);
+        let wire = original.encode_to_bytes();
+        assert_eq!(&wire[wire.len() - 2..], &[0x04, 0x01], "flag is the tail");
+
+        let mut accepted = Vec::new();
+        for byte in [wire.len() - 2, wire.len() - 1] {
+            for bit in 0..8 {
+                let mut flipped = wire.to_vec();
+                flipped[byte] ^= 1 << bit;
+                let flipped = Bytes::from(flipped);
+                if let Ok(decoded) = decode_and_validate_commit(flipped) {
+                    accepted.push((byte - (wire.len() - 2), bit, decoded));
+                }
+            }
+        }
+        let positions: Vec<_> = accepted.iter().map(|(b, bit, _)| (*b, *bit)).collect();
+        assert_eq!(positions, [(0, 3), (0, 4), (0, 5), (0, 6), (1, 0)]);
+
+        for (_, _, decoded) in accepted {
+            // Only the flag differs, and it reads false.
+            assert!(!decoded.leaf_hashes_required);
+            assert_eq!(
+                Commit {
+                    leaf_hashes_required: true,
+                    ..decoded.clone()
+                },
+                original
+            );
+            // The leaf index is still checked against the commit hash, with
+            // or without a required boundary, including under strict
+            // policy (every LSN from the first).
+            decoded.verify_leaf_index(None).unwrap();
+            decoded.verify_leaf_index(Some(LSN::FIRST)).unwrap();
+            // The commit still establishes the log's boundary: it has a
+            // leaf index.
+            assert!(decoded.establishes_leaf_hash_boundary());
+        }
+        // The flag is not an input to the commit hash: the same hash is
+        // valid with it set or clear.
+        let mut cleared = original.clone();
+        cleared.leaf_hashes_required = false;
+        cleared.verify_leaf_index(None).unwrap();
+    }
+
+    /// Where the flag does matter: a commit with no leaf index (a page count
+    /// only commit). Its hash is checked only if the flag is set or the log
+    /// already has a boundary at or before it. Clearing the flag on such a
+    /// commit, with no earlier boundary, makes the reader treat it as a
+    /// legacy commit and skip the hash check, so a changed page count is
+    /// accepted. Strict mode (`require_leaf_hashes`, boundary at the first
+    /// LSN) closes this. This test pins the behavior; it is not a change to
+    /// verification.
+    #[test]
+    fn leaf_hashes_required_flag_gates_the_hash_of_a_page_count_only_commit() {
+        use crate::core::{PageCount, commit_hash::CommitHash};
+        let (log, lsn) = (LogId::random(), LSN::FIRST);
+        let honest = Commit::new(log.clone(), lsn, PageCount::new(3))
+            .with_commit_hash(Some(CommitHash::empty(log.clone(), lsn, PageCount::new(3))))
+            .with_leaf_hashes_required(true);
+        honest.verify_leaf_index(None).unwrap();
+
+        // An attacker changes the page count, keeping the hash.
+        let forged = Commit {
+            page_count: PageCount::new(1),
+            ..honest.clone()
+        };
+        assert!(
+            forged.verify_leaf_index(None).is_err(),
+            "flag set: hash checked"
+        );
+
+        // ...and clears the flag with one bit (value 1 to 0, or the key
+        // moved to an unknown tag).
+        let wire = forged.encode_to_bytes();
+        // key is (tag delta 5 from the commit hash, tag 4) << 2, then true
+        assert_eq!(&wire[wire.len() - 2..], &[0x14, 0x01]);
+        let mut flipped = wire.to_vec();
+        *flipped.last_mut().unwrap() ^= 1;
+        let decoded = decode_and_validate_commit(Bytes::from(flipped)).unwrap();
+        assert!(!decoded.leaf_hashes_required);
+        assert_eq!(decoded.page_count, PageCount::new(1));
+        // Not strict, no earlier boundary: accepted without checking the hash.
+        decoded.verify_leaf_index(None).unwrap();
+        // Boundary at or before this LSN (an earlier commit established it,
+        // or strict mode): the hash is checked and the forgery is refused.
+        assert!(decoded.verify_leaf_index(Some(lsn)).is_err());
+    }
+
     async fn check_segment_collision(remote: Remote) {
         let sid = SegmentId::random();
         remote
