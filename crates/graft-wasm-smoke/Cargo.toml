@@ -1,0 +1,20 @@
+[package]
+name = "graft-wasm-smoke"
+version = "0.0.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Smoke test for the wasm32-wasip1 build of graft: a native writer and a read-only reader that runs under WASI"
+
+[dependencies]
+graft = { path = "../graft" }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+splinter-rs = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

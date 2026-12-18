@@ -1,10 +1,11 @@
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
 use std::{
     future,
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
@@ -16,17 +17,29 @@ use futures::{
 };
 use opendal::{
     ErrorKind, Operator,
-    layers::{HttpClientLayer, RetryLayer},
     options::{ReaderOptions, WriteOptions},
-    raw::HttpClient,
-    services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
+    services::{MEMORY_SCHEME, Memory},
 };
+#[cfg(not(target_family = "wasm"))]
+use opendal::{
+    layers::{HttpClientLayer, RetryLayer},
+    raw::HttpClient,
+    services::{Fs, S3, S3_SCHEME},
+};
+/// The S3 service is not built on wasm, so no remote ever reports this
+/// scheme; the constant keeps the S3-only branches compiling.
+#[cfg(target_family = "wasm")]
+const S3_SCHEME: &str = "s3";
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod segment;
+// Needs only `std::fs`: compiled for WASI, and for native test builds so its
+// unit tests run in CI.
+#[cfg(any(test, target_os = "wasi"))]
+pub(crate) mod wasi_fs;
 
 const REMOTE_CONCURRENCY: usize = 5;
 /// Directory under a filesystem remote's root that holds commit objects
@@ -77,6 +90,7 @@ pub enum RemoteErr {
     #[error("Object store error: {0}")]
     ObjectStore(#[from] opendal::Error),
 
+    #[cfg(not(target_family = "wasm"))]
     #[error("HTTP client setup error: {0}")]
     SetupHttp(#[from] reqwest::Error),
 
@@ -151,6 +165,7 @@ fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
 /// when it is built, so a relative root resolved again later (after the
 /// process changed its working directory) would name a different directory.
 /// Both are given this path instead.
+#[cfg(not(target_family = "wasm"))]
 fn resolve_fs_root(root: &str) -> opendal::Result<PathBuf> {
     let err = |what: &'static str| {
         move |err: std::io::Error| {
@@ -190,6 +205,7 @@ struct FsRemote {
 }
 
 impl FsRemote {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -364,9 +380,27 @@ pub struct Remote {
 
 impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
+            // WASI: a read-only std::fs service over a directory the host
+            // preopened. Commits cannot be published by this build (see
+            // `wasi_fs`).
+            #[cfg(target_os = "wasi")]
+            RemoteConfig::Fs { root } => {
+                Operator::new(wasi_fs::WasiFsBuilder::default().root(root))?.finish()
+            }
+            // Other wasm targets (the browser) have no filesystem.
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+            RemoteConfig::Fs { .. } => {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unsupported,
+                    "the filesystem remote is not available on this wasm target",
+                )
+                .into());
+            }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConfig::Fs { root } => {
                 let root = resolve_fs_root(&root)?;
                 let store =
@@ -374,6 +408,17 @@ impl Remote {
                 fs_root = Some(Arc::new(FsRemote::new(root)));
                 store
             }
+            // wasm: no S3 service and no HTTP client, so this fails at
+            // configuration time (see docs/wasm.md).
+            #[cfg(target_family = "wasm")]
+            RemoteConfig::S3Compatible { .. } => {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unsupported,
+                    "the S3 remote is not available on wasm targets",
+                )
+                .into());
+            }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConfig::S3Compatible { bucket, prefix } => {
                 let mut builder = S3::default().bucket(&bucket);
                 if let Some(prefix) = prefix {
@@ -1520,6 +1565,143 @@ mod tests {
                 Err(RemoteErr::CommitIdentityMismatch { expected, actual })
                 if expected == LogRef::new(log, lsn) && actual == commit.logref()));
         }
+    }
+
+    /// A commit that really commits one page: segment, leaf index and a
+    /// Merkle commit hash that covers them.
+    fn merkle_commit_with_flag(flag: bool) -> Commit {
+        use crate::core::{
+            PageCount, PageIdx,
+            commit::{SegmentFrameIdx, SegmentIdx},
+            commit_hash::CommitHashBuilder,
+            page::Page,
+            pageset::PageSet,
+        };
+        let (log, lsn, pages) = (LogId::random(), LSN::FIRST, PageCount::new(1));
+        let page = Page::test_filled(0x42);
+        let mut builder = CommitHashBuilder::new(log.clone(), lsn, pages);
+        builder.write_page(PageIdx::FIRST, &page);
+        let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
+        let idx = SegmentIdx::new(
+            SegmentId::random(),
+            PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
+        )
+        .with_frames(
+            [SegmentFrameIdx::new(1, PageIdx::FIRST)]
+                .into_iter()
+                .collect(),
+        );
+        Commit::new(log, lsn, pages)
+            .with_segment_idx(Some(idx))
+            .with_commit_hash(Some(hash))
+            .with_leaf_hashes(leaves)
+            .with_leaf_hashes_required(flag)
+    }
+
+    /// `leaf_hashes_required` (bilrost tag 9, a bool, the last field
+    /// written) is not covered by the commit hash, so a commit object whose
+    /// flag has been changed still decodes and validates. This pins which
+    /// single-bit changes to its two encoded bytes, `04 01`, are accepted and
+    /// what they change.
+    ///
+    /// Accepted: bit 0 of the value (true becomes false), and bits 3 to 6 of
+    /// the key byte, which move the tag to 11, 13, 17 or 25: an unknown
+    /// field, skipped like any other unknown field, so the flag reads false.
+    /// Every other flip (wire type bits, the key's continuation bit, any
+    /// other value bit) is refused at decode.
+    ///
+    /// For a commit that has a leaf index the flag is redundant: the checks
+    /// key on the index being present. Clearing the flag changes nothing
+    /// that is verified.
+    #[test]
+    fn leaf_hashes_required_flag_flips_are_inert_with_a_leaf_index() {
+        let original = merkle_commit_with_flag(true);
+        let wire = original.encode_to_bytes();
+        assert_eq!(&wire[wire.len() - 2..], &[0x04, 0x01], "flag is the tail");
+
+        let mut accepted = Vec::new();
+        for byte in [wire.len() - 2, wire.len() - 1] {
+            for bit in 0..8 {
+                let mut flipped = wire.to_vec();
+                flipped[byte] ^= 1 << bit;
+                let flipped = Bytes::from(flipped);
+                if let Ok(decoded) = decode_and_validate_commit(flipped) {
+                    accepted.push((byte - (wire.len() - 2), bit, decoded));
+                }
+            }
+        }
+        let positions: Vec<_> = accepted.iter().map(|(b, bit, _)| (*b, *bit)).collect();
+        assert_eq!(positions, [(0, 3), (0, 4), (0, 5), (0, 6), (1, 0)]);
+
+        for (_, _, decoded) in accepted {
+            // Only the flag differs, and it reads false.
+            assert!(!decoded.leaf_hashes_required);
+            assert_eq!(
+                Commit {
+                    leaf_hashes_required: true,
+                    ..decoded.clone()
+                },
+                original
+            );
+            // The leaf index is still checked against the commit hash, with
+            // or without a required boundary, including under strict
+            // policy (every LSN from the first).
+            decoded.verify_leaf_index(None).unwrap();
+            decoded.verify_leaf_index(Some(LSN::FIRST)).unwrap();
+            // The commit still establishes the log's boundary: it has a
+            // leaf index.
+            assert!(decoded.establishes_leaf_hash_boundary());
+        }
+        // The flag is not an input to the commit hash: the same hash is
+        // valid with it set or clear.
+        let mut cleared = original.clone();
+        cleared.leaf_hashes_required = false;
+        cleared.verify_leaf_index(None).unwrap();
+    }
+
+    /// The flag matters for a commit with no leaf index (a page count only
+    /// commit). Its hash is checked only if the flag is set or the log
+    /// already has a leaf hash boundary at or before it. With the flag
+    /// cleared and no earlier boundary, the reader treats it as a legacy
+    /// commit and does not check the hash, so a changed page count is
+    /// accepted. This is the trust-on-first-use gap of a fresh client
+    /// described in `docs/design-merkle-verification.md`, "TOFU Gap for
+    /// Fresh Clients"; strict mode (`require_leaf_hashes`, a boundary at the
+    /// first LSN) closes it.
+    #[test]
+    fn leaf_hashes_required_flag_gates_the_hash_of_a_page_count_only_commit() {
+        use crate::core::{PageCount, commit_hash::CommitHash};
+        let (log, lsn) = (LogId::random(), LSN::FIRST);
+        let honest = Commit::new(log.clone(), lsn, PageCount::new(3))
+            .with_commit_hash(Some(CommitHash::empty(log.clone(), lsn, PageCount::new(3))))
+            .with_leaf_hashes_required(true);
+        honest.verify_leaf_index(None).unwrap();
+
+        // An attacker changes the page count, keeping the hash.
+        let forged = Commit {
+            page_count: PageCount::new(1),
+            ..honest.clone()
+        };
+        assert!(
+            forged.verify_leaf_index(None).is_err(),
+            "flag set: hash checked"
+        );
+
+        // ...and clears the flag with one bit (value 1 to 0, or the key
+        // moved to an unknown tag).
+        let wire = forged.encode_to_bytes();
+        // key is (tag delta 5 from the commit hash, tag 4) << 2, then true
+        assert_eq!(&wire[wire.len() - 2..], &[0x14, 0x01]);
+        let mut flipped = wire.to_vec();
+        *flipped.last_mut().unwrap() ^= 1;
+        let decoded = decode_and_validate_commit(Bytes::from(flipped)).unwrap();
+        assert!(!decoded.leaf_hashes_required);
+        assert_eq!(decoded.page_count, PageCount::new(1));
+        // Not strict, no earlier boundary: accepted without checking the hash.
+        decoded.verify_leaf_index(None).unwrap();
+        // Boundary at or before this LSN (an earlier commit established it,
+        // or strict mode): the hash is checked and the forgery is refused.
+        assert!(decoded.verify_leaf_index(Some(lsn)).is_err());
     }
 
     async fn check_segment_collision(remote: Remote) {

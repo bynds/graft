@@ -6,7 +6,9 @@ use crate::core::{
 };
 use bytestring::ByteString;
 use futures::FutureExt;
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::runtime::Handle;
+#[cfg(not(target_family = "wasm"))]
+use tokio::runtime::RuntimeFlavor;
 use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
@@ -111,13 +113,31 @@ impl Runtime {
     /// `Runtime` is dropped.
     ///
     /// Returns an error if the Tokio runtime or its thread cannot be created.
+    ///
+    /// # wasm
+    ///
+    /// Always fails on wasm targets: they cannot spawn the driver thread.
+    /// Use [`Runtime::new_with_driven_handle`] there.
     pub fn new(
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
-        let (handle, driver) = Driver::start()?;
+        let (handle, driver) = Driver::start().map_err(|err| {
+            if cfg!(target_family = "wasm") {
+                std::io::Error::new(
+                    err.kind(),
+                    format!(
+                        "Runtime::new needs a dedicated thread to drive its Tokio runtime, \
+                         and wasm targets cannot spawn one ({err}). Build a current-thread \
+                         Tokio runtime and use Runtime::new_with_driven_handle instead"
+                    ),
+                )
+            } else {
+                err
+            }
+        })?;
         Ok(Self::start(
             handle,
             Some(driver),
@@ -142,6 +162,27 @@ impl Runtime {
     /// it is a current-thread runtime: they return
     /// [`LogicalErr::BlockingCallInsideRuntime`]. This includes its blocking
     /// thread pool, which cannot be told apart from its scheduler thread.
+    ///
+    /// # wasm
+    ///
+    /// This is the only constructor that works on wasm targets
+    /// (`wasm32-wasip1`, see `docs/wasm.md`). There is one thread, so pass
+    /// the handle of a current-thread Tokio runtime and call Graft from
+    /// outside that runtime's `block_on`: each synchronous call then drives
+    /// its own future to completion on the calling thread.
+    ///
+    /// What works: opening volumes, [`Runtime::volume_pull`],
+    /// [`Runtime::fetch_log`], [`Runtime::snapshot_hydrate`],
+    /// [`Runtime::verify_snapshot_commit_hashes`], reading pages (cached or
+    /// fetched on demand), and local writes to the in-memory store.
+    ///
+    /// What does not: [`Runtime::volume_push`] returns
+    /// [`LogicalErr::PushUnsupported`]. `autosync` is **ignored** (a warning
+    /// is logged and no task is started): a synchronous call drives only its
+    /// own future, never spawned tasks, so a background task would run only
+    /// while the embedder itself blocks on the Tokio runtime, and its pushes
+    /// could not succeed. Pass `None` and call [`Runtime::volume_pull`] when
+    /// fresh data is wanted.
     pub fn new_with_driven_handle(
         tokio_rt: Handle,
         remote: Arc<Remote>,
@@ -168,7 +209,14 @@ impl Runtime {
         require_leaf_hashes: bool,
     ) -> Runtime {
         // spin up background tasks as needed
-        if let Some(interval) = autosync {
+        if cfg!(target_family = "wasm") {
+            if autosync.is_some() {
+                tracing::warn!(
+                    "autosync is not available on wasm targets and was not started; \
+                     call volume_pull instead"
+                );
+            }
+        } else if let Some(interval) = autosync {
             let _guard = tokio_rt.enter();
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -212,6 +260,9 @@ impl Runtime {
         let Ok(ambient) = Handle::try_current() else {
             return Ok(graft.block_on(future));
         };
+        // `block_in_place` needs Tokio's `rt-multi-thread`, which does not
+        // exist on wasm; there every runtime is current-thread.
+        #[cfg(not(target_family = "wasm"))]
         if ambient.runtime_flavor() == RuntimeFlavor::MultiThread {
             return Ok(tokio::task::block_in_place(|| graft.block_on(future)));
         }
@@ -405,7 +456,12 @@ impl Runtime {
             .sync_remote_to_local(volume.vid)?)
     }
 
+    /// Pushes the volume's local commits to the remote.
+    ///
+    /// Not supported on wasm targets, where it returns
+    /// [`LogicalErr::PushUnsupported`] without doing any work.
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
+        RemoteCommit::check_supported()?;
         self.run_action(RemoteCommit {
             vid,
             require_leaf_hashes: self.inner.require_leaf_hashes,

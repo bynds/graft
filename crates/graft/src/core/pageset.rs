@@ -11,6 +11,26 @@ pub struct PageSet {
     splinter: CowSplinter<Bytes>,
 }
 
+/// Whether a page set may hold `PageIdx::LAST` (`u32::MAX`) on this target.
+///
+/// On targets where `usize` is 32 bits (wasm32) the vendored splinter-rs is
+/// correct only for sets of at most 2^32 - 2 values (see
+/// `vendor/README.md`): a set of all 2^32 - 1 valid pages would silently
+/// become a different set. A page set never holds index zero, so one that
+/// also lacks the last index stays within that limit. Such targets
+/// therefore refuse the last page index instead of risking a wrong set:
+/// decoding reports an invalid value, and the constructors and `insert`
+/// panic, as they do for index zero. This bounds volumes there to
+/// `u32::MAX - 1` pages (16 TiB), far beyond a 32-bit address space.
+///
+/// (Optimizing a set of about 2^30 or more pages additionally overflows a
+/// size estimate in splinter-rs on such targets, which panics where overflow
+/// is checked. That is a loud failure, so it is not guarded here.)
+pub(crate) const SUPPORTS_LAST_PAGEIDX: bool = usize::BITS > 32;
+
+const LAST_PAGEIDX_UNSUPPORTED: &str =
+    "Invalid PageSet: page index u32::MAX is not supported on 32-bit targets";
+
 impl PageSet {
     pub const EMPTY: Self = Self {
         splinter: CowSplinter::Owned(Splinter::EMPTY),
@@ -22,11 +42,22 @@ impl PageSet {
             !splinter.contains(0),
             "Invalid PageSet: Splinter contains PageIdx 0"
         );
+        assert!(
+            SUPPORTS_LAST_PAGEIDX || !splinter.contains(u32::MAX),
+            "{LAST_PAGEIDX_UNSUPPORTED}"
+        );
         Self { splinter }
     }
 
     #[inline]
     pub fn from_range(range: RangeInclusive<PageIdx>) -> Self {
+        if range.is_empty() {
+            return Self::EMPTY;
+        }
+        assert!(
+            SUPPORTS_LAST_PAGEIDX || *range.end() != PageIdx::LAST,
+            "{LAST_PAGEIDX_UNSUPPORTED}"
+        );
         Self {
             splinter: Splinter::from(range.start().to_u32()..=range.end().to_u32()).into(),
         }
@@ -62,6 +93,10 @@ impl PageSet {
 
     #[inline]
     pub fn insert(&mut self, pageidx: PageIdx) -> bool {
+        assert!(
+            SUPPORTS_LAST_PAGEIDX || pageidx != PageIdx::LAST,
+            "{LAST_PAGEIDX_UNSUPPORTED}"
+        );
         self.splinter.insert(pageidx.to_u32())
     }
 
@@ -162,6 +197,9 @@ derive_newtype_proxy!(
         // Decoded bytes can come from a remote. Reject index zero here
         // instead of asserting.
         if splinter.contains(0) {
+            return Err(bilrost::DecodeErrorKind::InvalidValue);
+        }
+        if !SUPPORTS_LAST_PAGEIDX && splinter.contains(u32::MAX) {
             return Err(bilrost::DecodeErrorKind::InvalidValue);
         }
         *self = PageSet { splinter };

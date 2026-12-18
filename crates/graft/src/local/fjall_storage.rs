@@ -153,11 +153,27 @@ impl Debug for FjallStorage {
 }
 
 impl FjallStorage {
+    /// Opens the store at `path`, creating it if it does not exist.
+    ///
+    /// # wasm
+    ///
+    /// On wasm targets the store is in memory (`fjall-mem`): **`path` is
+    /// ignored, every call returns a new empty store, and nothing is
+    /// persisted**. Volumes, pulled commits, cached pages and local writes
+    /// are lost when the store is dropped. Prefer
+    /// [`FjallStorage::open_temporary`] there, which says what happens.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
         Self::open_from_builder(Database::builder(path))
     }
 
+    /// Opens a new, empty store that is discarded when it is dropped: a
+    /// temporary directory natively, memory on wasm targets.
     pub fn open_temporary() -> Result<Self, FjallStorageErr> {
+        // wasm: the store is in memory and ignores its path, so don't touch
+        // the filesystem (a WASI host may not even preopen a temp directory).
+        #[cfg(target_family = "wasm")]
+        let path = std::path::PathBuf::from("/in-memory");
+        #[cfg(not(target_family = "wasm"))]
         let path = tempfile::tempdir()?.keep();
         Self::open_from_builder(Database::builder(path).temporary(true))
     }
@@ -780,7 +796,9 @@ impl<'a> ReadGuard<'a> {
     ) -> impl Iterator<Item = Result<(SegmentIdx, PageSet), FjallStorageErr>> {
         // the set of pages we are searching for.
         // we remove pages from this set as we iterate through commits.
-        let mut pages = PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST);
+        // Bounded by the snapshot's page count: commits are truncated to it
+        // below, so no page beyond it is ever cut from this set.
+        let mut pages = PageSet::from_range(snapshot.page_count.pageidxs());
 
         self.commit_headers(snapshot).try_filter_map(move |stored| {
             let commit = stored.header;
