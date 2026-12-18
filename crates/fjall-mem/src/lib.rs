@@ -1,20 +1,32 @@
-//! EXPERIMENT: an in-memory stand-in for the subset of the `fjall` 3.x API
-//! that `graft::local::fjall_storage` uses, so that Graft can be built for
-//! targets (wasm32-wasip1) where the real fjall / lsm-tree cannot be.
+//! An in-memory stand-in for the subset of the `fjall` 3.x API that
+//! `graft::local::fjall_storage` uses, so that Graft can be built for targets
+//! (`wasm32-wasip1`) where the real fjall / lsm-tree cannot be. Graft aliases
+//! this crate to the name `fjall` on those targets; see `docs/wasm.md`.
 //!
 //! Semantics kept from fjall:
 //! - keyspaces are ordered maps of byte-string keys (lexicographic order)
 //! - a [`Snapshot`] is a point-in-time, immutable view
-//! - a [`OwnedWriteBatch`] is applied atomically
+//! - an [`OwnedWriteBatch`] is applied atomically with respect to snapshots
+//! - iterators are lazy and double-ended: each step is one `O(log n)` lookup
 //!
-//! Semantics NOT kept (documented stubs):
-//! - nothing is persisted. `PersistMode`/`durability` are accepted and ignored
-//!   (the store is volatile by design; nothing is lost that was ever durable).
-//! - `Database::builder(path)`: `path` is ignored.
+//! Semantics not kept:
+//! - Nothing is persisted. `PersistMode` / `durability` are accepted and
+//!   ignored, and so is the path given to [`Database::builder`]: every
+//!   database starts empty and is lost when it is dropped.
 //! - `KeyspaceCreateOptions` / `KvSeparationOptions` are accepted and ignored.
-//! - Snapshots are copy-on-write clones of the keyspace map: a write that
-//!   happens while any snapshot of that keyspace is alive copies the whole
-//!   map (O(n)). Fine for a small read-mostly client, not for big stores.
+//!
+//! # Cost of snapshots
+//!
+//! A keyspace is an `Arc<BTreeMap>` and a snapshot holds a clone of that
+//! `Arc` for every keyspace. Taking a snapshot is therefore cheap, but the
+//! first write to a keyspace while any snapshot or iterator of it is alive
+//! copies that keyspace's whole map (`Arc::make_mut`): `O(n)` time and, until
+//! the snapshot is dropped, twice the memory for its keys (values are
+//! reference counted and not copied). Later writes are in place until the
+//! next snapshot is taken. A write batch pays this once per keyspace it
+//! touches, not once per operation. This suits a read-mostly client with a
+//! small store; a workload that interleaves many snapshots and writes over a
+//! large keyspace would need a persistent (structurally shared) map instead.
 
 use std::{
     collections::BTreeMap,
@@ -209,25 +221,117 @@ impl Guard {
     }
 }
 
-/// Eagerly collected, double-ended iterator.
+/// A lazy, double-ended iterator over one range of a snapshot's view.
+///
+/// It shares the snapshot's map and holds the bounds of the entries not yet
+/// yielded. Each step is one ordered lookup (`O(log n)`) and clones one
+/// entry, so taking only the first or last entry of a large range does not
+/// visit the rest of it.
 pub struct Iter {
-    inner: std::vec::IntoIter<(Vec<u8>, Slice)>,
+    map: Arc<Map>,
+    /// Bounds of the entries still to be yielded. `None` once exhausted.
+    remaining: Option<OwnedBounds>,
+}
+
+type OwnedBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+/// `BTreeMap::range` panics when the start is after the end, or when both
+/// bounds exclude the same key. Such a range holds nothing.
+fn is_empty_range(start: Bound<&[u8]>, end: Bound<&[u8]>) -> bool {
+    match (start, end) {
+        (Bound::Included(s), Bound::Included(e)) => s > e,
+        (Bound::Included(s) | Bound::Excluded(s), Bound::Excluded(e))
+        | (Bound::Excluded(s), Bound::Included(e)) => s >= e,
+        (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+    }
+}
+
+fn bound_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Bound::Included(k) => Bound::Included(k.as_slice()),
+        Bound::Excluded(k) => Bound::Excluded(k.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn bound_owned(bound: Bound<&[u8]>) -> Bound<Vec<u8>> {
+    match bound {
+        Bound::Included(k) => Bound::Included(k.to_vec()),
+        Bound::Excluded(k) => Bound::Excluded(k.to_vec()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+impl Iter {
+    fn new(map: Arc<Map>, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Self {
+        let remaining =
+            (!is_empty_range(start, end)).then(|| (bound_owned(start), bound_owned(end)));
+        Iter { map, remaining }
+    }
+
+    fn empty() -> Self {
+        Iter { map: Arc::default(), remaining: None }
+    }
+
+    /// Yields the entry at the front (or back) of what remains and moves
+    /// that bound past it.
+    fn step(&mut self, back: bool) -> Option<Guard> {
+        let (start, end) = self.remaining.as_mut()?;
+        let mut range = self
+            .map
+            .range::<[u8], _>((bound_slice(start), bound_slice(end)));
+        let entry = if back {
+            range.next_back()
+        } else {
+            range.next()
+        };
+        let Some((key, value)) = entry else {
+            self.remaining = None;
+            return None;
+        };
+        // The yielded key lies inside the remaining bounds, so excluding it
+        // at one end never puts the start after the end. The bounds can
+        // become `(Excluded(k), Excluded(k))` only by yielding `k` from
+        // both ends, which cannot happen: once one end excludes it, it is
+        // no longer in the range.
+        let moved = Bound::Excluded(key.clone());
+        let guard = Guard {
+            key: Slice::new(key),
+            value: value.clone(),
+        };
+        if back {
+            *end = moved;
+        } else {
+            *start = moved;
+        }
+        if is_empty_range(bound_slice(start), bound_slice(end)) {
+            self.remaining = None;
+        }
+        Some(guard)
+    }
 }
 
 impl Iterator for Iter {
     type Item = Guard;
     fn next(&mut self) -> Option<Guard> {
-        self.inner
-            .next()
-            .map(|(k, v)| Guard { key: Slice::from(k), value: v })
+        self.step(false)
     }
 }
 impl DoubleEndedIterator for Iter {
     fn next_back(&mut self) -> Option<Guard> {
-        self.inner
-            .next_back()
-            .map(|(k, v)| Guard { key: Slice::from(k), value: v })
+        self.step(true)
     }
+}
+
+/// The smallest byte string greater than every string that starts with
+/// `prefix`: the prefix with its trailing `0xFF` bytes removed and the last
+/// remaining byte incremented. `None` if there is none (the prefix is empty
+/// or all `0xFF`), in which case a prefix scan runs to the end of the map.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let last = prefix.iter().rposition(|&byte| byte != 0xFF)?;
+    let mut successor = prefix[..=last].to_vec();
+    successor[last] += 1;
+    Some(successor)
 }
 
 pub struct Snapshot {
@@ -260,10 +364,10 @@ pub trait Readable {
 }
 
 impl Snapshot {
-    fn view(&self, ks: &Keyspace) -> &Arc<Map> {
-        self.views
-            .get(&ks.id())
-            .expect("keyspace was created after this snapshot was taken")
+    /// `None` for a keyspace created after this snapshot was taken: it had
+    /// no entries then, so the snapshot sees it as empty.
+    fn view(&self, ks: &Keyspace) -> Option<&Arc<Map>> {
+        self.views.get(&ks.id())
     }
 }
 
@@ -273,20 +377,19 @@ impl Readable for Snapshot {
         keyspace: impl AsRef<Keyspace>,
         key: K,
     ) -> Result<Option<UserValue>> {
-        Ok(self.view(keyspace.as_ref()).get(key.as_ref()).cloned())
+        Ok(self
+            .view(keyspace.as_ref())
+            .and_then(|map| map.get(key.as_ref()).cloned()))
     }
 
     fn contains_key<K: AsRef<[u8]>>(&self, keyspace: impl AsRef<Keyspace>, key: K) -> Result<bool> {
-        Ok(self.view(keyspace.as_ref()).contains_key(key.as_ref()))
+        Ok(self
+            .view(keyspace.as_ref())
+            .is_some_and(|map| map.contains_key(key.as_ref())))
     }
 
     fn iter(&self, keyspace: impl AsRef<Keyspace>) -> Iter {
-        let v: Vec<_> = self
-            .view(keyspace.as_ref())
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Iter { inner: v.into_iter() }
+        self.range::<&[u8], _>(keyspace, ..)
     }
 
     fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(
@@ -294,34 +397,27 @@ impl Readable for Snapshot {
         keyspace: impl AsRef<Keyspace>,
         range: R,
     ) -> Iter {
-        let (start, end) = (bound_ref(range.start_bound()), bound_ref(range.end_bound()));
-        // BTreeMap::range panics on start > end (or equal excluded bounds);
-        // an empty/inverted range is simply empty.
-        let inverted = match (start, end) {
-            (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e)) => s > e,
-            (Bound::Included(s) | Bound::Excluded(s), Bound::Excluded(e)) => s >= e,
-            _ => false,
+        let Some(map) = self.view(keyspace.as_ref()) else {
+            return Iter::empty();
         };
-        if inverted {
-            return Iter { inner: Vec::new().into_iter() };
-        }
-        let v: Vec<_> = self
-            .view(keyspace.as_ref())
-            .range::<[u8], _>((start, end))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Iter { inner: v.into_iter() }
+        Iter::new(
+            map.clone(),
+            bound_ref(range.start_bound()),
+            bound_ref(range.end_bound()),
+        )
     }
 
     fn prefix<K: AsRef<[u8]>>(&self, keyspace: impl AsRef<Keyspace>, prefix: K) -> Iter {
+        let Some(map) = self.view(keyspace.as_ref()) else {
+            return Iter::empty();
+        };
         let prefix = prefix.as_ref();
-        let v: Vec<_> = self
-            .view(keyspace.as_ref())
-            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
-            .take_while(|(k, _)| k.starts_with(prefix))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        Iter { inner: v.into_iter() }
+        let successor = prefix_successor(prefix);
+        let end = match &successor {
+            Some(successor) => Bound::Excluded(successor.as_slice()),
+            None => Bound::Unbounded,
+        };
+        Iter::new(map.clone(), Bound::Included(prefix), end)
     }
 }
 
@@ -594,12 +690,13 @@ mod tests {
 
         // Both ends, meeting in the middle: every entry exactly once.
         let mut iter = s.iter(&ks);
-        let mut seen = Vec::new();
-        seen.push(iter.next().unwrap().key().unwrap().to_vec());
-        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
-        seen.push(iter.next().unwrap().key().unwrap().to_vec());
-        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
-        seen.push(iter.next_back().unwrap().key().unwrap().to_vec());
+        let seen = vec![
+            iter.next().unwrap().key().unwrap().to_vec(),
+            iter.next_back().unwrap().key().unwrap().to_vec(),
+            iter.next().unwrap().key().unwrap().to_vec(),
+            iter.next_back().unwrap().key().unwrap().to_vec(),
+            iter.next_back().unwrap().key().unwrap().to_vec(),
+        ];
         assert_eq!(seen, owned(&[b"a", b"e", b"b", b"d", b"c"]));
         // Exhausted from both ends, and it stays exhausted.
         assert!(iter.next().is_none());
@@ -645,6 +742,19 @@ mod tests {
 
         let after = db.snapshot();
         assert_eq!(keys(after.iter(&ks)), owned(&[b"c", b"d"]));
+    }
+
+    #[test]
+    fn a_keyspace_created_after_a_snapshot_is_empty_in_it() {
+        let db = db();
+        let before = db.snapshot();
+        let ks = ks(&db, "late");
+        ks.insert(b"k".as_slice(), b"v".as_slice()).unwrap();
+        assert!(before.get(&ks, b"k").unwrap().is_none());
+        assert!(!before.contains_key(&ks, b"k").unwrap());
+        assert_eq!(before.iter(&ks).count(), 0);
+        assert_eq!(before.prefix(&ks, b"k").count(), 0);
+        assert!(db.snapshot().contains_key(&ks, b"k").unwrap());
     }
 
     #[test]
