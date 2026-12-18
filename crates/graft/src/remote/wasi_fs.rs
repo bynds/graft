@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(fx.bytes_read(), 5000);
     }
 
-    /// Reads `range` straight from the service, as OpenDAL does for one
+    /// Reads `range` straight from the service, as `OpenDAL` does for one
     /// request, and returns the chunks the reader yields.
     async fn read_chunks(fs: &impl Access, path: &str, range: BytesRange) -> Vec<Vec<u8>> {
         let (_, mut reader) = fs
