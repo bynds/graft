@@ -1,10 +1,11 @@
+#[cfg(not(target_family = "wasm"))]
+use std::time::Duration;
 use std::{
     future,
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
@@ -16,17 +17,27 @@ use futures::{
 };
 use opendal::{
     ErrorKind, Operator,
-    layers::{HttpClientLayer, RetryLayer},
     options::{ReaderOptions, WriteOptions},
-    raw::HttpClient,
-    services::{Fs, MEMORY_SCHEME, Memory, S3, S3_SCHEME},
+    services::{MEMORY_SCHEME, Memory},
 };
+#[cfg(not(target_family = "wasm"))]
+use opendal::{
+    layers::{HttpClientLayer, RetryLayer},
+    raw::HttpClient,
+    services::{Fs, S3, S3_SCHEME},
+};
+/// The S3 service is not built on wasm, so no remote ever reports this
+/// scheme; the constant keeps the S3-only branches compiling.
+#[cfg(target_family = "wasm")]
+const S3_SCHEME: &str = "s3";
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod segment;
+#[cfg(target_family = "wasm")]
+pub mod wasi_fs;
 
 const REMOTE_CONCURRENCY: usize = 5;
 /// Directory under a filesystem remote's root that holds commit objects
@@ -77,6 +88,7 @@ pub enum RemoteErr {
     #[error("Object store error: {0}")]
     ObjectStore(#[from] opendal::Error),
 
+    #[cfg(not(target_family = "wasm"))]
     #[error("HTTP client setup error: {0}")]
     SetupHttp(#[from] reqwest::Error),
 
@@ -151,6 +163,7 @@ fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
 /// when it is built, so a relative root resolved again later (after the
 /// process changed its working directory) would name a different directory.
 /// Both are given this path instead.
+#[cfg(not(target_family = "wasm"))]
 fn resolve_fs_root(root: &str) -> opendal::Result<PathBuf> {
     let err = |what: &'static str| {
         move |err: std::io::Error| {
@@ -190,6 +203,7 @@ struct FsRemote {
 }
 
 impl FsRemote {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -364,9 +378,17 @@ pub struct Remote {
 
 impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
+            // wasm: a read-only std::fs service over a preopened directory.
+            // Commits cannot be published by this build (see `wasi_fs`).
+            #[cfg(target_family = "wasm")]
+            RemoteConfig::Fs { root } => {
+                Operator::new(wasi_fs::WasiFsBuilder::default().root(root))?.finish()
+            }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConfig::Fs { root } => {
                 let root = resolve_fs_root(&root)?;
                 let store =
@@ -374,6 +396,17 @@ impl Remote {
                 fs_root = Some(Arc::new(FsRemote::new(root)));
                 store
             }
+            // wasm: no S3 service and no HTTP client. Fails loudly at
+            // configuration time; the host's fetch-backed service is future work.
+            #[cfg(target_family = "wasm")]
+            RemoteConfig::S3Compatible { .. } => {
+                return Err(opendal::Error::new(
+                    ErrorKind::Unsupported,
+                    "the S3 remote is not available on wasm targets",
+                )
+                .into());
+            }
+            #[cfg(not(target_family = "wasm"))]
             RemoteConfig::S3Compatible { bucket, prefix } => {
                 let mut builder = S3::default().bucket(&bucket);
                 if let Some(prefix) = prefix {

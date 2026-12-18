@@ -81,3 +81,16 @@ redundant_imports = "warn"
 redundant_lifetimes = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
+
+# EXPERIMENT (wasm32): splinter-rs 0.12.1 only builds on 64-bit targets. This
+# vendored copy differs from the crates.io release by a few lines (see
+# vendor/splinter-rs.patch); on 64-bit targets it is byte-for-byte equivalent in behavior.
+[patch.crates-io]
+splinter-rs = { path = "vendor/splinter-rs" }
+
+# EXPERIMENT (wasm32-wasip1): opendal-core keys its browser-only code on
+# `target_arch = "wasm32"`, which also matches wasi. This copy restricts those
+# cfgs to `all(target_arch = "wasm32", target_os = "unknown")`
+# (see vendor/opendal-core.patch). Identical on every other target.
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "vendor/opendal-core" }

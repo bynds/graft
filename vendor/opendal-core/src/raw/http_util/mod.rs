@@ -25,6 +25,7 @@
 mod client;
 /// temporary client used by several features
 #[allow(unused_imports)]
+#[cfg(not(target_os = "wasi"))]
 pub use client::GLOBAL_REQWEST_CLIENT;
 pub use client::HttpClient;
 pub use client::HttpFetch;

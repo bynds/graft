@@ -62,7 +62,7 @@ impl<B: BufMut> Encoder<B> {
     }
 
     /// Encode a Bitmap partition into the buffer.
-    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<u64, Lsb0>) {
+    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
         self.put_bitmap_raw(bitmap);
     }
 
@@ -131,10 +131,13 @@ impl<B: BufMut> Encoder<B> {
         self.put_slice(L::ValueUnaligned::from(v).as_bytes());
     }
 
-    fn put_bitmap_raw(&mut self, bitmap: &BitBox<u64, Lsb0>) {
+    fn put_bitmap_raw(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
         let raw = bitmap.as_raw_slice();
         static_assertions::assert_cfg!(target_endian = "little");
+        #[cfg(target_pointer_width = "64")]
         let raw: &[zerocopy::U64<zerocopy::LittleEndian>] = transmute_ref!(raw);
+        #[cfg(not(target_pointer_width = "64"))]
+        let raw: &[zerocopy::U32<zerocopy::LittleEndian>] = transmute_ref!(raw);
         self.put_slice(raw.as_bytes());
     }
 

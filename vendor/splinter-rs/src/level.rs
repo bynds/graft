@@ -77,7 +77,14 @@ pub trait Level: Sized + Clone + Copy {
         + Copy;
 
     const BITS: usize;
-    const MAX_LEN: usize = 1 << Self::BITS;
+    /// Number of values this level can hold. On targets where `usize` is
+    /// narrower than `BITS + 1` bits (wasm32: `High::BITS == 32`) the exact
+    /// value does not fit, so it saturates at `usize::MAX`.
+    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        1 << Self::BITS
+    };
     const ALLOW_TREE: bool = Self::BITS > 8;
 }
 

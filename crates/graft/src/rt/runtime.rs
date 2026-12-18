@@ -6,7 +6,9 @@ use crate::core::{
 };
 use bytestring::ByteString;
 use futures::FutureExt;
-use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::runtime::Handle;
+#[cfg(not(target_family = "wasm"))]
+use tokio::runtime::RuntimeFlavor;
 use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
@@ -212,6 +214,9 @@ impl Runtime {
         let Ok(ambient) = Handle::try_current() else {
             return Ok(graft.block_on(future));
         };
+        // `block_in_place` needs Tokio's `rt-multi-thread`, which does not
+        // exist on wasm; there every runtime is current-thread.
+        #[cfg(not(target_family = "wasm"))]
         if ambient.runtime_flavor() == RuntimeFlavor::MultiThread {
             return Ok(tokio::task::block_in_place(|| graft.block_on(future)));
         }

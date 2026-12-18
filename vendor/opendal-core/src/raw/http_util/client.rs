@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "wasi", allow(unused_imports))]
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -47,6 +48,7 @@ use crate::*;
 /// This is merely a temporary solution because reqsign requires a reqwest client to be passed.
 /// We will remove it after the next major version of reqsign, which will enable users to provide their own client.
 #[allow(dead_code)]
+#[cfg(not(target_os = "wasi"))]
 pub static GLOBAL_REQWEST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 /// HttpFetcher is a type erased [`HttpFetch`].
@@ -70,10 +72,33 @@ impl Debug for HttpClient {
 }
 
 impl Default for HttpClient {
+    #[cfg(not(target_os = "wasi"))]
     fn default() -> Self {
         Self {
             fetcher: Arc::new(GLOBAL_REQWEST_CLIENT.clone()),
         }
+    }
+
+    /// wasi: there is no built-in HTTP client. Every request fails with
+    /// `Unsupported` until the host installs one with `HttpClient::with`.
+    #[cfg(target_os = "wasi")]
+    fn default() -> Self {
+        Self { fetcher: Arc::new(NoHttpClient) }
+    }
+}
+
+/// wasi stand-in for the reqwest client: fails loudly on every request.
+#[cfg(target_os = "wasi")]
+struct NoHttpClient;
+
+#[cfg(target_os = "wasi")]
+impl HttpFetch for NoHttpClient {
+    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "no HTTP client is available on wasi; install one with HttpClient::with",
+        )
+        .with_context("url", req.uri().to_string()))
     }
 }
 
@@ -141,6 +166,7 @@ impl<T: HttpFetchDyn + ?Sized> HttpFetch for Arc<T> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl HttpFetch for reqwest::Client {
     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
         // Uri stores all string alike data in `Bytes` which means
@@ -160,18 +186,18 @@ impl HttpFetch for reqwest::Client {
         let mut req_builder = self.request(parts.method, url).headers(parts.headers);
 
         // Client under wasm doesn't support set version.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             req_builder = req_builder.version(parts.version);
         }
 
         // Don't set body if body is empty.
         if !body.is_empty() {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
                 req_builder = req_builder.body(reqwest::Body::wrap(HttpBufferBody(body)))
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             {
                 req_builder = req_builder.body(reqwest::Body::from(body.to_bytes()))
             }
@@ -202,7 +228,7 @@ impl HttpFetch for reqwest::Client {
             .extension(uri.clone());
 
         // Response builder under wasm doesn't support set version.
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             hr = hr.version(resp.version());
         }
@@ -229,6 +255,7 @@ impl HttpFetch for reqwest::Client {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 #[inline]
 fn is_temporary_error(err: &reqwest::Error) -> bool {
     // error sending request
@@ -239,8 +266,10 @@ fn is_temporary_error(err: &reqwest::Error) -> bool {
     err.is_decode()
 }
 
+#[cfg(not(target_os = "wasi"))]
 struct HttpBufferBody(Buffer);
 
+#[cfg(not(target_os = "wasi"))]
 impl http_body::Body for HttpBufferBody {
     type Data = Bytes;
     type Error = Infallible;

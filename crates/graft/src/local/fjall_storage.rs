@@ -158,6 +158,11 @@ impl FjallStorage {
     }
 
     pub fn open_temporary() -> Result<Self, FjallStorageErr> {
+        // wasm: the store is in memory and ignores its path, so don't touch
+        // the filesystem (a WASI host may not even preopen a temp directory).
+        #[cfg(target_family = "wasm")]
+        let path = std::path::PathBuf::from("/in-memory");
+        #[cfg(not(target_family = "wasm"))]
         let path = tempfile::tempdir()?.keep();
         Self::open_from_builder(Database::builder(path).temporary(true))
     }
