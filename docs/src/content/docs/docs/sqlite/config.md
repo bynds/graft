@@ -39,7 +39,16 @@ type = "memory"
 
 #### `remote.type = "fs"`
 
-Local filesystem storage. Good for development and single-machine deployments.
+Local filesystem storage. Suitable for development, testing, and processes
+on one machine that share a local disk. Use S3-compatible storage for
+production.
+
+Commits are published by writing a temporary file under `root/.tmp` and
+hard-linking it into place, so a reader never sees a partly written commit
+and two writers cannot both claim the same commit. This needs a local
+filesystem with hard links: filesystems without them (FAT, exFAT) return an
+error, and network filesystems are not supported. A crash during a push can
+leave files in `root/.tmp`; they can be deleted when no push is running.
 
 ```toml
 [remote]

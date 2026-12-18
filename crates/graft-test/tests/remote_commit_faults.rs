@@ -1,7 +1,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use graft::{
-    core::{LogId, PageIdx, page::Page},
+    core::{LogId, PageIdx, commit::Commit, lsn::LSN, page::Page},
+    fault::PowerlossPanic,
+    volume::{PendingCommit, SyncPoint},
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
 };
@@ -12,6 +14,7 @@ use graft_test::{
 
 #[test]
 fn test_skip_segment_cache() {
+    let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
 
     let runtime = GraftTestRuntime::with_memory_remote();
@@ -56,6 +59,7 @@ fn test_skip_segment_cache() {
 
 #[test]
 fn test_bank_balance_skip_seg_cache() {
+    let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
     let mut runtime = GraftTestRuntime::with_memory_remote();
 
@@ -89,10 +93,20 @@ fn test_bank_balance_skip_seg_cache() {
     bank_validate(&mut env).unwrap();
 }
 
-#[test]
-fn test_crash_after_commit_recovery() {
-    graft_test::ensure_test_env();
+/// The state left by a push that crashed right after the remote accepted its
+/// commit, before the commit was recorded locally.
+struct CrashedPush {
+    runtime: GraftTestRuntime,
+    env: Env<rand::rngs::ThreadRng>,
+    pending: PendingCommit,
+    remote_commit: Commit,
+    tokio: tokio::runtime::Runtime,
+}
 
+/// Runs the bank workload, then crashes its final push right after
+/// `put_commit`, and checks that the crash left exactly a pending record
+/// whose commit the remote holds.
+fn crash_bank_push_after_commit() -> CrashedPush {
     let mut runtime = GraftTestRuntime::with_memory_remote();
 
     // setup the main tag
@@ -107,7 +121,7 @@ fn test_crash_after_commit_recovery() {
         cid: "client".to_string(),
         rng,
         runtime: runtime.clone(),
-        vid: volume.vid.clone(),
+        vid: volume.vid,
         log: log.clone(),
         sqlite,
     };
@@ -119,23 +133,507 @@ fn test_crash_after_commit_recovery() {
     // Do a first round of bank_tx (faults disabled) to establish some baseline transactions
     bank_tx(&mut env).unwrap();
     bank_validate(&mut env).unwrap();
+    let synced = runtime.volume_get(&env.vid).unwrap().sync().cloned();
 
     // cause a crash right after we commit to the remote but before we handle the commit
     let after_commit_fault =
         precept::fault::get_fault_by_name("RemoteCommit: after commit").unwrap();
     after_commit_fault.set_pending(1);
 
-    // This bank_tx should panic during its push due to the fault
+    // This bank_tx should panic during its push due to the fault. The mid
+    // loop push and pull faults are disabled, so the push that crashes is
+    // the final one.
     let err = catch_unwind(AssertUnwindSafe(|| bank_tx(&mut env)))
         .expect_err("expected bank_tx to panic during push");
-    tracing::info!("caught panic as expected: {:?}", err);
+    assert!(
+        err.downcast_ref::<PowerlossPanic>().is_some(),
+        "the panic must be the injected fault"
+    );
+    assert_eq!(after_commit_fault.count_pending(), 0, "the fault fired");
 
-    // The push failed. but the local state should be fine
-    bank_validate(&mut env).unwrap();
+    // The crash left the push pending, with the sync point untouched.
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    let pending = volume
+        .pending_commit
+        .clone()
+        .expect("the crashed push must leave a pending record");
+    assert_eq!(volume.sync().cloned(), synced);
+    let expected_lsn = synced
+        .as_ref()
+        .map_or(LSN::FIRST, |sync| sync.remote.next());
+    assert_eq!(pending.commit, expected_lsn);
 
-    // Now retry the push which should recover from the aborted push and re-use the remote commit
+    // The remote accepted the commit; it is not yet known locally.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let remote_commit = tokio
+        .block_on(runtime.remote().get_commit(&log, pending.commit))
+        .unwrap()
+        .expect("the remote must hold the pushed commit");
+    assert_eq!(remote_commit.commit_hash(), Some(&pending.commit_hash));
+    assert!(runtime.get_commit(&log, pending.commit).unwrap().is_none());
+
+    CrashedPush {
+        runtime,
+        env,
+        pending,
+        remote_commit,
+        tokio,
+    }
+}
+
+/// A push retried after the crash recovers the pending record itself and
+/// re-uses the commit already on the remote.
+#[test]
+fn test_crash_after_commit_recovery() {
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+    let CrashedPush {
+        runtime,
+        mut env,
+        pending,
+        remote_commit,
+        tokio,
+    } = crash_bank_push_after_commit();
+    let log = env.log.clone();
+
+    // Retry the push directly: no pull or validate first, so only the push
+    // path can recover the pending record.
     runtime.volume_push(env.vid.clone()).unwrap();
+
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    assert_eq!(volume.pending_commit, None);
+    assert_eq!(
+        volume.sync(),
+        Some(&SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    // The commit was re-used, not published again under the next LSN.
+    assert!(
+        tokio
+            .block_on(runtime.remote().get_commit(&log, pending.commit.next()))
+            .unwrap()
+            .is_none(),
+        "recovery must not republish the commit"
+    );
+    assert_eq!(
+        runtime.get_commit(&log, pending.commit).unwrap(),
+        Some(remote_commit)
+    );
 
     // final validate should be ok
     bank_validate(&mut env).unwrap();
+}
+
+/// A pull after the crash fetches the pushed commit and recovers the pending
+/// record, so the next push has nothing to recover.
+#[test]
+fn test_crash_after_commit_recovered_by_pull() {
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+    let CrashedPush {
+        runtime,
+        mut env,
+        pending,
+        remote_commit,
+        tokio,
+    } = crash_bank_push_after_commit();
+    let log = env.log.clone();
+
+    // bank_validate pulls, which recovers the pending commit.
+    bank_validate(&mut env).unwrap();
+    let volume = runtime.volume_get(&env.vid).unwrap();
+    assert_eq!(volume.pending_commit, None);
+    assert_eq!(
+        volume.sync(),
+        Some(&SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    assert_eq!(
+        runtime.get_commit(&log, pending.commit).unwrap(),
+        Some(remote_commit)
+    );
+
+    // The push afterwards finds nothing to do.
+    runtime.volume_push(env.vid.clone()).unwrap();
+    assert!(
+        tokio
+            .block_on(runtime.remote().get_commit(&log, pending.commit.next()))
+            .unwrap()
+            .is_none()
+    );
+
+    // final validate should be ok
+    bank_validate(&mut env).unwrap();
+}
+
+#[test]
+fn retry_after_segment_upload_uses_fresh_segment() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{core::lsn::LSN, remote::RemoteConfig};
+    use std::{fs, sync::Arc};
+    graft_test::ensure_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let remote = RemoteConfig::Fs {
+        root: dir.path().to_str().unwrap().to_owned(),
+    }
+    .build()
+    .unwrap();
+    let runtime = GraftTestRuntime::with_remote(Arc::new(remote));
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(8))
+        .unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: before commit")
+        .unwrap()
+        .set_pending(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
+    let segments = dir.path().join("segments");
+    let orphans: Vec<_> = fs::read_dir(&segments)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(orphans.len(), 1);
+    let bytes = fs::read(&orphans[0]).unwrap();
+    assert!(!bytes.is_empty());
+
+    runtime.volume_push(volume.vid).unwrap();
+    let commit = runtime
+        .get_commit(&volume.remote, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let live = segments.join(commit.segment_id().unwrap().serialize());
+    assert_ne!(live, orphans[0]);
+    assert_eq!(fs::read(live).unwrap(), bytes);
+    assert_eq!(fs::read(&orphans[0]).unwrap(), bytes);
+}
+
+/// An interrupted push must not be recovered as successful when the remote
+/// commit at the pending LSN carries the pending commit hash but places its
+/// leaf at a different page index.
+#[test]
+fn recovery_rejects_relabelled_commit_with_pending_hash() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{
+        GraftErr, LogicalErr,
+        core::{LeafHashIndex, commit::SegmentIdx, lsn::LSN, pageset::PageSet},
+    };
+    graft_test::ensure_test_env();
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let write = |pages: &[(u32, u8)]| {
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        for (idx, fill) in pages {
+            writer
+                .write_page(PageIdx::try_new(*idx).unwrap(), Page::test_filled(*fill))
+                .unwrap();
+        }
+        writer.commit().unwrap();
+    };
+    write(&[(1, 0x11), (2, 0x12)]);
+    runtime.volume_push(volume.vid.clone()).unwrap();
+
+    // Crash after the remote accepted LSN 2 but before it was recorded locally.
+    write(&[(2, 0x22)]);
+    precept::fault::get_fault_by_name("RemoteCommit: after commit")
+        .unwrap()
+        .set_pending(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
+    let pending = runtime
+        .volume_get(&volume.vid)
+        .unwrap()
+        .pending_commit
+        .expect("the push should be pending");
+    let lsn2 = LSN::FIRST.next();
+    assert_eq!(pending.commit, lsn2);
+
+    // Move the leaf for page 2 to page 1, keeping the commit hash.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let genuine = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, lsn2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(genuine.commit_hash.as_ref(), Some(&pending.commit_hash));
+    let (_, leaf) = genuine.leaf_hashes.iter().next().unwrap();
+    let seg = genuine.segment_idx().unwrap();
+    let relabelled = genuine
+        .clone()
+        .with_segment_idx(Some(
+            SegmentIdx::new(
+                seg.sid().clone(),
+                PageSet::from_range(PageIdx::FIRST..=PageIdx::FIRST),
+            )
+            // Keep the frame index consistent with the moved page, so the
+            // commit is structurally valid and only its binding is wrong.
+            .with_frames(
+                seg.frames
+                    .iter()
+                    .map(|frame| {
+                        graft::core::commit::SegmentFrameIdx::new(
+                            frame.frame_size(),
+                            PageIdx::FIRST,
+                        )
+                    })
+                    .collect(),
+            ),
+        ))
+        .with_leaf_hashes(LeafHashIndex::new(&[(PageIdx::FIRST, leaf)]));
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&relabelled))
+        .unwrap();
+
+    let result = runtime.volume_push(volume.vid.clone());
+    assert!(
+        matches!(result, Err(GraftErr::Logical(LogicalErr::CommitHashMismatch { lsn, .. })) if lsn == lsn2),
+        "{result:?}"
+    );
+    assert!(runtime.get_commit(&volume.remote, lsn2).unwrap().is_none());
+    assert_eq!(
+        runtime.volume_get(&volume.vid).unwrap().pending_commit,
+        Some(pending)
+    );
+}
+
+/// On a first push there is no boundary yet, so a leafless replacement at
+/// LSN 1 passes fetch as legacy. Recovery must not accept it on the strength
+/// of the pending hash alone.
+#[test]
+fn first_push_recovery_rejects_stripped_commit() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{GraftErr, LogicalErr, core::lsn::LSN};
+    graft_test::ensure_test_env();
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x11))
+        .unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: after commit")
+        .unwrap()
+        .set_pending(1);
+    assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
+    let pending = runtime
+        .volume_get(&volume.vid)
+        .unwrap()
+        .pending_commit
+        .expect("the push should be pending");
+
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let genuine = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, LSN::FIRST))
+        .unwrap()
+        .unwrap();
+    assert_eq!(genuine.commit_hash.as_ref(), Some(&pending.commit_hash));
+    let stripped = genuine
+        .with_leaf_hashes(Default::default())
+        .with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped))
+        .unwrap();
+
+    let result = runtime.volume_push(volume.vid.clone());
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::VolumeDiverged(_)))
+        ),
+        "{result:?}"
+    );
+    // The stripped commit was not acknowledged as our push.
+    assert_eq!(runtime.volume_get(&volume.vid).unwrap().sync(), None);
+}
+
+/// This writer pushes only commits with a Merkle binding, so recovering its
+/// own push establishes the log's boundary even when the copy fetched back
+/// from the remote does not claim one. Here the first commit is empty (page
+/// count only) and the remote copy has lost its `leaf_hashes_required` flag;
+/// its commit hash, the empty-tree hash, is unchanged.
+#[test]
+fn own_empty_push_recovery_establishes_boundary() {
+    let _fault_lock = graft_test::fault_lock();
+    use graft::{GraftErr, LogicalErr, core::PageCount};
+    graft_test::ensure_test_env();
+    let runtime = GraftTestRuntime::with_memory_remote();
+    let volume = runtime.volume_open(None, None, None).unwrap();
+
+    // An empty first commit: page count only, no pages.
+    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+    writer.soft_truncate(PageCount::new(4)).unwrap();
+    writer.commit().unwrap();
+
+    precept::fault::get_fault_by_name("RemoteCommit: after commit")
+        .unwrap()
+        .set_pending(1);
+    let err = catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone())))
+        .expect_err("expected volume_push to panic");
+    assert!(err.downcast_ref::<PowerlossPanic>().is_some());
+    let pending = runtime
+        .volume_get(&volume.vid)
+        .unwrap()
+        .pending_commit
+        .expect("the push should be pending");
+    assert_eq!(pending.commit, LSN::FIRST);
+
+    // Drop the flag from the remote copy. Nothing else changes.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let genuine = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, LSN::FIRST))
+        .unwrap()
+        .unwrap();
+    assert!(genuine.leaf_hashes_required);
+    assert!(genuine.leaf_hashes.is_empty());
+    assert!(genuine.segment_idx().is_none());
+    assert_eq!(genuine.commit_hash(), Some(&pending.commit_hash));
+    let stripped = genuine.with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped))
+        .unwrap();
+
+    // The retried push recovers the pending commit from the stripped copy.
+    runtime.volume_push(volume.vid.clone()).unwrap();
+    let recovered = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(recovered.pending_commit, None);
+    assert_eq!(recovered.sync().map(|sync| sync.remote), Some(LSN::FIRST));
+    assert_eq!(recovered.leaf_hash_min_lsn, Some(LSN::FIRST));
+
+    // A peer publishes LSN 2, and the remote copy is then stripped of its
+    // binding. The boundary makes this runtime refuse it.
+    let peer = runtime.spawn_peer();
+    let peer_volume = peer
+        .volume_open(None, None, Some(volume.remote.clone()))
+        .unwrap();
+    peer.volume_pull(peer_volume.vid.clone()).unwrap();
+    let mut writer = peer.volume_writer(peer_volume.vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x22))
+        .unwrap();
+    writer.commit().unwrap();
+    peer.volume_push(peer_volume.vid).unwrap();
+    let lsn2 = LSN::FIRST.next();
+    let stripped2 = tokio
+        .block_on(runtime.remote().get_commit(&volume.remote, lsn2))
+        .unwrap()
+        .unwrap()
+        .with_leaf_hashes(Default::default())
+        .with_leaf_hashes_required(false);
+    tokio
+        .block_on(runtime.remote().testonly_replace_commit(&stripped2))
+        .unwrap();
+
+    let result = runtime.fetch_log(volume.remote.clone(), None, None);
+    assert!(
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::MissingLeafHashes { lsn, .. })) if lsn == lsn2
+        ),
+        "{result:?}"
+    );
+    assert!(runtime.get_commit(&volume.remote, lsn2).unwrap().is_none());
+}
+
+/// Autosync recovers a push that crashed after the remote accepted its
+/// commit, even once that commit has been fetched and the volume looks
+/// diverged: a pending push is handled before the divergence check.
+#[test]
+fn autosync_recovers_pending_push_after_fetch() {
+    use graft::{local::fjall_storage::FjallStorage, remote::RemoteConfig, rt::runtime::Runtime};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+
+    // Runtime A has autosync off; real clock, so autosync ticks are timely.
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let runtime_a = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+    let volume = runtime_a.volume_open(None, None, None).unwrap();
+    let vid = volume.vid.clone();
+    let mut writer = runtime_a.volume_writer(vid.clone()).unwrap();
+    writer
+        .write_page(PageIdx::FIRST, Page::test_filled(0x5a))
+        .unwrap();
+    writer.commit().unwrap();
+
+    let after_commit_fault =
+        precept::fault::get_fault_by_name("RemoteCommit: after commit").unwrap();
+    after_commit_fault.set_pending(1);
+    let err = catch_unwind(AssertUnwindSafe(|| runtime_a.volume_push(vid.clone())))
+        .expect_err("expected volume_push to panic");
+    assert!(err.downcast_ref::<PowerlossPanic>().is_some());
+    let pending = runtime_a
+        .volume_get(&vid)
+        .unwrap()
+        .pending_commit
+        .expect("the crashed push must leave a pending record");
+
+    // Fetch the pushed commit, so the volume has both local and remote
+    // changes, as a diverged volume does.
+    runtime_a
+        .fetch_log(volume.remote.clone(), None, None)
+        .unwrap();
+    assert!(
+        runtime_a
+            .get_commit(&volume.remote, pending.commit)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(runtime_a.volume_get(&vid).unwrap().sync(), None);
+
+    // Runtime B, created afterwards on the same store, runs autosync.
+    let runtime_b = Runtime::new(
+        remote.clone(),
+        storage,
+        Some(Duration::from_millis(10)),
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime_b.volume_get(&vid).unwrap().pending_commit.is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "autosync did not recover the pending push"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        runtime_b.volume_get(&vid).unwrap().sync().cloned(),
+        Some(SyncPoint {
+            remote: pending.commit,
+            local_watermark: Some(pending.local),
+        })
+    );
+    // The remote commit was reused, not published again.
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    assert!(
+        tokio
+            .block_on(remote.get_commit(&volume.remote, pending.commit.next()))
+            .unwrap()
+            .is_none()
+    );
 }

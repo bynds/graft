@@ -53,7 +53,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -64,7 +64,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -263,9 +263,9 @@ dependencies = [
 
 [[package]]
 name = "byteview"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dda4398f387cc6395a3e93b3867cd9abda914c97a0b344d1eefb2e5c51785fca"
+checksum = "0d74937895e761d5984206f82ca8ff7725d0fd8021921011921894b41ab1b9f7"
 
 [[package]]
 name = "cc"
@@ -394,7 +394,7 @@ dependencies = [
  "serde-untagged",
  "serde_core",
  "serde_json",
- "toml",
+ "toml 0.9.11+spec-1.1.0",
  "winnow",
  "yaml-rust2",
 ]
@@ -735,7 +735,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -784,9 +784,9 @@ checksum = "f449e6c6c08c865631d4890cfacf252b3d396c9bcc83adb6623cdb02a8336c41"
 
 [[package]]
 name = "fjall"
-version = "3.0.1"
+version = "3.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f69637c02d38ad1b0f003101d0195a60368130aa17d9ef78b1557d265a22093"
+checksum = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -797,6 +797,15 @@ dependencies = [
  "lz4_flex",
  "tempfile",
  "xxhash-rust",
+]
+
+[[package]]
+name = "fjall-mem"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -1010,10 +1019,13 @@ dependencies = [
  "bytes",
  "bytestring",
  "circular-buffer",
+ "crc64fast-nvme",
  "fjall",
+ "fjall-mem",
  "foldhash 0.2.0",
  "futures",
  "hashbrown 0.16.1",
+ "http",
  "itertools 0.14.0",
  "opendal",
  "parking_lot",
@@ -1021,6 +1033,7 @@ dependencies = [
  "rand 0.10.0",
  "range-set-blaze",
  "reqwest",
+ "rs_merkle",
  "serde",
  "splinter-rs",
  "static_assertions",
@@ -1031,6 +1044,7 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tokio-stream",
+ "toml 0.8.23",
  "tracing",
  "tryiter",
  "xxhash-rust",
@@ -1075,6 +1089,7 @@ name = "graft-test"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "file-lock",
  "graft",
@@ -1085,6 +1100,7 @@ dependencies = [
  "rand 0.10.0",
  "rusqlite",
  "sqlite-plugin",
+ "static_assertions",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
@@ -1106,6 +1122,17 @@ version = "0.0.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "graft-wasm-smoke"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "graft",
+ "splinter-rs",
+ "tokio",
 ]
 
 [[package]]
@@ -1536,7 +1563,7 @@ dependencies = [
  "portable-atomic-util",
  "serde_core",
  "wasm-bindgen",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1700,9 +1727,9 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lsm-tree"
-version = "3.0.1"
+version = "3.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b875f1dfe14f557f805b167fb9b0fc54c5560c7a4bd6ae02535b2846f276a8cb"
+checksum = "5498808f4d41cf785079d3ef3f28716f1b4364af1b512f3097bfb651bded1b3e"
 dependencies = [
  "byteorder-lite",
  "bytes",
@@ -1723,9 +1750,9 @@ dependencies = [
 
 [[package]]
 name = "lz4_flex"
-version = "0.11.5"
+version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08ab2867e3eeeca90e844d1940eab391c9dc5228783db2ed999acbc0a9ed375a"
+checksum = "6a027efd2ad3c4dbb4123b5c018e3efbe7f6236da7c7612f122dad030f5d2de5"
 dependencies = [
  "twox-hash",
 ]
@@ -1814,7 +1841,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1909,7 +1936,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "opendal"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "ctor",
  "opendal-core",
@@ -1924,7 +1951,6 @@ dependencies = [
 [[package]]
 name = "opendal-core"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "anyhow",
  "base64",
@@ -1950,7 +1976,7 @@ dependencies = [
 [[package]]
 name = "opendal-layer-concurrent-limit"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "futures",
  "http",
@@ -1961,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "opendal-layer-logging"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "log",
  "opendal-core",
@@ -1970,7 +1996,7 @@ dependencies = [
 [[package]]
 name = "opendal-layer-retry"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "backon",
  "log",
@@ -1980,7 +2006,7 @@ dependencies = [
 [[package]]
 name = "opendal-layer-timeout"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "opendal-core",
  "tokio",
@@ -1989,7 +2015,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-fs"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "bytes",
  "log",
@@ -2002,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "opendal-service-s3"
 version = "0.55.0"
-source = "git+https://github.com/apache/opendal?branch=main#06f088d93e38e1150a3f1558f327ec0252446302"
+source = "git+https://github.com/apache/opendal?rev=06f088d93e38e1150a3f1558f327ec0252446302#06f088d93e38e1150a3f1558f327ec0252446302"
 dependencies = [
  "base64",
  "bytes",
@@ -2557,6 +2583,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rs_merkle"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb09b49230ba22e8c676e7b75dfe2887dea8121f18b530ae0ba519ce442d2b21"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2616,7 +2651,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2737,6 +2772,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -2862,8 +2906,6 @@ dependencies = [
 [[package]]
 name = "splinter-rs"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec260c3b3c366b149ba8cc264497b5d03ef38a9efd14923dffd931a641365096"
 dependencies = [
  "assert_matches",
  "bitvec",
@@ -2978,7 +3020,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3162,15 +3204,36 @@ dependencies = [
 
 [[package]]
 name = "toml"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
+dependencies = [
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_edit",
+]
+
+[[package]]
+name = "toml"
 version = "0.9.11+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3afc9a848309fe1aaffaed6e1546a7a14de1f935dc9d89d32afd9a44bab7c46"
 dependencies = [
  "serde_core",
- "serde_spanned",
- "toml_datetime",
+ "serde_spanned 1.0.4",
+ "toml_datetime 0.7.5+spec-1.1.0",
  "toml_parser",
  "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -3183,6 +3246,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_edit"
+version = "0.22.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_spanned 0.6.9",
+ "toml_datetime 0.6.11",
+ "toml_write",
+ "winnow",
+]
+
+[[package]]
 name = "toml_parser"
 version = "1.0.6+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3190,6 +3267,12 @@ checksum = "a3198b4b0a8e11f09dd03e133c0280504d0801269e9afa46362ffde1cbeebf44"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_write"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tower"

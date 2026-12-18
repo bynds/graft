@@ -1,4 +1,6 @@
-use crate::core::{LogId, VolumeId};
+use crate::core::commit_hash::CommitHash;
+use crate::core::lsn::LSN;
+use crate::core::{LogId, PageIdx, SegmentId, VolumeId};
 use crate::{local::fjall_storage::FjallStorageErr, remote::RemoteErr};
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +38,21 @@ pub enum LogicalErr {
     #[error("Volume {0} has diverged from the remote")]
     VolumeDiverged(VolumeId),
 
+    #[error("Volume {0} is busy: a push or pull is in progress")]
+    VolumeBusy(VolumeId),
+
+    #[error(
+        "Volume {vid} has a push left pending by a Graft version without Merkle verification, \
+         and the remote holds that commit at {commit}. This version cannot verify such a commit, \
+         so it will not complete the push; the volume's sync point is unchanged. Finish pending \
+         pushes with the previous version before upgrading, or open a new volume on the remote \
+         log, which holds the data of that push; later local commits are not on the remote."
+    )]
+    LegacyPendingCommit {
+        vid: VolumeId,
+        commit: crate::core::logref::LogRef,
+    },
+
     #[error(
         "Volume `{vid}` has a different remote Log than expected; expected={expected}, actual={actual}"
     )]
@@ -44,4 +61,75 @@ pub enum LogicalErr {
         expected: LogId,
         actual: LogId,
     },
+
+    #[error(
+        "Page integrity check failed for segment {sid} page {pageidx}: expected {expected:02x?}, got {actual:02x?}"
+    )]
+    PageIntegrity {
+        sid: SegmentId,
+        pageidx: PageIdx,
+        expected: [u8; 32],
+        actual: [u8; 32],
+    },
+
+    #[error(
+        "Missing leaf hashes on log {log} at LSN {lsn}; leaf hashes required since LSN {min_lsn}"
+    )]
+    MissingLeafHashes { log: LogId, lsn: LSN, min_lsn: LSN },
+
+    #[error(
+        "Missing leaf hash for segment {sid} page {pageidx}: commit has leaf hashes but this page is not covered"
+    )]
+    MissingLeafHash { sid: SegmentId, pageidx: PageIdx },
+
+    #[error(
+        "Invalid Merkle commit {commit}: expected a commit hash and matching leaf and segment indexes"
+    )]
+    InvalidMerkleCommit { commit: crate::core::logref::LogRef },
+
+    #[error(
+        "Invalid checkpoint reference to {checkpoint}: the commit is missing, later than the referring commit, or not itself a checkpoint"
+    )]
+    InvalidCheckpoint {
+        checkpoint: crate::core::logref::LogRef,
+    },
+
+    #[error(
+        "Commit {commit} is stored with a leaf index that was never verified. Rows like this \
+         were written by earlier builds of Graft; opening the store promotes those whose index \
+         matches the commit hash, so this one did not match or was written after that. It is \
+         not trusted"
+    )]
+    UnverifiedLeafIndex { commit: crate::core::logref::LogRef },
+
+    #[error("Fetched commit differs from the stored commit at {commit}")]
+    StoredCommitMismatch { commit: crate::core::logref::LogRef },
+
+    #[error("Commit hash mismatch on log {log} at LSN {lsn}: expected {expected}, got {actual}")]
+    CommitHashMismatch {
+        log: LogId,
+        lsn: LSN,
+        expected: CommitHash,
+        actual: CommitHash,
+    },
+
+    #[error(
+        "A synchronous Graft call was made from inside the current-thread Tokio runtime that \
+         Graft runs on, where blocking would deadlock. Call it from a thread outside that \
+         runtime (for example std::thread::spawn), give Graft its own runtime with \
+         Runtime::new, or use a multi-thread runtime"
+    )]
+    BlockingCallInsideRuntime,
+
+    #[error("The Tokio runtime that Graft runs on has shut down")]
+    RuntimeShutDown,
+
+    #[error(
+        "Push is not supported on wasm targets: building a segment needs a blocking thread, \
+         which this target cannot spawn. A wasm build of Graft is a read-only client"
+    )]
+    PushUnsupported,
+
+    #[error("Page not found for segment {sid} page {pageidx}")]
+    PageNotFound { sid: SegmentId, pageidx: PageIdx },
 }

@@ -94,3 +94,78 @@ jobs:
         uses: auguwu/clippy-action@94a9ff2f6920180b89e5c03d121d0af04a9d3e03 # 1.4.0
         with:
           token: ${{secrets.GITHUB_TOKEN}}
+
+  # Production contains page set decoder panics with catch_unwind, which an
+  # embedder building with panic = "abort" loses. This job decodes seed,
+  # adversarial and regression commits in such a build, where any panic
+  # aborts the process and fails the job. It also checks that each known
+  # panicking input (graft::remote::fuzzing::KNOWN_PANICS) still aborts a
+  # child process, so the list stays current. See fuzz/README.md.
+  decode-panic-abort:
+    name: commit decoding under panic = "abort"
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: panic-abort
+
+      - name: Decode malformed commits with panic = "abort"
+        env:
+          CARGO_PROFILE_DEV_PANIC: abort
+        run: cargo run --package graft --features fuzzing --example decode_abort -- fuzz/seeds/decode_commit fuzz/seeds/decode_pageset
+
+  # The graft crate also builds for wasm32-wasip1 as a read-only client (see
+  # docs/wasm.md). This job type-checks that build, then runs the smoke test:
+  # a native writer publishes a volume, and the wasm reader pulls, verifies
+  # and reads it under node:wasi, including corrupted copies.
+  wasm:
+    name: wasm32-wasip1 build and smoke test
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      # zstd-sys compiles C for the wasm target. Only compiling is needed
+      # (Rust links with its own linker and libc), so clang and the
+      # wasi-libc headers from the distribution are enough.
+      CC_wasm32_wasip1: clang
+      AR_wasm32_wasip1: llvm-ar
+      CFLAGS_wasm32_wasip1: --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi
+    steps:
+      - name: system dependencies
+        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        with:
+          packages: clang libclang-dev llvm wasi-libc build-essential
+          version: 1.0
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: wasm
+
+      - name: Check the wasm32-wasip1 build
+        run: cargo check --target wasm32-wasip1 -p graft -p graft-wasm-smoke --bins
+
+      - name: Smoke test (native writer, wasm reader under node:wasi)
+        run: crates/graft-wasm-smoke/run-smoke.sh "$RUNNER_TEMP/graft-wasm-smoke"

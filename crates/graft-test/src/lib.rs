@@ -3,7 +3,7 @@ pub mod workload;
 use std::{
     ffi::CString,
     ops::{Deref, DerefMut},
-    sync::{Arc, Once},
+    sync::{Arc, Mutex, MutexGuard, Once},
     thread::JoinHandle,
 };
 
@@ -20,6 +20,45 @@ use rusqlite::{Connection, ToSql};
 use sqlite_plugin::vfs::{RegisterOpts, register_static};
 use tokio::sync::Notify;
 use tracing_subscriber::fmt::TestWriter;
+
+/// Serialises tests that arm precept faults.
+///
+/// Faults are process-global, so a fault armed by one test can fire in another
+/// test running on a different thread of the same test binary. Tests that arm
+/// a fault, and tests sharing a binary with one, hold this guard for their
+/// whole body.
+///
+/// Every fault is disarmed when the lock is taken and again when the guard
+/// drops, so a fault armed by a test that failed before it fired cannot trip
+/// in the next test.
+pub fn fault_lock() -> FaultLockGuard {
+    static FAULT_LOCK: Mutex<()> = Mutex::new(());
+    let guard = FAULT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    disarm_all_faults();
+    FaultLockGuard { _guard: guard }
+}
+
+/// Held for the body of a test that arms faults. See [`fault_lock`].
+pub struct FaultLockGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for FaultLockGuard {
+    fn drop(&mut self) {
+        // Runs before the mutex is released, including while unwinding.
+        disarm_all_faults();
+    }
+}
+
+/// Clears pending trips and disables random tripping for every fault.
+fn disarm_all_faults() {
+    for fault in precept::fault::FAULT_CATALOG {
+        fault.set_pending(0);
+        fault.disable();
+    }
+}
 
 /// This function should be run at the start of all integration tests in ./tests/*.
 /// Faults may be re-enabled via precept APIs if needed.
@@ -73,7 +112,15 @@ impl GraftTestRuntime {
             .unwrap();
 
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(tokio_rt.handle().clone(), remote.clone(), storage, None);
+        // The runtime is driven continuously by the thread spawned below,
+        // with a paused clock that advances whenever it is idle.
+        let runtime = Runtime::new_with_driven_handle(
+            tokio_rt.handle().clone(),
+            remote.clone(),
+            storage,
+            None,
+            false,
+        );
 
         let shutdown_tx = Arc::new(Notify::const_new());
         let shutdown_rx = shutdown_tx.clone();
@@ -104,6 +151,11 @@ impl GraftTestRuntime {
             conn.graft_pragma_arg("clone", remote.serialize()).unwrap();
         }
         conn
+    }
+
+    /// Test-only: expose the remote storage for corruption tests.
+    pub fn remote(&self) -> &Remote {
+        &self.remote
     }
 
     pub fn shutdown(self) -> std::thread::Result<()> {

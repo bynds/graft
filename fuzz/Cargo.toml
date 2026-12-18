@@ -1,0 +1,40 @@
+[package]
+name = "graft-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+graft = { path = "../crates/graft", features = ["fuzzing"] }
+
+# Not a member of the repository workspace: cargo-fuzz builds this crate on
+# its own with a nightly toolchain and sanitizer flags.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_commit"
+path = "fuzz_targets/decode_commit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_pageset"
+path = "fuzz_targets/decode_pageset.rs"
+test = false
+doc = false
+bench = false
+
+# This workspace does not inherit the repository root's `[patch]` section, so
+# it repeats it: the fuzzer must build the same vendored splinter-rs and
+# opendal-core as production (see ../vendor/README.md).
+[patch.crates-io]
+splinter-rs = { path = "../vendor/splinter-rs" }
+
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "../vendor/opendal-core" }

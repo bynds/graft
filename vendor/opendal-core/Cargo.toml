@@ -1,0 +1,98 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+[package]
+categories = ["filesystem"]
+description = "Apache OpenDAL™: One Layer, All Storage."
+exclude = ["/tests/"]
+keywords = ["storage", "fs", "s3", "azblob", "gcs"]
+name = "opendal-core"
+
+authors = ["Apache OpenDAL <dev@opendal.apache.org>"]
+edition = "2024"
+homepage = "https://opendal.apache.org/"
+license = "Apache-2.0"
+repository = "https://github.com/apache/opendal"
+rust-version = "1.85"
+version = "0.55.0"
+
+[lints.clippy]
+unused_async = "warn"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["reqwest-rustls-tls", "executors-tokio"]
+
+# Enable reqwest rustls tls support.
+# (not available on wasi: reqwest is not a dependency there)
+reqwest-rustls-tls = ["reqwest/rustls-tls"]
+
+# Enable opendal's blocking support.
+blocking = ["internal-tokio-rt"]
+
+# Enable path cache.
+# This is an internal feature, and should not be used by users.
+internal-path-cache = ["dep:moka"]
+# Enable tokio runtime.
+internal-tokio-rt = ["tokio/rt-multi-thread"]
+
+# Enable tokio executors support.
+executors-tokio = ["tokio/rt"]
+
+# Deprecated: memory service is always enabled.
+services-memory = []
+
+[lib]
+bench = false
+doctest = false
+
+[dependencies]
+# Required dependencies
+anyhow = { version = "1.0.100", features = ["std"] }
+base64 = { version = "0.22" }
+bytes = { version = "1.10" }
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+http = { version = "1.1" }
+http-body = "1"
+jiff = { version = "0.2.17", features = ["serde"] }
+log = { version = "0.4.29" }
+md-5 = "0.10"
+mea = { version = "0.6" }
+percent-encoding = "2"
+quick-xml = { version = "0.38", default-features = false, features = ["serialize", "overlapped-lists"] }
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde_json = { version = "1" }
+tokio = { version = "1.48", default-features = false, features = ["macros", "io-util"] }
+url = "2.5"
+uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
+
+# Optional dependencies
+moka = { version = "0.12", optional = true, features = ["sync"] }
+
+[target.'cfg(not(target_os = "wasi"))'.dependencies]
+reqwest = { version = "0.12.24", features = [
+  "stream",
+], default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+jiff = { version = "0.2.15", features = ["serde", "js"] }
+tokio = { version = "1.48", default-features = false, features = ["time"] }
+uuid = { version = "1", default-features = false, features = ["serde", "v4", "js"] }
+web-time = { version = "1.1.0" }
+
