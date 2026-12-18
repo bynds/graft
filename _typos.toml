@@ -1,6 +1,8 @@
 [files]
 extend-exclude = [
- "context7.json"
+ "context7.json",
+ # third-party sources, kept as upstream wrote them
+ "vendor/"
 ]
 
 [default]

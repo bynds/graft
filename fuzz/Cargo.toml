@@ -29,3 +29,12 @@ path = "fuzz_targets/decode_pageset.rs"
 test = false
 doc = false
 bench = false
+
+# This workspace does not inherit the repository root's `[patch]` section, so
+# it repeats it: the fuzzer must build the same vendored splinter-rs and
+# opendal-core as production (see ../vendor/README.md).
+[patch.crates-io]
+splinter-rs = { path = "../vendor/splinter-rs" }
+
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "../vendor/opendal-core" }
