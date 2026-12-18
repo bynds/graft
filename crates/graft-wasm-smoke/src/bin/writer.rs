@@ -1,4 +1,4 @@
-//! NATIVE ONLY. Creates a volume, writes three commits with real page data
+//! Native only. Creates a volume, writes three commits with real page data
 //! and pushes each to a filesystem remote. Prints the log id.
 //!
 //! usage: writer <remote-dir> [salt]

@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "EXPERIMENT: native writer + wasm32-wasip1 read-only reader smoke test for graft"
+description = "Smoke test for the wasm32-wasip1 build of graft: a native writer and a read-only reader that runs under WASI"
 
 [dependencies]
 graft = { path = "../graft" }

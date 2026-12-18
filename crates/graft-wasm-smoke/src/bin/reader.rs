@@ -1,16 +1,22 @@
 //! Read-only client. Builds natively and for wasm32-wasip1.
 //!
-//! usage: reader <remote-dir> <log-id> [hydrate|lazy]
+//! usage: reader <remote-dir> <log-id> [hydrate|lazy|probe]
 //!
 //! Single threaded: a current-thread Tokio runtime that is never driven by a
 //! second thread, an in-memory local store, a read-only filesystem remote.
 //!
-//! exit code 0: everything verified and every page equals what was written
-//! exit code 2: the data was REJECTED (the printed stage and error say where)
-//! exit code 1: a page was accepted but differs from what was written
-//! exit code 3: the log verified, but its head is older than what was written
-//!              (page count differs); a truncated log cannot be detected
-//!              without an independently pinned head
+//! `hydrate` fetches and verifies every page up front; `lazy` fetches and
+//! verifies each page when it is read. Exit codes:
+//!
+//! - 0: everything verified and every page equals what was written
+//! - 2: the data was REJECTED (the printed stage and error say where)
+//! - 1: a page was accepted but differs from what was written
+//! - 3: the log verified, but its head is older than what was written (page
+//!   count differs); a truncated log cannot be detected without an
+//!   independently pinned head
+//!
+//! `probe` checks what the write side does on this target and exits 0 if it
+//! behaves as documented in `docs/wasm.md`, 1 otherwise.
 #[path = "../common.rs"]
 mod common;
 
@@ -43,19 +49,18 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let remote = Arc::new(RemoteConfig::Fs { root: dir }.build().unwrap());
-    // wasm: the in-memory store ignores the path. native: a temporary fjall dir.
-    #[cfg(target_family = "wasm")]
-    let storage = Arc::new(FjallStorage::open("/in-memory").unwrap());
-    #[cfg(not(target_family = "wasm"))]
+    let remote = RemoteConfig::Fs { root: dir }
+        .build()
+        .unwrap_or_else(|e| reject("remote configuration", e.into()));
+    let remote = Arc::new(remote);
+    // In memory on wasm, a temporary fjall directory natively.
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
     // strict: every commit must carry leaf hashes, no TOFU grace period
     let runtime =
         Runtime::new_with_driven_handle(tokio.handle().clone(), remote, storage, None, true);
 
     if mode == "probe" {
-        probe(&runtime, &tokio, &log);
-        return;
+        exit(if probe(&runtime) { 0 } else { 1 });
     }
 
     let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
@@ -76,8 +81,6 @@ fn main() {
             .snapshot_hydrate(snapshot.clone())
             .unwrap_or_else(|e| reject("hydrate (segment fetch + page hash verification)", e));
         println!("hydrated");
-    }
-    if mode == "hydrate" {
         // checks the leaf hashes of every visible *cached* page, so it only
         // makes sense once the snapshot is hydrated. In lazy mode each
         // read_page below fetches its frame and verifies the page instead.
@@ -110,22 +113,35 @@ fn main() {
     println!("OK: {checked} pages read back and equal to what was written (mode={mode})");
 }
 
-/// Not part of the smoke test: shows what the write side does on wasm.
-fn probe(runtime: &Runtime, tokio: &tokio::runtime::Runtime, log: &LogId) {
-    use graft::{core::page::Page, volume_writer::VolumeWrite};
+/// Checks the write side: local commits work everywhere; on wasm the owning
+/// constructor and push fail with their documented errors, natively both
+/// work. Returns whether everything behaved as expected.
+fn probe(runtime: &Runtime) -> bool {
+    use graft::{LogicalErr, core::page::Page, volume_writer::VolumeWrite};
 
-    // 1. the owning constructor wants a driver thread
+    let wasm = cfg!(target_family = "wasm");
+    let mut ok = true;
+    let mut check = |what: &str, passed: bool, detail: String| {
+        println!(
+            "probe: {what} -> {detail}{}",
+            if passed { "" } else { "  UNEXPECTED" }
+        );
+        ok &= passed;
+    };
+
+    // 1. The owning constructor needs a driver thread.
     let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
-    #[cfg(target_family = "wasm")]
-    let storage = Arc::new(FjallStorage::open("/in-memory").unwrap());
-    #[cfg(not(target_family = "wasm"))]
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
     match Runtime::new(remote, storage, None, true) {
-        Ok(_) => println!("probe: Runtime::new -> Ok"),
-        Err(e) => println!("probe: Runtime::new -> Err({e})"),
+        Ok(_) => check("Runtime::new", !wasm, "Ok".into()),
+        Err(e) => check(
+            "Runtime::new",
+            wasm && e.to_string().contains("new_with_driven_handle"),
+            format!("Err({e})"),
+        ),
     }
 
-    // 2. local write + push to the read-only fs remote
+    // 2. A local write and commit work on every target.
     let volume = runtime
         .volume_open(None, None, Some(LogId::random()))
         .unwrap();
@@ -133,11 +149,29 @@ fn probe(runtime: &Runtime, tokio: &tokio::runtime::Runtime, log: &LogId) {
     writer
         .write_page(PageIdx::try_new(1).unwrap(), Page::EMPTY)
         .unwrap();
-    writer.commit().unwrap();
-    println!("probe: local commit -> Ok");
-    let _ = (tokio, log);
-    match runtime.volume_push(volume.vid) {
-        Ok(()) => println!("probe: volume_push -> Ok"),
-        Err(e) => println!("probe: volume_push -> Err({e})"),
+    match writer.commit() {
+        Ok(_) => check("local commit", true, "Ok".into()),
+        Err(e) => check("local commit", false, format!("Err({e})")),
     }
+
+    // 3. Push: refused up front on wasm with a specific error.
+    match runtime.volume_push(volume.vid) {
+        Ok(()) => check("volume_push", !wasm, "Ok".into()),
+        Err(e) => check(
+            "volume_push",
+            wasm && matches!(e, GraftErr::Logical(LogicalErr::PushUnsupported)),
+            format!("Err({e})"),
+        ),
+    }
+
+    // 4. A remote root that does not exist is a configuration error, not an
+    //    empty remote.
+    //    (wasm only: the native filesystem remote creates its root.)
+    if wasm {
+        match (RemoteConfig::Fs { root: "/remote/does-not-exist".into() }).build() {
+            Ok(_) => check("missing remote root", false, "Ok".into()),
+            Err(e) => check("missing remote root", true, format!("Err({e})")),
+        }
+    }
+    ok
 }

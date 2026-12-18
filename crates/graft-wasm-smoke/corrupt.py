@@ -1,18 +1,35 @@
 #!/usr/bin/env python3
 """Corruption harness for the wasm32-wasip1 reader.
 
-usage: corrupt.py <writer-bin> <reader.wasm> <workdir>
+usage: corrupt.py <writer-bin> <reader.wasm> <workdir> [<commit-dir>...]
 
 Builds two volumes natively (A: salt 0, B: salt 7, identical structure,
 different page contents), then runs the wasm reader under node:wasi against
 A and against many corrupted copies of A, and tabulates the outcomes.
 
-reader exit codes: 0 accepted+correct, 2 rejected, 1 accepted but WRONG data,
-3 = verified but older head than written (log truncation), anything else = the wasm module trapped/panicked.
+Every file in each <commit-dir> is then served to the reader as a commit
+object of volume A. run-smoke.sh passes the inputs known to panic inside the
+page set decoder and the fuzz seed commits. The wasm reader is built with
+panic=abort, so a panic cannot be turned into an error there: the module
+traps. Either outcome fails closed; what must never happen is an accepted
+read.
+
+reader exit codes: 0 accepted and correct, 2 rejected, 1 accepted but WRONG
+data, 3 verified but an older head than written (log truncation). run-wasi.mjs
+exits with 134 when the wasm module trapped.
+
+Exits 1 if the pristine volume is not read correctly, if a single-bit flip
+makes the reader return wrong data, or if a served commit object is anything
+but rejected or a trap. Sections 2 and 3 are reported only: a deleted newest
+commit, for one, verifies as the older state, which a fresh client cannot
+tell from the truth.
 """
 import concurrent.futures as cf, os, shutil, subprocess, sys, collections, re
 
 writer, wasm, work = sys.argv[1:4]
+commit_dirs = sys.argv[4:]
+TRAP = 134  # run-wasi.mjs: the wasm module trapped
+failures = []
 here = os.path.dirname(os.path.abspath(__file__))
 runner = os.path.join(here, "run-wasi.mjs")
 shutil.rmtree(work, ignore_errors=True)
@@ -55,7 +72,10 @@ def show(title, res):
 
 print("\n== 1. pristine volume")
 for mode in ("hydrate", "lazy"):
-    show(f"A / {mode}", run(A, logA, mode))
+    res = run(A, logA, mode)
+    show(f"A / {mode}", res)
+    if res[0] != 0:
+        failures.append(f"pristine volume not read correctly in {mode} mode: exit {res[0]}")
 
 print("\n== 2. forged but structurally valid segment (segment from volume B swapped in)")
 segsB, _ = files(B)
@@ -108,7 +128,9 @@ by_kind = collections.defaultdict(collections.Counter)
 reasons = collections.Counter()
 with cf.ThreadPoolExecutor(max_workers=8) as ex:
     for kind, idx, off, (rc, last, err) in ex.map(flip_case, cases):
-        cls = {0: "accepted, data correct", 1: "ACCEPTED WRONG DATA", 2: "rejected", 3: "accepted older (truncated) log"}.get(rc, f"TRAP/other({rc})")
+        if rc not in (0, 2, 3, TRAP):
+            failures.append(f"bit flip in {kind} {idx} at byte {off}: exit {rc}: {last or err}")
+        cls = {0: "accepted, data correct", 1: "ACCEPTED WRONG DATA", 2: "rejected", 3: "accepted older (truncated) log"}.get(rc, "trapped" if rc == TRAP else f"other({rc})")
         by_kind[kind][cls] += 1
         if rc == 2:
             reasons[re.sub(r"[0-9A-Za-z]{10,}-[0-9A-Za-z]{10,}", "<gid>", re.sub(r"\d+", "N", last))[:150]] += 1
@@ -123,3 +145,39 @@ print("non-rejected cases (first 40):")
 for b in bad[:40]:
     print("  ", b)
 print("TOTAL non-rejected:", len(bad))
+
+def serve_commit(args):
+    src, lsn_index, mode = args
+    d = os.path.join(work, f"serve-{os.path.basename(os.path.dirname(src))}-{os.path.basename(src)}-{lsn_index}-{mode}")
+    shutil.copytree(A, d)
+    shutil.copyfile(src, files(d)[1][lsn_index])
+    r = run(d, logA, mode)
+    shutil.rmtree(d)
+    return src, lsn_index, mode, r
+
+served = [(os.path.join(cdir, f), i, m)
+          for cdir in commit_dirs for f in sorted(os.listdir(cdir))
+          for i in (0, 2) for m in ("hydrate", "lazy")]
+if served:
+    print(f"\n== 5. commit objects served in place of LSN 1 and of LSN 3: {len(served)} cases")
+    outcome = collections.defaultdict(collections.Counter)
+    with cf.ThreadPoolExecutor(max_workers=8) as ex:
+        for src, lsn_index, mode, (rc, last, err) in ex.map(serve_commit, served):
+            group = os.path.basename(os.path.dirname(src))
+            if rc == 2:
+                cls = "rejected"
+            elif rc == TRAP:
+                cls = "trapped"
+            else:
+                cls = "ACCEPTED" if rc in (0, 1, 3) else f"other({rc})"
+                failures.append(f"served commit {src} as LSN {lsn_index + 1} ({mode}): exit {rc}: {last or err}")
+            outcome[group][cls] += 1
+    for group, counts in outcome.items():
+        print(f"{group}: {dict(counts)}")
+
+if failures:
+    print(f"\nFAILED: {len(failures)}")
+    for f in failures[:40]:
+        print("  ", f)
+    sys.exit(1)
+print("\ncorruption harness: ok")

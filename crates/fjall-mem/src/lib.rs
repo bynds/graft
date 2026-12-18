@@ -37,7 +37,7 @@ use std::{
 
 use parking_lot::RwLock;
 
-/// An immutable, cheaply clonable byte string (fjall's `Slice`).
+/// An immutable, cheaply cloneable byte string (fjall's `Slice`).
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Slice(bytes::Bytes);
 
