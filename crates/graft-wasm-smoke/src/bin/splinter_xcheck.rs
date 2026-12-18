@@ -43,5 +43,23 @@ fn main() {
         let enc = s.encode_to_bytes();
         feed(&enc);
     }
+    // The page-set shapes Graft builds on the read path: "every page" is
+    // 1..=u32::MAX (2^32-1 members, which saturates usize on wasm32), then
+    // cut by what each commit holds.
+    {
+        use graft::core::{PageIdx, pageset::PageSet};
+        let mut all = PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST);
+        let card = all.cardinality().to_u32();
+        for k in 0..20u32 {
+            let mut commit = PageSet::from_range(
+                PageIdx::try_from(k * 7 + 1).unwrap()..=PageIdx::try_from(k * 7 + 5).unwrap(),
+            );
+            commit.insert(PageIdx::try_from(100_000 + k * 13).unwrap());
+            let got = all.cut(&commit);
+            feed(&got.splinter().encode_to_bytes());
+            feed(&all.splinter().encode_to_bytes());
+        }
+        println!("all-pages cardinality {card}, after cuts {}", all.cardinality().to_u32());
+    }
     println!("splinter encodings: {total} bytes, fnv1a {h:016x}");
 }

@@ -8,9 +8,11 @@ use graft::core::{
 /// Pages in the test volume after all commits.
 pub const FINAL_PAGES: u32 = 12;
 
-/// Deterministic pseudo-random page content for `(version, idx)`.
-pub fn page_bytes(version: u32, idx: u32) -> Vec<u8> {
-    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ ((version as u64) << 32) ^ idx as u64;
+/// Deterministic pseudo-random page content for `(salt, version, idx)`. A
+/// different salt gives a volume with entirely different page contents.
+pub fn page_bytes(salt: u32, version: u32, idx: u32) -> Vec<u8> {
+    let mut x: u64 =
+        0x9E37_79B9_7F4A_7C15 ^ ((version as u64) << 32) ^ idx as u64 ^ ((salt as u64) << 48);
     let mut out = Vec::with_capacity(PAGESIZE.as_usize());
     while out.len() < PAGESIZE.as_usize() {
         x ^= x << 13;
@@ -22,8 +24,8 @@ pub fn page_bytes(version: u32, idx: u32) -> Vec<u8> {
     out
 }
 
-pub fn page(version: u32, idx: u32) -> Page {
-    Page::try_from(page_bytes(version, idx).as_slice()).expect("page size")
+pub fn page(salt: u32, version: u32, idx: u32) -> Page {
+    Page::try_from(page_bytes(salt, version, idx).as_slice()).expect("page size")
 }
 
 pub fn pageidx(n: u32) -> PageIdx {
@@ -41,11 +43,11 @@ pub const COMMITS: [(u32, &[u32]); 3] = [
 
 /// Expected content of every page 1..=FINAL_PAGES after all commits
 /// (a hole reads as all zeros).
-pub fn expected_pages() -> Vec<Vec<u8>> {
+pub fn expected_pages(salt: u32) -> Vec<Vec<u8>> {
     let mut pages: Vec<Vec<u8>> = vec![vec![0u8; PAGESIZE.as_usize()]; FINAL_PAGES as usize];
     for (version, idxs) in COMMITS {
         for &i in idxs {
-            pages[i as usize - 1] = page_bytes(version, i);
+            pages[i as usize - 1] = page_bytes(salt, version, i);
         }
     }
     pages

@@ -71,6 +71,17 @@ impl RemoteCommit {
             return Ok(());
         };
 
+        // Building and publishing a segment needs `spawn_blocking`, which
+        // panics ("OS can't spawn worker thread") where there are no
+        // threads. Say so instead.
+        if cfg!(target_family = "wasm") {
+            return Err(crate::remote::RemoteErr::ObjectStore(opendal::Error::new(
+                opendal::ErrorKind::Unsupported,
+                "pushing is not supported on wasm targets: it needs a thread pool",
+            ))
+            .into());
+        }
+
         // A push may need several remote commits (see `plan_commit`). Each
         // iteration starts again from storage: recover any pending commit,
         // plan the next batch, push it.

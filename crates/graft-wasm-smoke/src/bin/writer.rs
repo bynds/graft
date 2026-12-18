@@ -1,7 +1,9 @@
 //! Native only. Creates a volume, writes three commits of page data and
 //! pushes them to a filesystem remote directory.
 //!
-//! usage: writer <remote-dir> <expected-dir>
+//! usage: writer <remote-dir> <expected-dir> [salt]
+//! A non-zero salt writes a volume with different page contents (used as the
+//! source of forged objects by corrupt.py).
 //! Writes `<expected-dir>/log` (the log id) and `<expected-dir>/pages.bin`
 //! (all expected pages, concatenated).
 
@@ -24,6 +26,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let remote_dir = args.next().expect("remote dir");
     let expected_dir = args.next().expect("expected dir");
+    let salt: u32 = args.next().map_or(0, |s| s.parse().expect("salt"));
 
     let remote = Arc::new(RemoteConfig::Fs { root: remote_dir }.build().unwrap());
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
@@ -33,7 +36,7 @@ fn main() {
     for (version, idxs) in COMMITS {
         let mut w = runtime.volume_writer(vol.vid.clone()).unwrap();
         for &i in idxs {
-            w.write_page(pageidx(i), page(version, i)).unwrap();
+            w.write_page(pageidx(i), page(salt, version, i)).unwrap();
         }
         w.commit().unwrap();
         runtime.volume_push(vol.vid.clone()).unwrap();
@@ -44,7 +47,7 @@ fn main() {
     std::fs::write(format!("{expected_dir}/log"), log.serialize()).unwrap();
     std::fs::write(
         format!("{expected_dir}/pages.bin"),
-        expected_pages().concat(),
+        expected_pages(salt).concat(),
     )
     .unwrap();
     println!("wrote volume, remote log {}", log.serialize());
