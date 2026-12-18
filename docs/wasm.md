@@ -17,8 +17,8 @@ what a downstream workspace has to copy.
   (`crates/graft/src/remote/wasi_fs.rs`). The root must be a directory the
   host preopened; anything else is a configuration error. The in-memory
   remote (`RemoteConfig::Memory`) also works.
-- **An in-memory local store.** fjall cannot be built for wasm, so the
-  `fjall-mem` crate stands in for it. `FjallStorage::open(path)` ignores its
+- **An in-memory local store.** fjall as released does not build for wasm,
+  so the `fjall-mem` crate stands in for it. `FjallStorage::open(path)` ignores its
   path there; use `FjallStorage::open_temporary()`.
 - **Single-threaded.** Create a current-thread Tokio runtime and pass its
   handle to `Runtime::new_with_driven_handle`, with `autosync` set to `None`.
@@ -32,6 +32,9 @@ what a downstream workspace has to copy.
   stored state it cannot notice that a log was rewritten or truncated since
   the last run (the fresh-client gap described in the design document).
   Pass `require_leaf_hashes = true` to refuse commits without leaf hashes.
+  A persistent store is possible but not wired in:
+  `experiments/fjall-wasi/` holds patches with which fjall 3.1.13 itself
+  runs on `wasm32-wasip1` without threads, and a smoke test for them.
 - **No push.** `Runtime::volume_push` returns `LogicalErr::PushUnsupported`
   before doing any work: building a segment needs a blocking thread. The
   filesystem remote is read-only as well (writes fail with `Unsupported`).

@@ -2,7 +2,9 @@
 extend-exclude = [
  "context7.json",
  # third-party sources, kept as upstream wrote them
- "vendor/"
+ "vendor/",
+ # diffs against upstream fjall and lsm-tree, which keep upstream's names
+ "experiments/fjall-wasi/*.patch"
 ]
 
 [default]
