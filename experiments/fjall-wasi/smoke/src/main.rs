@@ -90,13 +90,24 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).expect("usage: smoke <dir> write|verify"));
     let mode = args.get(2).map_or("write", String::as_str);
+    // `threads`: use real worker threads instead of inline maintenance
+    // (only meaningful on wasm32-wasip1-threads)
+    let threads = args.get(3).is_some_and(|a| a == "threads");
+    let builder = |dir: &Path| {
+        let b = Database::builder(dir);
+        if threads {
+            b.worker_threads_unchecked(2).inline_maintenance(false)
+        } else {
+            b
+        }
+    };
 
     // small memtable so that flushes and compactions really happen
     let opts = || KeyspaceCreateOptions::default().max_memtable_size(256 * 1024);
 
     match mode {
         "write" => {
-            let db = Database::builder(&dir).open().expect("open");
+            let db = builder(&dir).open().expect("open");
             let ks = db.keyspace("data", opts).expect("keyspace");
             for i in shuffled() {
                 ks.insert(key(i), value(i)).expect("insert");
@@ -119,7 +130,7 @@ fn main() {
             println!("write: persisted (SyncAll) and closed");
         }
         "verify" => {
-            let db = Database::builder(&dir).open().expect("reopen");
+            let db = builder(&dir).open().expect("reopen");
             let ks = db.keyspace("data", opts).expect("keyspace");
             let (t, tb, j, jb) = dir_report(&dir);
             println!("verify: reopened; tables on disk = {t} ({tb} bytes), journals = {j} ({jb} bytes)");

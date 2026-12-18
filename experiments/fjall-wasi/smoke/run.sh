@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 EXP="$(cd .. && pwd)"
 
 rm -rf work dl out
-mkdir -p work dl out
+mkdir -p work dl out out/wt out/thr
 for c in fjall-3.1.13 lsm-tree-3.1.10; do
   curl -sSfL -o "dl/$c.crate" "https://static.crates.io/crates/${c%-*}/$c.crate"
   tar xzf "dl/$c.crate" -C work
@@ -20,7 +20,7 @@ WASM=target/wasm32-wasip1/release/fjall-wasi-smoke.wasm
 
 echo "=== node:wasi ($(node --version)) ==="
 node --no-warnings run.mjs "$WASM" out/node write --trace
-node --no-warnings run.mjs "$WASM" out/node verify
+node --no-warnings run.mjs "$WASM" out/node verify --trace
 
 if command -v wasmtime >/dev/null; then
   echo "=== wasmtime ($(wasmtime --version)) ==="
@@ -28,5 +28,13 @@ if command -v wasmtime >/dev/null; then
   wasmtime run --dir "out/wt::/data" "$WASM" /data verify
 else
   echo "(wasmtime not on PATH: skipped)"
+fi
+# Optional: real worker threads on wasm32-wasip1-threads (needs wasmtime <= 36)
+if [ "${WITH_THREADS:-0}" = 1 ] && command -v wasmtime >/dev/null; then
+  cargo build --target wasm32-wasip1-threads --release --target-dir target-thr
+  T=target-thr/wasm32-wasip1-threads/release/fjall-wasi-smoke.wasm
+  echo "=== wasm32-wasip1-threads, real worker threads, wasmtime ($(wasmtime --version)) ==="
+  wasmtime run -W threads=y -S threads=y --dir "out/thr::/data" "$T" /data write threads
+  wasmtime run -W threads=y -S threads=y --dir "out/thr::/data" "$T" /data verify threads
 fi
 echo "SMOKE TEST PASSED"
