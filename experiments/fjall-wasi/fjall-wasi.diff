@@ -1,0 +1,348 @@
+diff -ruN a/fjall-3.1.13/src/builder.rs b/fjall-3.1.13/src/builder.rs
+--- a/fjall-3.1.13/src/builder.rs
++++ b/fjall-3.1.13/src/builder.rs
+@@ -90,6 +90,19 @@
+         self
+     }
+ 
++    /// Runs background work (flush, compaction, journal maintenance) on the
++    /// thread that performs the write, instead of on worker threads.
++    ///
++    /// Use together with `worker_threads_unchecked(0)` for targets without threads.
++    /// Enabled by default (with 0 worker threads) on WASI.
++    ///
++    /// Default = false (true on WASI)
++    #[must_use]
++    pub fn inline_maintenance(mut self, flag: bool) -> Self {
++        self.inner.inline_maintenance = flag;
++        self
++    }
++
+     /// Sets the upper limit for cached file descriptors.
+     ///
+     /// # Note
+diff -ruN a/fjall-3.1.13/src/db.rs b/fjall-3.1.13/src/db.rs
+--- a/fjall-3.1.13/src/db.rs
++++ b/fjall-3.1.13/src/db.rs
+@@ -373,6 +373,32 @@
+         self.config.cache.size()
+     }
+ 
++    /// Runs all pending background work (flushes, compactions, journal maintenance)
++    /// on the calling thread, until none is left.
++    ///
++    /// Only needed in inline mode (see [`crate::DatabaseBuilder::inline_maintenance`]),
++    /// e.g. to force queued flushes to complete before closing. In inline mode,
++    /// this also runs automatically after writes. Without inline mode, the
++    /// worker threads consume the queue, so this call just competes with them.
++    ///
++    /// # Errors
++    ///
++    /// Returns error, if an IO error occurred.
++    pub fn run_maintenance(&self) -> crate::Result<()> {
++        let ctx = crate::worker_pool::WorkerState {
++            pool_size: 1,
++            worker_id: 0,
++            supervisor: self.supervisor.clone(),
++            rx: self.worker_pool.rx.clone(),
++            sender: self.worker_pool.sender.clone(),
++            stats: self.stats.clone(),
++        };
++
++        crate::worker_pool::run_pending(&ctx).inspect_err(|_| {
++            self.is_poisoned.poison();
++        })
++    }
++
+     /// Opens a database in the given directory.
+     ///
+     /// # Errors
+diff -ruN a/fjall-3.1.13/src/db_config.rs b/fjall-3.1.13/src/db_config.rs
+--- a/fjall-3.1.13/src/db_config.rs
++++ b/fjall-3.1.13/src/db_config.rs
+@@ -41,6 +41,10 @@
+     /// Number of concurrent worker threads
+     pub(crate) worker_threads: usize,
+ 
++    /// If true, background work (flush, compaction, journal maintenance)
++    /// runs on the calling thread instead of on worker threads.
++    pub(crate) inline_maintenance: bool,
++
+     pub(crate) journal_compression_type: CompressionType,
+ 
+     pub(crate) journal_compression_threshold: usize,
+@@ -66,8 +70,15 @@
+ impl Config {
+     /// Creates a new configuration
+     pub fn new(path: &Path) -> Self {
+-        let queried_cores = std::thread::available_parallelism().map(usize::from);
+-        let worker_threads = queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES);
++        // WASI (preview1) cannot spawn threads: run background work inline
++        #[cfg(target_os = "wasi")]
++        let (worker_threads, inline_maintenance) = (0, true);
++
++        #[cfg(not(target_os = "wasi"))]
++        let (worker_threads, inline_maintenance) = {
++            let queried_cores = std::thread::available_parallelism().map(usize::from);
++            (queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES), false)
++        };
+ 
+         Self {
+             path: absolute_path(path),
+@@ -76,6 +87,7 @@
+             max_write_buffer_size_in_bytes: None,
+             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
+             worker_threads,
++            inline_maintenance,
+             // journal_recovery_mode: RecoveryMode::default(),
+             manual_journal_persist: false,
+ 
+diff -ruN a/fjall-3.1.13/src/file.rs b/fjall-3.1.13/src/file.rs
+--- a/fjall-3.1.13/src/file.rs
++++ b/fjall-3.1.13/src/file.rs
+@@ -23,6 +23,15 @@
+ 
+     debug_assert!(file.metadata()?.is_dir());
+ 
++    // WASI (preview1): `File::open` cannot request the FD_SYNC right on a directory,
++    // so strict hosts (e.g. wasmtime) answer EBADF. Directory fsync is best-effort there.
++    #[cfg(target_os = "wasi")]
++    {
++        let _ = file.sync_all();
++        Ok(())
++    }
++
++    #[cfg(not(target_os = "wasi"))]
+     file.sync_all().inspect_err(|e| {
+         log::error!("Failed to fsync directory at {}: {e:?}", path.display());
+     })
+diff -ruN a/fjall-3.1.13/src/keyspace/mod.rs b/fjall-3.1.13/src/keyspace/mod.rs
+--- a/fjall-3.1.13/src/keyspace/mod.rs
++++ b/fjall-3.1.13/src/keyspace/mod.rs
+@@ -88,6 +88,9 @@
+ 
+     pub(crate) worker_messager: flume::Sender<WorkerMessage>,
+ 
++    /// Receiving end of the worker queue, only drained by the keyspace itself in inline mode
++    pub(crate) worker_rx: flume::Receiver<WorkerMessage>,
++
+     #[expect(unused)]
+     lock_file: LockedFileGuard,
+ }
+@@ -315,6 +318,7 @@
+             config,
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
++            worker_rx: db.worker_pool.rx.clone(),
+             is_deleted: AtomicBool::default(),
+             is_poisoned: db.is_poisoned.clone(),
+             lock_file: db.lock_file.clone(),
+@@ -353,6 +357,7 @@
+         Ok(Self(Arc::new(KeyspaceInner {
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
++            worker_rx: db.worker_pool.rx.clone(),
+             id: keyspace_id,
+             name,
+             config,
+@@ -797,7 +802,32 @@
+         }
+     }
+ 
++    /// In inline mode, runs all queued background work on the calling thread.
++    ///
++    /// MUST NOT be called while holding the journal writer lock.
++    fn run_inline_maintenance(&self) {
++        if !self.supervisor.db_config.inline_maintenance {
++            return;
++        }
++
++        let ctx = crate::worker_pool::WorkerState {
++            pool_size: 1,
++            worker_id: 0,
++            supervisor: self.supervisor.clone(),
++            rx: self.worker_rx.clone(),
++            sender: self.worker_messager.clone(),
++            stats: self.stats.clone(),
++        };
++
++        if let Err(e) = crate::worker_pool::run_pending(&ctx) {
++            log::error!("Inline maintenance failed: {e:?}");
++            self.is_poisoned.poison();
++        }
++    }
++
+     pub(crate) fn local_backpressure(&self) -> bool {
++        self.run_inline_maintenance();
++
+         let mut throttled = false;
+ 
+         let l0_run_count = self.tree.l0_run_count();
+diff -ruN a/fjall-3.1.13/src/locked_file.rs b/fjall-3.1.13/src/locked_file.rs
+--- a/fjall-3.1.13/src/locked_file.rs
++++ b/fjall-3.1.13/src/locked_file.rs
+@@ -14,6 +14,10 @@
+     fn drop(&mut self) {
+         log::debug!("Unlocking database lock");
+ 
++        #[cfg(target_os = "wasi")]
++        return;
++
++        #[cfg(not(target_os = "wasi"))]
+         self.0
+             .unlock()
+             .inspect_err(|e| {
+@@ -39,6 +43,11 @@
+             e => e?,
+         };
+ 
++        // WASI (preview1) has no file locks; the single-threaded sandbox is the only user
++        #[cfg(target_os = "wasi")]
++        return Ok(Self(Arc::new(LockedFileGuardInner(file))));
++
++        #[cfg(not(target_os = "wasi"))]
+         file.try_lock().map_err(|e| match e {
+             std::fs::TryLockError::Error(e) => {
+                 log::error!("Failed to acquire database lock - if this is expected, you can try opening again (maybe wait a little)");
+@@ -47,16 +56,23 @@
+             std::fs::TryLockError::WouldBlock => crate::Error::Locked,
+         })?;
+ 
++        #[cfg(not(target_os = "wasi"))]
+         Ok(Self(Arc::new(LockedFileGuardInner(file))))
+     }
+ 
+     pub fn try_acquire(path: &Path) -> crate::Result<Self> {
++        #[cfg(not(target_os = "wasi"))]
+         const RETRIES: usize = 3;
+ 
+         log::debug!("Acquiring database lock at {}", path.display());
+ 
+         let file = OpenOptions::new().read(true).write(true).open(path)?;
+ 
++        // WASI (preview1) has no file locks; the single-threaded sandbox is the only user
++        #[cfg(target_os = "wasi")]
++        return Ok(Self(Arc::new(LockedFileGuardInner(file))));
++
++        #[cfg(not(target_os = "wasi"))]
+         for i in 1..=RETRIES {
+             if let Err(e) = file.try_lock() {
+                 match e {
+@@ -77,6 +93,7 @@
+             }
+         }
+ 
++        #[cfg(not(target_os = "wasi"))]
+         Ok(Self(Arc::new(LockedFileGuardInner(file))))
+     }
+ }
+diff -ruN a/fjall-3.1.13/src/worker_pool.rs b/fjall-3.1.13/src/worker_pool.rs
+--- a/fjall-3.1.13/src/worker_pool.rs
++++ b/fjall-3.1.13/src/worker_pool.rs
+@@ -157,13 +157,13 @@
+     }
+ }
+ 
+-struct WorkerState {
+-    pool_size: usize,
+-    worker_id: usize,
+-    supervisor: Supervisor,
+-    rx: flume::Receiver<WorkerMessage>,
+-    sender: flume::Sender<WorkerMessage>,
+-    stats: Arc<Stats>,
++pub(crate) struct WorkerState {
++    pub(crate) pool_size: usize,
++    pub(crate) worker_id: usize,
++    pub(crate) supervisor: Supervisor,
++    pub(crate) rx: flume::Receiver<WorkerMessage>,
++    pub(crate) sender: flume::Sender<WorkerMessage>,
++    pub(crate) stats: Arc<Stats>,
+ }
+ 
+ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
+@@ -171,6 +171,23 @@
+         return Ok(true);
+     };
+ 
++    handle_message(ctx, item)
++}
++
++/// Runs all queued background work (flushes, compactions, memtable rotations)
++/// on the calling thread, until the queue is empty.
++///
++/// Used when the database runs without worker threads (e.g. on WASI).
++pub(crate) fn run_pending(ctx: &WorkerState) -> crate::Result<()> {
++    while let Ok(item) = ctx.rx.try_recv() {
++        if handle_message(ctx, item)? {
++            break;
++        }
++    }
++    Ok(())
++}
++
++fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool> {
+     log::trace!("Worker #{} got message: {item:?}", ctx.worker_id);
+ 
+     match item {
+@@ -235,7 +252,7 @@
+                 &ctx.stats,
+             )?;
+ 
+-            for _ in 0..ctx.pool_size {
++            for _ in 0..ctx.pool_size.max(1) {
+                 ctx.sender
+                     .try_send(WorkerMessage::Compact(task.keyspace.clone()))
+                     .ok();
+diff -ruN a/lsm-tree-3.1.10/src/file.rs b/lsm-tree-3.1.10/src/file.rs
+--- a/lsm-tree-3.1.10/src/file.rs
++++ b/lsm-tree-3.1.10/src/file.rs
+@@ -41,7 +41,31 @@
+             bytes_read = file.seek_read(&mut builder, offset)?;
+         }
+ 
+-        #[cfg(not(any(unix, windows)))]
++        #[cfg(target_os = "wasi")]
++        {
++            use std::io::{Read, Seek, SeekFrom};
++
++            // WASI has no stable positioned-read API: seek, then read.
++            // `Seek`/`Read` are implemented for `&File`, so this does not need `&mut File`.
++            // Single-threaded on WASI, so the shared cursor is not raced.
++            //
++            // `read` may return fewer bytes than requested (WASI hosts are allowed to,
++            // and some do for reads > 64 KiB), so loop until the buffer is full or EOF.
++            let mut f = file;
++            f.seek(SeekFrom::Start(offset))?;
++
++            let mut total = 0;
++            while total < size {
++                let n = f.read(&mut builder[total..])?;
++                if n == 0 {
++                    break;
++                }
++                total += n;
++            }
++            bytes_read = total;
++        }
++
++        #[cfg(not(any(unix, windows, target_os = "wasi")))]
+         {
+             compile_error!("unsupported platform");
+             unimplemented!();
+@@ -143,6 +167,16 @@
+ pub fn fsync_directory(path: &Path) -> std::io::Result<()> {
+     let file = std::fs::File::open(path)?;
+     debug_assert!(file.metadata()?.is_dir());
++
++    // WASI (preview1): `File::open` cannot request the FD_SYNC right on a directory,
++    // so strict hosts (e.g. wasmtime) answer EBADF. Directory fsync is best-effort there.
++    #[cfg(target_os = "wasi")]
++    {
++        let _ = file.sync_all();
++        Ok(())
++    }
++
++    #[cfg(not(target_os = "wasi"))]
+     file.sync_all()
+ }
+ 

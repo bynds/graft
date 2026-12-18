@@ -1,0 +1,10 @@
+[package]
+name="smoke"
+version="0.1.0"
+edition="2021"
+[dependencies]
+fjall={path="../fjall-3.1.13"}
+log="0.4"
+[patch.crates-io]
+lsm-tree={path="../lsm-tree-3.1.10"}
+[workspace]
