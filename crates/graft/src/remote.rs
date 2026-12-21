@@ -8,7 +8,10 @@ use std::{
     sync::Arc,
 };
 
-use crate::core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN};
+use crate::{
+    core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN},
+    rt::blocking::run_blocking,
+};
 use bilrost::{Message, OwnedMessage};
 use bytes::Bytes;
 use futures::{
@@ -191,6 +194,13 @@ fn resolve_fs_root(root: &str) -> opendal::Result<PathBuf> {
     Ok(root)
 }
 
+#[cfg(target_os = "wasi")]
+const EBADF: i32 = 8;
+#[cfg(target_os = "wasi")]
+const ENOTSUP: i32 = 58;
+#[cfg(target_os = "wasi")]
+const ENOTCAPABLE: i32 = 76;
+
 /// A filesystem remote's root and the directory syncs it issues.
 #[derive(Debug)]
 struct FsRemote {
@@ -201,16 +211,15 @@ struct FsRemote {
     /// to the root, this remote has synced. Who created a directory does not
     /// matter: one created by another writer that stopped before syncing it
     /// is synced here on first use.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, target_os = "wasi")), allow(dead_code))]
     durable_dirs: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
     /// Every directory synced, in order, so tests can observe the syncs.
     #[cfg(test)]
-    #[cfg_attr(not(unix), allow(dead_code))]
+    #[cfg_attr(not(any(unix, target_os = "wasi")), allow(dead_code))]
     synced: std::sync::Mutex<Vec<PathBuf>>,
 }
 
 impl FsRemote {
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -221,11 +230,20 @@ impl FsRemote {
     }
 
     /// Syncs a directory so its entries survive a crash.
-    #[cfg(unix)]
+    #[cfg(any(unix, target_os = "wasi"))]
     fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
         #[cfg(test)]
         self.synced.lock().unwrap().push(dir.to_path_buf());
-        std::fs::File::open(dir).and_then(|f| f.sync_all())
+        let synced = std::fs::File::open(dir).and_then(|f| f.sync_all());
+        // WASI hosts may refuse to sync a directory (EBADF from wasmtime,
+        // whose directory handles lack the right). There is no other way to
+        // ask for it, so the name is then as durable as the host makes it.
+        #[cfg(target_os = "wasi")]
+        let synced = synced.or_else(|err| match err.raw_os_error() {
+            Some(EBADF | ENOTSUP | ENOTCAPABLE) => Ok(()),
+            _ => Err(err),
+        });
+        synced
     }
 
     /// Makes a new entry in `dir` durable: syncs `dir`, then each ancestor up
@@ -234,7 +252,7 @@ impl FsRemote {
     /// open a directory as a file, and has no equivalent call, so this does
     /// nothing elsewhere than Unix.
     fn sync_dirs(&self, dir: &Path) -> std::io::Result<()> {
-        #[cfg(unix)]
+        #[cfg(any(unix, target_os = "wasi"))]
         {
             let mut synced = Vec::new();
             let mut d = dir;
@@ -252,7 +270,7 @@ impl FsRemote {
             // Each directory synced before its parent is now named durably.
             self.durable_dirs.lock().unwrap().extend(synced);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, target_os = "wasi")))]
         let _ = dir;
         Ok(())
     }
@@ -385,16 +403,16 @@ pub struct Remote {
 
 impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
-        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut fs_root = None;
         let store = match config {
             RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
-            // WASI: a read-only std::fs service over a directory the host
-            // preopened. Commits cannot be published by this build (see
-            // `wasi_fs`).
+            // WASI: a std::fs service over a directory the host preopened.
+            // WASI cannot canonicalise a path; the root is used as given.
             #[cfg(target_os = "wasi")]
             RemoteConfig::Fs { root } => {
-                Operator::new(wasi_fs::WasiFsBuilder::default().root(root))?.finish()
+                let store = Operator::new(wasi_fs::WasiFsBuilder::default().root(&root))?.finish();
+                fs_root = Some(Arc::new(FsRemote::new(PathBuf::from(root))));
+                store
             }
             // Other wasm targets (the browser) have no filesystem.
             #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
@@ -569,7 +587,7 @@ impl Remote {
         }
         if let Some(fs) = &self.fs_root {
             let fs = fs.clone();
-            return tokio::task::spawn_blocking(move || {
+            return run_blocking(move || {
                 #[cfg(test)]
                 test_hooks::before_fs_publish(&fs.root);
                 let published = fs.publish_commit(&path, &bytes);
@@ -577,7 +595,6 @@ impl Remote {
                 published
             })
             .await
-            .expect("filesystem commit publish task failed")
             .map_err(RemoteErr::from);
         }
         self.store
@@ -670,9 +687,8 @@ impl Remote {
                 .parent()
                 .expect("segment path has a parent")
                 .to_path_buf();
-            tokio::task::spawn_blocking(move || fs.sync_dirs(&dir))
+            run_blocking(move || fs.sync_dirs(&dir))
                 .await
-                .expect("filesystem segment sync task failed")
                 .map_err(|err| {
                     opendal::Error::new(ErrorKind::Unexpected, "sync segment directory")
                         .with_context("path", &path)

@@ -11,3 +11,8 @@ linker = "x86_64-linux-android21-clang"
 
 [registries.crates-io]
 protocol = "sparse"
+
+[env]
+# clang hides symbols by default on wasm, and bindgen leaves hidden functions
+# out of the bindings it generates for SQLite. Read for this target only.
+BINDGEN_EXTRA_CLANG_ARGS_wasm32_wasip1 = "-fvisibility=default"

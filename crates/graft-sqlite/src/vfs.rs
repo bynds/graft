@@ -98,7 +98,6 @@ impl ErrCtx {
                 LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,
                 // Only on wasm targets, where the client is read-only.
-                LogicalErr::PushUnsupported => vars::SQLITE_READONLY,
             },
         }
     }

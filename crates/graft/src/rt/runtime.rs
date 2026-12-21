@@ -20,7 +20,10 @@ use crate::{
     remote::Remote,
     rt::{
         action::{Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit},
-        task::{autosync::AutosyncTask, supervise},
+        task::{
+            autosync::{AutosyncTask, sync_volumes},
+            supervise,
+        },
     },
     snapshot::Snapshot,
     volume::{Volume, VolumeStatus},
@@ -29,8 +32,22 @@ use crate::{
 };
 
 use crate::local::fjall_storage::FjallStorage;
+pub use crate::rt::task::autosync::SyncFailure;
 
 type Result<T> = std::result::Result<T, GraftErr>;
+
+/// Autosync runs in the background, which takes a thread. Refuse it where
+/// there is none instead of never syncing.
+fn check_autosync_supported(autosync: Option<Duration>) -> std::io::Result<()> {
+    if cfg!(target_family = "wasm") && autosync.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "autosync needs a background thread, which wasm targets do not have; \
+             call Runtime::sync_volumes instead",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug)]
 pub struct Runtime {
@@ -145,20 +162,15 @@ impl Runtime {
     /// wasm targets have one thread, so there the Tokio runtime is driven by
     /// the calling thread, for the duration of each synchronous call. Between
     /// calls nothing runs. `autosync` needs a background task and is refused
-    /// with an `Unsupported` error; pass `None`.
+    /// with an `Unsupported` error; pass `None` and call
+    /// [`Runtime::sync_volumes`].
     pub fn new(
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
-        if cfg!(target_family = "wasm") && autosync.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "autosync needs a background thread, which wasm targets do not have; \
-                 call volume_pull and volume_push instead",
-            ));
-        }
+        check_autosync_supported(autosync)?;
         let (handle, driver) = Driver::start()?;
         Ok(Self::start(
             handle,
@@ -193,33 +205,24 @@ impl Runtime {
     /// on the calling thread. A handle does not drive the runtime's timers,
     /// so a call that waits for one never returns; an owned runtime does.
     ///
-    /// What works: opening volumes, [`Runtime::volume_pull`],
-    /// [`Runtime::fetch_log`], [`Runtime::snapshot_hydrate`],
-    /// [`Runtime::verify_snapshot_commit_hashes`], reading pages (cached or
-    /// fetched on demand), and local writes.
-    ///
-    /// What does not: [`Runtime::volume_push`] returns
-    /// [`LogicalErr::PushUnsupported`]. `autosync` is **ignored** (a warning
-    /// is logged and no task is started): a synchronous call drives only its
-    /// own future, never spawned tasks, so a background task would run only
-    /// while the embedder itself blocks on the Tokio runtime, and its pushes
-    /// could not succeed. Pass `None` and call [`Runtime::volume_pull`] when
-    /// fresh data is wanted.
+    /// `autosync` is refused with an `Unsupported` error, as by
+    /// [`Runtime::new`]. That is the only error this returns.
     pub fn new_with_driven_handle(
         tokio_rt: Handle,
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
-    ) -> Runtime {
-        Self::start(
+    ) -> std::io::Result<Runtime> {
+        check_autosync_supported(autosync)?;
+        Ok(Self::start(
             tokio_rt,
             None,
             remote,
             storage,
             autosync,
             require_leaf_hashes,
-        )
+        ))
     }
 
     fn start(
@@ -231,14 +234,7 @@ impl Runtime {
         require_leaf_hashes: bool,
     ) -> Runtime {
         // spin up background tasks as needed
-        if cfg!(target_family = "wasm") {
-            if autosync.is_some() {
-                tracing::warn!(
-                    "autosync is not available on wasm targets and was not started; \
-                     call volume_pull instead"
-                );
-            }
-        } else if let Some(interval) = autosync {
+        if let Some(interval) = autosync {
             let _guard = tokio_rt.enter();
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -497,15 +493,25 @@ impl Runtime {
     }
 
     /// Pushes the volume's local commits to the remote.
-    ///
-    /// Not supported on wasm targets, where it returns
-    /// [`LogicalErr::PushUnsupported`] without doing any work.
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
-        RemoteCommit::check_supported()?;
         self.run_action(RemoteCommit {
             vid,
             require_leaf_hashes: self.inner.require_leaf_hashes,
         })
+    }
+
+    /// Syncs every volume once, as a tick of autosync does: fetches the logs,
+    /// then pushes each volume that has local changes and pulls the others.
+    /// Returns what could not be done; an empty list means every volume is
+    /// in sync with what the remote held.
+    ///
+    /// This is how a host without background threads (wasm) syncs: it calls
+    /// this when it suits, from the thread that uses Graft. No other call
+    /// makes progress meanwhile.
+    pub fn sync_volumes(&self) -> Result<Vec<SyncFailure>> {
+        let (storage, remote) = (self.inner.storage.clone(), self.inner.remote.clone());
+        let require_leaf_hashes = self.inner.require_leaf_hashes;
+        self.block_on(async move { sync_volumes(&storage, &remote, require_leaf_hashes).await })?
     }
 
     pub fn volume_status(&self, vid: &VolumeId) -> Result<VolumeStatus> {
@@ -644,8 +650,11 @@ mod tests {
     use tokio::time::sleep;
 
     use crate::{
-        local::fjall_storage::FjallStorage, remote::RemoteConfig, rt::runtime::Runtime,
-        volume_reader::VolumeRead, volume_writer::VolumeWrite,
+        local::fjall_storage::FjallStorage,
+        remote::RemoteConfig,
+        rt::runtime::{Runtime, SyncFailure},
+        volume_reader::VolumeRead,
+        volume_writer::VolumeWrite,
     };
 
     /// Drives a current-thread runtime until `thread` finishes, then joins it.
@@ -680,7 +689,8 @@ mod tests {
             storage,
             Some(Duration::from_secs(1)),
             false,
-        );
+        )
+        .unwrap();
 
         let remote_log = LogId::random();
         let vid = runtime
@@ -722,7 +732,8 @@ mod tests {
             storage,
             Some(Duration::from_secs(1)),
             false,
-        );
+        )
+        .unwrap();
 
         // open the same remote log in the second runtime
         let vid_2 = runtime_2
@@ -1039,6 +1050,79 @@ mod tests {
         assert_eq!(volume.sync().unwrap().remote, LSN::FIRST);
     }
 
+    /// `sync_volumes` pushes and pulls as needed, recovers nothing it should
+    /// not, and reports each volume it could not sync without letting it
+    /// stop the others.
+    #[test]
+    fn sync_volumes_reports_what_it_could_not_do() {
+        use crate::{GraftErr, LogicalErr, pageidx};
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let peer = || {
+            let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+            Runtime::new(remote.clone(), storage, None, false).unwrap()
+        };
+        let write = |runtime: &Runtime, vid: &crate::core::VolumeId, fill: u8| {
+            let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+            writer
+                .write_page(pageidx!(1), Page::test_filled(fill))
+                .unwrap();
+            writer.commit().unwrap();
+        };
+        let read = |runtime: &Runtime, vid: &crate::core::VolumeId| {
+            let reader = runtime.volume_reader(vid.clone()).unwrap();
+            reader.read_page(pageidx!(1)).unwrap()
+        };
+        let (alice, bob) = (peer(), peer());
+        let logs = [LogId::random(), LogId::random()];
+        let open = |runtime: &Runtime| {
+            logs.clone()
+                .map(|log| runtime.volume_open(None, None, Some(log)).unwrap().vid)
+        };
+        let (a, b) = (open(&alice), open(&bob));
+
+        // Local changes are pushed, remote ones pulled.
+        for vid in &a {
+            write(&alice, vid, 1);
+        }
+        assert!(alice.sync_volumes().unwrap().is_empty());
+        assert!(bob.sync_volumes().unwrap().is_empty());
+        for vid in &b {
+            assert_eq!(read(&bob, vid), Page::test_filled(1));
+        }
+
+        // The first volume diverges, which Bob learns when his push of it
+        // finds the LSN taken. The second is in use. Then neither stops the
+        // other once it is free.
+        write(&alice, &a[0], 2);
+        write(&alice, &a[1], 2);
+        assert!(alice.sync_volumes().unwrap().is_empty());
+        write(&bob, &b[0], 3);
+        let guard = bob
+            .storage()
+            .volume_sync_lock(&b[1])
+            .try_lock_owned()
+            .unwrap();
+        let failures = bob.sync_volumes().unwrap();
+        let busy = |f: &SyncFailure| matches!(f, SyncFailure::Busy { vid } if *vid == b[1]);
+        let diverged = |f: &SyncFailure| match f {
+            SyncFailure::Diverged { vid } => *vid == b[0],
+            SyncFailure::Volume { vid, err } => {
+                *vid == b[0] && matches!(err, GraftErr::Logical(LogicalErr::VolumeDiverged(_)))
+            }
+            _ => false,
+        };
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures.iter().any(busy), "{failures:?}");
+        assert!(failures.iter().any(diverged), "{failures:?}");
+        drop(guard);
+        let failures = bob.sync_volumes().unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(diverged(&failures[0]), "{failures:?}");
+        assert_eq!(read(&bob, &b[0]), Page::test_filled(3));
+        assert_eq!(read(&bob, &b[1]), Page::test_filled(2));
+    }
+
     /// Without threads, `Runtime::new` drives its Tokio runtime inside each
     /// call: a call that waits for a timer completes, and background work is
     /// refused instead of never running.
@@ -1101,7 +1185,8 @@ mod tests {
             storage,
             None,
             false,
-        );
+        )
+        .unwrap();
         let vid = runtime.volume_open(None, None, None).unwrap().vid;
 
         let result = tokio_rt.block_on(async { runtime.volume_pull(vid.clone()) });

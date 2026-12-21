@@ -13,6 +13,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/tasks/wasm/runner"
 
-filter="$(grep -v '^#' tasks/wasm/needs-push | sed 's/.*/test(=&)/' | paste -sd '|')"
-exec cargo nextest run --target wasm32-wasip1 --package graft \
-  --features testutil,fuzzing -E "not ($filter)" "$@"
+cargo nextest run --target wasm32-wasip1 --package graft \
+  --features testutil,fuzzing "$@"
+exec cargo nextest run --target wasm32-wasip1 --package graft-test "$@"
