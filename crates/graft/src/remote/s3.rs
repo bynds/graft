@@ -1,0 +1,628 @@
+//! An S3 client for hosts that bring their own HTTP, such as a browser.
+//!
+//! The native S3 remote uses `OpenDAL`'s service over `reqwest`, which needs
+//! sockets, threads and TLS. This one signs requests itself and hands them to
+//! an [`S3Host`], which sends them and blocks until the response is complete.
+//! It implements what a Graft remote needs: ranged reads, a size, and
+//! create-only writes in one request.
+//!
+//! The store is not trusted. Commits and pages are verified by the layers
+//! above, as from any remote. Here, a response that is larger than what was
+//! asked for is refused, and error bodies are parsed defensively (see
+//! [`response`]).
+
+pub mod credentials;
+pub mod response;
+pub mod sigv4;
+
+use std::{
+    fmt::Debug,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use bytes::Bytes;
+use opendal::{
+    Buffer, Capability, EntryMode, Error, ErrorKind, Metadata, OperatorBuilder, Result,
+    raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
+};
+
+use credentials::{CredentialCache, CredentialProvider, Credentials};
+use response::ErrorBody;
+use sigv4::{Scope, Unsigned, encode_path, sha256_hex, sign};
+
+/// The most bytes one read request asks for. The host holds a whole response
+/// before it returns it.
+const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// How often a request is sent before giving up on a transient failure.
+const MAX_ATTEMPTS: u32 = 4;
+/// The pause after the first transient failure. It doubles each time.
+const FIRST_PAUSE: Duration = Duration::from_millis(200);
+
+/// Where a bucket is and how to address it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3Config {
+    /// The scheme and authority of the store, such as
+    /// `https://s3.eu-central-1.amazonaws.com`. Only `https`, except for
+    /// `localhost` and loopback addresses: requests carry credentials.
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    /// Prepended to every key, without slashes at either end.
+    pub prefix: Option<String>,
+    /// Address the bucket as a subdomain of the endpoint, as AWS prefers,
+    /// instead of as the first part of the path.
+    pub virtual_host_style: bool,
+}
+
+/// One request. All of it is covered by its signature or by TLS, so it must be
+/// sent as it is.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: &'static str,
+    pub url: String,
+    /// Lower-case names. `host` is not included: it follows from the URL.
+    pub headers: Vec<(&'static str, Header)>,
+    pub body: Bytes,
+}
+
+/// A header value, of which `Debug` shows only what is not a credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Header(pub String);
+
+impl Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Neither the signature nor the session token may reach a log.
+        f.write_str("..")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpResponse {
+    pub status: u16,
+    /// The `content-length` header, which is all a `HEAD` request returns.
+    pub content_length: Option<u64>,
+    pub body: Bytes,
+}
+
+/// What the embedder provides to run the client.
+pub trait S3Host: Send + Sync + Debug {
+    /// Sends a request and returns the response, whatever its status. An error
+    /// is a request without a usable response: the network failed, or the
+    /// browser refused to show the response. Must not follow redirects to
+    /// another origin, and must not return a cached response.
+    fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, String>;
+
+    /// Blocks for a while before a request is repeated.
+    fn pause(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+}
+
+/// The address of a bucket, checked and split into what requests need.
+#[derive(Debug, Clone)]
+struct Address {
+    /// `https://host`, without a trailing slash.
+    origin: String,
+    host: String,
+    /// The encoded path that every key is appended to, with slashes at both
+    /// ends.
+    base_path: String,
+}
+
+impl S3Config {
+    fn address(&self) -> Result<Address> {
+        let invalid = |what: &'static str| {
+            Error::new(ErrorKind::ConfigInvalid, what).with_context("endpoint", &self.endpoint)
+        };
+        let (scheme, authority) = self
+            .endpoint
+            .trim_end_matches('/')
+            .split_once("://")
+            .ok_or_else(|| invalid("the S3 endpoint must start with https://"))?;
+        let host_character = |c: char| c.is_ascii_alphanumeric() || "-.:[]".contains(c);
+        if authority.is_empty() || !authority.chars().all(host_character) {
+            return Err(invalid(
+                "the S3 endpoint must be a scheme, a host and an optional port",
+            ));
+        }
+        let authority = authority.to_ascii_lowercase();
+        let scheme = scheme.to_ascii_lowercase();
+        // Browsers leave the default port out of the Host header, which the
+        // signature covers.
+        let host = match scheme.as_str() {
+            "https" => authority.strip_suffix(":443").unwrap_or(&authority),
+            "http" if is_loopback(&authority) => {
+                authority.strip_suffix(":80").unwrap_or(&authority)
+            }
+            "http" => {
+                return Err(invalid(
+                    "the S3 endpoint must use https: requests carry credentials",
+                ));
+            }
+            _ => return Err(invalid("the S3 endpoint must use https")),
+        };
+        let bucket_character = |c: char| c.is_ascii_alphanumeric() || "-._".contains(c);
+        if !(3..=63).contains(&self.bucket.len())
+            || !self.bucket.chars().all(bucket_character)
+            || !self.bucket.starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            return Err(invalid("the S3 bucket name is not valid"));
+        }
+        let region_character = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if self.region.is_empty() || !self.region.chars().all(region_character) {
+            return Err(invalid("the S3 region is not valid"));
+        }
+
+        let mut base_path = String::from("/");
+        let mut host = host.to_owned();
+        if self.virtual_host_style {
+            host = format!("{}.{host}", self.bucket);
+        } else {
+            base_path = format!("/{}/", self.bucket);
+        }
+        if let Some(prefix) = &self.prefix {
+            // URL parsers remove dot segments, also encoded ones, so the
+            // request would not be the one that was signed.
+            if prefix
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(invalid(
+                    "the S3 prefix must not have empty, `.` or `..` parts",
+                ));
+            }
+            base_path.push_str(&encode_path(prefix));
+            base_path.push('/');
+        }
+        Ok(Address {
+            origin: format!("{scheme}://{host}"),
+            host,
+            base_path,
+        })
+    }
+}
+
+fn is_loopback(authority: &str) -> bool {
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+#[derive(Debug)]
+struct Client {
+    address: Address,
+    region: String,
+    host: Arc<dyn S3Host>,
+    credentials: CredentialCache,
+    /// Seconds to add to the local clock to get the store's, learned when it
+    /// refuses a request because of the difference.
+    clock_offset: AtomicI64,
+}
+
+/// A request before it is signed. It is signed again for each attempt.
+struct Operation {
+    method: &'static str,
+    path: String,
+    headers: Vec<(&'static str, String)>,
+    body: Bytes,
+}
+
+/// What to do after an attempt.
+enum Outcome {
+    Done(HttpResponse),
+    /// The credentials are no longer accepted.
+    Expired(Error),
+    /// The clocks differ; the error tells the store's time.
+    Skewed(SystemTime, Error),
+    /// It may work if tried again.
+    Transient(Error),
+    Failed(Error),
+}
+
+impl Client {
+    fn now(&self) -> SystemTime {
+        let offset = self.clock_offset.load(Ordering::Relaxed);
+        let distance = Duration::from_secs(offset.unsigned_abs());
+        let now = self.host.now();
+        let shifted = if offset >= 0 {
+            now.checked_add(distance)
+        } else {
+            now.checked_sub(distance)
+        };
+        shifted.unwrap_or(now)
+    }
+
+    fn sign(
+        &self,
+        operation: &Operation,
+        payload_sha256: &str,
+        credentials: &Credentials,
+    ) -> HttpRequest {
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("host", &self.address.host),
+            ("x-amz-content-sha256", payload_sha256),
+        ];
+        headers.extend(
+            operation
+                .headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str())),
+        );
+        let added = sign(
+            &Unsigned {
+                method: operation.method,
+                path: &operation.path,
+                query: &[],
+                headers: &headers,
+                payload_sha256,
+            },
+            Scope {
+                region: &self.region,
+                service: "s3",
+                time: self.now(),
+            },
+            credentials,
+        );
+        let mut headers = operation.headers.clone();
+        headers.push(("x-amz-content-sha256", payload_sha256.to_owned()));
+        headers.extend(added);
+        HttpRequest {
+            method: operation.method,
+            url: format!("{}{}", self.address.origin, operation.path),
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| (name, Header(value)))
+                .collect(),
+            body: operation.body.clone(),
+        }
+    }
+
+    /// Sends an operation until it succeeds, fails for good, or has been tried
+    /// often enough. Returns responses with a 2xx, 404, 412 or 416 status.
+    fn send(&self, operation: &Operation) -> Result<HttpResponse> {
+        let no_credentials = |reason: String| {
+            Error::new(ErrorKind::PermissionDenied, "no S3 credentials")
+                .with_context("reason", reason)
+        };
+        let payload_sha256 = sha256_hex(&operation.body);
+        let mut credentials = self.credentials.get(self.now()).map_err(no_credentials)?;
+        let (mut may_refresh, mut may_adjust_clock) = (true, true);
+        let mut attempt = 1;
+        loop {
+            let request = self.sign(operation, &payload_sha256, &credentials);
+            match classify(self.host.send(&request)) {
+                Outcome::Done(response) => return Ok(response),
+                Outcome::Failed(err) => return Err(err),
+                Outcome::Expired(err) => {
+                    if !std::mem::take(&mut may_refresh) {
+                        return Err(err);
+                    }
+                    credentials = self
+                        .credentials
+                        .replace(&credentials, self.now())
+                        .map_err(no_credentials)?;
+                }
+                Outcome::Skewed(server_time, err) => {
+                    if !std::mem::take(&mut may_adjust_clock) {
+                        return Err(err);
+                    }
+                    self.adjust_clock(server_time);
+                }
+                Outcome::Transient(err) => {
+                    if attempt >= MAX_ATTEMPTS {
+                        return Err(err.set_temporary());
+                    }
+                    self.host.pause(FIRST_PAUSE * (1 << (attempt - 1)));
+                    attempt += 1;
+                    credentials = self.credentials.get(self.now()).map_err(no_credentials)?;
+                }
+            }
+        }
+    }
+
+    fn adjust_clock(&self, server_time: SystemTime) {
+        let now = self.host.now();
+        let seconds = |distance: Duration| i64::try_from(distance.as_secs()).unwrap_or(0);
+        let offset = match server_time.duration_since(now) {
+            Ok(ahead) => seconds(ahead),
+            Err(behind) => -seconds(behind.duration()),
+        };
+        self.clock_offset.store(offset, Ordering::Relaxed);
+    }
+
+    /// The encoded path of an object.
+    fn path(&self, key: &str) -> Result<String> {
+        if key.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(
+                Error::new(ErrorKind::NotFound, "not an object key").with_context("key", key)
+            );
+        }
+        Ok(format!("{}{}", self.address.base_path, encode_path(key)))
+    }
+
+    /// Reads at most `len` bytes from `offset`. Fewer means that the object
+    /// ends there.
+    fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Bytes> {
+        let response = self.send(&Operation {
+            method: "GET",
+            path: path.to_owned(),
+            headers: vec![
+                // a browser may otherwise answer from its cache
+                ("cache-control", "no-cache".into()),
+                ("range", format!("bytes={offset}-{}", offset + len - 1)),
+            ],
+            body: Bytes::new(),
+        })?;
+        let body = response.body;
+        match response.status {
+            206 if body.len() as u64 <= len => Ok(body),
+            // a store that ignores the range
+            200 if offset == 0 && body.len() as u64 <= len => Ok(body),
+            // the range starts at or after the end
+            416 => Ok(Bytes::new()),
+            status => Err(unexpected(status, "a read", path)
+                .with_context("requested", len.to_string())
+                .with_context("received", body.len().to_string())),
+        }
+    }
+}
+
+fn unexpected(status: u16, to: &'static str, path: &str) -> Error {
+    let error = match status {
+        404 => Error::new(ErrorKind::NotFound, "no such object"),
+        412 => Error::new(ErrorKind::ConditionNotMatch, "the object exists already"),
+        _ => Error::new(ErrorKind::Unexpected, "unexpected S3 response"),
+    };
+    error
+        .with_context("to", to)
+        .with_context("status", status.to_string())
+        .with_context("path", path)
+}
+
+fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
+    let response = match result {
+        Ok(response) => response,
+        Err(reason) => {
+            return Outcome::Transient(
+                Error::new(ErrorKind::Unexpected, "S3 request failed")
+                    .with_context("reason", reason),
+            );
+        }
+    };
+    let status = response.status;
+    if matches!(status, 200..=299 | 412 | 416) {
+        return Outcome::Done(response);
+    }
+    let body = ErrorBody::parse(&response.body);
+    // A missing object is an answer. A missing bucket must not look like an
+    // empty one.
+    if status == 404 && body.code != "NoSuchBucket" {
+        return Outcome::Done(response);
+    }
+    let error = |kind| {
+        Error::new(kind, "S3 refused the request")
+            .with_context("status", status.to_string())
+            .with_context("code", &body.code)
+            .with_context("message", &body.message)
+    };
+    match (status, body.code.as_str(), body.server_time) {
+        (_, "ExpiredToken" | "ExpiredTokenException" | "TokenRefreshRequired", _) => {
+            Outcome::Expired(error(ErrorKind::PermissionDenied))
+        }
+        (_, "RequestTimeTooSkewed", Some(server_time)) => {
+            Outcome::Skewed(server_time, error(ErrorKind::PermissionDenied))
+        }
+        (429, ..) | (_, "SlowDown", _) => Outcome::Transient(error(ErrorKind::RateLimited)),
+        (500 | 502 | 503 | 504, ..)
+        | (_, "RequestTimeout" | "ConditionalRequestConflict" | "OperationAborted", _) => {
+            Outcome::Transient(error(ErrorKind::Unexpected))
+        }
+        (_, "NoSuchBucket", _) => Outcome::Failed(error(ErrorKind::ConfigInvalid)),
+        (401 | 403, ..) => Outcome::Failed(error(ErrorKind::PermissionDenied)),
+        _ => Outcome::Failed(error(ErrorKind::Unexpected)),
+    }
+}
+
+/// The `OpenDAL` service.
+#[derive(Debug, Clone)]
+pub(crate) struct S3Service {
+    client: Arc<Client>,
+    info: Arc<AccessorInfo>,
+}
+
+impl S3Service {
+    pub(crate) fn new(
+        config: &S3Config,
+        host: Arc<dyn S3Host>,
+        credentials: Arc<dyn CredentialProvider>,
+    ) -> Result<Self> {
+        let address = config.address()?;
+        let info = AccessorInfo::default();
+        info.set_scheme(super::S3_SCHEME)
+            .set_name(&config.bucket)
+            .set_root(&address.base_path)
+            .set_native_capability(Capability {
+                read: true,
+                stat: true,
+                write: true,
+                write_can_empty: true,
+                write_can_multi: true,
+                write_with_if_not_exists: true,
+                ..Default::default()
+            });
+        Ok(Self {
+            client: Arc::new(Client {
+                address,
+                region: config.region.clone(),
+                host,
+                credentials: CredentialCache::new(credentials),
+                clock_offset: AtomicI64::new(0),
+            }),
+            info: Arc::new(info),
+        })
+    }
+
+    pub(crate) fn operator(self) -> opendal::Operator {
+        OperatorBuilder::new(self).finish()
+    }
+}
+
+impl Access for S3Service {
+    type Reader = S3Reader;
+    type Writer = S3Writer;
+    type Lister = ();
+    type Deleter = ();
+
+    fn info(&self) -> Arc<AccessorInfo> {
+        self.info.clone()
+    }
+
+    async fn stat(&self, key: &str, _: OpStat) -> Result<RpStat> {
+        let path = self.client.path(key)?;
+        let response = self.client.send(&Operation {
+            method: "HEAD",
+            path: path.clone(),
+            headers: vec![("cache-control", "no-cache".into())],
+            body: Bytes::new(),
+        })?;
+        match (response.status, response.content_length) {
+            (200, Some(length)) => Ok(RpStat::new(
+                Metadata::new(EntryMode::FILE).with_content_length(length),
+            )),
+            (status, _) => Err(unexpected(status, "a size request", &path)),
+        }
+    }
+
+    async fn read(&self, key: &str, args: OpRead) -> Result<(RpRead, Self::Reader)> {
+        let mut reader = S3Reader {
+            client: self.client.clone(),
+            path: self.client.path(key)?,
+            offset: args.range().offset(),
+            remaining: args.range().size().unwrap_or(u64::MAX),
+            first: None,
+        };
+        // Request the first part now, so a missing object is reported here.
+        let first = reader.fetch()?;
+        reader.first = Some(first);
+        Ok((RpRead::new(), reader))
+    }
+
+    async fn write(&self, key: &str, args: OpWrite) -> Result<(RpWrite, Self::Writer)> {
+        let writer = S3Writer {
+            client: self.client.clone(),
+            path: self.client.path(key)?,
+            if_not_exists: args.if_not_exists(),
+            parts: Some(Vec::new()),
+        };
+        Ok((RpWrite::new(), writer))
+    }
+}
+
+/// Reads a range of an object with requests of at most `READ_CHUNK_BYTES`.
+pub(crate) struct S3Reader {
+    client: Arc<Client>,
+    path: String,
+    offset: u64,
+    /// The most bytes still to return.
+    remaining: u64,
+    /// The first part, until it is returned.
+    first: Option<Bytes>,
+}
+
+impl S3Reader {
+    /// Requests the next part. An empty one is the end.
+    fn fetch(&mut self) -> Result<Bytes> {
+        let want = self.remaining.min(READ_CHUNK_BYTES);
+        if want == 0 {
+            return Ok(Bytes::new());
+        }
+        let part = self.client.get_range(&self.path, self.offset, want)?;
+        let received = part.len() as u64;
+        self.offset += received;
+        // a short part is the last one
+        self.remaining = if received < want {
+            0
+        } else {
+            self.remaining - received
+        };
+        Ok(part)
+    }
+}
+
+impl oio::Read for S3Reader {
+    async fn read(&mut self) -> Result<Buffer> {
+        let part = match self.first.take() {
+            Some(part) => part,
+            None => self.fetch()?,
+        };
+        Ok(Buffer::from(part))
+    }
+}
+
+/// Collects an object and writes it in one request when it is closed.
+pub(crate) struct S3Writer {
+    client: Arc<Client>,
+    path: String,
+    if_not_exists: bool,
+    /// Taken when the writer is closed or aborted.
+    parts: Option<Vec<Bytes>>,
+}
+
+impl S3Writer {
+    fn finished(&self) -> Error {
+        Error::new(ErrorKind::Unexpected, "the writer is closed").with_context("path", &self.path)
+    }
+}
+
+impl oio::Write for S3Writer {
+    async fn write(&mut self, data: Buffer) -> Result<()> {
+        if self.parts.is_none() {
+            return Err(self.finished());
+        }
+        self.parts.get_or_insert_default().extend(data);
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<Metadata> {
+        let parts = self.parts.take().ok_or_else(|| self.finished())?;
+        let body = Buffer::from(parts).to_bytes();
+        let length = body.len() as u64;
+        let mut headers = Vec::new();
+        if self.if_not_exists {
+            headers.push(("if-none-match", "*".to_owned()));
+        }
+        let response = self.client.send(&Operation {
+            method: "PUT",
+            path: self.path.clone(),
+            headers,
+            body,
+        })?;
+        match response.status {
+            200..=299 => Ok(Metadata::new(EntryMode::FILE).with_content_length(length)),
+            status => Err(unexpected(status, "a write", &self.path)),
+        }
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.parts = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -27,12 +27,15 @@ fjall = { workspace = true }
 foldhash = { workspace = true }
 futures = { workspace = true }
 hashbrown = { workspace = true }
+# To sign S3 requests where OpenDAL's S3 service cannot be used.
+hmac = { workspace = true }
 itertools = { workspace = true }
 parking_lot = { workspace = true }
 precept = { workspace = true, optional = true }
 rand = { workspace = true }
 range-set-blaze = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
 splinter-rs = { workspace = true }
 static_assertions = { workspace = true }
 tempfile = { workspace = true }

@@ -38,6 +38,7 @@ use thiserror::Error;
 
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
+pub mod s3;
 pub mod segment;
 // Needs only `std::fs`: compiled for WASI, and for native test builds so its
 // unit tests run in CI.
@@ -474,6 +475,21 @@ impl Remote {
         Ok(Self {
             store,
             fs_root,
+            commit_size_limit: MAX_COMMIT_BYTES,
+        })
+    }
+
+    /// A remote in an S3-compatible bucket, for hosts that bring their own
+    /// HTTP and credentials, such as a browser. Works on every target. See
+    /// [`s3`].
+    pub fn with_s3(
+        config: &s3::S3Config,
+        host: Arc<dyn s3::S3Host>,
+        credentials: Arc<dyn s3::credentials::CredentialProvider>,
+    ) -> Result<Self> {
+        Ok(Self {
+            store: s3::S3Service::new(config, host, credentials)?.operator(),
+            fs_root: None,
             commit_size_limit: MAX_COMMIT_BYTES,
         })
     }

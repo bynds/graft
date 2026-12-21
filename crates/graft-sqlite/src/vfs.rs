@@ -97,7 +97,6 @@ impl ErrCtx {
                 // The embedder called Graft from inside the runtime it runs on.
                 LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,
-                // Only on wasm targets, where the client is read-only.
             },
         }
     }
