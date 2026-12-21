@@ -17,38 +17,53 @@ what a downstream workspace has to copy.
   (`crates/graft/src/remote/wasi_fs.rs`). The root must be a directory the
   host preopened; anything else is a configuration error. The in-memory
   remote (`RemoteConfig::Memory`) also works.
-- **An in-memory local store.** fjall as released does not build for wasm,
-  so the `fjall-mem` crate stands in for it. `FjallStorage::open(path)` ignores its
-  path there; use `FjallStorage::open_temporary()`.
-- **Single-threaded.** Create a current-thread Tokio runtime and pass its
-  handle to `Runtime::new_with_driven_handle`, with `autosync` set to `None`.
-  Call Graft from outside that runtime's `block_on`.
+- **The same local store as natively.** `FjallStorage::open(path)` opens a
+  fjall database in a directory the host preopened. The files are the ones a
+  native build writes, and either build can open them. See
+  [The local store](#the-local-store).
+- **Single-threaded.** `Runtime::new` works, with `autosync` set to `None`: the
+  calling thread drives Graft's Tokio runtime during each call. Call Graft
+  from outside any other Tokio runtime.
 
 ## What it is not
 
-- **Nothing persists.** Volumes, pulled commits, cached pages and local
-  writes live in memory and are gone when the store is dropped or the module
-  exits. Every start pulls and verifies again, as a fresh client: without
-  stored state it cannot notice that a log was rewritten or truncated since
-  the last run (the fresh-client gap described in the design document).
-  Pass `require_leaf_hashes = true` to refuse commits without leaf hashes.
-  A persistent store is possible but not wired in:
-  `experiments/fjall-wasi/` holds patches with which fjall 3.1.13 itself
-  runs on `wasm32-wasip1` without threads, and a smoke test for them.
 - **No push.** `Runtime::volume_push` returns `LogicalErr::PushUnsupported`
   before doing any work: building a segment needs a blocking thread. The
   filesystem remote is read-only as well (writes fail with `Unsupported`).
-  Local writes and commits to the in-memory store do work.
+  Local writes and commits do work.
 - **No S3, no HTTP.** `RemoteConfig::S3Compatible` fails at configuration
   time. There is no HTTP client in this build.
-- **No background work.** `Runtime::new` fails (it needs a thread), and
-  `autosync` is ignored with a warning.
+- **No background work.** `Runtime::new` refuses `autosync`, which needs a
+  thread.
 - **A panic traps the module.** `wasm32-wasip1` is a `panic = "abort"` target,
   so the `catch_unwind` that natively contains a panic while a commit is
   decoded does nothing there. No input is known to cause one: the page set
   decoder checks the whole encoding and refuses a malformed one with an error,
   as natively. The smoke test serves every input that ever panicked, and
   thousands of corrupted ones, to the wasm reader and fails if one traps.
+
+## The local store
+
+The store is fjall, patched to run without threads
+([vendor/README.md](../vendor/README.md) lists the changes). What a host has to
+know:
+
+- **One owner.** WASI has no file locks. An open store has a file
+  `lock.owner`; a second `FjallStorage::open` fails with "locked" while it
+  exists. An instance that ends without dropping its store, because it trapped
+  or its host was killed, leaves the file behind. Only the host can know that
+  the owner is dead, so it has to call `FjallStorage::remove_stale_owner(path)`
+  (or delete the file) before the next open. Doing that while another instance
+  is alive corrupts the store.
+- **Durability** is what it is natively. A local commit is handed to the host
+  before `commit` returns, so it survives the end of the instance; a push
+  syncs its record of the pending commit first. Whether data survives the
+  crash of the machine depends on what the host does for `fd_sync`.
+- **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs
+  the flush and compactions before it returns.
+- **Space.** Journals are kept until everything in them is flushed, up to
+  128 MiB. Memory given back to a wasm module's allocator is never returned
+  to the host.
 
 ## Toolchain
 
@@ -87,31 +102,31 @@ cargo check --target wasm32-wasip1 -p graft -p graft-wasm-smoke --bins
 
 ## Using it from another workspace
 
-The build depends on two patched crates in [`vendor/`](../vendor/README.md).
+The build depends on four patched crates in [`vendor/`](../vendor/README.md).
 Cargo applies `[patch]` only from the workspace root, so a workspace that
-depends on `graft` and builds it for wasm must repeat both entries from this
-repository's `Cargo.toml`, pointing at wherever it keeps the two directories:
+depends on `graft` and builds it for wasm must repeat the entries from this
+repository's `Cargo.toml`, pointing at wherever it keeps the directories:
 
 ```toml
 [patch.crates-io]
 splinter-rs = { path = "path/to/graft/vendor/splinter-rs" }
+fjall = { path = "path/to/graft/vendor/fjall" }
+lsm-tree = { path = "path/to/graft/vendor/lsm-tree" }
 
 [patch."https://github.com/apache/opendal"]
 opendal-core = { path = "path/to/graft/vendor/opendal-core" }
 ```
 
 Without them the build fails: splinter-rs 0.12.1 does not compile on 32-bit
-targets, and opendal-core takes its browser code paths on WASI.
+targets, fjall and lsm-tree do not compile for WASI, and opendal-core takes its browser code paths on WASI.
 
 A minimal client:
 
 ```rust
-let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-// "/remote" must be a directory the WASI host preopened.
+// "/remote" and "/data" must be directories the WASI host preopened.
 let remote = Arc::new(RemoteConfig::Fs { root: "/remote".into() }.build()?);
-let storage = Arc::new(FjallStorage::open_temporary()?);
-let runtime = Runtime::new_with_driven_handle(
-    tokio.handle().clone(), remote, storage, None, /* require_leaf_hashes */ true);
+let storage = Arc::new(FjallStorage::open("/data/graft")?);
+let runtime = Runtime::new(remote, storage, None, /* require_leaf_hashes */ true)?;
 
 let volume = runtime.volume_open(None, None, Some(log_id))?;
 runtime.volume_pull(volume.vid.clone())?;
@@ -138,7 +153,8 @@ It needs Node.js and Python 3, and whatever the native build needs
    writer;
 2. runs the wasm reader under `node:wasi` against it, hydrating everything
    and reading lazily, and compares every page with what was written;
-3. checks that push and `Runtime::new` fail with their documented errors,
+3. runs it twice on one local store, the second time against a remote without
+   segments, and checks that push and autosync fail with their documented errors,
    and that a remote directory that is not preopened is refused;
 4. compares the page set encoding of the 64-bit and 32-bit builds
    (`splinter_xcheck`), which must be byte-identical, and which corrupted
@@ -160,14 +176,25 @@ way to know that a newer commit existed.
 CI type-checks the wasm build and runs this script (job `wasm` in
 `.github/workflows/ci.yml`).
 
+## Other tests
+
+| Command | What it does |
+|---|---|
+| `tasks/wasm/test` | Graft's unit and integration tests on wasm, one instance per test, on real files. Runs wasmtime, or Node.js with `WASI_RUNTIME=node`. Needs cargo-nextest. |
+| `tasks/wasm/store-diff` | The same random operations on the store natively and on wasm: equal contents at every checkpoint, and each build continues the store of the other. |
+| `tasks/wasm/store-crash.mjs` | Stops a wasm writer at chosen file system calls, before, after or half way through, some again while they recover, and checks that the reopened store holds every acknowledged write and nothing else. |
+
+CI runs all three.
+
 ## Vendored crates
 
 | Crate | Why it is vendored |
 |---|---|
 | `vendor/splinter-rs` (0.12.1) | Upstream does not compile on 32-bit targets, and panics on malformed input. |
 | `vendor/opendal-core` (0.55.0, git `06f088d`) | Upstream treats every `wasm32` target as a browser. |
+| `vendor/fjall` (3.1.13), `vendor/lsm-tree` (3.1.10) | Upstream needs threads and file locks. |
 
-Both replace the upstream crate on all targets. Versions, licences, the
+They replace the upstream crates on all targets. Versions, licences, the
 exact changes and the 32-bit limit are in
 [vendor/README.md](../vendor/README.md).
 
@@ -190,6 +217,3 @@ would need:
 - **Dependencies that build there.** `zstd-sys` needs a C toolchain and a
   libc shim for `wasm32-unknown-unknown`, and random numbers and time need
   JavaScript backends there. None of this has been tried.
-- **Persistence, if wanted.** The in-memory store would have to be replaced
-  by one over IndexedDB or OPFS. Without it every page load starts as a
-  fresh client.
