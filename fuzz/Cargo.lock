@@ -527,8 +527,6 @@ checksum = "f449e6c6c08c865631d4890cfacf252b3d396c9bcc83adb6623cdb02a8336c41"
 [[package]]
 name = "fjall"
 version = "3.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -539,15 +537,6 @@ dependencies = [
  "lz4_flex",
  "tempfile",
  "xxhash-rust",
-]
-
-[[package]]
-name = "fjall-mem"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "parking_lot",
- "thiserror",
 ]
 
 [[package]]
@@ -757,7 +746,6 @@ dependencies = [
  "circular-buffer",
  "crc64fast-nvme",
  "fjall",
- "fjall-mem",
  "foldhash 0.2.0",
  "futures",
  "hashbrown 0.16.1",
@@ -1285,8 +1273,6 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 [[package]]
 name = "lsm-tree"
 version = "3.1.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5498808f4d41cf785079d3ef3f28716f1b4364af1b512f3097bfb651bded1b3e"
 dependencies = [
  "byteorder-lite",
  "bytes",
