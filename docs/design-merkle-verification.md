@@ -756,20 +756,14 @@ Signed commits and independently pinned log heads are future work.
   take up to about four times its encoded size. While one object is
   decoded, the whole object (up to 256 MiB) is held.
 - **Malformed page sets** -- the page set library (splinter-rs 0.12.1)
-  panics on some malformed encodings that pass its checksum, and a commit
-  writer can compute that checksum. Fuzzing on 2026-12-15 found five panic
-  sites reachable from a commit object in a release build (in
-  `codec/tree_ref.rs` and `segment.rs`) and a sixth that needs overflow
-  checks (`partition/run.rs`); the minimised inputs are in
-  `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` in `graft::remote::fuzzing`.
-  Production contains them with `catch_unwind` and reports `InvalidCommit`.
-  In a build with
-  `panic = "abort"`, any of them aborts the process; the CI job
-  `decode-panic-abort` shows that each still does. The decoder outside the
-  page set showed no panic in 30 minutes of fuzzing (30 million inputs),
-  which is evidence, not proof. Removing the remaining panics needs a page
-  set decoder that validates the whole encoding, in splinter-rs or in Graft.
-  See `fuzz/README.md`.
+  panicked on some malformed encodings that pass its checksum, and a commit
+  writer can compute that checksum. The vendored copy validates the whole
+  encoding when it decodes a set and refuses a malformed one with an error, on
+  every target and whether panics unwind or abort. The inputs that found the
+  panics are in `PAGESET_REGRESSIONS` in `graft::remote::fuzzing`. Production
+  still decodes under `catch_unwind` as defence in depth; that contains
+  nothing where panics abort, as on wasm. Fuzzing the decoder (see
+  `fuzz/README.md`) found no other panic, which is evidence, not proof.
 - **Validation cost** -- validating a commit reads and rebuilds its whole
   page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
   hashes (1 to 4 MB) took 1.4 to 1.8 s of CPU in a release build, on the

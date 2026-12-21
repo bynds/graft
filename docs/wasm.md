@@ -43,22 +43,12 @@ what a downstream workspace has to copy.
   time. There is no HTTP client in this build.
 - **No background work.** `Runtime::new` fails (it needs a thread), and
   `autosync` is ignored with a warning.
-- **A malformed page set traps the module instead of being refused.**
-  Natively, a commit whose page set makes the page set library (splinter-rs)
-  panic is reported as `RemoteErr::InvalidCommit`, because the decoder runs
-  under `catch_unwind`. `wasm32-wasip1` is a `panic = "abort"` target, so
-  there the panic aborts: the module traps and the host sees a failed
-  instance, not an error value. This fails closed (nothing from the bad
-  commit is accepted) but one bad object in the remote stops the client, so
-  a host should treat a trap as "this remote is not readable" and must not
-  reuse the instance. The inputs known to do this are listed in
-  `crates/graft/src/remote/fuzzing.rs` (`KNOWN_PANICS`); the smoke test
-  serves each of them to the wasm reader and checks that none is accepted.
-- **Not for very large volumes.** `usize` is 32 bits, so the vendored
-  splinter-rs has limits (see [vendor/README.md](../vendor/README.md)): Graft
-  refuses a page set that contains page index `u32::MAX` on this target. A
-  page set fetched from a remote is capped at about 7.4 million pages on
-  every target.
+- **A panic traps the module.** `wasm32-wasip1` is a `panic = "abort"` target,
+  so the `catch_unwind` that natively contains a panic while a commit is
+  decoded does nothing there. No input is known to cause one: the page set
+  decoder checks the whole encoding and refuses a malformed one with an error,
+  as natively. The smoke test serves every input that ever panicked, and
+  thousands of corrupted ones, to the wasm reader and fails if one traps.
 
 ## Toolchain
 
@@ -151,12 +141,13 @@ It needs Node.js and Python 3, and whatever the native build needs
 3. checks that push and `Runtime::new` fail with their documented errors,
    and that a remote directory that is not preopened is refused;
 4. compares the page set encoding of the 64-bit and 32-bit builds
-   (`splinter_xcheck`), which must be byte-identical;
+   (`splinter_xcheck`), which must be byte-identical, and which corrupted
+   encodings each refuses;
 5. runs the corruption harness (`corrupt.py`): forged, truncated, missing
    and swapped segments and commits, single-bit flips across every commit
-   and segment, and the known panicking commits served as commit objects.
-   It fails if a bit flip makes the reader return wrong data, or if a served
-   commit is anything but refused or a trap.
+   and segment, and the commits that once made decoding panic served as
+   commit objects. It fails if anything traps the module, if a bit flip makes
+   the reader return wrong data, or if a served commit is not refused.
 
 The harness prints a table of outcomes. A few single-bit flips are accepted
 with correct data: they clear the `leaf_hashes_required` flag of a commit
@@ -173,11 +164,11 @@ CI type-checks the wasm build and runs this script (job `wasm` in
 
 | Crate | Why it is vendored |
 |---|---|
-| `vendor/splinter-rs` (0.12.1) | Upstream does not compile on 32-bit targets. |
+| `vendor/splinter-rs` (0.12.1) | Upstream does not compile on 32-bit targets, and panics on malformed input. |
 | `vendor/opendal-core` (0.55.0, git `06f088d`) | Upstream treats every `wasm32` target as a browser. |
 
 Both replace the upstream crate on all targets. Versions, licences, the
-exact changes and the 32-bit limits are in
+exact changes and the 32-bit limit are in
 [vendor/README.md](../vendor/README.md).
 
 ## What a browser build would still need
@@ -202,5 +193,3 @@ would need:
 - **Persistence, if wanted.** The in-memory store would have to be replaced
   by one over IndexedDB or OPFS. Without it every page load starts as a
   fresh client.
-- **Panic containment.** The trap-on-malformed-page-set limit applies there
-  too, until splinter-rs rejects those inputs without panicking.
