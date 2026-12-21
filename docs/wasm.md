@@ -1,9 +1,10 @@
 # Graft on WebAssembly (`wasm32-wasip1`)
 
-The `graft` crate builds for `wasm32-wasip1`. The result is a **read-only
-client**: it pulls a log from a remote, verifies it, and reads pages. This
-page says what that build can and cannot do, how to build and run it, and
-what a downstream workspace has to copy.
+The `graft` crate builds for `wasm32-wasip1`. The result is a full client: it
+pulls and verifies logs, reads and writes pages, and pushes, with the same
+local store and the same formats as a native build. This page says what that
+build can and cannot do, how to build and run it, and what a downstream
+workspace has to copy.
 
 ## What it is
 
@@ -12,11 +13,18 @@ what a downstream workspace has to copy.
   page reads (cached, or fetched and verified on demand) work as they do
   natively. Commit hashes, leaf indexes and page hashes are checked by the
   same code; see [design-merkle-verification.md](design-merkle-verification.md).
+- **Commit and push.** Local commits, `Runtime::volume_push` and the recovery of
+  an interrupted push work as natively. A segment is built on the calling
+  thread, which is blocked for that time.
+- **Explicit syncs.** `Runtime::sync_volumes` does once what autosync does at each
+  tick: it fetches the logs, pushes volumes with local changes, pulls the
+  others, and returns what it could not do. The host calls it when it suits.
 - **A filesystem remote over a preopened directory.** `RemoteConfig::Fs`
-  reads objects with blocking `std::fs` calls through the WASI filesystem
+  uses blocking `std::fs` calls through the WASI filesystem
   (`crates/graft/src/remote/wasi_fs.rs`). The root must be a directory the
-  host preopened; anything else is a configuration error. The in-memory
-  remote (`RemoteConfig::Memory`) also works.
+  host preopened; anything else is a configuration error. Publishing needs
+  hard links (`path_link`), as natively. The in-memory remote
+  (`RemoteConfig::Memory`) also works.
 - **The same local store as natively.** `FjallStorage::open(path)` opens a
   fjall database in a directory the host preopened. The files are the ones a
   native build writes, and either build can open them. See
@@ -27,14 +35,11 @@ what a downstream workspace has to copy.
 
 ## What it is not
 
-- **No push.** `Runtime::volume_push` returns `LogicalErr::PushUnsupported`
-  before doing any work: building a segment needs a blocking thread. The
-  filesystem remote is read-only as well (writes fail with `Unsupported`).
-  Local writes and commits do work.
 - **No S3, no HTTP.** `RemoteConfig::S3Compatible` fails at configuration
   time. There is no HTTP client in this build.
 - **No background work.** `Runtime::new` refuses `autosync`, which needs a
-  thread.
+  thread; see `Runtime::sync_volumes` above. While one call runs, nothing else
+  does.
 - **A panic traps the module.** `wasm32-wasip1` is a `panic = "abort"` target,
   so the `catch_unwind` that natively contains a panic while a commit is
   decoded does nothing there. No input is known to cause one: the page set
@@ -130,16 +135,21 @@ let runtime = Runtime::new(remote, storage, None, /* require_leaf_hashes */ true
 
 let volume = runtime.volume_open(None, None, Some(log_id))?;
 runtime.volume_pull(volume.vid.clone())?;
-let reader = runtime.volume_reader(volume.vid)?;
+let reader = runtime.volume_reader(volume.vid.clone())?;
 let page = reader.read_page(pageidx)?;
+
+let mut writer = runtime.volume_writer(volume.vid.clone())?;
+writer.write_page(pageidx, page)?;
+writer.commit()?;
+runtime.volume_push(volume.vid)?;
 ```
 
 `crates/graft-wasm-smoke/src/bin/reader.rs` is a complete example.
 
 ## Smoke test
 
-`crates/graft-wasm-smoke` holds a native writer, a reader that builds for
-both targets, and the scripts that run them:
+`crates/graft-wasm-smoke` holds a writer and a reader that build for both
+targets, and the scripts that run them:
 
 ```sh
 export WASI_SDK=/path/to/wasi-sdk   # or the three *_wasm32_wasip1 variables
@@ -154,8 +164,9 @@ It needs Node.js and Python 3, and whatever the native build needs
 2. runs the wasm reader under `node:wasi` against it, hydrating everything
    and reading lazily, and compares every page with what was written;
 3. runs it twice on one local store, the second time against a remote without
-   segments, and checks that push and autosync fail with their documented errors,
-   and that a remote directory that is not preopened is refused;
+   segments; checks that push and sync work and autosync is refused, that a
+   remote directory that is not preopened is refused, and that a volume
+   written by the wasm writer reads the same natively and on wasm;
 4. compares the page set encoding of the 64-bit and 32-bit builds
    (`splinter_xcheck`), which must be byte-identical, and which corrupted
    encodings each refuses;
@@ -180,11 +191,12 @@ CI type-checks the wasm build and runs this script (job `wasm` in
 
 | Command | What it does |
 |---|---|
-| `tasks/wasm/test` | Graft's unit and integration tests on wasm, one instance per test, on real files. Runs wasmtime, or Node.js with `WASI_RUNTIME=node`. Needs cargo-nextest. |
+| `tasks/wasm/test` | Graft's unit and integration tests on wasm, and those of `graft-test`, which use SQLite, one instance per test, on real files. Runs wasmtime, or Node.js with `WASI_RUNTIME=node`. Needs cargo-nextest. |
 | `tasks/wasm/store-diff` | The same random operations on the store natively and on wasm: equal contents at every checkpoint, and each build continues the store of the other. |
-| `tasks/wasm/store-crash.mjs` | Stops a wasm writer at chosen file system calls, before, after or half way through, some again while they recover, and checks that the reopened store holds every acknowledged write and nothing else. |
+| `tasks/wasm/crash.mjs store` | Stops a wasm writer at chosen file system calls, before, after or half way through, some again while they recover, and checks that the reopened store holds every acknowledged write and nothing else. |
+| `tasks/wasm/crash.mjs push` | The same for a program that commits and pushes: nothing acknowledged is lost, the volume syncs, and a new client reads what the store holds. |
 
-CI runs all three.
+CI runs all of them.
 
 ## Vendored crates
 

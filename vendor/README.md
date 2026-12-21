@@ -158,7 +158,7 @@ same for `lsm-tree`.
 **Updating:** replace the directory with the new release, add `tests/` and
 `test_fixture/` from its commit, commit that, then apply the patch in a second
 commit. fjall pins a range of lsm-tree versions, so update both. Run the two
-suites, `tasks/wasm/store-diff` and `tasks/wasm/store-crash.mjs`.
+suites, `tasks/wasm/store-diff` and `tasks/wasm/crash.mjs`.
 
 ## Regenerating the patches
 
