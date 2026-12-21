@@ -2,9 +2,9 @@ name: Typos
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "wasm/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feat/rs-merkle"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
