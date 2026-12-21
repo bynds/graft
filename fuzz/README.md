@@ -103,6 +103,22 @@ their decode times.
 
 Fuzzing is not run in CI.
 
+## Findings (2026-12-21)
+
+After the vendored splinter-rs learned to validate page sets, each target ran
+for 31 minutes with one worker process on a 4-core machine, from the seed
+corpus:
+
+| Target | Executions | Coverage (edges / features) | Crashes / timeouts / OOMs |
+|---|---|---|---|
+| `decode_commit` | 41.6 million | 2682 / 5222 | 0 / 0 / 0 |
+| `decode_pageset` | 8.8 million | 2908 / 8164 | 0 / 0 / 0 |
+| `pageset_model` | 722,000 | 5292 / 24872 | 0 / 0 / 0 |
+
+`pageset_model` was still finding new coverage when it stopped. Nothing was
+found, so there are no new regression inputs. Before the change
+`decode_pageset` found a panic within seconds.
+
 ## Findings (2026-12-15)
 
 Measured on a shared 20-core machine with a load average near 50, so the

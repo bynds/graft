@@ -75,8 +75,8 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 1 (CI). Next step: read the results of the first CI run of
-`wasm/01-ci` and fix what fails.
+Milestone 3 (persistent store) on `wasm/03-persistent-store`. The macOS and
+iOS jobs have not run yet: see Blocked.
 
 ## Done
 
@@ -92,6 +92,42 @@ Milestone 1 (CI). Next step: read the results of the first CI run of
 `cargo fmt --all --check` and `typos` (1.42.0) pass. Rust 1.97.0, Node.js
 22.24.0, wasmtime 51.0.0, Ubuntu clang 18.
 
+### Milestone 1: `wasm/01-ci`
+
+CI runs for pushes to `wasm/**` and pull requests into `feat/rs-merkle`. New
+jobs: macOS build and tests, Android build (both ABIs, extension and test
+binaries), iOS build and simulator tests, coverage report. The docs link check
+is fixed.
+
+- Ran and passed on GitHub: `build`, `Android build`, `coverage report`,
+  `commit decoding under panic = "abort"`, `wasm32-wasip1 build and smoke
+  test`, `Typos`, `Check docs` (run 50909384534 and its siblings).
+- Written but not run: `macOS build and tests`, `iOS build and simulator
+  tests` (no runner was available).
+- Coverage: no Rust code changed.
+
+### Milestone 2: `wasm/02-no-traps`
+
+The vendored splinter-rs validates a page set when it decodes it and uses
+64-bit lengths. The 32-bit guards in Graft are gone. A trap is now a failure
+in the smoke test, which also compares encodings over the full `u32` range and
+which corrupted encodings each target refuses, and runs in debug and release.
+
+- Ran and passed: the whole check list; `run-smoke.sh` with dev and release
+  modules; `decode_abort` (185 inputs, no panic); each fuzz target for 31
+  minutes on one core, no findings (numbers in `fuzz/README.md`);
+  `vendor/test-vendored.sh splinter-rs --features testutil` (95 unit tests, 88
+  before, and 33 doctests); the same unit tests on wasm32-wasip1 under
+  wasmtime.
+- Native counts: graft 210 passed (204 before), graft-test 25, fjall-mem 12,
+  doctests 1.
+- `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` became `PAGESET_REGRESSIONS`:
+  every input is refused with an error on both targets.
+- Coverage of changed lines: 94% (measured with cargo-llvm-cov over the
+  splinter-rs, graft and graft-test suites). Not covered: some bitwise
+  operators between bitmaps of different word types, trait stubs of the
+  uninhabited level type, and assertion messages.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -103,10 +139,26 @@ Milestone 1 (CI). Next step: read the results of the first CI run of
   `claude/fix-android-rust-compat-GjtVo` (pull request 5), in their own
   workflow; copying them here would create a second version of that work.
 
+- **The page set decoder is strict.** It accepts what the encoder writes, in
+  any representation, and nothing else: unused bytes, overlapping children or
+  adjacent runs are refused although some could be read. The format is
+  unchanged, because no version of the encoder writes them, and a lenient
+  decoder would have to define what they mean.
+- **`u64` lengths instead of a saturating `usize`** in the vendored
+  splinter-rs, including its public traits. Keeping `usize` would have kept the
+  silent errors near 2^32 values. The cost is a larger patch.
+
 ## Blocked or needs the owner
 
-Nothing.
+- **macOS and iOS evidence.** GitHub cancelled the two macOS-runner jobs of the
+  first three runs after 15 minutes: "The job was not acquired by Runner of
+  type hosted even after multiple attempts [...] capacity constraints". Every
+  push queues them again. Recommendation: re-run them from the Actions page
+  when capacity is back; nothing else depends on them.
 
 ## Known limits
 
 - macOS and iOS can only be exercised in GitHub Actions.
+- A 32-bit target refuses a page set encoded as one bitmap over the whole
+  range (512 MiB), which only a set of more than about 134 million scattered
+  pages uses. The commit size limits refuse it anyway.

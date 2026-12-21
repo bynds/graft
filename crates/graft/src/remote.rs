@@ -1164,6 +1164,26 @@ mod tests {
         }
     }
 
+    /// Every seed of the `pageset_model` fuzz target holds two page sets the
+    /// decoder accepts, after its header and its operations.
+    #[test]
+    fn model_seeds_are_well_formed() {
+        let seeds = fuzzing::model_seeds();
+        assert!(seeds.len() > 10);
+        for (name, input) in seeds {
+            let first_len = usize::from(u16::from_le_bytes([input[0], input[1]]));
+            let bodies = &input[3 + usize::from(input[2]) * 5..];
+            let (first, second) = bodies.split_at(first_len);
+            for body in [first, second] {
+                let sealed = fuzzing::seal_pageset(body);
+                assert!(
+                    splinter_rs::SplinterRef::from_bytes(sealed).is_ok(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
     /// A panic in the decoder, should there still be one, is contained
     /// natively and reported by `decode_untrusted_commit`.
     #[test]
