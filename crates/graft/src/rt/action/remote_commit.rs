@@ -383,14 +383,14 @@ fn build_segment(
         }
         // we can early-terminate if we happen to see the entire volume.
         // this can happen if this push includes a checkpoint.
-        if pageset.cardinality() == page_count.to_usize() {
+        if pageset.cardinality() == u64::from(page_count.to_u32()) {
             break;
         }
     }
 
     // The commit holds a leaf index entry per page, so this is a lower
     // bound on its size, known before any page is read.
-    let index_bytes = (pageset.cardinality() as u64).saturating_mul(LEAF_HASH_ENTRY_SIZE as u64);
+    let index_bytes = pageset.cardinality().saturating_mul(LEAF_HASH_ENTRY_SIZE as u64);
     if index_bytes > limits.commit {
         return Err(too_large().into());
     }
@@ -433,7 +433,7 @@ fn build_segment(
 
     assert_eq!(
         pageset.cardinality(),
-        pages.len(),
+        pages.len() as u64,
         "BUG: pageset cardinality doesn't match number of pages in segment"
     );
 

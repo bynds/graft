@@ -1,25 +1,25 @@
 //! Writes the seed corpus for the fuzz targets in `/fuzz`.
 //!
 //! `cargo run -p graft --features fuzzing --example fuzz_seeds -- fuzz/seeds`
-//! writes `decode_commit/*` (encoded commits) and `decode_pageset/*`
-//! (structured inputs) under the given directory.
+//! writes `decode_commit/*` (encoded commits), `decode_pageset/*`
+//! (structured inputs) and `pageset_model/*` (pairs of page sets with
+//! operations) under the given directory.
 //!
-//! `... --example fuzz_seeds -- --known-panics <dir>` instead writes the
-//! commit objects that reach a panic inside the page set library
-//! (`KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS`), one file each, into `<dir>`.
-//! The wasm smoke test serves them to a reader built with `panic = "abort"`.
+//! `... --example fuzz_seeds -- --regressions <dir>` instead writes the
+//! commit objects that once made decoding panic (`REGRESSIONS` and
+//! `PAGESET_REGRESSIONS`), one file each, into `<dir>`. The wasm smoke test
+//! serves them to a reader built with `panic = "abort"`.
 
 use std::{fs, path::PathBuf};
 
 use bilrost::Message;
-use graft::remote::fuzzing::{KNOWN_PANICS, OVERFLOW_CHECK_PANICS, seed_commits, structured_seeds};
+use graft::remote::fuzzing::{
+    PAGESET_REGRESSIONS, REGRESSIONS, model_seeds, seed_commits, structured_seeds,
+};
 
-fn write_known_panics(dir: PathBuf) -> std::io::Result<()> {
+fn write_regressions(dir: PathBuf) -> std::io::Result<()> {
     fs::create_dir_all(&dir)?;
-    let lists = [
-        ("known", KNOWN_PANICS),
-        ("overflow-check", OVERFLOW_CHECK_PANICS),
-    ];
+    let lists = [("commit", REGRESSIONS), ("pageset", PAGESET_REGRESSIONS)];
     let mut count = 0;
     for (list, inputs) in lists {
         for (index, (_, bytes)) in inputs.iter().enumerate() {
@@ -27,15 +27,15 @@ fn write_known_panics(dir: PathBuf) -> std::io::Result<()> {
             count += 1;
         }
     }
-    println!("wrote {count} panicking commits under {}", dir.display());
+    println!("wrote {count} regression commits under {}", dir.display());
     Ok(())
 }
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    if args.peek().map(String::as_str) == Some("--known-panics") {
-        let dir = args.nth(1).expect("usage: --known-panics <dir>");
-        return write_known_panics(PathBuf::from(dir));
+    if args.peek().map(String::as_str) == Some("--regressions") {
+        let dir = args.nth(1).expect("usage: --regressions <dir>");
+        return write_regressions(PathBuf::from(dir));
     }
     let root = PathBuf::from(
         std::env::args()
@@ -53,6 +53,12 @@ fn main() -> std::io::Result<()> {
     }
     for (name, bytes) in structured_seeds() {
         fs::write(pagesets.join(name), bytes)?;
+        count += 1;
+    }
+    let models = root.join("pageset_model");
+    fs::create_dir_all(&models)?;
+    for (name, bytes) in model_seeds() {
+        fs::write(models.join(name), bytes)?;
         count += 1;
     }
     println!("wrote {count} seeds under {}", root.display());

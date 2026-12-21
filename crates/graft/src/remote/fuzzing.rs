@@ -203,6 +203,36 @@ pub fn structured_seeds() -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// Inputs for the `pageset_model` target: each seed commit's page set paired
+/// with the next one's, and one of every kind of operation.
+pub fn model_seeds() -> Vec<(String, Vec<u8>)> {
+    let bodies: Vec<(&'static str, Bytes)> = seed_commits()
+        .iter()
+        .filter_map(|(name, commit)| Some((*name, commit.segment_idx()?)))
+        .map(|(name, idx)| {
+            let encoded = idx.pageset.splinter().encode_to_bytes();
+            (name, encoded.slice(..encoded.len() - PAGESET_FOOTER_SIZE))
+        })
+        .collect();
+    let others = bodies.iter().cycle().skip(1);
+    bodies
+        .iter()
+        .zip(others)
+        .filter_map(|((name, first), (_, second))| {
+            let first_len = u16::try_from(first.len()).ok()?;
+            let mut input = first_len.to_le_bytes().to_vec();
+            input.push(10);
+            for op in 0..10u8 {
+                input.push(op);
+                input.extend_from_slice(&(u32::from(op) * 7 + 1).to_le_bytes());
+            }
+            input.extend_from_slice(first);
+            input.extend_from_slice(second);
+            Some(((*name).to_owned(), input))
+        })
+        .collect()
+}
+
 fn page_range(first: u32, last: u32) -> PageSet {
     let idx = |n| PageIdx::try_new(n).expect("page index is not zero");
     PageSet::from_range(idx(first)..=idx(last))
@@ -438,13 +468,13 @@ pub const REGRESSIONS: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// Inputs that reach a panic inside the page set library (splinter-rs
-/// 0.12.1; sites are under its `src/`), as the exact bytes production
-/// decodes: a commit holding only a page set. Each was minimised from a
-/// fuzzer crash. Production turns each into `InvalidCommit` ("decoding
-/// panicked") only because the panic unwinds; in a build with
-/// `panic = "abort"` each one aborts the process.
-pub const KNOWN_PANICS: &[(&str, &[u8])] = &[
+/// Inputs that made the page set library panic before its decoder validated
+/// the whole encoding, as the exact bytes production decodes: a commit
+/// holding only a page set. Each was minimised from a fuzzer crash, and
+/// names the site in splinter-rs 0.12.1 (under its `src/`) it reached. The
+/// last one panicked only where overflow is checked; elsewhere the commit was
+/// accepted. All must be refused with an error on every target.
+pub const PAGESET_REGRESSIONS: &[(&str, &[u8])] = &[
     (
         "tree child offset beyond its data: tree_ref.rs:75 (slice range; with overflow checks, the subtraction at :74)",
         b"\x15\x19\x09\x17\x00\x05\x05\x00\x00\x05\x05\x05\x00\x00\x05\xdc\xe4\x6f\x1e\x3a\
@@ -483,17 +513,12 @@ pub const KNOWN_PANICS: &[(&str, &[u8])] = &[
           \x05\x02\xef\x05\x00\x05\x00\x00\x00\x00\x00\x00\x02\xef\x00\x00\x05\xb4\x7c\x4a\
           \x76\x23\x19\x2c\xe0\x59\x11\xa7\xe2",
     ),
-];
-
-/// Inputs that panic only in builds with overflow checks (debug builds, and
-/// the fuzz targets). A release build wraps the subtraction and does not
-/// panic; for this input it accepts the commit, with the page set rebuilt
-/// from the values the walk read.
-pub const OVERFLOW_CHECK_PANICS: &[(&str, &[u8])] = &[(
-    "run whose start is after its end: partition/run.rs:46 (subtraction overflow)",
-    b"\x15\x1b\x09\x19\x00\x18\x00\x31\x00\x01\xff\xff\x00\x00\x00\x00\x04\xfd\xd5\xf9\
+    (
+        "run whose start is after its end: partition/run.rs:46 (subtraction overflow)",
+        b"\x15\x1b\x09\x19\x00\x18\x00\x31\x00\x01\xff\xff\x00\x00\x00\x00\x04\xfd\xd5\xf9\
           \xdd\x49\xfc\x88\xdb\x59\x11\xa7\xe2",
-)];
+    ),
+];
 
 /// Whether `err` is the error production reports for a contained panic.
 pub fn is_contained_panic(err: &RemoteErr) -> bool {

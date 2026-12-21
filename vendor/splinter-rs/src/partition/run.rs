@@ -22,14 +22,14 @@ use crate::{
     partition::Partition,
     segment::{Segment, SplitSegment},
     traits::{Complement, Cut, PartitionRead, TruncateFrom},
-    util::{IteratorExt, RangeExt},
+    util::{IteratorExt, RangeExt, from_u64, to_u64},
 };
 
 pub(crate) trait Run<T> {
-    fn len(&self) -> usize;
-    fn position(&self, v: T) -> usize;
-    fn rank(&self, v: T) -> usize;
-    fn select(&self, idx: usize) -> Option<T>;
+    fn len(&self) -> u64;
+    fn position(&self, v: T) -> u64;
+    fn rank(&self, v: T) -> u64;
+    fn select(&self, idx: u64) -> Option<T>;
     fn first(&self) -> T;
     fn last(&self) -> T;
     fn segmentize(self) -> impl Iterator<Item = (Segment, RangeInclusive<T::Rest>)>
@@ -42,23 +42,23 @@ where
     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
 {
     #[inline]
-    fn len(&self) -> usize {
-        self.end().as_() - self.start().as_() + 1
+    fn len(&self) -> u64 {
+        to_u64(*self.end()) - to_u64(*self.start()) + 1
     }
 
     #[inline]
-    fn position(&self, v: T) -> usize {
-        v.min(*self.end()).as_() - self.start().as_()
+    fn position(&self, v: T) -> u64 {
+        to_u64(v.min(*self.end())) - to_u64(*self.start())
     }
 
     #[inline]
-    fn rank(&self, v: T) -> usize {
-        v.min(*self.end()).as_() - self.start().as_() + 1
+    fn rank(&self, v: T) -> u64 {
+        to_u64(v.min(*self.end())) - to_u64(*self.start()) + 1
     }
 
     #[inline]
-    fn select(&self, idx: usize) -> Option<T> {
-        let n = *self.start() + T::truncate_from(idx);
+    fn select(&self, idx: u64) -> Option<T> {
+        let n = *self.start() + from_u64(idx);
         (n <= *self.end()).then_some(n)
     }
 
@@ -96,7 +96,7 @@ where
     }
 }
 
-pub(crate) fn run_position<T, I>(iter: I, value: T) -> Option<usize>
+pub(crate) fn run_position<T, I>(iter: I, value: T) -> Option<u64>
 where
     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
     I: IntoIterator<Item = RangeInclusive<T>>,
@@ -120,7 +120,7 @@ where
     found.then_some(pos)
 }
 
-pub(crate) fn run_rank<T, I>(iter: I, value: T) -> usize
+pub(crate) fn run_rank<T, I>(iter: I, value: T) -> u64
 where
     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
     I: IntoIterator<Item = RangeInclusive<T>>,
@@ -138,7 +138,7 @@ where
         .into_inner()
 }
 
-pub(crate) fn run_select<T, I>(iter: I, mut n: usize) -> Option<T>
+pub(crate) fn run_select<T, I>(iter: I, mut n: u64) -> Option<T>
 where
     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
     I: IntoIterator<Item = RangeInclusive<T>>,
@@ -160,7 +160,7 @@ pub struct RunPartition<L: Level> {
 
 impl<L: Level> RunPartition<L> {
     pub fn full() -> Self {
-        (L::Value::ZERO..=L::Value::truncate_from(L::MAX_LEN - 1)).into()
+        (L::Value::ZERO..=from_u64(L::MAX_LEN - 1)).into()
     }
 
     #[inline]
@@ -246,9 +246,9 @@ impl<L: Level> Encodable for RunPartition<L> {
 }
 
 impl<L: Level> PartitionRead<L> for RunPartition<L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         // SAFETY: this is safe so long as L::Value is smaller than 2^53
-        <L::Value as Integer>::safe_len_to_f64_lossy(self.runs.len()) as usize
+        <L::Value as Integer>::safe_len_to_f64_lossy(self.runs.len()) as u64
     }
 
     fn is_empty(&self) -> bool {
@@ -259,15 +259,15 @@ impl<L: Level> PartitionRead<L> for RunPartition<L> {
         self.runs.contains(value)
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         run_position(self.runs.ranges(), value)
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         run_rank(self.runs.ranges(), value)
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
+    fn select(&self, idx: u64) -> Option<L::Value> {
         run_select(self.runs.ranges(), idx)
     }
 

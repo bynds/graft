@@ -70,9 +70,13 @@ version = "0.14"
 [dependencies.num]
 version = "0.4"
 
+# Without the default "fork" and "timeout" features, which do not build for
+# wasm32-wasip1.
 [dependencies.proptest]
 version = "1.7.0"
 optional = true
+default-features = false
+features = ["std", "bit-set"]
 
 [dependencies.rand]
 version = "0.10"
@@ -94,9 +98,6 @@ features = ["range-set-blaze"]
 [dependencies.zerocopy]
 version = "0.8"
 features = ["derive"]
-
-[dev-dependencies.criterion]
-version = "=0.8.2"
 
 [dev-dependencies.lz4]
 version = "=1.28.1"

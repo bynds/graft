@@ -5,7 +5,7 @@ use std::{
 
 use bytes::BufMut;
 use itertools::Itertools;
-use num::traits::{AsPrimitive, Bounded};
+use num::traits::Bounded;
 
 use crate::{
     MultiIter,
@@ -15,8 +15,8 @@ use crate::{
         bitmap::BitmapPartition, run::RunPartition, tree::TreePartition, vec::VecPartition,
     },
     partition_kind::PartitionKind,
-    traits::{DefaultFull, Optimizable, PartitionRead, PartitionWrite, TruncateFrom},
-    util::{IteratorExt, RangeExt},
+    traits::{DefaultFull, Optimizable, PartitionRead, PartitionWrite},
+    util::{IteratorExt, RangeExt, from_u64, to_u64},
 };
 
 pub mod bitmap;
@@ -133,14 +133,14 @@ impl<L: Level> Partition<L> {
                 if !fast && let Partition::Tree(tree) = self {
                     // if we are already a tree, then we should only stay a tree
                     // if we are the smallest option
-                    tree.encoded_size() + 1
+                    tree.encoded_size() as u64 + 1
                 } else if L::ALLOW_TREE {
                     // switch to tree if this level prefers it and the
                     // estimated size is the smallest option
                     TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality) + 1
                 } else {
                     // otherwise we don't want to be a tree
-                    usize::MAX
+                    u64::MAX
                 }
             }),
             (
@@ -149,20 +149,20 @@ impl<L: Level> Partition<L> {
             ),
             (
                 PartitionKind::Bitmap,
-                BitmapPartition::<L>::ENCODED_SIZE + 1,
+                BitmapPartition::<L>::SIZE_ESTIMATE + 1,
             ),
             (
                 PartitionKind::Run,
                 if let Partition::Run(run) = self {
                     // if we are already a run partition, make sure we stay there
                     // until a more optimal choice presents itself
-                    run.encoded_size() + 1
+                    run.encoded_size() as u64 + 1
                 } else if fast {
                     // if we are optimizing fast, avoid switching to run
                     // partitions as counting runs can be slow
-                    usize::MAX
+                    u64::MAX
                 } else {
-                    RunPartition::<L>::encoded_size(self.count_runs()) + 1
+                    RunPartition::<L>::encoded_size(self.count_runs()) as u64 + 1
                 },
             ),
         ];
@@ -298,7 +298,7 @@ impl<L: Level> Debug for Partition<L> {
 }
 
 impl<L: Level> PartitionRead<L> for Partition<L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         match self {
             Partition::Full => L::MAX_LEN,
             Partition::Bitmap(partition) => partition.cardinality(),
@@ -328,9 +328,9 @@ impl<L: Level> PartitionRead<L> for Partition<L> {
         }
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         match self {
-            Partition::Full => Some(value.as_()),
+            Partition::Full => Some(to_u64(value)),
             Partition::Bitmap(partition) => partition.position(value),
             Partition::Vec(partition) => partition.position(value),
             Partition::Run(partition) => partition.position(value),
@@ -338,9 +338,9 @@ impl<L: Level> PartitionRead<L> for Partition<L> {
         }
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         match self {
-            Partition::Full => value.as_() + 1,
+            Partition::Full => to_u64(value) + 1,
             Partition::Bitmap(p) => p.rank(value),
             Partition::Vec(p) => p.rank(value),
             Partition::Run(p) => p.rank(value),
@@ -348,9 +348,9 @@ impl<L: Level> PartitionRead<L> for Partition<L> {
         }
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
+    fn select(&self, idx: u64) -> Option<L::Value> {
         match self {
-            Partition::Full => (idx < L::MAX_LEN).then(|| L::Value::truncate_from(idx)),
+            Partition::Full => (idx < L::MAX_LEN).then(|| from_u64(idx)),
             Partition::Bitmap(p) => p.select(idx),
             Partition::Vec(p) => p.select(idx),
             Partition::Run(p) => p.select(idx),
@@ -372,7 +372,7 @@ impl<L: Level> PartitionRead<L> for Partition<L> {
         match self {
             Partition::Full => Iter::Full(
                 (0..L::MAX_LEN)
-                    .map(L::Value::truncate_from)
+                    .map(from_u64)
                     .with_size_hint(L::MAX_LEN),
             ),
             Partition::Bitmap(p) => Iter::Bitmap(p.iter()),
@@ -521,7 +521,7 @@ mod tests {
             setgen.runs(4096, 0.2),
             setgen.runs(4096, 0.5),
             setgen.runs(4096, 0.9),
-            (0..Block::MAX_LEN)
+            (0..Block::MAX_LEN as usize)
                 .map(|v| <Low as Level>::Value::truncate_from(v))
                 .collect_vec(),
         ];

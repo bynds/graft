@@ -132,15 +132,20 @@ pub enum RemoteErr {
 
 /// Decodes and structurally validates a commit read from the remote.
 ///
-/// The page set library documents that a malformed encoding can panic, so
-/// decoding and validation run under `catch_unwind` and a panic is reported as
-/// an invalid commit. This containment relies on unwinding panics.
+/// No input is known to panic: the page set library checks the whole encoding
+/// before anything reads it. As defence in depth, decoding and validation
+/// still run under `catch_unwind`, which reports a panic as an invalid commit
+/// where panics unwind.
 fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<Commit> {
     let invalid = |reason| RemoteErr::InvalidCommit { commit: logref(), reason };
-    match std::panic::catch_unwind(move || decode_and_validate_commit(bytes)) {
-        Ok(result) => result,
-        Err(_) => Err(invalid("decoding panicked")),
-    }
+    contain_panic(|| decode_and_validate_commit(bytes))
+        .unwrap_or_else(|| Err(invalid("decoding panicked")))
+}
+
+/// Runs `f` and returns `None` if it panicked. Where panics abort (every wasm
+/// target) this contains nothing.
+fn contain_panic<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
+    std::panic::catch_unwind(f).ok()
 }
 
 /// The work `decode_untrusted_commit` contains: decoding and structural
@@ -1148,34 +1153,29 @@ mod tests {
         }
     }
 
-    /// Inputs that reach a panic in the page set library are rejected as
-    /// invalid commits, because the panic is caught while it unwinds. Under
-    /// `panic = "abort"` each of them aborts instead (see the
-    /// `decode_abort` example and the CI job that runs it).
+    /// Inputs that used to panic in the page set library are rejected by its
+    /// decoder. This must not depend on `catch_unwind`, which contains
+    /// nothing on wasm.
     #[test]
-    fn known_page_set_panics_are_contained() {
-        for (name, bytes) in fuzzing::KNOWN_PANICS {
-            let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
-                LogRef::new(LogId::EMPTY, LSN::FIRST)
-            });
-            assert!(
-                matches!(&result, Err(err) if fuzzing::is_contained_panic(err)),
-                "{name}: {result:?}"
-            );
-            let direct = std::panic::catch_unwind(|| {
-                decode_and_validate_commit(Bytes::copy_from_slice(bytes))
-            });
-            assert!(direct.is_err(), "{name}: no longer panics: {direct:?}");
+    fn page_set_regressions_rejected_without_panic() {
+        for (name, bytes) in fuzzing::PAGESET_REGRESSIONS {
+            println!("{name}");
+            assert_rejected_without_panic(bytes);
         }
-        // These panic only where overflow checks are on. Cargo turns them on
-        // with debug assertions unless a profile says otherwise.
-        for (name, bytes) in fuzzing::OVERFLOW_CHECK_PANICS {
-            let result = decode_untrusted_commit(Bytes::copy_from_slice(bytes), || {
-                LogRef::new(LogId::EMPTY, LSN::FIRST)
-            });
-            let contained = matches!(&result, Err(err) if fuzzing::is_contained_panic(err));
-            assert_eq!(contained, cfg!(debug_assertions), "{name}: {result:?}");
-        }
+    }
+
+    /// A panic in the decoder, should there still be one, is contained
+    /// natively and reported by `decode_untrusted_commit`.
+    #[test]
+    fn decoder_panics_are_contained() {
+        assert_eq!(contain_panic(|| 7), Some(7));
+        assert_eq!(contain_panic(|| -> u32 { panic!("decoder bug") }), None);
+        let logref = LogRef::new(LogId::EMPTY, LSN::FIRST);
+        let err = RemoteErr::InvalidCommit {
+            commit: logref,
+            reason: "decoding panicked",
+        };
+        assert!(fuzzing::is_contained_panic(&err));
     }
 
     /// A fixed-size field shorter than its type was zero-padded and could be

@@ -10,13 +10,30 @@ use crate::{
     partition::{Partition, bitmap::BitmapPartition, vec::VecPartition},
     partition_kind::PartitionKind,
     traits::TruncateFrom,
-    util::{RangeExt, RangeIter},
+    util::{RangeExt, RangeIter, from_u64, to_u64},
 };
 
-pub(super) fn decode_len_from_suffix<L: Level>(data: &[u8]) -> Result<(&[u8], usize), DecodeErr> {
+/// Reads a length. It is a `u64` because the top level stores lengths of up to
+/// 2^32, which a 32-bit `usize` cannot represent.
+pub(super) fn decode_len_from_suffix<L: Level>(data: &[u8]) -> Result<(&[u8], u64), DecodeErr> {
     let (data, len) = L::ValueUnaligned::try_read_from_suffix(data)?;
     // length is decremented when stored
-    Ok((data, len.into().as_() + 1))
+    Ok((data, to_u64(len.into()) + 1))
+}
+
+/// Splits the last `count` elements of `element_size` bytes off `data`.
+/// Returns them with their number, which is known to fit in a `usize`.
+pub(super) fn split_elements(
+    data: &[u8],
+    count: u64,
+    element_size: usize,
+) -> Result<(&[u8], usize), DecodeErr> {
+    // at most 2^32 elements of 8 bytes, so this cannot overflow
+    let bytes = count * element_size as u64;
+    if (data.len() as u64) < bytes {
+        return Err(DecodeErr::Length);
+    }
+    Ok((&data[data.len() - bytes as usize..], count as usize))
 }
 
 #[derive(Debug, Clone, Eq)]
@@ -35,6 +52,9 @@ impl<'a, L: Level> NonRecursivePartitionRef<'a, L> {
             PartitionKind::Empty => Ok(Self::Empty),
             PartitionKind::Full => Ok(Self::Full),
             PartitionKind::Bitmap => {
+                if !BitmapPartition::<L>::SUPPORTED {
+                    return Err(DecodeErr::Unsupported);
+                }
                 let bytes = BitmapPartition::<L>::ENCODED_SIZE;
                 DecodeErr::ensure_bytes_available(data, bytes)?;
                 let range = (data.len() - bytes)..data.len();
@@ -44,15 +64,34 @@ impl<'a, L: Level> NonRecursivePartitionRef<'a, L> {
             }
             PartitionKind::Vec => {
                 let (data, len) = decode_len_from_suffix::<L>(data)?;
-                let bytes = len * size_of::<L::ValueUnaligned>();
-                DecodeErr::ensure_bytes_available(data, bytes)?;
-                let range = (data.len() - bytes)..data.len();
+                let (values, len) = split_elements(data, len, size_of::<L::ValueUnaligned>())?;
                 Ok(Self::Vec {
-                    values: <[L::ValueUnaligned]>::ref_from_bytes_with_elems(&data[range], len)?,
+                    values: <[L::ValueUnaligned]>::ref_from_bytes_with_elems(values, len)?,
                 })
             }
             PartitionKind::Run => Ok(Self::Run { runs: RunsRef::from_suffix(data)? }),
             PartitionKind::Tree => unreachable!("non-recursive"),
+        }
+    }
+
+    /// Checks that the values are sorted, unique and present, and that the
+    /// partition fills `data` (which ends before its kind byte) exactly.
+    /// Returns the cardinality.
+    fn validate(&self, data: &[u8]) -> Result<u64, DecodeErr> {
+        let len_size = size_of::<L::ValueUnaligned>();
+        let (consumed, valid) = match self {
+            Self::Empty | Self::Full => (0, true),
+            Self::Bitmap { bitmap } => (BitmapPartition::<L>::ENCODED_SIZE, bitmap.any()),
+            Self::Vec { values } => (
+                size_of_val(*values) + len_size,
+                values.is_sorted_by(|a, b| a < b),
+            ),
+            Self::Run { runs } => (runs.runs_size() + len_size, runs.is_valid()),
+        };
+        if valid && consumed == data.len() {
+            Ok(self.cardinality())
+        } else {
+            Err(DecodeErr::Validity)
         }
     }
 
@@ -105,12 +144,12 @@ impl<'a> NonRecursivePartitionRef<'a, Block> {
 }
 
 impl<'a, L: Level> PartitionRead<L> for NonRecursivePartitionRef<'a, L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         match self {
             Self::Empty => 0,
             Self::Full => L::MAX_LEN,
-            Self::Bitmap { bitmap } => bitmap.count_ones(),
-            Self::Vec { values } => values.len(),
+            Self::Bitmap { bitmap } => bitmap.count_ones() as u64,
+            Self::Vec { values } => values.len() as u64,
             Self::Run { runs } => runs.cardinality(),
         }
     }
@@ -135,44 +174,51 @@ impl<'a, L: Level> PartitionRead<L> for NonRecursivePartitionRef<'a, L> {
         }
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         match self {
             Self::Empty => None,
-            Self::Full => Some(value.as_()),
+            Self::Full => Some(to_u64(value)),
             Self::Bitmap { bitmap } => {
                 let contains = *bitmap.get(value.as_()).unwrap();
                 contains.then(|| {
                     let prefix = bitmap.get(0..value.as_());
-                    prefix.unwrap().count_ones()
+                    prefix.unwrap().count_ones() as u64
                 })
             }
-            Self::Vec { values } => values.binary_search(&value.into()).ok(),
+            Self::Vec { values } => {
+                values.binary_search(&value.into()).ok().map(|i| i as u64)
+            }
             Self::Run { runs } => runs.position(value),
         }
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         match self {
             Self::Empty => 0,
-            Self::Full => value.as_() + 1,
+            Self::Full => to_u64(value) + 1,
             Self::Bitmap { bitmap } => {
                 let prefix = bitmap.get(0..=value.as_());
-                prefix.unwrap().count_ones()
+                prefix.unwrap().count_ones() as u64
             }
             Self::Vec { values } => match values.binary_search(&value.into()) {
-                Ok(index) => index + 1,
-                Err(index) => index,
+                Ok(index) => index as u64 + 1,
+                Err(index) => index as u64,
             },
             Self::Run { runs } => runs.rank(value),
         }
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
+    fn select(&self, idx: u64) -> Option<L::Value> {
         match self {
             Self::Empty => None,
-            Self::Full => (idx < L::MAX_LEN).then(|| L::Value::truncate_from(idx)),
-            Self::Bitmap { bitmap } => bitmap.iter_ones().nth(idx).map(L::Value::truncate_from),
-            Self::Vec { values } => values.get(idx).map(|&v| v.into()),
+            Self::Full => (idx < L::MAX_LEN).then(|| from_u64(idx)),
+            Self::Bitmap { bitmap } => {
+                let idx = usize::try_from(idx).ok()?;
+                bitmap.iter_ones().nth(idx).map(L::Value::truncate_from)
+            }
+            Self::Vec { values } => {
+                values.get(usize::try_from(idx).ok()?).map(|&v| v.into())
+            }
             Self::Run { runs } => runs.select(idx),
         }
     }
@@ -190,7 +236,7 @@ impl<'a, L: Level> PartitionRead<L> for NonRecursivePartitionRef<'a, L> {
     fn iter(&self) -> impl Iterator<Item = L::Value> {
         match self {
             Self::Empty => Iter::Empty(std::iter::empty()),
-            Self::Full => Iter::Full((0..L::MAX_LEN).map(L::Value::truncate_from)),
+            Self::Full => Iter::Full((0..L::MAX_LEN).map(from_u64)),
             Self::Bitmap { bitmap } => {
                 Iter::Bitmap(bitmap.iter_ones().map(L::Value::truncate_from))
             }
@@ -328,6 +374,23 @@ impl<'a, L: Level> PartitionRef<'a, L> {
         }
     }
 
+    /// Decodes the partition stored in all of `data` and validates it
+    /// recursively, in time linear in the size of `data`. No read of a
+    /// partition that passes panics, and every read of it agrees with its
+    /// iterator. Returns its cardinality.
+    ///
+    /// Accepts everything the encoder produces, including representations
+    /// that are not the smallest one.
+    pub(crate) fn validate(data: &'a [u8]) -> Result<u64, DecodeErr> {
+        let partition = Self::from_suffix(data)?;
+        let body = &data[..data.len() - size_of::<PartitionKind>()];
+        match partition {
+            Self::NonRecursive(p) => p.validate(body),
+            Self::Tree(p) if L::ALLOW_TREE => p.validate(),
+            Self::Tree(_) => Err(DecodeErr::Validity),
+        }
+    }
+
     #[cfg(test)]
     pub fn kind(&self) -> PartitionKind {
         match self {
@@ -338,7 +401,7 @@ impl<'a, L: Level> PartitionRef<'a, L> {
 }
 
 impl<'a, L: Level> PartitionRead<L> for PartitionRef<'a, L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         match self {
             Self::NonRecursive(p) => p.cardinality(),
             Self::Tree(p) => p.cardinality(),
@@ -359,21 +422,21 @@ impl<'a, L: Level> PartitionRead<L> for PartitionRef<'a, L> {
         }
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         match self {
             Self::NonRecursive(p) => p.position(value),
             Self::Tree(p) => p.position(value),
         }
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         match self {
             Self::NonRecursive(p) => p.rank(value),
             Self::Tree(p) => p.rank(value),
         }
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
+    fn select(&self, idx: u64) -> Option<L::Value> {
         match self {
             Self::NonRecursive(p) => p.select(idx),
             Self::Tree(p) => p.select(idx),
@@ -432,7 +495,7 @@ impl<'a, L: Level> IntoIterator for NonRecursivePartitionRef<'a, L> {
     fn into_iter(self) -> Self::IntoIter {
         match self {
             Self::Empty => Box::new(std::iter::empty()),
-            Self::Full => Box::new((0..L::MAX_LEN).map(L::Value::truncate_from)),
+            Self::Full => Box::new((0..L::MAX_LEN).map(from_u64)),
             Self::Bitmap { bitmap } => Box::new(bitmap.iter_ones().map(L::Value::truncate_from)),
             Self::Vec { values } => Box::new(values.iter().map(|&v| v.into())),
             Self::Run { runs } => Box::new(runs.into_iter()),

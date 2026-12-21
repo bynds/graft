@@ -138,7 +138,7 @@ impl PartitionRead<High> for Splinter {
     /// assert_eq!(splinter.cardinality(), 3);
     /// ```
     #[inline]
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         self.0.cardinality()
     }
 
@@ -196,7 +196,7 @@ impl PartitionRead<High> for Splinter {
     /// assert_eq!(splinter.position(25), None); // doesn't exist
     /// ```
     #[inline]
-    fn position(&self, value: u32) -> Option<usize> {
+    fn position(&self, value: u32) -> Option<u64> {
         self.0.position(value)
     }
 
@@ -218,7 +218,7 @@ impl PartitionRead<High> for Splinter {
     /// assert_eq!(splinter.rank(50), 3);  // Three elements <= 50
     /// ```
     #[inline]
-    fn rank(&self, value: u32) -> usize {
+    fn rank(&self, value: u32) -> u64 {
         self.0.rank(value)
     }
 
@@ -239,7 +239,7 @@ impl PartitionRead<High> for Splinter {
     /// assert_eq!(splinter.select(3), None);       // Out of bounds
     /// ```
     #[inline]
-    fn select(&self, idx: usize) -> Option<u32> {
+    fn select(&self, idx: u64) -> Option<u32> {
         self.0.select(idx)
     }
 
@@ -518,7 +518,7 @@ mod tests {
     fn test_splinter_optimize_growth() {
         let mut splinter = Splinter::EMPTY;
         let mut rng = rand::rngs::StdRng::seed_from_u64(0xdeadbeef);
-        let set = index::sample(&mut rng, Low::MAX_LEN, 8);
+        let set = index::sample(&mut rng, Low::MAX_LEN as usize, 8);
         dbg!(&splinter);
         for i in set {
             splinter.insert(i as u32);
@@ -529,20 +529,76 @@ mod tests {
     #[test]
     fn test_splinter_from_range() {
         let splinter = Splinter::from(..);
-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) + 1);
+        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) + 1);
 
         let mut splinter = Splinter::from(1..);
-        assert_eq!(splinter.cardinality(), u32::MAX as usize);
+        assert_eq!(splinter.cardinality(), u64::from(u32::MAX));
 
         splinter.remove(1024);
-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) - 1);
+        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) - 1);
 
         let mut count = 1;
         for i in (2048..=256000).step_by(1024) {
             splinter.remove(i);
             count += 1
         }
-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) - count);
+        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) - count);
+    }
+
+    /// Sets at and near 2^32 values, which need 64-bit lengths on every target.
+    #[test]
+    fn test_largest_sets() {
+        const ALL: u64 = 1 << 32;
+        for (range, len) in [
+            (0..=u32::MAX, ALL),
+            (1..=u32::MAX, ALL - 1),
+            (0..=u32::MAX - 1, ALL - 1),
+            (1..=u32::MAX - 1, ALL - 2),
+            (0..=1 << 30, (1 << 30) + 1),
+        ] {
+            let (start, end) = (*range.start(), *range.end());
+            let mut splinter = Splinter::from(range);
+            splinter.optimize();
+            let decoded = splinter.encode_to_splinter_ref();
+            let decoded = SplinterRef::from_bytes(decoded.into_inner()).unwrap();
+            for (cardinality, last, first) in [
+                (splinter.cardinality(), splinter.last(), splinter.select(0)),
+                (decoded.cardinality(), decoded.last(), decoded.select(0)),
+            ] {
+                assert_eq!(cardinality, len);
+                assert_eq!(last, Some(end));
+                assert_eq!(first, Some(start));
+            }
+            assert_eq!(splinter.contains(0), start == 0);
+            assert_eq!(splinter.contains(u32::MAX), end == u32::MAX);
+            assert_eq!(splinter.rank(u32::MAX), len);
+            assert_eq!(decoded.rank(u32::MAX), len);
+            assert_eq!(splinter.position(end), Some(len - 1));
+            assert_eq!(decoded.position(end), Some(len - 1));
+            assert_eq!(splinter.select(len - 1), Some(end));
+            assert_eq!(decoded.select(len - 1), Some(end));
+            assert_eq!(splinter.select(len), None);
+            assert_eq!(decoded.select(len), None);
+            assert_eq!(decoded.decode_to_splinter(), splinter);
+            assert_eq!(splinter.iter().take(2).last(), Some(start + 1));
+        }
+    }
+
+    /// Removing the first and last value of the full set and adding them back
+    /// passes through every length near the top of the range.
+    #[test]
+    fn test_full_set_edges() {
+        let mut splinter = Splinter::FULL;
+        assert!(splinter.remove(0));
+        assert_eq!(splinter.cardinality(), (1 << 32) - 1);
+        assert_ne!(splinter, Splinter::FULL);
+        assert!(splinter.remove(u32::MAX));
+        assert_eq!(splinter.cardinality(), (1 << 32) - 2);
+        assert!(splinter.insert(0));
+        assert!(!splinter.contains(u32::MAX));
+        assert!(splinter.insert(u32::MAX));
+        assert_eq!(splinter.cardinality(), 1 << 32);
+        assert_eq!(splinter, Splinter::FULL);
     }
 
     proptest! {
@@ -601,6 +657,8 @@ mod tests {
         }
     }
 
+    // The table holds the sizes of the sets a 64-bit generator draws.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn test_expected_compression() {
         fn to_roaring(set: impl Iterator<Item = u32>) -> Vec<u8> {
@@ -778,12 +836,12 @@ mod tests {
 
         let random_cases = [
             // random sets drawing from the enire u32 range
-            (32, High::MAX_LEN, 145, 328),
-            (256, High::MAX_LEN, 1041, 2544),
-            (1024, High::MAX_LEN, 4113, 10168),
-            (4096, High::MAX_LEN, 15374, 40056),
-            (16384, High::MAX_LEN, 52238, 148656),
-            (65536, High::MAX_LEN, 199694, 461288),
+            (32, High::MAX_LEN as usize, 145, 328),
+            (256, High::MAX_LEN as usize, 1041, 2544),
+            (1024, High::MAX_LEN as usize, 4113, 10168),
+            (4096, High::MAX_LEN as usize, 15374, 40056),
+            (16384, High::MAX_LEN as usize, 52238, 148656),
+            (65536, High::MAX_LEN as usize, 199694, 461288),
             // random sets with values < 65536
             (32, 65536, 99, 80),
             (256, 65536, 547, 528),
@@ -799,7 +857,7 @@ mod tests {
         ];
 
         for (count, max, expected_splinter, expected_roaring) in random_cases {
-            let name = if max == High::MAX_LEN {
+            let name = if max as u64 == High::MAX_LEN {
                 format!("random/{count}")
             } else {
                 format!("random/{count}/{max}")

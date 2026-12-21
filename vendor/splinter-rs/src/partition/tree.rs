@@ -31,7 +31,7 @@ use crate::{
 #[derive(Clone, Eq)]
 pub struct TreePartition<L: Level> {
     children: BTreeMap<Segment, L::Down>,
-    cardinality: usize,
+    cardinality: u64,
     _marker: std::marker::PhantomData<L>,
 }
 
@@ -57,16 +57,16 @@ impl<L: Level> TreePartition<L> {
 
     /// estimate the encoded size of a `TreePartition` based on the number of
     /// segments
-    pub fn estimate_encoded_size(segments: usize, cardinality: usize) -> usize {
-        let index_size = TreeIndexBuilder::<L>::encoded_size(segments);
+    pub fn estimate_encoded_size(segments: usize, cardinality: u64) -> u64 {
+        let index_size = TreeIndexBuilder::<L>::encoded_size(segments) as u64;
 
         let avg_cardinality_per_segment = cardinality as f64 / segments as f64;
         let per_segment_est =
-            VecPartition::<L::LevelDown>::encoded_size(avg_cardinality_per_segment as usize)
-                .min(BitmapPartition::<L::LevelDown>::ENCODED_SIZE);
+            VecPartition::<L::LevelDown>::encoded_size(avg_cardinality_per_segment as u64)
+                .min(BitmapPartition::<L::LevelDown>::ENCODED_SIZE as u64);
 
         // we add segments to account for the extra PartitionKind byte for each child
-        index_size + segments + (per_segment_est * segments)
+        index_size + segments as u64 + (per_segment_est * segments as u64)
     }
 }
 
@@ -106,7 +106,7 @@ impl<L: Level> Default for TreePartition<L> {
 }
 
 impl<L: Level> PartitionRead<L> for TreePartition<L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         self.cardinality
     }
 
@@ -121,7 +121,7 @@ impl<L: Level> PartitionRead<L> for TreePartition<L> {
             .is_some_and(|child| child.contains(value))
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         let (segment, value) = value.split();
 
         // First check if value is in the child for this segment
@@ -129,7 +129,7 @@ impl<L: Level> PartitionRead<L> for TreePartition<L> {
         let child_pos = child.position(value)?;
 
         // Then calculate the prefix cardinality
-        let prefix_cardinality: usize = self
+        let prefix_cardinality: u64 = self
             .children
             .range(..segment)
             .map(|(_, child)| child.cardinality())
@@ -138,7 +138,7 @@ impl<L: Level> PartitionRead<L> for TreePartition<L> {
         Some(prefix_cardinality + child_pos)
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         let (segment, value) = value.split();
         self.children
             .iter()
@@ -154,7 +154,7 @@ impl<L: Level> PartitionRead<L> for TreePartition<L> {
             .into_inner()
     }
 
-    fn select(&self, mut n: usize) -> Option<L::Value> {
+    fn select(&self, mut n: u64) -> Option<L::Value> {
         for (&segment, child) in self.children.iter() {
             let len = child.cardinality();
             if n < len {

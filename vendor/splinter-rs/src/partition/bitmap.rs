@@ -37,17 +37,37 @@ pub(crate) type BitmapWord = u32;
 #[derive(Clone, Eq)]
 pub struct BitmapPartition<L: Level> {
     bitmap: BitBox<BitmapWord, Lsb0>,
-    cardinality: usize,
+    cardinality: u64,
     _marker: std::marker::PhantomData<L>,
 }
 
 impl<L: Level> BitmapPartition<L> {
     /// The encoded size of a `BitmapPartition`
-    pub const ENCODED_SIZE: usize = L::MAX_LEN / 8;
+    pub const ENCODED_SIZE: usize = (L::MAX_LEN / 8) as usize;
+
+    /// Whether a bitmap of this level fits in a `BitSlice` on this target.
+    /// `bitvec` addresses at most `usize::MAX / 8` bits, so a 32-bit target
+    /// has no bitmap for the top level (2^32 bits, 512 MiB encoded).
+    pub const SUPPORTED: bool = L::MAX_LEN <= (usize::MAX >> 3) as u64;
+
+    /// The size to compare with the other representations when choosing one:
+    /// the encoded size, or a size that is never chosen where the bitmap is
+    /// not supported.
+    pub(crate) const SIZE_ESTIMATE: u64 = if Self::SUPPORTED {
+        Self::ENCODED_SIZE as u64
+    } else {
+        u64::MAX - 1
+    };
+
+    /// The number of bits in the bitmap
+    fn bit_len() -> usize {
+        assert!(Self::SUPPORTED, "bitmap is too large for this target");
+        L::MAX_LEN as usize
+    }
 
     /// The number of bits associated with each `Segment` contained by this
     /// `BitmapPartition`
-    pub const SEGMENT_SIZE: usize = L::MAX_LEN / 256;
+    pub const SEGMENT_SIZE: usize = (L::MAX_LEN / 256) as usize;
 
     #[inline]
     pub fn count_runs(&self) -> usize {
@@ -86,7 +106,7 @@ impl<L: Level> BitmapPartition<L> {
 impl<L: Level> Default for BitmapPartition<L> {
     fn default() -> Self {
         Self {
-            bitmap: bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN],
+            bitmap: bitbox![BitmapWord, Lsb0; 0; Self::bit_len()],
             cardinality: 0,
             _marker: std::marker::PhantomData,
         }
@@ -117,11 +137,11 @@ impl<L: Level> Encodable for BitmapPartition<L> {
 
 impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
     fn from_iter<I: IntoIterator<Item = L::Value>>(iter: I) -> Self {
-        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN];
+        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; Self::bit_len()];
         for v in iter {
             bitmap.set(v.as_(), true);
         }
-        let cardinality = bitmap.count_ones();
+        let cardinality = bitmap.count_ones() as u64;
         BitmapPartition {
             bitmap,
             cardinality,
@@ -131,10 +151,10 @@ impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
 }
 
 impl<L: Level> PartitionRead<L> for BitmapPartition<L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         debug_assert_eq!(
             self.bitmap.count_ones(),
-            self.cardinality,
+            self.cardinality as usize,
             "BUG: BitmapPartition cardinality not in sync"
         );
         self.cardinality
@@ -150,22 +170,22 @@ impl<L: Level> PartitionRead<L> for BitmapPartition<L> {
         *unsafe { self.bitmap.get_unchecked(value.as_()) }
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         self.contains(value).then(|| {
             let prefix = self.bitmap.get(0..value.as_());
-            prefix.unwrap().count_ones()
+            prefix.unwrap().count_ones() as u64
         })
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         let prefix = self.bitmap.get(0..=value.as_());
-        prefix.unwrap().count_ones()
+        prefix.unwrap().count_ones() as u64
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
+    fn select(&self, idx: u64) -> Option<L::Value> {
         self.bitmap
             .iter_ones()
-            .nth(idx)
+            .nth(usize::try_from(idx).ok()?)
             .map(L::Value::truncate_from)
     }
 
@@ -230,7 +250,7 @@ impl<L: Level> PartitionWrite<L> for BitmapPartition<L> {
             let range = (*range.start()).as_()..=(*range.end()).as_();
             let slice = self.bitmap.get_mut(range).unwrap();
             slice.fill(false);
-            self.cardinality = self.bitmap.count_ones();
+            self.cardinality = self.bitmap.count_ones() as u64;
         }
     }
 }
@@ -257,7 +277,7 @@ impl<L: Level> BitOrAssign<&BitmapPartition<L>> for BitmapPartition<L> {
     #[inline]
     fn bitor_assign(&mut self, rhs: &BitmapPartition<L>) {
         self.bitmap |= &rhs.bitmap;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -270,7 +290,7 @@ where
     #[inline]
     fn bitor_assign(&mut self, rhs: &BitSlice<T, O>) {
         self.bitmap |= rhs;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -278,7 +298,7 @@ impl<L: Level> BitAndAssign<&BitmapPartition<L>> for BitmapPartition<L> {
     #[inline]
     fn bitand_assign(&mut self, rhs: &BitmapPartition<L>) {
         self.bitmap &= &rhs.bitmap;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -291,7 +311,7 @@ where
     #[inline]
     fn bitand_assign(&mut self, rhs: &BitSlice<T, O>) {
         self.bitmap &= rhs;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -299,7 +319,7 @@ impl<L: Level> BitXorAssign<&BitmapPartition<L>> for BitmapPartition<L> {
     #[inline]
     fn bitxor_assign(&mut self, rhs: &BitmapPartition<L>) {
         self.bitmap ^= &rhs.bitmap;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -312,7 +332,7 @@ where
     #[inline]
     fn bitxor_assign(&mut self, rhs: &BitSlice<T, O>) {
         self.bitmap ^= rhs;
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -320,7 +340,7 @@ impl<L: Level> SubAssign<&BitmapPartition<L>> for BitmapPartition<L> {
     #[inline]
     fn sub_assign(&mut self, rhs: &BitmapPartition<L>) {
         self.bitmap &= !rhs.bitmap.clone();
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -333,7 +353,7 @@ where
     #[inline]
     fn sub_assign(&mut self, rhs: &BitSlice<T, O>) {
         self.bitmap &= (!BitBox::from_bitslice(rhs)).as_bitslice();
-        self.cardinality = self.bitmap.count_ones();
+        self.cardinality = self.bitmap.count_ones() as u64;
     }
 }
 
@@ -357,8 +377,8 @@ where
     fn cut(&mut self, rhs: &&BitSlice<T, O>) -> Self::Out {
         let intersection = self.bitmap.clone() & *rhs;
         self.bitmap &= !intersection.clone();
-        let intersection_cardinality = intersection.count_ones();
-        self.cardinality = self.bitmap.count_ones();
+        let intersection_cardinality = intersection.count_ones() as u64;
+        self.cardinality = self.bitmap.count_ones() as u64;
         Partition::Bitmap(BitmapPartition {
             bitmap: intersection,
             cardinality: intersection_cardinality,
@@ -386,7 +406,7 @@ where
         let mut bitvec = BitVec::new();
         bitvec.extend_from_bitslice(value);
         let bitmap = bitvec.into_boxed_bitslice();
-        let cardinality = bitmap.count_ones();
+        let cardinality = bitmap.count_ones() as u64;
         Self {
             bitmap,
             cardinality,
@@ -401,7 +421,7 @@ impl<L: Level> Extend<L::Value> for BitmapPartition<L> {
         for value in iter {
             self.bitmap.set(value.as_(), true);
         }
-        self.cardinality = self.bitmap.count_ones()
+        self.cardinality = self.bitmap.count_ones() as u64
     }
 }
 

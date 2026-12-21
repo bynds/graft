@@ -1929,78 +1929,91 @@ mod tests {
         assert!(pending.iter().all(|row| is_promoted(&storage, row)));
     }
 
-    /// A page set whose encoding stores a cardinality one less than the
-    /// pages it iterates: `{1..=10, 300, 301}`, iterated whole, with a
-    /// cardinality of 11. Built from a valid encoding with one cumulative
-    /// count lowered and the checksum footer recomputed, as a writer of
-    /// commit bytes could.
-    fn undercounted_pageset() -> PageSet {
+    /// Lowers by one the cardinality that `encoded`, an encoding that holds
+    /// the page set `{1..=10, 300, 301}`, stores for it, and recomputes the
+    /// page set's checksum, as a writer of these bytes could. Iterated
+    /// whole, the page set still yields 12 pages.
+    fn undercount_pageset(encoded: &mut [u8]) {
         use splinter_rs::CowSplinter;
         let valid =
             CowSplinter::<bytes::Bytes>::from(Splinter::from_iter((1u32..=10).chain([300, 301])))
                 .encode_to_bytes();
-        let mut body = valid[..valid.len() - 12].to_vec();
-        assert_eq!(body[43], 0x0b, "the encoding changed; find the count again");
-        body[43] -= 1;
+        let start = encoded
+            .windows(valid.len())
+            .position(|window| window == &valid[..])
+            .expect("the page set is stored as encoded");
+        let set = &mut encoded[start..start + valid.len()];
+        let body_len = valid.len() - 12;
+        assert_eq!(set[43], 0x0b, "the encoding changed; find the count again");
+        set[43] -= 1;
         let mut digest = crc64fast_nvme::Digest::new();
-        digest.write(&body);
-        body.extend_from_slice(&digest.sum64().to_le_bytes());
-        body.extend_from_slice(&valid[valid.len() - 4..]);
-        let set = PageSet::new(CowSplinter::from_bytes(bytes::Bytes::from(body)).unwrap());
-        assert_eq!(set.cardinality(), PageCount::new(11));
-        assert_eq!(set.iter().count(), 12);
-        set
+        digest.write(&set[..body_len]);
+        set[body_len..body_len + 8].copy_from_slice(&digest.sum64().to_le_bytes());
+        assert!(CowSplinter::from_bytes(bytes::Bytes::copy_from_slice(set)).is_err());
     }
 
-    /// An inline row whose page set iterates one page more than its stored
-    /// cardinality, with a leaf index and commit hash over the pages that
-    /// cardinality covers. The binding check must see the extra page: the
-    /// row is refused, not promoted, and opening the store does not panic.
-    #[test]
-    fn inline_row_with_undercounted_pageset_is_refused() {
+    /// Seeds an inline row for 12 pages whose leaf index and commit hash
+    /// cover the first 11, with `edit` applied to the stored bytes, and opens
+    /// the store. Opening must neither fail nor panic.
+    fn open_with_short_leaf_index(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut [u8]),
+    ) -> (FjallStorage, Commit) {
         use crate::core::CommitHashBuilder;
-        use std::panic::AssertUnwindSafe;
 
-        let dir = tempfile::tempdir().unwrap();
         let log = LogId::random();
-        let sid = SegmentId::random();
         let page = Page::test_filled(0x21);
-        let pageset = undercounted_pageset();
+        let pageset = PageSet::from(Splinter::from_iter((1u32..=10).chain([300, 301])));
         let page_count = PageCount::new(301);
         let mut builder = CommitHashBuilder::new(log.clone(), LSN::FIRST, page_count);
         for pageidx in pageset.iter().take(11) {
             builder.write_page(pageidx, &page);
         }
         let (hash, leaves) = builder.build_with_leaf_hashes().unwrap();
-        let commit = Commit::new(log.clone(), LSN::FIRST, page_count)
-            .with_segment_idx(Some(SegmentIdx::new(sid, pageset)))
+        let commit = Commit::new(log, LSN::FIRST, page_count)
+            .with_segment_idx(Some(SegmentIdx::new(SegmentId::random(), pageset)))
             .with_commit_hash(Some(hash))
             .with_leaf_hashes(leaves);
         {
-            let db = Database::builder(dir.path()).open().unwrap();
+            let db = Database::builder(dir).open().unwrap();
             seed_old_row(&db, &commit, &page);
+            let rows = db.keyspace("log", Default::default).unwrap();
+            let (key, value) = rows.iter().next().unwrap().into_inner().unwrap();
+            let mut value = value.to_vec();
+            edit(&mut value);
+            rows.insert(key, value).unwrap();
         }
-        let opened = std::panic::catch_unwind(|| FjallStorage::open(dir.path()));
+        let opened = std::panic::catch_unwind(|| FjallStorage::open(dir));
         let storage = opened
             .expect("opening the store panicked")
             .expect("opening the store failed");
-        assert!(
-            !storage
-                .read()
-                .commit_header(&commit.logref())
-                .unwrap()
-                .verified
-        );
+        (storage, commit)
+    }
+
+    /// Forks the snapshot of `commit` alone.
+    fn fork(storage: &FjallStorage, commit: &Commit) -> Result<Volume, FjallStorageErr> {
+        let lsns = LSN::FIRST..=LSN::FIRST;
+        let snapshot = Snapshot::new(commit.log.clone(), lsns, commit.page_count);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            storage.volume_from_snapshot(&snapshot, false)
+        }))
+        .expect("forking the row panicked")
+    }
+
+    /// The binding check must see the page the leaf index lacks: the row is
+    /// refused, not promoted.
+    #[test]
+    fn inline_row_with_short_leaf_index_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, commit) = open_with_short_leaf_index(dir.path(), |_| {});
+        let header = storage.read().commit_header(&commit.logref()).unwrap();
+        assert!(!header.verified);
         assert!(matches!(
             commit.verify_leaf_index(None),
             Err(LogicalErr::InvalidMerkleCommit { .. })
         ));
         // A fork rebinds the row and would store it verified: refused too.
-        let snapshot = Snapshot::new(log, LSN::FIRST..=LSN::FIRST, page_count);
-        let forked = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            storage.volume_from_snapshot(&snapshot, false)
-        }))
-        .expect("forking the row panicked");
+        let forked = fork(&storage, &commit);
         assert!(
             matches!(
                 forked,
@@ -2008,6 +2021,26 @@ mod tests {
                     LogicalErr::InvalidMerkleCommit { .. }
                 ))
             ),
+            "{forked:?}"
+        );
+    }
+
+    /// The same row, with a page set that claims the 11 pages the leaf index
+    /// covers but iterates 12. The page set decoder refuses it, so every
+    /// read of the row fails.
+    #[test]
+    fn inline_row_with_undercounted_pageset_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (storage, commit) = open_with_short_leaf_index(dir.path(), undercount_pageset);
+        let header = storage.read().commit_header(&commit.logref());
+        assert!(
+            matches!(header, Err(FjallStorageErr::DecodeErr(_))),
+            "{:?}",
+            header.map(|stored| stored.header)
+        );
+        let forked = fork(&storage, &commit);
+        assert!(
+            matches!(forked, Err(FjallStorageErr::DecodeErr(_))),
             "{forked:?}"
         );
     }

@@ -783,9 +783,6 @@ impl SegmentIdx {
                 return Err("page set is not strictly increasing from 1");
             }
             previous = value;
-            if !crate::core::pageset::SUPPORTS_LAST_PAGEIDX && value == u32::MAX {
-                return Err("page index u32::MAX is not supported on 32-bit targets");
-            }
             count += 1;
             if count > max_pages {
                 return Err("page set is too large");
