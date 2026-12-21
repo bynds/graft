@@ -226,7 +226,7 @@ fn fetch_boundary_survives_reopen_without_a_volume() {
     let fixture = Fixture::new();
     let (writer, volume) = fixture.peer(false);
     Fixture::push_page(&writer, &volume, 1);
-    let path = tempfile::tempdir().unwrap();
+    let path = graft::testutil::tempdir().unwrap();
     {
         let reader = fixture.runtime(Arc::new(FjallStorage::open(path.path()).unwrap()), false);
         reader.fetch_log(fixture.log.clone(), None, None).unwrap();
@@ -1446,7 +1446,7 @@ fn push_across_hiding_truncate_control_without_intermediate_push() {
 
 /// A filesystem remote in a fresh directory, with the given commit size limit.
 fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = graft::testutil::tempdir().unwrap();
     let remote = RemoteConfig::Fs {
         root: dir.path().to_str().unwrap().into(),
     }

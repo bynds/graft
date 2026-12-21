@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
-description = "In-memory stand-in for the subset of the fjall 3.x API that Graft uses. Used only on wasm targets."
+description = "In-memory test double for the subset of the fjall 3.x API that Graft uses"
 
 [dependencies]
 bytes = { workspace = true }

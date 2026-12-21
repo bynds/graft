@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Runs the same operations on the local store natively and on wasm32-wasip1
+# and compares digests of its contents, then lets each build continue the
+# store the other one wrote.
+#
+# usage: tasks/wasm/store-diff [seeds] [steps]
+# WASM_PROFILE selects the cargo profile of the module (dev or release).
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+seeds="${1:-4}"
+steps="${2:-600}"
+profile="${WASM_PROFILE:-dev}"
+dir="$([ "$profile" = dev ] && echo debug || echo "$profile")"
+
+cargo build -q -p graft-store-check
+cargo build -q -p graft-store-check --target wasm32-wasip1 --profile "$profile"
+work="$(mktemp -d "$PWD/target/store-diff.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+
+native() { target/debug/graft-store-check run "$@"; }
+wasm() { tasks/wasm/runner "target/wasm32-wasip1/$dir/graft-store-check.wasm" run "$@"; }
+
+check_seed() {
+  local seed="$1" d="$work/$1" more=$((steps * 2))
+  mkdir "$d"
+  { native "$d/native" "$seed" "$steps"; wasm "$d/native" "$seed" "$more"; } > "$d/native-then-wasm"
+  { wasm "$d/wasm" "$seed" "$steps"; native "$d/wasm" "$seed" "$more"; } > "$d/wasm-then-native"
+  if ! diff "$d/native-then-wasm" "$d/wasm-then-native"; then
+    echo "seed $seed: native and wasm differ"
+    return 1
+  fi
+  if ! grep -q "compactions ran" "$d/wasm-then-native"; then
+    echo "seed $seed: nothing was compacted; run more steps"
+    return 1
+  fi
+  echo "seed $seed: $(grep -c '^step' "$d/wasm-then-native") digests over $more steps equal"
+}
+
+pids=()
+for seed in $(seq 1 "$seeds"); do
+  check_seed "$seed" &
+  pids+=($!)
+done
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+exit "$status"

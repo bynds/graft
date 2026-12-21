@@ -46,7 +46,14 @@ for mode in hydrate lazy; do
   run_reader "$work/remote" "$log" "$mode"
 done
 
-echo "== wasm reader: write side (push and Runtime::new are refused)"
+echo "== wasm reader: the local store persists"
+rm -rf "$work/store" && mkdir -p "$work/store"
+GRAFT_STORE="$work/store" run_reader "$work/remote" "$log" hydrate
+# The pages come from the store now: this copy of the remote has no segments.
+rm -rf "$work/no-segments" && cp -r "$work/remote" "$work/no-segments" && rm -r "$work/no-segments/segments"
+GRAFT_STORE="$work/store" run_reader "$work/no-segments" "$log" lazy
+
+echo "== wasm reader: write side (push and autosync are refused)"
 run_reader "$work/remote" "$log" probe
 
 echo "== wasm reader: a remote directory that is not preopened is refused"

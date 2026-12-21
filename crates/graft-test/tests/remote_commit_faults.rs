@@ -279,7 +279,7 @@ fn retry_after_segment_upload_uses_fresh_segment() {
     use graft::{core::lsn::LSN, remote::RemoteConfig};
     use std::{fs, sync::Arc};
     graft_test::ensure_test_env();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = graft::testutil::tempdir().unwrap();
     let remote = RemoteConfig::Fs {
         root: dir.path().to_str().unwrap().to_owned(),
     }

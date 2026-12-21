@@ -247,7 +247,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             Fixture {
-                dir: tempfile::tempdir().unwrap(),
+                dir: crate::testutil::tempdir().unwrap(),
                 bytes_read: Arc::default(),
             }
         }

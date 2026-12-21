@@ -1,10 +1,13 @@
-use std::{panic::AssertUnwindSafe, sync::Arc, thread::JoinHandle, time::Duration};
+#[cfg(not(target_family = "wasm"))]
+use std::{panic::AssertUnwindSafe, thread::JoinHandle};
+use std::{sync::Arc, time::Duration};
 
 use crate::core::{
     LogId, PageCount, PageIdx, VolumeId, checksum::Checksum, commit::Commit, logref::LogRef,
     lsn::LSN, page::Page, pageset::PageSet,
 };
 use bytestring::ByteString;
+#[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
 use tokio::runtime::Handle;
 #[cfg(not(target_family = "wasm"))]
@@ -42,7 +45,8 @@ struct RuntimeInner {
     require_leaf_hashes: bool,
     /// Present when this Runtime owns its Tokio runtime. Dropped after the
     /// fields above, when the last clone of the Runtime is dropped.
-    _driver: Option<Driver>,
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    driver: Option<Driver>,
 }
 
 /// A Tokio runtime owned by a Graft [`Runtime`], driven by its own thread.
@@ -58,12 +62,14 @@ struct RuntimeInner {
 /// inside a Tokio runtime context. There a join could block a runtime worker,
 /// or deadlock when the dropping thread is one of the blocking threads the
 /// driver waits for, so the driver thread is left to finish on its own.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Driver {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl Driver {
     fn start() -> std::io::Result<(Handle, Driver)> {
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
@@ -90,6 +96,26 @@ impl Driver {
     }
 }
 
+/// A Tokio runtime owned by a Graft [`Runtime`] on a target without threads.
+/// Nothing drives it in the background: each synchronous call drives it, with
+/// its timers and any task spawned on it, until that call is done.
+#[cfg(target_family = "wasm")]
+#[derive(Debug)]
+struct Driver {
+    tokio_rt: tokio::runtime::Runtime,
+}
+
+#[cfg(target_family = "wasm")]
+impl Driver {
+    fn start() -> std::io::Result<(Handle, Driver)> {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok((tokio_rt.handle().clone(), Driver { tokio_rt }))
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 impl Drop for Driver {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown.take() {
@@ -116,28 +142,24 @@ impl Runtime {
     ///
     /// # wasm
     ///
-    /// Always fails on wasm targets: they cannot spawn the driver thread.
-    /// Use [`Runtime::new_with_driven_handle`] there.
+    /// wasm targets have one thread, so there the Tokio runtime is driven by
+    /// the calling thread, for the duration of each synchronous call. Between
+    /// calls nothing runs. `autosync` needs a background task and is refused
+    /// with an `Unsupported` error; pass `None`.
     pub fn new(
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
-        let (handle, driver) = Driver::start().map_err(|err| {
-            if cfg!(target_family = "wasm") {
-                std::io::Error::new(
-                    err.kind(),
-                    format!(
-                        "Runtime::new needs a dedicated thread to drive its Tokio runtime, \
-                         and wasm targets cannot spawn one ({err}). Build a current-thread \
-                         Tokio runtime and use Runtime::new_with_driven_handle instead"
-                    ),
-                )
-            } else {
-                err
-            }
-        })?;
+        if cfg!(target_family = "wasm") && autosync.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "autosync needs a background thread, which wasm targets do not have; \
+                 call volume_pull and volume_push instead",
+            ));
+        }
+        let (handle, driver) = Driver::start()?;
         Ok(Self::start(
             handle,
             Some(driver),
@@ -165,16 +187,16 @@ impl Runtime {
     ///
     /// # wasm
     ///
-    /// This is the only constructor that works on wasm targets
-    /// (`wasm32-wasip1`, see `docs/wasm.md`). There is one thread, so pass
-    /// the handle of a current-thread Tokio runtime and call Graft from
-    /// outside that runtime's `block_on`: each synchronous call then drives
-    /// its own future to completion on the calling thread.
+    /// Prefer [`Runtime::new`], which works on `wasm32-wasip1` too (see
+    /// `docs/wasm.md`). There is one thread, so call Graft from outside the
+    /// runtime's `block_on`: each synchronous call then drives its own future
+    /// on the calling thread. A handle does not drive the runtime's timers,
+    /// so a call that waits for one never returns; an owned runtime does.
     ///
     /// What works: opening volumes, [`Runtime::volume_pull`],
     /// [`Runtime::fetch_log`], [`Runtime::snapshot_hydrate`],
     /// [`Runtime::verify_snapshot_commit_hashes`], reading pages (cached or
-    /// fetched on demand), and local writes to the in-memory store.
+    /// fetched on demand), and local writes.
     ///
     /// What does not: [`Runtime::volume_push`] returns
     /// [`LogicalErr::PushUnsupported`]. `autosync` is **ignored** (a warning
@@ -232,7 +254,7 @@ impl Runtime {
                 storage,
                 remote,
                 require_leaf_hashes,
-                _driver: driver,
+                driver,
             }),
         }
     }
@@ -249,6 +271,8 @@ impl Runtime {
     /// - On Graft's own runtime when it is a current-thread runtime, blocking
     ///   would panic (or deadlock), so return
     ///   [`LogicalErr::BlockingCallInsideRuntime`].
+    /// - On wasm there is no other thread that could run the future, so a
+    ///   call inside any Tokio runtime is refused the same way.
     ///
     /// A panic inside `future` is resumed on the caller's thread.
     fn block_on<F>(&self, future: F) -> Result<F::Output>
@@ -258,11 +282,27 @@ impl Runtime {
     {
         let graft = &self.inner.tokio;
         let Ok(ambient) = Handle::try_current() else {
+            #[cfg(target_family = "wasm")]
+            if let Some(driver) = &self.inner.driver {
+                return Ok(driver.tokio_rt.block_on(future));
+            }
             return Ok(graft.block_on(future));
         };
-        // `block_in_place` needs Tokio's `rt-multi-thread`, which does not
-        // exist on wasm; there every runtime is current-thread.
-        #[cfg(not(target_family = "wasm"))]
+        self.block_on_from_runtime(&ambient, future)
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn block_on_from_runtime<F: Future>(&self, _ambient: &Handle, _future: F) -> Result<F::Output> {
+        Err(LogicalErr::BlockingCallInsideRuntime.into())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn block_on_from_runtime<F>(&self, ambient: &Handle, future: F) -> Result<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let graft = &self.inner.tokio;
         if ambient.runtime_flavor() == RuntimeFlavor::MultiThread {
             return Ok(tokio::task::block_in_place(|| graft.block_on(future)));
         }
@@ -609,6 +649,7 @@ mod tests {
     };
 
     /// Drives a current-thread runtime until `thread` finishes, then joins it.
+    #[cfg(not(target_family = "wasm"))]
     fn drive_until_finished(
         tokio_rt: &tokio::runtime::Runtime,
         thread: std::thread::JoinHandle<()>,
@@ -621,6 +662,7 @@ mod tests {
         thread.join().unwrap();
     }
 
+    #[cfg(not(target_family = "wasm"))] // spawns threads
     #[test]
     fn runtime_sanity() {
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
@@ -849,6 +891,7 @@ mod tests {
     /// The test proves the pull reached the lock (it holds a reference to
     /// the volume's mutex), stays pending while the holder sleeps on its
     /// timer, and completes only after the holder releases the lock.
+    #[cfg(not(target_family = "wasm"))] // spawns threads
     #[test]
     fn sync_pull_waits_for_suspended_lock_holder() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -922,12 +965,13 @@ mod tests {
     /// appear. The volume's sync lock stays held until it has: nothing (here,
     /// a delete) acts on the volume meanwhile. Afterwards the pending record
     /// is recovered as after a crash.
+    #[cfg(not(target_family = "wasm"))] // spawns threads
     #[test]
     fn runtime_drop_keeps_volume_locked_until_publication_ends() {
         use crate::{LogicalErr, core::lsn::LSN, local::fjall_storage::FjallStorageErr, pageidx};
         use std::sync::{Mutex, mpsc};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let remote = Arc::new(
             RemoteConfig::Fs {
                 root: dir.path().to_str().unwrap().into(),
@@ -995,6 +1039,50 @@ mod tests {
         assert_eq!(volume.sync().unwrap().remote, LSN::FIRST);
     }
 
+    /// Without threads, `Runtime::new` drives its Tokio runtime inside each
+    /// call: a call that waits for a timer completes, and background work is
+    /// refused instead of never running.
+    #[cfg(target_family = "wasm")]
+    #[test]
+    fn owned_runtime_works_without_threads() {
+        use crate::{GraftErr, LogicalErr};
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let refused = Runtime::new(
+            remote.clone(),
+            storage.clone(),
+            Some(Duration::from_secs(1)),
+            false,
+        );
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+
+        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+        runtime.volume_pull(vid.clone()).unwrap();
+        let start = std::time::Instant::now();
+        let spawned = runtime
+            .block_on(async {
+                let task = tokio::spawn(async {
+                    sleep(Duration::from_millis(20)).await;
+                    7
+                });
+                task.await.unwrap()
+            })
+            .unwrap();
+        assert_eq!(spawned, 7);
+        assert!(start.elapsed() >= Duration::from_millis(20));
+
+        let other = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let nested = other.block_on(async { runtime.volume_pull(vid.clone()) });
+        assert!(matches!(
+            nested,
+            Err(GraftErr::Logical(LogicalErr::BlockingCallInsideRuntime))
+        ));
+    }
+
     /// A synchronous call made from inside the current-thread runtime that
     /// Graft runs on returns an error instead of panicking.
     #[test]
@@ -1031,6 +1119,7 @@ mod tests {
     /// Synchronous calls work from inside a Tokio runtime other than the one
     /// Graft owns: from a current-thread runtime's scheduler and blocking
     /// pool, and from a multi-thread runtime's workers.
+    #[cfg(not(target_family = "wasm"))] // spawns threads
     #[test]
     fn sync_call_inside_other_runtime_succeeds() {
         use crate::{core::VolumeId, pageidx};
@@ -1091,6 +1180,7 @@ mod tests {
     /// `volume_pull`, `volume_push` and autosync's pull each take the
     /// volume's sync lock: while the test holds it, none of them proceeds,
     /// and each completes once it is released.
+    #[cfg(not(target_family = "wasm"))] // spawns threads
     #[test]
     fn push_and_pull_take_the_volume_sync_lock() {
         use crate::{core::lsn::LSN, pageidx};

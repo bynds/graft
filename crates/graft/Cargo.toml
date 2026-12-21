@@ -23,6 +23,7 @@ bytestring = { workspace = true }
 # Only for the `fuzzing` feature; splinter-rs already depends on it.
 crc64fast-nvme = { version = "1.2.1", optional = true }
 circular-buffer = { workspace = true }
+fjall = { workspace = true }
 foldhash = { workspace = true }
 futures = { workspace = true }
 hashbrown = { workspace = true }
@@ -46,21 +47,16 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 zerocopy = { workspace = true }
 zstd = { workspace = true }
 
-# Native: the real fjall LSM tree, S3 + filesystem OpenDAL services, multi-thread Tokio.
+# Native: S3 + filesystem OpenDAL services, multi-thread Tokio.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-fjall = { workspace = true }
 opendal = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
-# wasm (wasm32-wasip1, see docs/wasm.md): fjall is replaced by an in-memory
-# stand-in with the same API surface (aliased to `fjall` with `extern crate`
-# in lib.rs; cargo does not allow one dependency name to have different
-# sources per target), and OpenDAL is limited to the always-on memory service
-# plus the std::fs based service in `remote::wasi_fs`. No reqwest, rustls or
-# tokio fs.
+# wasm (wasm32-wasip1, see docs/wasm.md): OpenDAL is limited to the always-on
+# memory service plus the std::fs based service in `remote::wasi_fs`. No
+# reqwest, rustls or tokio fs.
 [target.'cfg(target_family = "wasm")'.dependencies]
-fjall-mem = { path = "../fjall-mem" }
 # No services, layers or TLS: only the always-on memory service and
 # raw::Access, on top of which `remote::wasi_fs` implements a read-only
 # std::fs service. Same revision as the workspace dependency.
@@ -73,8 +69,13 @@ toml = { workspace = true }
 assert_matches = { workspace = true }
 rand = { workspace = true }
 rs_merkle = { workspace = true }
-tokio = { workspace = true, features = ["full", "test-util"] }
 test-log = { workspace = true, features = ["trace"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "test-util"] }
 
 [[example]]
 name = "decode_abort"

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Runs one wasm32-wasip1 module, as cargo's target runner
+# (CARGO_TARGET_WASM32_WASIP1_RUNNER). The module gets the repository at its
+# own path, a private /tmp that is deleted afterwards, and the environment
+# variables that tests read.
+#
+# WASI_RUNTIME selects the host: wasmtime (the default) or node.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+case "${WASI_RUNTIME:-wasmtime}" in
+  wasmtime)
+    env_args=()
+    for name in RUST_BACKTRACE RUST_LOG PROPTEST_CASES; do
+      if [ -n "${!name:-}" ]; then env_args+=(--env "$name=${!name}"); fi
+    done
+    wasmtime run -W max-wasm-stack=8388608 --dir "$tmp::/tmp" --dir "$root" \
+      ${env_args[@]+"${env_args[@]}"} "$@"
+    ;;
+  node)
+    node --no-warnings "$root/tasks/wasm/run-node.mjs" "$tmp" "$root" "$@"
+    ;;
+  *)
+    echo "WASI_RUNTIME must be wasmtime or node" >&2
+    exit 1
+    ;;
+esac

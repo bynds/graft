@@ -27,7 +27,7 @@ fn read_upstream_data_from_fs_remote() {
     graft_test::ensure_test_env();
     // Written with origin/main at 7f15e461. Three pushes: write pages
     // AA/BB/CC, overwrite page 2 with DD, then truncate to two pages.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = graft::testutil::tempdir().unwrap();
     copy_tree(
         Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),

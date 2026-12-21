@@ -91,20 +91,40 @@ struct Keyspaces {
     meta: TypedKeyspace<ByteString, ()>,
 }
 
+/// The options for a keyspace that does not exist yet. An existing one keeps
+/// the options it was created with.
+fn keyspace_options() -> KeyspaceCreateOptions {
+    let options = KeyspaceCreateOptions::default();
+    // The memory of a wasm module never shrinks, and with one thread a full
+    // memtable is flushed by the write that filled it. fjall's default of
+    // 64 MiB for each keyspace would be a lot of both.
+    #[cfg(target_family = "wasm")]
+    let options = options.max_memtable_size(8 * 1024 * 1024);
+    options
+}
+
+/// Creates a temporary directory, deleted when the returned value is dropped.
+pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    // `std::env::temp_dir`, which tempfile uses, panics on WASI.
+    #[cfg(target_os = "wasi")]
+    return tempfile::tempdir_in(std::env::var_os("TMPDIR").unwrap_or_else(|| "/tmp".into()));
+    #[cfg(not(target_os = "wasi"))]
+    tempfile::tempdir()
+}
+
 impl Keyspaces {
     fn open(db: &fjall::Database) -> Result<Self, FjallStorageErr> {
         Ok(Self {
-            tags: TypedKeyspace::open(db, "tags", Default::default)?,
-            volumes: TypedKeyspace::open(db, "volumes", Default::default)?,
-            checkpoints: TypedKeyspace::open(db, "checkpoints", Default::default)?,
-            log_integrity: TypedKeyspace::open(db, "log_integrity", Default::default)?,
-            log: TypedKeyspace::open(db, "log", Default::default)?,
-            page_versions: TypedKeyspace::open(db, "page_versions", Default::default)?,
+            tags: TypedKeyspace::open(db, "tags", keyspace_options)?,
+            volumes: TypedKeyspace::open(db, "volumes", keyspace_options)?,
+            checkpoints: TypedKeyspace::open(db, "checkpoints", keyspace_options)?,
+            log_integrity: TypedKeyspace::open(db, "log_integrity", keyspace_options)?,
+            log: TypedKeyspace::open(db, "log", keyspace_options)?,
+            page_versions: TypedKeyspace::open(db, "page_versions", keyspace_options)?,
             pages: TypedKeyspace::open(db, "pages", || {
-                KeyspaceCreateOptions::default()
-                    .with_kv_separation(Some(KvSeparationOptions::default()))
+                keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
-            meta: TypedKeyspace::open(db, "meta", Default::default)?,
+            meta: TypedKeyspace::open(db, "meta", keyspace_options)?,
         })
     }
 }
@@ -155,27 +175,47 @@ impl Debug for FjallStorage {
 impl FjallStorage {
     /// Opens the store at `path`, creating it if it does not exist.
     ///
+    /// A store has one owner. Opening it while it is open, in this process or
+    /// another, fails with [`fjall::Error::Locked`].
+    ///
     /// # wasm
     ///
-    /// On wasm targets the store is in memory (`fjall-mem`): **`path` is
-    /// ignored, every call returns a new empty store, and nothing is
-    /// persisted**. Volumes, pulled commits, cached pages and local writes
-    /// are lost when the store is dropped. Prefer
-    /// [`FjallStorage::open_temporary`] there, which says what happens.
+    /// `path` must lie in a directory the WASI host preopened, writable. WASI
+    /// has no file locks, so ownership is an owner file that exists while the
+    /// store is open. An instance that ends without dropping its store (the
+    /// module trapped, or its host was killed) leaves that file behind, and
+    /// the store then stays locked until the host, which alone can know that
+    /// no other instance uses it, calls [`FjallStorage::remove_stale_owner`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
-        Self::open_from_builder(Database::builder(path))
+        Self::open_from_builder(Self::builder(path))
     }
 
-    /// Opens a new, empty store that is discarded when it is dropped: a
-    /// temporary directory natively, memory on wasm targets.
-    pub fn open_temporary() -> Result<Self, FjallStorageErr> {
-        // wasm: the store is in memory and ignores its path, so don't touch
-        // the filesystem (a WASI host may not even preopen a temp directory).
+    fn builder<P: AsRef<Path>>(path: P) -> fjall::DatabaseBuilder<Database> {
+        let builder = Database::builder(path);
+        // Journals count against a browser's storage quota.
         #[cfg(target_family = "wasm")]
-        let path = std::path::PathBuf::from("/in-memory");
-        #[cfg(not(target_family = "wasm"))]
-        let path = tempfile::tempdir()?.keep();
-        Self::open_from_builder(Database::builder(path).temporary(true))
+        let builder = builder.max_journaling_size(2 * 64 * 1024 * 1024);
+        builder
+    }
+
+    /// Releases the store at `path` from an owner that no longer exists. See
+    /// [`FjallStorage::open`].
+    ///
+    /// Only call this when nothing else can have the store open. Two owners
+    /// corrupt it.
+    #[cfg(target_os = "wasi")]
+    pub fn remove_stale_owner<P: AsRef<Path>>(path: P) -> Result<(), FjallStorageErr> {
+        Ok(fjall::remove_stale_owner(path)?)
+    }
+
+    /// Opens a new, empty store in a temporary directory that is deleted when
+    /// the store is dropped.
+    ///
+    /// On wasm the directory is created in `$TMPDIR`, or `/tmp` if that is not
+    /// set, which the WASI host must have preopened.
+    pub fn open_temporary() -> Result<Self, FjallStorageErr> {
+        let path = tempdir()?.keep();
+        Self::open_from_builder(Self::builder(path).temporary(true))
     }
 
     fn open_from_builder(
@@ -1776,12 +1816,56 @@ mod tests {
     /// matches its commit hash is rewritten in the verified layout when the
     /// store is opened. Reads, hydrate and audit work, and a changed cached
     /// page is still detected.
+    /// Whether opening the store at `path` is refused because it is open.
+    fn is_locked(path: &std::path::Path) -> bool {
+        matches!(
+            FjallStorage::open(path),
+            Err(FjallStorageErr::FjallErr(fjall::Error::Locked))
+        )
+    }
+
+    /// A store has one owner on every target, and keeps what was written to
+    /// it when it is closed and opened again.
+    #[test]
+    fn store_has_one_owner_and_persists() {
+        let dir = crate::testutil::tempdir().unwrap();
+        let sid = SegmentId::random();
+        let page = Page::test_filled(0x42);
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        storage
+            .write_page(sid.clone(), PageIdx::FIRST, page.clone())
+            .unwrap();
+        assert!(is_locked(dir.path()));
+        drop(storage);
+
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        let read = storage.read().read_page(sid, PageIdx::FIRST).unwrap();
+        assert_eq!(read, Some(page));
+        assert!(is_locked(dir.path()));
+    }
+
+    /// WASI has no locks that end with their owner: a store whose owner
+    /// died stays locked until the host releases it.
+    #[cfg(target_os = "wasi")]
+    #[test]
+    fn stale_owner_must_be_removed() {
+        let dir = crate::testutil::tempdir().unwrap();
+        let storage = FjallStorage::open(dir.path()).unwrap();
+        storage
+            .write_page(SegmentId::random(), PageIdx::FIRST, Page::EMPTY)
+            .unwrap();
+        std::mem::forget(storage);
+        assert!(is_locked(dir.path()));
+        FjallStorage::remove_stale_owner(dir.path()).unwrap();
+        FjallStorage::open(dir.path()).unwrap();
+    }
+
     #[test]
     fn inline_row_is_promoted_after_first_check() {
         use crate::{remote::RemoteConfig, rt::runtime::Runtime, volume_reader::VolumeRead};
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let log = LogId::random();
         let sid = SegmentId::random();
         let pageidx = PageIdx::FIRST;
@@ -1825,7 +1909,7 @@ mod tests {
         use crate::{GraftErr, remote::RemoteConfig, rt::runtime::Runtime};
         use std::sync::Arc;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let log = LogId::random();
         let sid = SegmentId::random();
         let page = Page::test_filled(0x11);
@@ -1881,7 +1965,7 @@ mod tests {
     /// write batch; after that, a row in the old layout is no longer examined.
     #[test]
     fn inline_row_migration_resumes_and_runs_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let page = Page::test_filled(0x33);
         let commit = |log: &LogId| inline_commit(log, &SegmentId::random(), &page, &page);
         let done = commit(&LogId::random());
@@ -2004,7 +2088,7 @@ mod tests {
     /// refused, not promoted.
     #[test]
     fn inline_row_with_short_leaf_index_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let (storage, commit) = open_with_short_leaf_index(dir.path(), |_| {});
         let header = storage.read().commit_header(&commit.logref()).unwrap();
         assert!(!header.verified);
@@ -2030,7 +2114,7 @@ mod tests {
     /// read of the row fails.
     #[test]
     fn inline_row_with_undercounted_pageset_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let (storage, commit) = open_with_short_leaf_index(dir.path(), undercount_pageset);
         let header = storage.read().commit_header(&commit.logref());
         assert!(
@@ -2140,7 +2224,7 @@ mod tests {
 
     #[test]
     fn migrate_old_volume_and_commit_boundaries() -> Result<(), FjallStorageErr> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::testutil::tempdir()?;
         let volume_log = LogId::random();
         let commit_log = LogId::random();
         let legacy_log = LogId::random();
@@ -2471,7 +2555,7 @@ mod tests {
     /// the last such volume must not lose it.
     #[test]
     fn delete_preserves_legacy_volume_boundary() -> Result<(), FjallStorageErr> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::testutil::tempdir()?;
         let log = LogId::random();
         let mut volume = Volume::new_random();
         volume.remote = log.clone();

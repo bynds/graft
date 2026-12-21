@@ -1,7 +1,6 @@
-//! An in-memory stand-in for the subset of the `fjall` 3.x API that
-//! `graft::local::fjall_storage` uses, so that Graft can be built for targets
-//! (`wasm32-wasip1`) where the real fjall / lsm-tree cannot be. Graft aliases
-//! this crate to the name `fjall` on those targets; see `docs/wasm.md`.
+//! An in-memory implementation of the subset of the `fjall` 3.x API that
+//! `graft::local::fjall_storage` uses. A test double: `graft-store-check`
+//! compares the real fjall with it. Graft itself uses fjall on every target.
 //!
 //! Semantics kept from fjall:
 //! - keyspaces are ordered maps of byte-string keys (lexicographic order)
@@ -24,9 +23,7 @@
 //! the snapshot is dropped, twice the memory for its keys (values are
 //! reference counted and not copied). Later writes are in place until the
 //! next snapshot is taken. A write batch pays this once per keyspace it
-//! touches, not once per operation. This suits a read-mostly client with a
-//! small store; a workload that interleaves many snapshots and writes over a
-//! large keyspace would need a persistent (structurally shared) map instead.
+//! touches, not once per operation.
 
 use std::{
     collections::BTreeMap,
