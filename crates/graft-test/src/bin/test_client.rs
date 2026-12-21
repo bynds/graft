@@ -132,6 +132,8 @@ fn main_inner() -> Result<(), TestErr> {
     let dispatcher =
         AntithesisDispatch::try_load_boxed().unwrap_or_else(|| NoopDispatch::new_boxed());
     precept::init_boxed(dispatcher).expect("failed to setup precept");
+    // whatever runs this client restarts it
+    graft::fault::set_crash_mode(graft::fault::CrashMode::Exit);
 
     let args = Args::parse();
     let rootdir = args

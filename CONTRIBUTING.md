@@ -69,8 +69,8 @@ The easiest way to ensure everything works is to run the tests. This can be done
 ```bash
 # Test the whole workspace or an individual crate
 # cargo nextest run [-p <crate>] [-- <filter for a specific test name>]
-cargo nextest run
-cargo nextest run -p graft
+just test-rust
+cargo nextest run -p graft --features testutil
 cargo nextest run runtime_sanity
 
 # Run SQLite tests

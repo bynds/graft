@@ -76,7 +76,7 @@ jobs:
         run: just build-all
 
       - name: Test
-        run: cargo nextest run
+        run: just test-rust
 
       - name: Cargo doctests
         run: cargo test --doc
@@ -321,7 +321,7 @@ jobs:
         run: just build-all
 
       - name: macOS tests
-        run: cargo nextest run
+        run: just test-rust
 
       - name: macOS doctests
         run: cargo test --doc
@@ -481,11 +481,14 @@ jobs:
           echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum --check --strict
           tar zxf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$HOME/.cargo/bin"
 
+      # Two builds: graft-test turns on fault injection in graft.
       - name: Test with coverage
-        run: >-
-          cargo llvm-cov --no-report
-          --package graft --package graft-test --package fjall-mem --package graft-sqlite
-          --features graft/testutil
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --no-report \
+            --package graft --package fjall-mem --package graft-store-check \
+            --features graft/testutil,graft/fuzzing
+          cargo llvm-cov --no-report --package graft-test
 
       - name: Write the coverage report
         run: |
