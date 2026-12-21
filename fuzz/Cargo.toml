@@ -39,10 +39,12 @@ doc = false
 bench = false
 
 # This workspace does not inherit the repository root's `[patch]` section, so
-# it repeats it: the fuzzer must build the same vendored splinter-rs and
-# opendal-core as production (see ../vendor/README.md).
+# it repeats it: the fuzzer must build the same vendored crates as
+# production (see ../vendor/README.md).
 [patch.crates-io]
 splinter-rs = { path = "../vendor/splinter-rs" }
+fjall = { path = "../vendor/fjall" }
+lsm-tree = { path = "../vendor/lsm-tree" }
 
 [patch."https://github.com/apache/opendal"]
 opendal-core = { path = "../vendor/opendal-core" }

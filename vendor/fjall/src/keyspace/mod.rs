@@ -88,6 +88,9 @@ pub struct KeyspaceInner {
 
     pub(crate) worker_messager: flume::Sender<WorkerMessage>,
 
+    /// Set in inline maintenance mode: queue that is drained on the calling thread
+    pub(crate) inline_rx: Option<flume::Receiver<WorkerMessage>>,
+
     #[expect(unused)]
     lock_file: LockedFileGuard,
 }
@@ -315,6 +318,7 @@ impl Keyspace {
             config,
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
+            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
@@ -353,6 +357,7 @@ impl Keyspace {
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
+            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
             id: keyspace_id,
             name,
             config,
@@ -712,11 +717,32 @@ impl Keyspace {
     #[doc(hidden)]
     pub fn rotate_memtable_and_wait(&self) -> crate::Result<()> {
         if self.rotate_memtable()? {
+            if self.inline_rx.is_some() {
+                // No workers to wait for: do the work here
+                self.run_inline_maintenance()?;
+                return Ok(());
+            }
+
             self.supervisor.flush_manager.wait_for_empty();
 
             while self.tree.sealed_memtable_count() > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+        }
+        Ok(())
+    }
+
+    /// Runs queued flush/compaction/rotation work on the calling thread
+    /// (inline maintenance mode only; otherwise a no-op).
+    #[doc(hidden)]
+    pub fn run_inline_maintenance(&self) -> crate::Result<()> {
+        if let Some(rx) = &self.inline_rx {
+            crate::worker_pool::run_pending_inline(
+                rx,
+                &self.worker_messager,
+                &self.supervisor,
+                &self.stats,
+            )?;
         }
         Ok(())
     }
@@ -798,6 +824,12 @@ impl Keyspace {
     }
 
     pub(crate) fn local_backpressure(&self) -> bool {
+        if self.inline_rx.is_some() {
+            // Waiting would never end: this thread is the only one that can
+            // make progress. The caller runs the queued work instead.
+            return false;
+        }
+
         let mut throttled = false;
 
         let l0_run_count = self.tree.l0_run_count();
@@ -839,9 +871,17 @@ impl Keyspace {
         }
     }
 
+    pub(crate) fn maintenance_inline_or_poison(&self) {
+        if let Err(e) = self.run_inline_maintenance() {
+            log::error!("Inline maintenance failed: {e:?}");
+            self.is_poisoned.poison();
+        }
+    }
+
     fn maintenance(&self, memtable_size: u64) {
         self.check_memtable_rotate(memtable_size);
         self.local_backpressure();
+        self.maintenance_inline_or_poison();
     }
 
     #[doc(hidden)]

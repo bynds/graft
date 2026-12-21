@@ -169,6 +169,9 @@ pub use tx::optimistic::{
 };
 
 #[doc(hidden)]
+#[cfg(target_os = "wasi")]
+pub use locked_file::remove_stale_owner;
+
 pub use lsm_tree::{AbstractTree, AnyTree, Error as LsmError, TreeType};
 
 pub use lsm_tree::{

@@ -46,6 +46,7 @@ pub fn run(
 
     // NOTE: Throttle a bit to avoid a storm of compaction choice attempts
     // (in case of write throttling)
+    #[cfg(not(target_os = "wasi"))]
     std::thread::sleep(std::time::Duration::from_millis(1));
 
     #[expect(clippy::cast_possible_truncation)]

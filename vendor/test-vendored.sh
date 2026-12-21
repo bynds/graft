@@ -9,4 +9,6 @@ cd "$(dirname "$0")/$1"
 shift
 trap 'rm -f Cargo.lock' EXIT
 cp ../../Cargo.lock Cargo.lock
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-../../target/vendor}" cargo test "$@"
+# fjall must be tested with the vendored lsm-tree, as Graft uses it.
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-../../target/vendor}" cargo test \
+  --config 'patch.crates-io.lsm-tree.path="../lsm-tree"' "$@"

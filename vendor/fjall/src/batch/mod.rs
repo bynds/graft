@@ -178,6 +178,7 @@ impl WriteBatch {
             let memtable_size = keyspace.tree.active_memtable().size();
             keyspace.check_memtable_rotate(memtable_size);
             keyspace.local_backpressure();
+            keyspace.maintenance_inline_or_poison();
         }
 
         Ok(())

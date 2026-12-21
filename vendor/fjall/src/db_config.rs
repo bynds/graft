@@ -41,6 +41,10 @@ pub struct Config {
     /// Number of concurrent worker threads
     pub(crate) worker_threads: usize,
 
+    /// Run flush/compaction/journal maintenance on the calling thread
+    /// instead of in background workers (default on WASI)
+    pub(crate) inline_maintenance: bool,
+
     pub(crate) journal_compression_type: CompressionType,
 
     pub(crate) journal_compression_threshold: usize,
@@ -53,8 +57,11 @@ pub struct Config {
 const DEFAULT_CPU_CORES: usize = 4;
 
 fn get_open_file_limit() -> usize {
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "wasi")))]
     return 900;
+
+    #[cfg(target_os = "wasi")]
+    return 150;
 
     #[cfg(target_os = "windows")]
     return 400;
@@ -66,8 +73,15 @@ fn get_open_file_limit() -> usize {
 impl Config {
     /// Creates a new configuration
     pub fn new(path: &Path) -> Self {
-        let queried_cores = std::thread::available_parallelism().map(usize::from);
-        let worker_threads = queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES);
+        // WASI (preview1) has no threads: no workers, maintenance runs inline
+        #[cfg(target_os = "wasi")]
+        let (worker_threads, inline_maintenance) = (0, true);
+
+        #[cfg(not(target_os = "wasi"))]
+        let (worker_threads, inline_maintenance) = {
+            let queried_cores = std::thread::available_parallelism().map(usize::from);
+            (queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES), false)
+        };
 
         Self {
             path: absolute_path(path),
@@ -76,6 +90,7 @@ impl Config {
             max_write_buffer_size_in_bytes: None,
             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
             worker_threads,
+            inline_maintenance,
             // journal_recovery_mode: RecoveryMode::default(),
             manual_journal_persist: false,
 

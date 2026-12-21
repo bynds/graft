@@ -41,7 +41,30 @@ pub fn read_exact(file: &File, offset: u64, size: usize) -> std::io::Result<Slic
             bytes_read = file.seek_read(&mut builder, offset)?;
         }
 
-        #[cfg(not(any(unix, windows)))]
+        // WASI has no stable positioned read, so this seeks and reads. Only
+        // sound because there is one thread: the offset of the file is
+        // shared. A WASI read may return less than asked for, so loop.
+        #[cfg(target_os = "wasi")]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+
+            let mut file = file;
+            file.seek(SeekFrom::Start(offset))?;
+
+            let mut total = 0;
+            while total < size {
+                #[expect(clippy::indexing_slicing, reason = "total < size")]
+                match file.read(&mut builder[total..]) {
+                    Ok(0) => break,
+                    Ok(n) => total += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            bytes_read = total;
+        }
+
+        #[cfg(not(any(unix, windows, target_os = "wasi")))]
         {
             compile_error!("unsupported platform");
             unimplemented!();
@@ -143,7 +166,27 @@ pub fn rewrite_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 pub fn fsync_directory(path: &Path) -> std::io::Result<()> {
     let file = std::fs::File::open(path)?;
     debug_assert!(file.metadata()?.is_dir());
-    file.sync_all()
+
+    // std opens directories without the FD_SYNC right, so WASI runtimes that
+    // enforce rights (wasmtime) refuse to sync one with EBADF, and others do
+    // not support it at all. Any other error is a real one.
+    #[cfg(target_os = "wasi")]
+    let synced = file.sync_all().or_else(|e| {
+        const EBADF: i32 = 8;
+        const EINVAL: i32 = 28;
+        const EISDIR: i32 = 31;
+        const ENOSYS: i32 = 52;
+        const ENOTSUP: i32 = 58;
+        const ENOTCAPABLE: i32 = 76;
+        match e.raw_os_error() {
+            Some(EBADF | EINVAL | EISDIR | ENOSYS | ENOTSUP | ENOTCAPABLE) => Ok(()),
+            _ => Err(e),
+        }
+    });
+    #[cfg(not(target_os = "wasi"))]
+    let synced = file.sync_all();
+
+    synced
 }
 
 #[cfg(target_os = "windows")]

@@ -90,6 +90,20 @@ impl<O: Openable> Builder<O> {
         self
     }
 
+    /// Enables or disables inline maintenance.
+    ///
+    /// When enabled, pending flushes, compactions and journal maintenance are run
+    /// on the calling thread (after writes, and on open) instead of waiting for
+    /// background worker threads. Combine with `worker_threads_unchecked(0)`
+    /// to run without any threads.
+    ///
+    /// Default = false (true on WASI)
+    #[must_use]
+    pub fn inline_maintenance(mut self, flag: bool) -> Self {
+        self.inner.inline_maintenance = flag;
+        self
+    }
+
     /// Sets the upper limit for cached file descriptors.
     ///
     /// # Note

@@ -60,6 +60,33 @@ pub struct DatabaseInner {
     pub(crate) lock_file: LockedFileGuard,
 }
 
+/// Removes the journal that an interrupted creation of a database left behind,
+/// if there is one. Without it, creating the database again would fail.
+///
+/// A database without a version marker was never opened, so its journal cannot
+/// hold anything. This checks that instead of relying on it, and leaves the
+/// journal alone if it does, in which case creating the database fails.
+fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    // A journal may be preallocated: zeroes up to its size. Entries start
+    // with a non-zero tag.
+    let mut start = Vec::new();
+    file.take(4_096).read_to_end(&mut start)?;
+    if start.iter().any(|&byte| byte != 0) {
+        return Ok(());
+    }
+
+    log::warn!("Replacing the empty journal of a database whose creation was interrupted");
+    std::fs::remove_file(path)
+}
+
 impl Drop for DatabaseInner {
     fn drop(&mut self) {
         log::debug!("Dropping database");
@@ -843,6 +870,16 @@ impl Database {
             &db.active_thread_counter,
         )?;
 
+        if db.config.inline_maintenance {
+            // No workers: run work queued by recovery (flushes, compactions) now
+            crate::worker_pool::run_pending_inline(
+                &db.worker_pool.rx,
+                &db.worker_pool.sender,
+                &db.supervisor,
+                &db.stats,
+            )?;
+        }
+
         log::trace!("Database recovery successful");
 
         Ok(db)
@@ -862,6 +899,7 @@ impl Database {
         std::fs::create_dir_all(&keyspaces_folder_path)?;
 
         let active_journal_path = journal_folder_path.join("0.jnl");
+        remove_unused_journal(&active_journal_path)?;
         let journal = Journal::create_new(&active_journal_path)?.with_compression(
             config.journal_compression_type,
             config.journal_compression_threshold,
@@ -869,9 +907,16 @@ impl Database {
         let journal = Arc::new(journal);
 
         // NOTE: Lastly, fsync version marker, which contains the version
-        let mut marker = std::fs::File::create_new(config.path.join(VERSION_MARKER))?;
+        //
+        // A database is recovered if the marker exists and created otherwise, so
+        // it must appear complete or not at all: write it under another name.
+        let marker_path = config.path.join(VERSION_MARKER);
+        let temp_marker_path = marker_path.with_extension("tmp");
+        let mut marker = std::fs::File::create(&temp_marker_path)?;
         FormatVersion::V3.write_file_header(&mut marker)?;
         marker.sync_all()?;
+        drop(marker);
+        std::fs::rename(&temp_marker_path, &marker_path)?;
 
         // IMPORTANT: fsync folders on Unix
         fsync_directory(&keyspaces_folder_path)?;

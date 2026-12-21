@@ -173,6 +173,65 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
 
     log::trace!("Worker #{} got message: {item:?}", ctx.worker_id);
 
+    handle_message(ctx, item)
+}
+
+/// Runs all currently queued background work on the calling thread.
+///
+/// Used for the inline maintenance mode (no worker threads). Returns the number
+/// of messages handled. Re-entrant calls (e.g. a flush triggering a write) are no-ops.
+pub(crate) fn run_pending_inline(
+    rx: &flume::Receiver<WorkerMessage>,
+    sender: &flume::Sender<WorkerMessage>,
+    supervisor: &Supervisor,
+    stats: &Arc<Stats>,
+) -> crate::Result<usize> {
+    use std::cell::Cell;
+
+    thread_local! {
+        static RUNNING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    if RUNNING.with(Cell::get) {
+        return Ok(0);
+    }
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RUNNING.with(|r| r.set(false));
+        }
+    }
+
+    RUNNING.with(|r| r.set(true));
+    let _reset = Reset;
+
+    let ctx = WorkerState {
+        pool_size: 1,
+        worker_id: 0,
+        supervisor: supervisor.clone(),
+        rx: rx.clone(),
+        sender: sender.clone(),
+        stats: stats.clone(),
+    };
+
+    let mut handled = 0;
+
+    while let Ok(item) = rx.try_recv() {
+        log::trace!("Inline maintenance got message: {item:?}");
+
+        if matches!(item, WorkerMessage::Close) {
+            break;
+        }
+
+        handle_message(&ctx, item)?;
+        handled += 1;
+    }
+
+    Ok(handled)
+}
+
+fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool> {
     match item {
         WorkerMessage::Close => {
             return Ok(true);
@@ -305,6 +364,125 @@ mod tests {
                 "worker message should be compaction request",
             );
         }
+
+        Ok(())
+    }
+
+    /// Inline maintenance does everything background workers do, on the writing
+    /// thread: it flushes, compacts, and leaves a database that reopens, with
+    /// or without workers.
+    #[test]
+    fn inline_maintenance_flushes_and_compacts() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let options = || KeyspaceCreateOptions::default().max_memtable_size(16 * 1_024);
+        let value = |i: u32| format!("{i:0>1000}");
+
+        {
+            let db = Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .inline_maintenance(true)
+                .open()?;
+            assert_eq!(0, db.active_thread_counter.load(Relaxed));
+
+            let ks = db.keyspace("default", options)?;
+            for i in 0..1_000u32 {
+                ks.insert((i * 7 % 1_000).to_be_bytes(), value(i * 7 % 1_000))?;
+                assert!(ks.tree.sealed_memtable_count() < 4);
+                assert!(ks.tree.l0_run_count() < 20);
+            }
+            assert!(ks.tree.table_count() > 0);
+            assert!(db.compactions_completed() > 0);
+            assert!(db.worker_pool.rx.is_empty());
+
+            // batches run it as well
+            let tables = db.compactions_completed();
+            for i in 1_000..1_200u32 {
+                let mut batch = db.batch();
+                batch.insert(&ks, i.to_be_bytes(), value(i));
+                batch.commit()?;
+            }
+            assert!(db.compactions_completed() > tables);
+
+            ks.insert("x", "x")?;
+            ks.rotate_memtable_and_wait()?;
+            assert_eq!(0, ks.tree.sealed_memtable_count());
+            ks.remove("x")?;
+        }
+
+        for inline in [true, false] {
+            let builder = Database::builder(&folder);
+            let db = if inline {
+                builder.worker_threads_unchecked(0).inline_maintenance(true)
+            } else {
+                builder
+            }
+            .open()?;
+            let ks = db.keyspace("default", options)?;
+            assert_eq!(1_200, ks.iter().count());
+            for i in 0..1_200u32 {
+                assert_eq!(
+                    value(i).as_bytes(),
+                    &*ks.get(i.to_be_bytes())?.expect("should exist"),
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Work left in the queue when the database was closed is redone when it
+    /// is opened again.
+    #[test]
+    fn inline_maintenance_runs_recovered_work() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+
+        {
+            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
+            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+            ks.insert("a", "a")?;
+            assert!(ks.rotate_memtable()?);
+            assert_eq!(1, ks.tree.sealed_memtable_count());
+        }
+
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .inline_maintenance(true)
+            .open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        assert!(db.worker_pool.rx.is_empty());
+        assert_eq!(0, ks.tree.sealed_memtable_count());
+        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
+
+        Ok(())
+    }
+
+    /// A failure in inline maintenance poisons the database, as a crashed
+    /// worker does: the write that triggered it is already in the journal, but
+    /// no later write is accepted.
+    #[cfg(unix)]
+    #[test]
+    fn inline_maintenance_failure_poisons_database() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .inline_maintenance(true)
+            .open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        ks.insert("a", "a")?;
+
+        // A flush writes a table file; make that impossible.
+        let tables = ks.path().join("tables");
+        std::fs::remove_dir_all(&tables)?;
+        std::fs::write(&tables, "not a directory")?;
+        assert!(ks.rotate_memtable()?);
+        assert!(ks.run_inline_maintenance().is_err());
+
+        ks.rotate_memtable()?;
+        ks.insert("b", "b")?;
+        assert!(ks.rotate_memtable()?);
+        ks.insert("c", "c")?;
+        assert!(matches!(ks.insert("d", "d"), Err(crate::Error::Poisoned)));
+        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
 
         Ok(())
     }

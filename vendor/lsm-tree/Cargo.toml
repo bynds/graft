@@ -7,7 +7,9 @@
 #
 # If you are reading this file be aware that the original Cargo.toml
 # will likely look very different (and much more reasonable).
-# See Cargo.toml.orig for the original contents.
+#
+# Vendored copy (see ../README.md): the integration tests, which the release
+# leaves out, are included. The unused criterion dev-dependency is removed.
 
 [package]
 edition = "2021"
@@ -24,7 +26,7 @@ include = [
 autolib = false
 autobins = false
 autoexamples = false
-autotests = false
+autotests = true
 autobenches = false
 description = "A K.I.S.S. implementation of log-structured merge trees (LSM-trees/LSMTs)"
 homepage = "https://github.com/fjall-rs/lsm-tree"
@@ -109,10 +111,6 @@ version = "2.2.0"
 version = "0.8.15"
 features = ["xxh3"]
 
-[dev-dependencies.criterion]
-version = "0.8.0"
-features = ["html_reports"]
-
 [dev-dependencies.fs_extra]
 version = "1.3.0"
 
@@ -133,3 +131,9 @@ version = "0.2.18"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(coverage,coverage_nightly)"]
+
+# Third-party code: cargo caps the lints of registry crates, but not of path
+# dependencies.
+[lints.rust.warnings]
+level = "allow"
+priority = -1

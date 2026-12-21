@@ -1,8 +1,7 @@
 # Vendored crates
 
-Two third-party crates are kept here with small modifications that Graft
-needs to build for `wasm32-wasip1` (see [docs/wasm.md](../docs/wasm.md)).
-Both are wired in through `[patch]` in the root `Cargo.toml` (and repeated in
+Four third-party crates are kept here with modifications that Graft needs to
+run on `wasm32-wasip1` (see [docs/wasm.md](../docs/wasm.md)). They are wired in through `[patch]` in the root `Cargo.toml` (and repeated in
 `fuzz/Cargo.toml`, a separate workspace), so they replace the upstream crates
 on every target, not only on wasm.
 
@@ -97,6 +96,70 @@ services) come from the same git revision, pinned with `rev` in the root
 change both pins, replace this directory with the new `core/core`, and apply
 the patch again.
 
+## fjall and lsm-tree
+
+| | fjall | lsm-tree |
+|---|---|---|
+| Upstream | <https://github.com/fjall-rs/fjall> | <https://github.com/fjall-rs/lsm-tree> |
+| Version | 3.1.13, the crates.io release | 3.1.10, the crates.io release |
+| Commit | `cfcdce3ef8425c1877e45e9b3ab88ed667132d92` | `9812163ae144213b6bb576a147fda066e7ab4ab1` |
+| Licence | MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE` in each directory) | the same |
+| Modified | Yes: [`fjall.patch`](fjall.patch) | Yes: [`lsm-tree.patch`](lsm-tree.patch) |
+
+`tests/` and `test_fixture/` are not in the releases. They come from the
+commits above, whose `src/` equals that of the releases.
+
+**Why:** the releases need threads and file locks, which WASI preview 1 does
+not have, and do not compile for it.
+
+**What the patches change on WASI only:**
+
+- *No worker threads.* A database runs flushes, compactions and journal
+  maintenance on the thread that writes, before the write returns
+  (`run_pending_inline` in `worker_pool.rs`). So most writes cost a journal
+  append, and the one that fills a memtable pays for the flush and what
+  follows. Work that was still queued when an instance ended is done when the
+  database is opened again. An error in it poisons the database, as a crashed
+  worker does.
+- *An owner file instead of a file lock* (`locked_file.rs`). `lock.owner` is
+  created atomically when a database is opened and removed when it is closed;
+  opening fails with `Error::Locked` while it exists. After an unclean end
+  the host has to call `remove_stale_owner`.
+- Positioned reads seek and then read, in a loop. This is sound only because
+  there is one thread.
+- Syncing a directory ignores the errors of hosts that do not support it. All
+  other errors are reported.
+- Journals are not preallocated: a browser counts 64 MiB for each against the
+  storage quota.
+- Fewer cached file handles (150), and no throttling sleep after a
+  compaction.
+
+**What the patches change on every target:**
+
+- Creating a database can be interrupted at any point and repeated. The
+  release writes the version marker in place, last, but not atomically, and
+  refuses to replace its own empty journal, so a process killed while it
+  created a database left one that could never be opened. The marker is now
+  written under another name and renamed, and a leftover journal is replaced
+  if it holds no data.
+- `DatabaseBuilder::inline_maintenance` turns the inline mode on for tests. It
+  is off by default outside WASI.
+- `Cargo.toml` turns the integration tests on, silences lints (cargo does that
+  for registry crates but not for path dependencies) and drops lsm-tree's
+  unused `criterion` dev-dependency.
+
+The file formats are unchanged. `tasks/wasm/store-diff` runs the same
+operations natively and on wasm, compares the contents, and lets each build
+continue the store of the other.
+
+**Tests:** `vendor/test-vendored.sh fjall --all-features --lib --tests` and the
+same for `lsm-tree`.
+
+**Updating:** replace the directory with the new release, add `tests/` and
+`test_fixture/` from its commit, commit that, then apply the patch in a second
+commit. fjall pins a range of lsm-tree versions, so update both. Run the two
+suites, `tasks/wasm/store-diff` and `tasks/wasm/store-crash.mjs`.
+
 ## Regenerating the patches
 
 Each `.patch` file is the diff between the unmodified upstream files and the
@@ -105,11 +168,14 @@ files kept here. After changing a vendored source, regenerate them:
 ```sh
 mkdir /tmp/upstream
 cargo fetch
-cp -r ~/.cargo/registry/src/*/splinter-rs-0.12.1 /tmp/upstream/splinter-rs
+for crate in splinter-rs-0.12.1 fjall-3.1.13 lsm-tree-3.1.10; do
+  curl -fsSL "https://static.crates.io/crates/${crate%-*}/$crate.crate" | tar xz -C /tmp/upstream
+  mv "/tmp/upstream/$crate" "/tmp/upstream/${crate%-*}"
+done
 cp -r ~/.cargo/git/checkouts/opendal-*/06f088d/core/core /tmp/upstream/opendal-core
 vendor/regen-patches.sh /tmp/upstream
 ```
 
 To check a patch, apply it to the unmodified crate (`patch -p1` in a
-directory that holds the upstream `splinter-rs/` or `opendal-core/`) and
+directory that holds the upstream crate) and
 compare the result with the directory here.

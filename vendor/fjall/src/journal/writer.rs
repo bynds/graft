@@ -16,7 +16,13 @@ use std::{
 };
 
 // TODO: this should be a database configuration
+#[cfg(not(target_os = "wasi"))]
 pub const PRE_ALLOCATED_BYTES: u64 = 64 * 1_024 * 1_024;
+
+/// Browsers count the full length of a file against the storage quota of its
+/// origin, so journals start empty and grow there.
+#[cfg(target_os = "wasi")]
+pub const PRE_ALLOCATED_BYTES: u64 = 0;
 
 pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
 
