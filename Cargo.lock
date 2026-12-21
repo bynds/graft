@@ -1144,6 +1144,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "graft-web"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "fjall",
+ "graft",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.17",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
