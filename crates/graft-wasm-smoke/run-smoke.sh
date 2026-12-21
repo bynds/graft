@@ -9,10 +9,18 @@
 # CC_wasm32_wasip1, AR_wasm32_wasip1 and CFLAGS_wasm32_wasip1 yourself.
 # The native build needs libclang (LIBCLANG_PATH) for bindgen.
 #
+# SMOKE_PROFILE selects the cargo profile of the wasm modules: dev (the
+# default, with overflow checks) or release.
+#
 # usage: crates/graft-wasm-smoke/run-smoke.sh [workdir]
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="${1:-$(mktemp -d)}"
+profile="${SMOKE_PROFILE:-dev}"
+case "$profile" in
+  dev) wasm_dir=target/wasm32-wasip1/debug ;;
+  *) wasm_dir="target/wasm32-wasip1/$profile" ;;
+esac
 
 if [ -z "${CC_wasm32_wasip1:-}" ]; then
   : "${WASI_SDK:?set WASI_SDK to an extracted wasi-sdk, or set CC_wasm32_wasip1, AR_wasm32_wasip1 and CFLAGS_wasm32_wasip1}"
@@ -22,8 +30,8 @@ if [ -z "${CC_wasm32_wasip1:-}" ]; then
 fi
 
 cargo build -p graft-wasm-smoke --bin writer --bin splinter_xcheck
-cargo build -p graft-wasm-smoke --bin reader --bin splinter_xcheck --target wasm32-wasip1
-wasm=target/wasm32-wasip1/debug/reader.wasm
+cargo build -p graft-wasm-smoke --bin reader --bin splinter_xcheck --target wasm32-wasip1 --profile "$profile"
+wasm="$wasm_dir/reader.wasm"
 run_reader() {
   node --no-warnings crates/graft-wasm-smoke/run-wasi.mjs "$wasm" "$@"
 }
@@ -53,12 +61,12 @@ fi
 echo "== splinter 32-bit vs 64-bit encoding cross-check"
 target/debug/splinter_xcheck > "$work/xcheck-native.txt"
 node --no-warnings crates/graft-wasm-smoke/run-wasi-generic.mjs \
-  target/wasm32-wasip1/debug/splinter_xcheck.wasm > "$work/xcheck-wasm.txt"
+  "$wasm_dir/splinter_xcheck.wasm" > "$work/xcheck-wasm.txt"
 diff "$work/xcheck-native.txt" "$work/xcheck-wasm.txt" && echo "byte-identical"
 
 echo "== corruption harness"
-rm -rf "$work/known-panics"
-cargo run -q -p graft --features fuzzing --example fuzz_seeds -- --known-panics "$work/known-panics"
+rm -rf "$work/regressions"
+cargo run -q -p graft --features fuzzing --example fuzz_seeds -- --regressions "$work/regressions"
 python3 -I crates/graft-wasm-smoke/corrupt.py "$PWD/target/debug/writer" "$PWD/$wasm" "$work/corrupt" \
-  "$work/known-panics" "$PWD/fuzz/seeds/decode_commit"
+  "$work/regressions" "$PWD/fuzz/seeds/decode_commit"
 echo "== smoke test passed"

@@ -8,19 +8,18 @@ different page contents), then runs the wasm reader under node:wasi against
 A and against many corrupted copies of A, and tabulates the outcomes.
 
 Every file in each <commit-dir> is then served to the reader as a commit
-object of volume A. run-smoke.sh passes the inputs known to panic inside the
-page set decoder and the fuzz seed commits. The wasm reader is built with
-panic=abort, so a panic cannot be turned into an error there: the module
-traps. Either outcome fails closed; what must never happen is an accepted
-read.
+object of volume A. run-smoke.sh passes the inputs that once made decoding
+panic and the fuzz seed commits. The wasm reader is built with panic=abort, so
+a panic there traps the module and takes the client down: every trap is a
+failure, whatever the input.
 
 reader exit codes: 0 accepted and correct, 2 rejected, 1 accepted but WRONG
 data, 3 verified but an older head than written (log truncation). run-wasi.mjs
 exits with 134 when the wasm module trapped.
 
-Exits 1 if the pristine volume is not read correctly, if a single-bit flip
-makes the reader return wrong data, or if a served commit object is anything
-but rejected or a trap. Sections 2 and 3 are reported only: a deleted newest
+Exits 1 if the pristine volume is not read correctly, if any input traps the
+module, if a single-bit flip makes the reader return wrong data, or if a
+served commit object is anything but rejected. Sections 2 and 3 are reported only: a deleted newest
 commit, for one, verifies as the older state, which a fresh client cannot
 tell from the truth.
 """
@@ -46,6 +45,8 @@ def run(d, log, mode="hydrate"):
                        capture_output=True, text=True)
     last = (p.stdout.strip().splitlines() or [""])[-1]
     err = p.stderr.strip().splitlines()
+    if p.returncode == TRAP:
+        failures.append(f"the module trapped on {d} ({mode}): {err[-1] if err else ''}")
     return p.returncode, last, (err[0] if err else "")
 
 A, logA = make_volume("A", 0)
