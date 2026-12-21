@@ -2,10 +2,10 @@
 
 A commit fetched from object storage is untrusted. Production decodes it with
 `decode_untrusted_commit` (`crates/graft/src/remote.rs`): bilrost decoding,
-then `Commit::validate_untrusted`, inside `catch_unwind` because the page set
-library (splinter-rs) can panic on malformed data. `catch_unwind` does nothing
-when an embedder builds with `panic = "abort"`, so these targets look for any
-input that makes decoding or validation panic, hang or use too much memory.
+then `Commit::validate_untrusted`, inside `catch_unwind` as defence in depth.
+`catch_unwind` does nothing where panics abort, which includes every wasm
+target, so these targets look for any input that makes decoding or validation
+panic, hang or use too much memory.
 
 The targets call `graft::remote::fuzzing::decode_and_validate`, the body of
 `decode_untrusted_commit` without the `catch_unwind`, so a panic is a crash.
@@ -18,6 +18,7 @@ and check that it re-encodes to the same valid commit.
 |---|---|
 | `decode_commit` | Arbitrary bytes, decoded as a commit object. |
 | `decode_pageset` | A seed selector byte, a flag byte and a page set body. The harness appends a valid checksum footer to the body and puts it into a copy of a valid seed commit, so mutations get past the outer decoder and the checksum and reach the page set decoder. Flags drop the frames or leaf hashes, set the page count to the maximum, or keep the body's own footer. |
+| `pageset_model` | Two page set bodies and a list of operations. Every read of an accepted set, in encoded and owned form, and every operation on it must agree with a `BTreeSet`. |
 
 This crate is not a member of the repository workspace. It needs a nightly
 toolchain and `cargo-fuzz` (tested with 0.13.2).
@@ -50,14 +51,15 @@ $B/decode_pageset corpus/decode_pageset seeds/decode_pageset \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
     -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=4096
 
-# The known page set panics stop each decode_pageset worker within moments.
-# To look for anything else, list the known sites: a panic there ends the
-# input, a panic anywhere else still aborts.
-GRAFT_FUZZ_KNOWN_PANICS=codec/tree_ref.rs:73,codec/tree_ref.rs:74,codec/tree_ref.rs:75,partition/run.rs:46,src/segment.rs:91,src/segment.rs:94 \
-$B/decode_pageset corpus/decode_pageset_triage seeds/decode_pageset \
-    -artifact_prefix=artifacts/decode_pageset_triage/ -fork=2 \
+$B/pageset_model corpus/pageset_model seeds/pageset_model \
+    -artifact_prefix=artifacts/pageset_model/ -fork=3 \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
-    -max_total_time=1500 -timeout=10 -rss_limit_mb=2048 -max_len=4096
+    -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=4096
+
+# To look past a panic that is already triaged, list its site: a panic there
+# ends the input, a panic anywhere else still aborts.
+GRAFT_FUZZ_KNOWN_PANICS=codec/tree_ref.rs:73,partition/run.rs:46 \
+$B/decode_pageset corpus/decode_pageset seeds/decode_pageset
 ```
 
 To reproduce one input, run the target binary with the file as its only
@@ -77,12 +79,11 @@ A `decode_pageset` input becomes the commit production decodes through
 `graft::remote::fuzzing` are smaller: a commit holding only the page set
 (`0x15 len 0x09 len <page set>`, lengths as bilrost varints).
 
-New findings go into `REGRESSIONS` (fixed: rejected without a panic) or
-`KNOWN_PANICS` / `OVERFLOW_CHECK_PANICS` (still panic inside splinter-rs) in
-`crates/graft/src/remote/fuzzing.rs`. The tests
+New findings go into `REGRESSIONS`, or `PAGESET_REGRESSIONS` for the page set
+library, in `crates/graft/src/remote/fuzzing.rs`. The tests
 `fuzzing_regressions_rejected_without_panic` and
-`known_page_set_panics_are_contained` in `crates/graft/src/remote.rs` and the
-`decode_abort` example read those lists.
+`page_set_regressions_rejected_without_panic` in `crates/graft/src/remote.rs`,
+the `decode_abort` example and the wasm smoke test read those lists.
 
 ## The `panic = "abort"` check
 
@@ -90,9 +91,7 @@ New findings go into `REGRESSIONS` (fixed: rejected without a panic) or
 commits, the regression inputs and any directories given, with the
 production decoder, in a build where panics abort. It first checks that it
 was built that way and that a panic under `catch_unwind` really kills a copy
-of itself. It then checks that every known panicking input still kills a
-child copy of itself, so the list cannot silently go stale. CI runs it (job
-`decode-panic-abort`). Locally, optionally over a fuzz corpus:
+of itself. CI runs it (job `decode-panic-abort`). Locally, optionally over a fuzz corpus:
 
 ```sh
 CARGO_PROFILE_DEV_PANIC=abort cargo run -p graft --features fuzzing --example decode_abort -- \
@@ -127,7 +126,7 @@ timeout and no out-of-memory input.
 **Panics in splinter-rs 0.12.1 reachable from a commit object.** Every crash
 from both `decode_pageset` runs was replayed in a release build (no overflow
 checks, the production configuration) and grouped by panic site. Minimised
-inputs are in `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS`.
+inputs are in `PAGESET_REGRESSIONS`.
 
 | Site (splinter-rs `src/`) | Panic | Release build |
 |---|---|---|
@@ -143,8 +142,11 @@ structure checks pass. An attacker who can write a commit object can compute
 the checksum. Production turns each into `InvalidCommit` ("decoding
 panicked") through `catch_unwind`. In a build with `panic = "abort"` each of
 the first five aborts the process; the sixth aborts only if overflow checks
-are also on. None was fixed here: a check that prevents them is a full
-validation of the page set encoding, which is the decoder itself.
+are also on.
+
+They are fixed since: the vendored splinter-rs validates the whole encoding
+when it decodes a set and refuses each of these inputs with an error (see
+"Findings (2026-12-21)" and `../vendor/README.md`).
 
 **Fixed in this repository.**
 
