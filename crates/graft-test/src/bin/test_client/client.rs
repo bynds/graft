@@ -113,7 +113,7 @@ enum Workload {
     BankValidate,
 }
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     match main_inner() {
         Ok(()) => {
             tracing::info!("test client completed without error");
