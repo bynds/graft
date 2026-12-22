@@ -1,0 +1,150 @@
+//! `SQLite` settings that change how it uses locks, journals and pages. What
+//! Graft cannot do is refused when it is asked for.
+
+use graft::{
+    core::{PageIdx, page::Page},
+    volume_writer::VolumeWrite,
+};
+use graft_test::{GraftSqliteConn, GraftTestRuntime};
+use rusqlite::Connection;
+
+fn setup() -> (GraftTestRuntime, GraftSqliteConn, GraftSqliteConn) {
+    graft_test::ensure_test_env();
+    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let one = runtime.open_sqlite("main", None);
+    let two = runtime.open_sqlite("main", None);
+    (runtime, one, two)
+}
+
+fn count(conn: &Connection) -> u32 {
+    conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn text(conn: &Connection, sql: &str) -> rusqlite::Result<String> {
+    conn.query_row(sql, [], |row| row.get(0))
+}
+
+/// Commits, rollbacks and what other connections see, whatever is set.
+fn works(one: &Connection, two: &Connection, what: &str) {
+    one.execute_batch("DROP TABLE IF EXISTS t; CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);")
+        .unwrap();
+    assert_eq!(count(two), 2, "{what}");
+    // More than the cache holds, so pages are written before the rollback.
+    one.execute_batch(
+        "PRAGMA cache_size = 5; BEGIN;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+         INSERT INTO t SELECT randomblob(9000) FROM n;
+         ROLLBACK;",
+    )
+    .unwrap();
+    for conn in [one, two] {
+        assert_eq!(count(conn), 2, "{what}");
+        assert_eq!(
+            text(conn, "PRAGMA integrity_check").unwrap(),
+            "ok",
+            "{what}"
+        );
+    }
+    two.execute_batch("DELETE FROM t WHERE a = 1").unwrap();
+    assert_eq!(count(one), 1, "{what}");
+}
+
+#[test]
+fn rollback_journals_work() {
+    for mode in ["delete", "truncate", "persist", "memory"] {
+        let (runtime, one, two) = setup();
+        let answer = text(&one, &format!("PRAGMA journal_mode={mode}"));
+        assert_eq!(answer.unwrap(), mode);
+        works(&one, &two, mode);
+        runtime.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn unsupported_settings_are_refused() {
+    let refusals = [
+        ("PRAGMA journal_mode=WAL", "write-ahead"),
+        ("PRAGMA main.journal_mode = 'wal'", "write-ahead"),
+        ("PRAGMA journal_mode=off", "journal"),
+        ("PRAGMA locking_mode=EXCLUSIVE", "exclusive"),
+        ("PRAGMA page_size=8192", "4096"),
+        ("PRAGMA page_size=512", "4096"),
+        ("PRAGMA page_size=65536", "4096"),
+    ];
+    let (runtime, one, two) = setup();
+    for (sql, reason) in refusals {
+        let err = one.execute_batch(sql).unwrap_err().to_string();
+        assert!(err.contains(reason), "{sql}: {err}");
+    }
+    // Asking what is set, and setting the usual, is fine.
+    assert_eq!(text(&one, "PRAGMA journal_mode").unwrap(), "delete");
+    assert_eq!(text(&one, "PRAGMA locking_mode").unwrap(), "normal");
+    assert_eq!(text(&one, "PRAGMA locking_mode=normal").unwrap(), "normal");
+    one.execute_batch("PRAGMA page_size=4096").unwrap();
+    works(&one, &two, "after refusals");
+    runtime.shutdown().unwrap();
+}
+
+/// A commit fails because the volume changed underneath it. The next
+/// transaction must not find it locked.
+#[test]
+fn a_failed_commit_releases_the_lock() {
+    let (runtime, one, two) = setup();
+    works(&one, &two, "before");
+    one.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (3);")
+        .unwrap();
+
+    // Someone who does not use SQLite's locks.
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let mut writer = runtime.volume_writer(vid).unwrap();
+    writer
+        .write_page(PageIdx::must_new(1000), Page::test_filled(1))
+        .unwrap();
+    writer.commit().unwrap();
+
+    let err = one.execute_batch("COMMIT").unwrap_err();
+    println!("{err}");
+    let _ = one.execute_batch("ROLLBACK");
+    assert_eq!(count(&one), 1);
+    for conn in [&two, &one] {
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (4); COMMIT;")
+            .unwrap();
+    }
+    assert_eq!(count(&one), 3);
+    runtime.shutdown().unwrap();
+}
+
+/// The settings also arrive in ways that no pragma of the main database shows.
+#[test]
+fn unsupported_files_are_refused() {
+    let (mut runtime, one, two) = setup();
+    works(&one, &two, "before");
+    let vfs = runtime.ensure_vfs().to_owned();
+
+    let plain = Connection::open_in_memory().unwrap();
+    plain
+        .execute_batch("PRAGMA page_size=8192; CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+        .unwrap();
+    let into = format!("VACUUM INTO 'file:copy?vfs={vfs}'");
+    plain.execute_batch(&into).unwrap_err();
+    let plain = Connection::open_in_memory().unwrap();
+    plain
+        .execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1);")
+        .unwrap();
+    plain.execute_batch(&into.replace("copy", "copy2")).unwrap();
+
+    plain
+        .execute_batch(&format!("ATTACH 'file:copy2?vfs={vfs}' AS other"))
+        .unwrap();
+    // Not asked of the attached database, but applied to it.
+    let _ = plain.execute_batch("PRAGMA journal_mode=wal");
+    let _ = plain.execute_batch("INSERT INTO other.t VALUES (2)");
+    drop(plain);
+    let copy = runtime.open_sqlite("copy2", None);
+    assert_eq!(text(&copy, "PRAGMA integrity_check").unwrap(), "ok");
+    assert_eq!(text(&copy, "PRAGMA journal_mode").unwrap(), "delete");
+    copy.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    works(&one, &two, "after");
+    runtime.shutdown().unwrap();
+}

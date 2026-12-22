@@ -40,6 +40,9 @@ pub enum ErrCtx {
     #[error("Invalid lock transition")]
     InvalidLockTransition,
 
+    #[error("Graft does not support {0}")]
+    Unsupported(&'static str),
+
     #[error("Invalid volume state")]
     InvalidVolumeState,
 
@@ -109,6 +112,7 @@ pub struct GraftVfs {
 }
 
 impl GraftVfs {
+    /// The VFS keeps `runtime` for as long as it is registered.
     pub fn new(runtime: Runtime) -> Self {
         Self { runtime, locks: Default::default() }
     }
