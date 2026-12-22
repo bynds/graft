@@ -1,8 +1,11 @@
 # Graft on WebAssembly
 
 Graft builds for one WebAssembly target, `wasm32-wasip1`, with the same storage
-engine and formats as natively. A native and a wasm client can share a bucket,
-and either can open the local files of the other.
+engine and formats as natively. A native and a wasm client can share a remote,
+and either can open the local files of the other. That is tested on a remote in
+a directory. In a bucket it is not: natively Graft talks to S3 through OpenDAL,
+in a browser through a client of its own (`crates/graft/src/remote/s3.rs`), and
+no test has the two on one bucket yet.
 
 It runs in two places:
 
@@ -52,8 +55,11 @@ Tested with Playwright 1.63.0, on Linux, on every push:
 Needed are the origin private file system with synchronous access handles, the
 Web Locks API, module workers and a secure context (`https` or `localhost`).
 Without one of them, `Graft.open` fails with `unsupported`. No special headers
-are needed: the client does not use `SharedArrayBuffer`. Browsers on phones are
-not tested.
+are needed: the client does not use `SharedArrayBuffer`.
+
+WebKit here is Playwright's build of it for Linux. **Safari itself, on macOS or
+iOS, and every browser on a phone are not tested.** The package is also **not
+published** to a registry: build it from this repository, see Building.
 
 ### Credentials
 
@@ -71,7 +77,14 @@ credentials: async ({ reason }) => ({
 - `reason` is `initial`, `expiring` when the last ones expire within two minutes,
   or `rejected` when the bucket refused them as expired or unknown. After
   `rejected` it must return others.
-- One call runs at a time, and requests wait for it. There is no timeout.
+- One call runs at a time, and requests wait for it. There is no timeout;
+  `close()` does not wait for it.
+- Whether credentials have expired is for the bucket to say. The clock of the
+  device only decides when new ones are asked for ahead of time, so a clock that
+  is wrong costs a request, not the access. S3 tells its time when a request is
+  off by more than 15 minutes, and the client signs with that from then on.
+- Once they have expired, a statement of a database asks for new ones once, and
+  goes on without them if there are none: local work does not wait for the page.
 - If it throws, the request fails with `denied` and the message.
 - They are kept in memory only. Without an `expiration`, they are used until the
   bucket refuses them.
@@ -96,8 +109,22 @@ aws s3api put-bucket-cors --bucket my-bucket \
 ```
 
 It allows the methods `GET`, `HEAD` and `PUT`, and the request headers that the
-client sends. Response headers need not be exposed. The tests in the browsers run
-with exactly this policy.
+client sends. Response headers need not be exposed. In the tests in the browsers,
+a proxy in front of MinIO answers for the bucket: it allows exactly the methods and
+headers of this file, and any origin. No S3 has evaluated the file itself, and the
+command above was never run.
+
+### What the bucket must do
+
+- **Refuse to create an object that exists** (`If-None-Match: *` on `PUT`). Two
+  clients that push at the same time rely on it: without it, the second commit
+  replaces the first without a word. AWS S3 does it since 2024; some compatible
+  stores and gateways ignore the header. The client checks before its first push,
+  by creating `probe/create-only` below the prefix twice, and refuses to push to a
+  store that lets it. The object stays.
+- Answer a missing object with the S3 error `NoSuchKey`. A `404` without it, as
+  from a proxy, is an error and not "no such commit".
+- Tested is MinIO. AWS S3, R2 and others are not.
 
 If it is missing, requests fail with `network`: browsers do not tell pages that
 CORS was the reason. Their console does.
@@ -115,8 +142,14 @@ CORS was the reason. Their console does.
 - **Chromium counts at least 1 MiB for each open file** that was written to, so a
   small store takes about 50 MB of its quota while it is open.
 - **Browsers delete data** of origins that are not used, unless the page has
-  asked for persistence with `navigator.storage.persist()`. Safari deletes it
-  after seven days without a visit. Push what must not be lost.
+  asked for persistence: `await Graft.persist()` does, and returns whether the
+  browser agreed. Safari deletes it after seven days without a visit. The client
+  does not ask by itself, and does not warn. Push what must not be lost.
+- **A page that the browser suspends** can find its files closed. The client opens
+  them again for the next request; the one that found out fails with `storage`.
+- **Requests** to the bucket block the worker: a request that gets no answer is
+  tried four times, each for `requestTimeout` and a second more for every 128 KiB
+  of data, and local queries wait meanwhile.
 - `Graft.delete(name)` deletes a store.
 
 ### SQLite
@@ -131,6 +164,14 @@ that, in the browser:
 - Two connections can be open, but there are no threads: a connection that finds
   the database locked fails with `busy` at once.
 - One result can have up to 256 MiB.
+- `query` runs one statement and refuses a second one after it; `exec` runs a
+  script. Every parameter needs a value. A text is refused if it is not valid
+  Unicode, and `-0` is a real.
+- A database of 4 GiB or more cannot be opened: the module has 32-bit addresses.
+- `openDatabase(name, { log })` pulls. If that fails for lack of a network or of
+  credentials, or because both sides changed, a database that is in the store
+  already is opened as it is.
+- The names `:memory:` and those that start with `file:` are refused.
 - Files of the page cannot be attached or imported. Use `query` with parameters.
 
 ### Size and speed
@@ -150,7 +191,8 @@ with a server on the same machine:
 
 The module has 5.8 MB, 1.9 MB compressed. Serve it compressed. A push takes two
 requests for each volume, and a pull one for each new commit and one more, one
-after the other, so latency counts.
+after the other, so latency counts. The first push of a client takes one or two
+more, see "What the bucket must do".
 
 ## On a WASI host
 
@@ -166,7 +208,11 @@ What differs:
   thread. `Runtime::sync_volumes` does once what autosync does at each tick.
   Segments are built on the calling thread.
 - **A panic traps the module.** `catch_unwind` does nothing on this target. No
-  input is known to cause a panic.
+  input is known to cause a panic. Running out of memory traps too, and a remote
+  can cause that: a fetch holds up to 17 commits of up to 256 MiB each (see
+  [design-merkle-verification.md](design-merkle-verification.md), "Fetch
+  memory"), which a module with 4 GiB of address space cannot. A commit of that
+  size is far from anything Graft writes.
 
 A minimal client:
 
@@ -276,5 +322,7 @@ CI runs all of these. Everything needs the C toolchain above.
 
 In the corruption harness, a few single bit flips are accepted with correct data:
 they clear the `leaf_hashes_required` flag of a commit that has a leaf index, which
-changes nothing that is verified. Deleting the newest commit is reported but is not
-a failure: a fresh client cannot know that a newer one existed.
+changes nothing that is verified. A log without its newest commit, or without
+one in the middle, verifies as an older state of the volume, which the harness
+expects: a fresh client cannot know that a newer one existed. Every other case
+must be rejected, or the harness fails.

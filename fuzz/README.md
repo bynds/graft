@@ -35,17 +35,22 @@ also runs on random input, on wasm too.
 | `s3_client` | What a store answers to the requests of a few reads, sizes and writes: honestly, not at all, or with any status, length and body. Every operation has to end after a bounded number of requests and pauses, return no more than was asked for, and show no credentials. |
 | `s3_response` | An error body, and a time. What is kept is short and printable. |
 | `sigv4` | A path, a query and a header value. The canonical forms must decode to what went in, and the signature must cover it. |
-| `web_requests` | Requests to the engine of `crates/graft-web` with a real store: arbitrary frames, and reads, writes and statements with arbitrary pages, sizes and values. Every response must be one, and the store must work to the end. |
+| `web_requests` | Requests to the engine of `crates/graft-web` with a real store: arbitrary frames, and reads, writes and statements with arbitrary pages, sizes and values. Every response must be one, and the store must work to the end. Not arbitrary: the SQL, which is one of six statements, and frames that open or close stores and databases or carry SQL, which are not sent. One of its two databases gets arbitrary pages written into its volume. Until 2026-12-22 that was the only database, so most statements ran on a damaged one. |
 
 This crate is not a member of the repository workspace. It needs a nightly
 toolchain and `cargo-fuzz` (tested with 0.13.2).
 
 ## Running
 
-From the repository root. `-s none` builds without AddressSanitizer: the
-code under test is safe Rust apart from one bounds-checked-by-construction
-`get_unchecked` in splinter-rs, and without the sanitizer a run is several
-times faster. cargo-fuzz still builds with debug assertions and overflow
+From the repository root. `-s none` builds without AddressSanitizer, with
+which a run is several times slower. For the decoders that loses little: they
+are safe Rust apart from one bounds-checked-by-construction `get_unchecked` in
+splinter-rs. For `web_requests` it loses a lot: that target links SQLite and
+zstd, which are C, and the code that calls them, and a run without a sanitizer
+sees a memory error there only if it happens to crash. Run that target with
+AddressSanitizer as well, and with the C code instrumented, which the build
+does not do by itself: the `cc` crate in `fuzz/Cargo.lock` does not pass the
+sanitizer on, so set `CFLAGS="-fsanitize=address"` and `CC=clang`. cargo-fuzz still builds with debug assertions and overflow
 checks, so some panics it reports do not happen in a release build (see
 "Findings").
 
@@ -147,6 +152,18 @@ second. That is a damaged heap. It did not happen again in 2.8 million execution
 with AddressSanitizer, nor, with the heap checks of glibc, in 1,200 processes of
 9,000 executions each and in the 40 minutes above. Native processes have
 the threads of fjall, which wasm does not. If it is seen again, start there.
+
+A review on 2026-12-22 found that this clears less than it seems to. The run with
+AddressSanitizer did not instrument SQLite's C code (see "Running"), so it could
+only see a bad free or a call into libc, not a stray write. The target then wrote
+its arbitrary pages into the one database that its statements used, so SQLite
+mostly read a damaged file. And if the run was in fork mode, as the count of 77
+processes suggests, its first job lives for about a second and then calls
+`exit`, while the threads of fjall and of the runtime still run: that fits
+"outside of a request, in its first second", and would make it a fault of how
+the process ends, which no input repeats. None of this is shown. If it is seen
+again: keep the core file, the command line and the end of the log, and run with
+`-handle_abrt=0` and `ulimit -c unlimited`.
 
 ## Findings (2026-12-21)
 

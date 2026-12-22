@@ -75,9 +75,12 @@ just run sqlite test
 
 ## Current milestone and next step
 
-All eight milestones are done. What is left is for the owner: review and merge the
-stacked pull requests 9 to 16, in order, and the points under "Blocked or needs the
-owner".
+All eight milestones are done, and a review of them by five independent reviewers
+is worked in on a ninth branch, `wasm/09-review-fixes`, on top of the eighth: see
+"Review after the milestones". What is left is for the owner: review and merge the
+stacked pull requests 9 to 16 and that branch, in order, and the points under
+"Blocked or needs the owner". **It is not ready for production yet**: that list
+has what stands in the way.
 
 ## Done
 
@@ -318,6 +321,102 @@ package has a README to start from.
   use, and the example page is one of those tests.
 - The command that sets the CORS policy was not run: there was no AWS account.
 
+### Review after the milestones: `wasm/09-review-fixes`
+
+On 2026-12-22 five reviewers, each a fresh model session with the code and the
+rules of the task but not the author's conclusions, read one part each: the S3
+client, the storage engine and its patches, the TypeScript package, the module's
+boundary with SQLite, and the tests and documents themselves. They could read but
+not build. They reported about 55 findings, none of them a way to get wrong data
+accepted. Each was checked against the code, and those that held got a test that
+failed first, where a test could show it.
+
+Fixed, with tests:
+
+- **Credentials and clocks.** Expiry was judged by the clock of the device, in two
+  places that could disagree, so a wrong clock denied the remote for good. Local
+  SQL asked the page for credentials at every statement once they had expired.
+- **The S3 client.** Any `404` meant "no such object"; an answer of any size was
+  copied into the module; a store could echo the session token into an error;
+  nothing checked that the store refuses to create what exists (now a probe
+  before the first push); a large upload could not finish within the timeout.
+- **SQL in the module.** Statements were prepared twice, which ran the pragmas of
+  Graft twice; a preparation that failed once could report the statement as done;
+  `PRAGMA graft_hydrate` and a column name that is not UTF-8 ended the module;
+  `:memory:` and `file:` names opened something else; a second statement in a
+  query, a NUL, and a missing named parameter were skipped silently.
+- **SQLite on every target.** Transactions that wrote nothing made commits, which
+  made a volume diverge from a remote that it only lagged behind; `mmap_size`
+  crashed native processes; short forms of journal modes got past the checks; a
+  database of 4 GiB wrapped to a small one on wasm; an unlock after an error left
+  the connection of no use.
+- **The storage engine.** A flush or compaction that failed while a store was
+  opened without workers kept it from ever opening again; a damaged length in the
+  journal decided an allocation; `create_new` had lost its guard against a
+  complete database; `sync_volumes` could stop short of the remote.
+- **The file system in the browser.** A file that a rename had replaced could come
+  back after its successor was deleted; files that the browser closed under a
+  suspended page stayed closed; a store deleted in part was a damaged one;
+  `spareFiles: 0` looped for good; a second `close()` settled early; a lock
+  timeout of 0 could find a free store taken.
+- **Values.** A leading U+FEFF was dropped from text, `-0` became an integer, a
+  lone surrogate was replaced silently.
+- **Defaults.** `requireLeafHashes` was off in the browser while the README said
+  that everything is verified. It is on.
+- **The evidence.** The corruption harness printed two of its sections without
+  checking them; the fuzz target for the module damaged the only database that its
+  statements used; the task that runs tests on wasm passed if a crate had none;
+  test output had been committed with the vendored crates; several documents
+  claimed more than was tested, and are corrected.
+
+New: `Graft.persist()`, which asks the browser not to delete the origin's data.
+
+Ran and passed, locally on Linux, on the last commit of the branch but for
+documentation:
+
+- The check list of this file: `cargo fmt`, `typos`, clippy with no new warning,
+  `just test-rust` (290 and 31 tests), doctests, the abort example, `just
+  build-all`, the SQL tests natively and on wasm, `tasks/wasm/test`, the smoke test
+  with the corruption harness in both profiles, and the fuzz build.
+- `tasks/wasm/store-diff`, and `tasks/wasm/crash.mjs` as CI runs it: 183 and 600
+  crash points of the store, 600 of a push.
+- The suites of the vendored fjall (137 tests) natively; on wasm, splinter-rs (89)
+  and fjall's tests of journal entries and of the owner file, which CI runs now.
+  The test of the owner file had never run: it asked for a temporary directory
+  in a way that panics on WASI.
+- `npm test` in the package: 64 tests. `npm run e2e`: 72 tests, 24 in each of
+  Chromium 159, Firefox 155 and WebKit 26.6. `npm run bench`: within the budgets,
+  which did not change.
+- `web_requests` built with AddressSanitizer, this time with SQLite's C code
+  instrumented, for 2 minutes and for 20: 2.3 million executions, nothing found.
+  CI runs it for 2 minutes.
+
+Coverage of the Rust lines that the branch changed, by `cargo llvm-cov` over
+`graft`, `graft-sqlite`, `graft-web` and `graft-test`: 552 of 586, 94.2%. The
+lines in the vendored fjall count as not covered there, because its own suite,
+which covers them, is not part of that measurement; without them it is 540 of
+552. TypeScript was not measured.
+
+Two of three expected outputs of the SQL tests changed: the size of a structure
+that grew by a field, and "ahead of the remote by 4 commits", which is 3 now that
+a transaction that was rolled back makes no commit.
+
+Looked at and not changed, with the reason:
+
+- A create that finds its own object in the *first* attempt stays a conflict. A
+  reviewer proposed to accept it, for requests that a browser sends twice by
+  itself; an existing test requires the conflict, and the cost of the conflict
+  is one failed push.
+- `RequestTimeTooSkewed` without a `ServerTime` element stays `denied`. Whether
+  MinIO sends the element was not checked.
+- A rollback that had spilled pages to the file still makes a commit of the
+  restored pages, which change nothing.
+- `Database.volume` is not updated when a pragma switches the volume.
+- The time budgets stay wide; the comment that claimed otherwise is corrected.
+- Not adopted as tests, for lack of time: journals large enough to rotate
+  (64 MB) in the crash tests of the store, a native client through OpenDAL and
+  the browser client on one bucket, and a redirect to another origin.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -389,6 +488,32 @@ package has a README to start from.
 
 Nothing is blocked. For the owner to decide or to know:
 
+- **The browser package cannot be installed.** It is `private`, at version
+  `0.0.0`, with the upstream repository in its `package.json`, and no workflow
+  builds or publishes it. Needed from the owner: a name and an account, and
+  whether it goes to npm or to GitHub releases.
+- **The crates cannot be published as they are.** `graft` depends on OpenDAL by
+  git revision, which crates.io refuses, and since milestone 2 on the vendored
+  splinter-rs: `[patch]` entries are not published, and the code no longer
+  compiles against the released crate. `release.yml` publishes with
+  `--no-verify`, which hides both, after it has created the tag and the GitHub
+  release. That workflow also triggers a workflow in an upstream repository;
+  it was not written or run in this task. Do not release from these branches
+  before this is decided: publish forks of the vendored crates, or leave
+  crates.io out.
+- **It has not met a real bucket.** Every test of the S3 client runs against
+  MinIO or a fake. AWS S3, R2 and the like, a real CORS policy, and a real
+  credential service are untested. Needed: a test bucket.
+- **It has not met Safari or a phone.** WebKit in the tests is Playwright's build
+  for Linux.
+- **One crash of a fuzz process is not explained**, see `fuzz/README.md` and
+  [wasm-security.md](wasm-security.md).
+- **Nothing tests an upgrade**: a store written by an older version of the
+  package, or two tabs with different versions.
+- **The numbers for coverage** in this file were measured by hand with
+  `cargo llvm-cov` and a script that is not in the repository. CI measures
+  coverage of the Rust crates without `graft-web`, and has no threshold.
+
 - **`sqlite-plugin` 0.9.0 has a format string bug** (`SqliteApi::mprintf` and
   `SqliteLogger::log`). Graft works around it, but the task forbids contacting
   upstream projects. Recommendation: report it to its authors, and release a
@@ -414,6 +539,12 @@ Nothing is blocked. For the owner to decide or to know:
 ## Known limits
 
 - macOS and iOS can only be exercised in GitHub Actions.
+- In Firefox under Playwright's offline mode, a request of the worker got neither
+  an answer nor an error until its timeout, in each of four attempts. If Firefox
+  does the same when a device is really offline, a pull blocks local queries for
+  minutes. Not checked outside of the test setup.
+- The first push of a client logs a `412` in the console of the browser: the
+  answer that the probe for create-only writes wants.
 - A 32-bit target refuses a page set encoded as one bitmap over the whole
   range (512 MiB), which only a set of more than about 134 million scattered
   pages uses. The commit size limits refuse it anyway.

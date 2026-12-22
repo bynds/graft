@@ -2,15 +2,22 @@
 
 Graft in the browser: a transactional store of 4096-byte pages that keeps
 working offline and syncs with S3-compatible object storage. Every commit and
-page that comes from the bucket is verified.
+page that comes from the bucket is verified against the hashes of its commit,
+unless `requireLeafHashes` is turned off.
 
 The store runs in a dedicated worker, as WebAssembly, and keeps its files in
 the origin private file system. It uses the same storage engine and formats as
-the native library, so both can share a bucket.
+the native library.
+
+**It is not published to a registry.** Build it here (see below) and take the
+`dist` directory, or depend on this directory. What is and is not tested, and
+what a bucket has to do, is in [docs/wasm.md](../../docs/wasm.md): read
+"Browsers", "What the bucket must do" and "Storage" before you rely on it.
 
 ## Use
 
 ```js
+// After `npm run build` here; there is no package of this name in a registry.
 import { Graft } from "graft-web";
 
 const graft = await Graft.open({
@@ -47,6 +54,17 @@ the volume, and of `db.volume`.
 `write` returns once the commit is on disk. Errors are `GraftError`s with a
 `code`; `src/types.ts` lists them. The bucket needs a CORS policy such as
 [cors.json](cors.json), with your origins.
+
+Things to know:
+
+- A browser may delete the data of an origin that was not visited for a while,
+  with everything that was not pushed. `await Graft.persist()` asks it not to,
+  and returns whether it agreed.
+- `query` runs one statement; `exec` runs a script.
+- The first push creates an object `probe/create-only` below the prefix, to see
+  that the bucket refuses to create what exists. Graft cannot push to one that
+  does not.
+- One client at a time has a store open. A second one gets `locked`.
 
 ## Files
 
