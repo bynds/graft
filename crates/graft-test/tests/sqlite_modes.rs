@@ -203,3 +203,30 @@ fn a_transaction_that_changes_nothing_commits_nothing() {
     assert_eq!(text(&two, "SELECT group_concat(a) FROM u").unwrap(), "1,3");
     runtime.shutdown().unwrap();
 }
+
+/// SQL can name the logs of a new volume. It must not get the remote log of
+/// another volume as a local one, which is read without the checks of a
+/// remote log, and written to.
+#[test]
+fn a_pragma_cannot_make_a_remote_log_local() {
+    let (runtime, one, two) = setup();
+    works(&one, &two, "before");
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let volume = runtime.volume_open(Some(vid), None, None).unwrap();
+    let new = graft::core::VolumeId::random();
+    for (local, remote) in [
+        (volume.remote.to_string(), String::new()),
+        (volume.remote.to_string(), format!(":{}", volume.remote)),
+        (
+            graft::core::LogId::random().to_string(),
+            format!(":{}", volume.local),
+        ),
+    ] {
+        let sql = format!("PRAGMA graft_switch = '{new}:{local}{remote}'");
+        let err = one.execute_batch(&sql).unwrap_err().to_string();
+        assert!(err.contains("cannot be the"), "{sql}: {err}");
+    }
+    // The connection is still on its volume, and that one is as it was.
+    works(&one, &two, "after");
+    runtime.shutdown().unwrap();
+}

@@ -126,6 +126,10 @@ found that matters here:
 - A store that could not finish a flush or compaction while it was opened, for
   lack of space or because of one damaged table, could not be opened again.
 - `requireLeafHashes` was off by default.
+- SQL could name the remote log of a volume as the local log of a new one
+  (`pragma graft_switch`). A local log is read without the checks of a remote
+  one, so this got around `requireLeafHashes`, and a write went into the stored
+  copy of the remote log.
 
 ## Left as it is
 

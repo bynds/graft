@@ -108,7 +108,9 @@ fn logical_code(err: &LogicalErr) -> Code {
         LogicalErr::VolumeNotFound(_) | LogicalErr::PageNotFound { .. } => Code::NotFound,
         LogicalErr::VolumeConcurrentWrite(_) | LogicalErr::VolumeBusy(_) => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
-        LogicalErr::InvalidTag(_) | LogicalErr::VolumeRemoteMismatch { .. } => Code::Invalid,
+        LogicalErr::InvalidTag(_)
+        | LogicalErr::VolumeRemoteMismatch { .. }
+        | LogicalErr::LogRoleConflict { .. } => Code::Invalid,
         LogicalErr::PageIntegrity { .. }
         | LogicalErr::MissingLeafHashes { .. }
         | LogicalErr::MissingLeafHash { .. }

@@ -369,13 +369,20 @@ Fixed, with tests:
   test output had been committed with the vendored crates; several documents
   claimed more than was tested, and are corrected.
 
+- **A remote log as a local one.** Found later the same day, by a review of a
+  design that would build on it: a caller that names the logs of a new volume,
+  which SQL can do with `pragma graft_switch`, could call a log local that came
+  from a remote. A volume reads its own local log without the checks of a remote
+  one, `require_leaf_hashes` among them, and writes to it. Naming a log for the
+  other role than it has is refused now, on every target.
+
 New: `Graft.persist()`, which asks the browser not to delete the origin's data.
 
 Ran and passed, locally on Linux, on the last commit of the branch but for
 documentation:
 
 - The check list of this file: `cargo fmt`, `typos`, clippy with no new warning,
-  `just test-rust` (290 and 31 tests), doctests, the abort example, `just
+  `just test-rust` (291 and 32 tests), doctests, the abort example, `just
   build-all`, the SQL tests natively and on wasm, `tasks/wasm/test`, the smoke test
   with the corruption harness in both profiles, and the fuzz build.
 - `tasks/wasm/store-diff`, and `tasks/wasm/crash.mjs` as CI runs it: 183 and 600
