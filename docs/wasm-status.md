@@ -75,8 +75,9 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 7 (hardening) on `wasm/07-hardening` is done. Next step: milestone 8 on
-`wasm/08-docs`, the documentation of the finished state.
+All eight milestones are done. What is left is for the owner: review and merge the
+stacked pull requests 9 to 16, in order, and the points under "Blocked or needs the
+owner".
 
 ## Done
 
@@ -142,11 +143,11 @@ refuses a store that is open. `Runtime::new` works on wasm.
   - `tasks/wasm/test`: 151 of Graft's unit and integration tests on
     wasm32-wasip1 under wasmtime 51.0.0 and Node.js 22.24.0, one instance per
     test, on real files. 43 tests that push are listed in
-    `tasks/wasm/needs-push` and wait for milestone 4; 2 are ignored natively
+    a file that milestone 4 removed, and waited for it; 2 are ignored natively
     too;
   - `tasks/wasm/store-diff`: 4 seeds, 1200 steps each, equal digests, each
     build continuing the store of the other;
-  - `tasks/wasm/store-crash.mjs` with every crash point of its workload: each of
+  - `tasks/wasm/crash.mjs store` with every crash point of its workload: each of
     2770 calls that change files, stopped before, after and half way (8310
     runs), a third of them crashed again once and a third twice while they
     recovered, a quarter verified by the native build. No acknowledged write was
@@ -302,6 +303,21 @@ Found and fixed. The first two were on native targets too:
   end.
 - A crafted database could rely on SQLite's lenient defaults.
 
+### Milestone 8: `wasm/08-docs`
+
+[wasm.md](wasm.md) is rewritten for the finished state: how the browser client
+works, the browsers with the versions that were tested, the contract of the
+credential provider, the CORS policy, storage, SQLite, budgets, WASI hosts, builds
+and tests. The threat model and limits in
+[design-merkle-verification.md](design-merkle-verification.md) cover the browser,
+[vendor/README.md](../vendor/README.md) says how to update each crate, and the
+package has a README to start from.
+
+- Only documentation changed. Checked: `typos`, and that every relative link and
+  path in these files exists. The CORS policy is the file that the browser tests
+  use, and the example page is one of those tests.
+- The command that sets the CORS policy was not run: there was no AWS account.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -382,11 +398,18 @@ Nothing is blocked. For the owner to decide or to know:
   of the native extension will notice. Recommendation: mention it in the release
   notes.
 
-- **macOS and iOS evidence** exists since milestone 5 (run 50936646071): macOS
-  build and tests on Intel, and the iOS build with simulator tests on Apple
-  silicon and Intel. The macOS job for Apple silicon has not got a runner so
-  far. The branches of milestones 1 to 4 show these jobs as cancelled or, for
-  a setup that is fixed on milestone 5, failed.
+- **macOS and iOS evidence** exists since milestone 5. All four jobs have
+  passed: macOS on Intel and iOS on both kinds of runner in run 50936646071,
+  and macOS on Apple silicon in run 50948041823 (milestone 6, `6376073`). Runners
+  with Apple silicon are scarce; a job shown as cancelled after 15 minutes
+  never got one, and can be run again.
+- **These jobs could not pass on the branches of milestones 1 to 4** until
+  2026-12-22: libclang was not found, and link flags and the iOS deployment
+  target were missing. That was fixed on milestone 5 first, and has been carried
+  down: the tips are now `3b1a170`, `42da2a8`, `811a90f` and `c53650f`. The
+  branches merge in order without a conflict and later ones do not change by
+  it (checked with `git merge-tree`). When this was written, the jobs had not
+  finished on these four commits; the pull requests show the result.
 
 ## Known limits
 

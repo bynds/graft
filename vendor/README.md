@@ -1,9 +1,13 @@
 # Vendored crates
 
 Four third-party crates are kept here with modifications that Graft needs to
-run on `wasm32-wasip1` (see [docs/wasm.md](../docs/wasm.md)). They are wired in through `[patch]` in the root `Cargo.toml` (and repeated in
-`fuzz/Cargo.toml`, a separate workspace), so they replace the upstream crates
-on every target, not only on wasm.
+run on `wasm32-wasip1`, in browsers and elsewhere (see
+[docs/wasm.md](../docs/wasm.md)). They are wired in through `[patch]` in the root
+`Cargo.toml` (and repeated in `fuzz/Cargo.toml`, a separate workspace), so they
+replace the upstream crates on every target, not only on wasm.
+
+Each is kept in two commits, the unmodified upstream sources and then the
+changes, and its `.patch` file has the changes as well.
 
 These sources are third-party code: they are not formatted, linted or
 spell-checked with the rest of the repository.
@@ -62,6 +66,14 @@ reads, and refuses to decode the bitmap with `DecodeErr::Unsupported`. A page
 set fetched from a remote is capped at about 7.4 million pages on every
 target, so no commit can hold one.
 
+**Updating:** replace the directory with the new release without the files
+listed below, commit that, then apply the patch in a second commit. Most of it
+is the validation in `from_bytes`, which has to follow any change of the
+encoding: a representation that the encoder starts to write and the validation
+does not know is refused. Then run the crate's own suite on both targets,
+`splinter_xcheck` (part of `crates/graft-wasm-smoke/run-smoke.sh`), and the fuzz
+targets `decode_pageset` and `pageset_model` for half an hour each.
+
 **Tests:** `vendor/test-vendored.sh splinter-rs --features testutil` runs the
 crate's own suite. For wasm, set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime
 run"` and add `--lib --release --target wasm32-wasip1`.
@@ -90,11 +102,14 @@ exists.
 dependency on WASI (the HTTP client there is a stub that returns an error).
 Nothing changes on any other target.
 
-**Keep in step:** the other `opendal` crates (`opendal`, the layers and
+**Updating:** the other `opendal` crates (`opendal`, the layers and
 services) come from the same git revision, pinned with `rev` in the root
 `Cargo.toml` and in `crates/graft/Cargo.toml`. To move to a newer OpenDAL,
-change both pins, replace this directory with the new `core/core`, and apply
-the patch again.
+change both pins, replace this directory with the new `core/core`, commit that,
+and apply the patch again in a second commit. Search the new sources for
+`wasm32`: each `cfg` that means a browser needs the same change. Graft has two
+services of its own that implement OpenDAL's raw traits, `remote/wasi_fs.rs` and
+`remote/s3.rs`, so run `tasks/wasm/test` and the tests of `packages/graft-web`.
 
 ## fjall and lsm-tree
 
@@ -158,7 +173,11 @@ same for `lsm-tree`.
 **Updating:** replace the directory with the new release, add `tests/` and
 `test_fixture/` from its commit, commit that, then apply the patch in a second
 commit. fjall pins a range of lsm-tree versions, so update both. Run the two
-suites, `tasks/wasm/store-diff` and `tasks/wasm/crash.mjs`.
+suites, `tasks/wasm/store-diff`, `tasks/wasm/crash.mjs`, and `npm test` in
+`packages/graft-web`, which counts the files that a new store creates and
+simulates power loss. A browser gives a store only the WASI functions in
+`packages/graft-web/src/wasi.ts`; a new one shows up there as a module that does
+not start.
 
 ## Regenerating the patches
 
@@ -176,6 +195,5 @@ cp -r ~/.cargo/git/checkouts/opendal-*/06f088d/core/core /tmp/upstream/opendal-c
 vendor/regen-patches.sh /tmp/upstream
 ```
 
-To check a patch, apply it to the unmodified crate (`patch -p1` in a
-directory that holds the upstream crate) and
-compare the result with the directory here.
+To check a patch, apply it to the unmodified crate (`patch -p1` in a directory
+that holds the upstream crate) and compare the result with the directory here.
