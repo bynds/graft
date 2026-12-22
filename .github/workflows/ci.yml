@@ -172,8 +172,12 @@ jobs:
 
   # Native macOS: the same build and tests as the Linux `build` job.
   macos:
-    name: macOS build and tests
-    runs-on: macos-15
+    name: macOS build and tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     needs: skip-check
     timeout-minutes: 60
     permissions:
@@ -194,7 +198,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
-          key: macos
+          key: ${{ matrix.runner }}
 
       - name: Install Nextest
         env:
@@ -218,6 +222,9 @@ jobs:
           test -e /usr/local/lib/libclang.dylib
 
       - name: macOS build
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: just build-all
 
       - name: macOS tests
@@ -287,18 +294,30 @@ jobs:
   # Builds the static library for devices and the simulator, as release-prep
   # does, and runs the graft tests in a simulator.
   ios:
-    name: iOS build and simulator tests
-    runs-on: macos-15
+    name: iOS build and simulator tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            simulator: aarch64-apple-ios-sim
+          - runner: macos-15-intel
+            simulator: x86_64-apple-ios
+    runs-on: ${{ matrix.runner }}
     needs: skip-check
     timeout-minutes: 60
     permissions:
       contents: read
     if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      # C code is otherwise built for the version of the SDK, and needs
+      # functions that the default version of Rust's target does not have.
+      IPHONEOS_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: stable
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+          targets: aarch64-apple-ios,${{ matrix.simulator }}
 
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -306,7 +325,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
         with:
-          key: ios
+          key: ios-${{ matrix.runner }}
 
       # The build script of sqlite-plugin links to it by @rpath, and dyld only
       # finds it by itself on some images.
@@ -318,19 +337,25 @@ jobs:
           test -e /usr/local/lib/libclang.dylib
 
       - name: Build for aarch64-apple-ios
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: >-
           cargo build --package graft-ext --no-default-features --features static
           --target aarch64-apple-ios
 
-      - name: Build for aarch64-apple-ios-sim
+      - name: Build for the simulator
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: >-
           cargo build --package graft-ext --no-default-features --features static
-          --target aarch64-apple-ios-sim
+          --target ${{ matrix.simulator }}
 
       - name: Build the graft tests for the simulator
         run: >-
           cargo test --no-run --package graft --features testutil
-          --target aarch64-apple-ios-sim
+          --target ${{ matrix.simulator }}
 
       - name: Boot an iPhone simulator
         run: |
@@ -345,10 +370,11 @@ jobs:
       - name: Run the graft tests in the simulator
         env:
           CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+          CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: xcrun simctl spawn booted
           SIMCTL_CHILD_RUST_BACKTRACE: "1"
         run: >-
           cargo test --package graft --features testutil
-          --lib --tests --target aarch64-apple-ios-sim
+          --lib --tests --target ${{ matrix.simulator }}
 
   # Line coverage of the native test suites. The report is an artifact and
   # the per-file table is in the job summary; there is no threshold.
