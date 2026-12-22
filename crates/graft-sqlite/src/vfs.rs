@@ -105,6 +105,7 @@ impl ErrCtx {
             GraftErr::Remote(_) => SQLITE_IOERR,
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
+                LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)

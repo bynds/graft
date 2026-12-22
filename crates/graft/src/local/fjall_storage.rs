@@ -172,6 +172,14 @@ impl Debug for FjallStorage {
     }
 }
 
+/// The storage engine panics if a key is empty or longer than this allows.
+fn check_tag(tag: &str) -> Result<(), LogicalErr> {
+    if tag.is_empty() || u16::try_from(tag.len()).is_err() {
+        return Err(LogicalErr::InvalidTag(tag.len()));
+    }
+    Ok(())
+}
+
 impl FjallStorage {
     /// Opens the store at `path`, creating it if it does not exist.
     ///
@@ -409,6 +417,7 @@ impl FjallStorage {
     }
 
     pub fn tag_delete(&self, tag: &str) -> Result<(), FjallStorageErr> {
+        check_tag(tag)?;
         self.ks.tags.remove(tag.into())
     }
 
@@ -599,10 +608,11 @@ impl<'a> ReadGuard<'a> {
     }
 
     pub fn tag_exists(&self, tag: &str) -> Result<bool, FjallStorageErr> {
-        self.snapshot.contains_key(&self.ks().tags, tag)
+        Ok(check_tag(tag).is_ok() && self.snapshot.contains_key(&self.ks().tags, tag)?)
     }
 
     pub fn get_tag(&self, tag: &str) -> Result<Option<VolumeId>, FjallStorageErr> {
+        check_tag(tag)?;
         self.snapshot.get(&self.ks().tags, tag)
     }
 

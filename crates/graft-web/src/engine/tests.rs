@@ -201,6 +201,22 @@ fn sql(engine: &mut Engine, sql: &str) -> (Value, Bytes) {
     send(engine, json!({ "op": "sql", "db": 1, "sql": sql }), &[])
 }
 
+/// Found by fuzzing: the storage engine panics if a key is empty, or too long.
+#[test]
+fn names_of_volumes_are_checked() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    for tag in ["", &"x".repeat(100_000)] {
+        let request = json!({ "op": "volume-open", "tag": tag });
+        assert_eq!(code(&mut engine, request), "invalid");
+        let request = json!({ "op": "database-open", "db": 1, "name": tag });
+        assert_ne!(code(&mut engine, request), "");
+    }
+    let longest = "x".repeat(65_535);
+    ok(&mut engine, json!({ "op": "volume-open", "tag": longest }));
+}
+
 #[test]
 fn a_database_runs_statements() {
     let dir = tempdir().unwrap();
