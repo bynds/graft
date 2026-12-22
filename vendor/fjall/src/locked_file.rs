@@ -207,7 +207,9 @@ mod tests {
     #[cfg(target_os = "wasi")]
     #[test]
     fn stale_owner_is_refused_until_removed() -> crate::Result<()> {
-        let dir = tempfile::tempdir()?;
+        // WASI has no temporary directory of its own: `tempdir()` panics.
+        // The host has to preopen this one.
+        let dir = tempfile::tempdir_in("/tmp")?;
         let path = dir.path().join("lock");
 
         // an instance that ends without running destructors

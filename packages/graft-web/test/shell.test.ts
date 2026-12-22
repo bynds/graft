@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { PoolFs } from "../src/pool-fs.ts";
 import { ExitError, Wasi } from "../src/wasi.ts";
@@ -23,3 +23,11 @@ for (const name of TESTS) {
     assert.equal(output, expectedOn32Bit(read(`tests/sql/${name}.sql.expected`).toString()));
   });
 }
+
+// The list is written down because a browser cannot read the directory.
+test("every SQL test of the repository is in the list", () => {
+  const files = readdirSync(new URL("tests/sql/", REPOSITORY))
+    .filter((name) => name.endsWith(".sql"))
+    .map((name) => name.slice(0, -4));
+  assert.deepEqual([...TESTS].sort(), files.sort());
+});

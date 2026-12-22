@@ -15,5 +15,5 @@ export CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/tasks/wasm/runner"
 
 cargo nextest run --target wasm32-wasip1 --package graft \
   --features testutil,fuzzing "$@"
-cargo nextest run --target wasm32-wasip1 --package graft-sqlite --no-tests pass "$@"
+cargo nextest run --target wasm32-wasip1 --package graft-sqlite "$@"
 exec cargo nextest run --target wasm32-wasip1 --package graft-test "$@"
