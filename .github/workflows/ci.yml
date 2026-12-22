@@ -337,6 +337,9 @@ jobs:
           test -e /usr/local/lib/libclang.dylib
 
       - name: macOS build
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: just build-all
 
       - name: macOS tests
@@ -421,6 +424,10 @@ jobs:
     permissions:
       contents: read
     if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      # C code is otherwise built for the version of the SDK, and needs
+      # functions that the default version of Rust's target does not have.
+      IPHONEOS_DEPLOYMENT_TARGET: "14.0"
     steps:
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -445,11 +452,17 @@ jobs:
           test -e /usr/local/lib/libclang.dylib
 
       - name: Build for aarch64-apple-ios
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: >-
           cargo build --package graft-ext --no-default-features --features static
           --target aarch64-apple-ios
 
       - name: Build for the simulator
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
         run: >-
           cargo build --package graft-ext --no-default-features --features static
           --target ${{ matrix.simulator }}
