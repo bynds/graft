@@ -2,11 +2,11 @@ name: Check docs
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "wasm/**"]
     paths:
       - "docs/**"
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feat/rs-merkle"]
     paths:
       - "docs/**"
   workflow_dispatch:
@@ -39,6 +39,10 @@ jobs:
 
       - name: Build docs
         working-directory: docs
+        env:
+          # The "edit page" links are checked below. Point them at the
+          # repository that holds this branch, which may be a fork.
+          DOCS_EDIT_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
         run: |
           pnpm install
           pnpm build

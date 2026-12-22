@@ -24,6 +24,9 @@ export function currentBranch() {
   }).trim();
 }
 
+// the repository the "edit page" links point at; CI overrides it in forks
+const editRepo = process.env.DOCS_EDIT_REPO || "orbitinghail/graft";
+
 // https://astro.build/config
 export default defineConfig({
   site: "https://graft.rs/",
@@ -83,7 +86,7 @@ export default defineConfig({
       ],
       customCss: ["./src/styles/global.css"],
       editLink: {
-        baseUrl: `https://github.com/orbitinghail/graft/blob/${currentBranch()}/docs/`,
+        baseUrl: `https://github.com/${editRepo}/blob/${currentBranch()}/docs/`,
       },
       sidebar,
     }),

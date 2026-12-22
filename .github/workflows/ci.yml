@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "wasm/**"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "feat/rs-merkle"]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -169,3 +169,275 @@ jobs:
 
       - name: Smoke test (native writer, wasm reader under node:wasi)
         run: crates/graft-wasm-smoke/run-smoke.sh "$RUNNER_TEMP/graft-wasm-smoke"
+
+  # Native macOS: the same build and tests as the Linux `build` job.
+  macos:
+    name: macOS build and tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    needs: skip-check
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
+        with:
+          just-version: "1.59.0"
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: ${{ matrix.runner }}
+
+      - name: Install Nextest
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: 2fadf57df4243e691f088ee3bff4f4ab9af16da0c95a1db84b5cb1685e098a76
+        run: |
+          set -euo pipefail
+          curl -LsSf -o "$RUNNER_TEMP/nextest.tar.gz" "https://get.nexte.st/${NEXTEST_VERSION}/mac"
+          echo "${NEXTEST_SHA256}  $RUNNER_TEMP/nextest.tar.gz" | shasum -a 256 --check --strict
+          mkdir -p "$HOME/.cargo/bin"
+          tar zxf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      # The build script of sqlite-plugin links to it by @rpath, and dyld only
+      # finds it by itself on some images.
+      - name: Make libclang available to build scripts
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /usr/local/lib
+          sudo ln -sf "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" /usr/local/lib/libclang.dylib
+          test -e /usr/local/lib/libclang.dylib
+
+      - name: macOS build
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
+        run: just build-all
+
+      - name: macOS tests
+        run: cargo nextest run
+
+      - name: macOS doctests
+        run: cargo test --doc
+
+      - name: macOS SQLite tests
+        run: just run sqlite test
+
+  # Compile check for the two ABIs that release-prep ships, including the
+  # test binaries. Nothing is run here: no emulator.
+  android:
+    name: Android build
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm
+
+      # std's File::try_lock, which fjall uses for its database lock, only
+      # supports Android from Rust 1.98.
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1.6.0
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+          local-cache: false
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Build the extension for Android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk --platform 21 -t arm64-v8a -t x86_64
+          build --package graft-ext --no-default-features --features dynamic
+
+      - name: Build the graft tests for Android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: >-
+          cargo ndk --platform 21 -t arm64-v8a -t x86_64
+          test --no-run --package graft --features testutil
+
+  # Builds the static library for devices and the simulator, as release-prep
+  # does, and runs the graft tests in a simulator.
+  ios:
+    name: iOS build and simulator tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            simulator: aarch64-apple-ios-sim
+          - runner: macos-15-intel
+            simulator: x86_64-apple-ios
+    runs-on: ${{ matrix.runner }}
+    needs: skip-check
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      # C code is otherwise built for the version of the SDK, and needs
+      # functions that the default version of Rust's target does not have.
+      IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,${{ matrix.simulator }}
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: ios-${{ matrix.runner }}
+
+      # The build script of sqlite-plugin links to it by @rpath, and dyld only
+      # finds it by itself on some images.
+      - name: Make libclang available to build scripts
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /usr/local/lib
+          sudo ln -sf "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib/libclang.dylib" /usr/local/lib/libclang.dylib
+          test -e /usr/local/lib/libclang.dylib
+
+      - name: Build for aarch64-apple-ios
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
+        run: >-
+          cargo build --package graft-ext --no-default-features --features static
+          --target aarch64-apple-ios
+
+      - name: Build for the simulator
+        env:
+          # As in release-prep: SQLite is linked by whoever uses the library.
+          RUSTFLAGS: -C link-arg=-Wl,-undefined,dynamic_lookup
+        run: >-
+          cargo build --package graft-ext --no-default-features --features static
+          --target ${{ matrix.simulator }}
+
+      - name: Build the graft tests for the simulator
+        run: >-
+          cargo test --no-run --package graft --features testutil
+          --target ${{ matrix.simulator }}
+
+      - name: Boot an iPhone simulator
+        run: |
+          set -euo pipefail
+          udid=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices[][] | select(.name | startswith("iPhone"))][0].udid')
+          echo "using simulator $udid"
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+
+      # The tests run as plain processes inside the simulator.
+      - name: Run the graft tests in the simulator
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+          CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: xcrun simctl spawn booted
+          SIMCTL_CHILD_RUST_BACKTRACE: "1"
+        run: >-
+          cargo test --package graft --features testutil
+          --lib --tests --target ${{ matrix.simulator }}
+
+  # Line coverage of the native test suites. The report is an artifact and
+  # the per-file table is in the job summary; there is no threshold.
+  coverage:
+    name: coverage report
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: llvm-tools
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: coverage
+
+      - name: Install cargo-llvm-cov
+        env:
+          LLVM_COV_VERSION: "0.6.21"
+          LLVM_COV_SHA256: 57f491aedf7cdb261538ceb49cbb1ee9d27df7ca205a5e1a009caaf5cb911afb
+        run: |
+          set -euo pipefail
+          curl -LsSf -o "$RUNNER_TEMP/llvm-cov.tar.gz" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum --check --strict
+          tar zxf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$HOME/.cargo/bin"
+
+      - name: Test with coverage
+        run: >-
+          cargo llvm-cov --no-report
+          --package graft --package graft-test --package fjall-mem --package graft-sqlite
+          --features graft/testutil
+
+      - name: Write the coverage report
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --lcov --output-path lcov.info
+          cargo llvm-cov report --html
+          {
+            echo '```'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage
+          path: |
+            lcov.info
+            target/llvm-cov/html
+          if-no-files-found: error
+          retention-days: 14
