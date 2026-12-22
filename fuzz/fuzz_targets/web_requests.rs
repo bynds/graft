@@ -16,7 +16,9 @@ use graft_web::{
 use libfuzzer_sys::fuzz_target;
 use serde_json::{Value, json};
 
-const REQUESTS_PER_STORE: u32 = 20_000;
+/// `SQLite` never lets go of a VFS, so each store that was opened takes memory
+/// until the process ends.
+const REQUESTS_PER_STORE: u32 = 300_000;
 const STATEMENTS: [&str; 6] = [
     "SELECT ?, ?2",
     "SELECT :a, @b, $c",

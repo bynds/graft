@@ -243,6 +243,9 @@ jobs:
       - name: Graft tests on wasm (wasmtime)
         run: tasks/wasm/test
 
+      - name: Graft tests on wasm (wasmtime, release)
+        run: tasks/wasm/test --cargo-profile release
+
       - name: Graft tests on wasm (node)
         env:
           WASI_RUNTIME: node
@@ -376,6 +379,58 @@ jobs:
             cat "$GRAFT_BENCH_RESULTS"/*.md
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
+
+  # The targets build and take their seeds, and a minute of new inputs each.
+  # Long runs are done by hand, see fuzz/README.md.
+  fuzz:
+    name: fuzz targets
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: nightly
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: fuzz
+          workspaces: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz --version 0.13.2
+
+      - name: Build the targets
+        working-directory: fuzz
+        run: cargo +nightly fuzz build -s none
+
+      - name: Fuzz each target for a minute
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          for target in $(cargo +nightly fuzz list); do
+            echo "::group::$target"
+            mkdir -p "corpus/$target" "artifacts/$target"
+            "target/x86_64-unknown-linux-gnu/release/$target" \
+              "corpus/$target" "seeds/$target" "-artifact_prefix=artifacts/$target/" \
+              -max_total_time=60 -timeout=20 -rss_limit_mb=4096 -print_final_stats=1
+            echo "::endgroup::"
+          done
+
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 14
 
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).

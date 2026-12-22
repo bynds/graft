@@ -273,10 +273,10 @@ pub fn s3_client(data: &[u8]) {
 
         let requests = store.requests.lock();
         // At most four attempts, one more for new credentials and one for the
-        // clock, each with a request that explains a failure, and one that
-        // compares what was written.
-        assert!(requests.len() <= 14, "{} requests", requests.len());
-        assert!(*store.paused.lock() <= Duration::from_millis(1400));
+        // clock, a `HEAD` with a request each that explains the failure. A write
+        // that finds its object may read it, with as many attempts.
+        assert!(requests.len() <= 12, "{} requests", requests.len());
+        assert!(*store.paused.lock() <= Duration::from_millis(2800));
         for request in &*requests {
             assert!(request.url.starts_with(origin), "{}", request.url);
             assert!(request.url.bytes().all(|b| b.is_ascii_graphic()));

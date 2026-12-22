@@ -315,7 +315,8 @@ impl Client {
             };
             match outcome {
                 Outcome::Done(response) => {
-                    if response.status == 412 && attempt > 1 && self.holds(operation)? {
+                    let repeated_write = operation.method == "PUT" && attempt > 1;
+                    if response.status == 412 && repeated_write && self.holds(operation)? {
                         return Ok(HttpResponse { status: 200, ..response });
                     }
                     return Ok(response);
