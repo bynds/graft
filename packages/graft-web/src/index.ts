@@ -2,6 +2,7 @@
  * Graft for web pages. A `Graft` client runs the store in a worker of its own;
  * everything here only passes messages.
  */
+import { Database } from "./database.ts";
 import { deleteStore } from "./opfs.ts";
 import {
   type CredentialProvider,
@@ -32,6 +33,9 @@ export {
   type Volume,
   type VolumeStatus,
 } from "./types.ts";
+
+export { Database, type SqlParameters, type SqlResult } from "./database.ts";
+export type { SqlParameter, SqlValue } from "./values.ts";
 
 export interface GraftOptions {
   /** The name of the local store. One client can have it open at a time. */
@@ -79,6 +83,7 @@ export class Graft {
   readonly #options: GraftOptions;
   readonly #pending = new Map<number, Pending<Reply>>();
   #id = 0;
+  #db = 0;
   #closed: GraftError | null = null;
 
   private constructor(options: GraftOptions) {
@@ -127,6 +132,19 @@ export class Graft {
   /** Opens a volume, or creates one if the options lead to none. */
   async openVolume(options: OpenVolumeOptions = {}): Promise<Volume> {
     return (await this.#request({ op: "volume-open", ...options })).value as Volume;
+  }
+
+  /**
+   * Opens a connection to the SQLite database in the volume with the tag
+   * `name`, creating both if they do not exist. With the `log` of a database
+   * that another client pushed, that one is pulled.
+   */
+  async openDatabase(name: string, options: { log?: string } = {}): Promise<Database> {
+    const volume = await this.openVolume({ tag: name, ...options });
+    if (options.log !== undefined) await this.pull(volume.vid);
+    const db = ++this.#db;
+    await this.#request({ op: "database-open", db, name });
+    return new Database(db, volume, (head, payload) => this.#request(head, payload));
   }
 
   /** The volumes in the store. */
@@ -247,7 +265,9 @@ export class Graft {
         this.#pending.delete(message.id);
         break;
       case "error":
-        this.#pending.get(message.id)?.reject(new GraftError(message.code, message.message));
+        this.#pending.get(message.id)?.reject(
+          new GraftError(message.code, message.message, message.sqliteCode),
+        );
         this.#pending.delete(message.id);
         break;
     }

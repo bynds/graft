@@ -1150,8 +1150,11 @@ dependencies = [
  "bytes",
  "fjall",
  "graft",
+ "graft-sqlite",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sqlite-plugin",
  "thiserror 2.0.17",
 ]
 

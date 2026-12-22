@@ -91,12 +91,16 @@ async function handle(message: ToWorker): Promise<Reply> {
   }
 }
 
-function describe(error: unknown): { code: GraftError["code"]; message: string } {
-  if (error instanceof GraftError) return { code: error.code, message: error.message };
+function describe(error: unknown): Pick<GraftError, "code" | "message" | "sqliteCode"> {
+  if (error instanceof GraftError) {
+    const { code, message, sqliteCode } = error;
+    return { code, message, sqliteCode };
+  }
   const { name, message } = error as Error;
   return {
     code: name === "QuotaExceededError" ? "quota" : "failed",
     message: `${name}: ${message}`,
+    sqliteCode: undefined,
   };
 }
 

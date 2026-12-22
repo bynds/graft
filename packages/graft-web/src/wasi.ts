@@ -14,6 +14,8 @@ const OFLAGS_DIRECTORY = 2;
 const OFLAGS_EXCL = 4;
 const OFLAGS_TRUNC = 8;
 const FDFLAGS_APPEND = 1;
+const FSTFLAGS_MTIM = 4;
+const FSTFLAGS_MTIM_NOW = 8;
 const RIGHTS_FD_READ = 2n;
 const RIGHTS_FD_WRITE = 64n;
 const ALL_RIGHTS = (1n << 30n) - 1n;
@@ -27,8 +29,11 @@ const ROOT_FD = 3;
 
 /** The module called `proc_exit`. */
 export class ExitError extends Error {
+  readonly code: number;
+
   constructor(code: number) {
     super(`the module exited with code ${code}`);
+    this.code = code;
     this.name = "ExitError";
   }
 }
@@ -54,13 +59,24 @@ interface OpenLog {
   line: string;
 }
 
-type Descriptor = OpenFile | OpenDirectory | OpenLog;
+interface OpenInput {
+  kind: "input";
+  rest: Uint8Array;
+}
+
+type Descriptor = OpenFile | OpenDirectory | OpenLog | OpenInput;
 
 export interface WasiOptions {
   /** Called with each line that the module writes to stdout or stderr. */
   log?: (line: string) => void;
   /** Environment variables. */
   env?: Record<string, string>;
+  /** The arguments of a command, with its name. */
+  args?: string[];
+  /** Gets all output as it is, instead of `log`. */
+  output?: (bytes: Uint8Array) => void;
+  /** What a command reads from stdin. */
+  stdin?: Uint8Array;
 }
 
 type Import = (...args: never[]) => number;
@@ -88,16 +104,21 @@ export const sleep: Sleep = (milliseconds) => {
 export class Wasi {
   readonly #fs: PoolFs;
   readonly #log: (line: string) => void;
+  readonly #output: ((bytes: Uint8Array) => void) | undefined;
   readonly #env: Uint8Array[];
+  readonly #args: Uint8Array[];
   readonly #descriptors = new Map<number, Descriptor>();
   #memory!: WebAssembly.Memory;
 
   constructor(fs: PoolFs, options: WasiOptions = {}) {
     this.#fs = fs;
     this.#log = options.log ?? (() => {});
+    this.#output = options.output;
     this.#env = Object.entries(options.env ?? {}).map(([name, value]) =>
       encoder.encode(`${name}=${value}\0`),
     );
+    this.#args = (options.args ?? []).map((text) => encoder.encode(`${text}\0`));
+    if (options.stdin) this.#descriptors.set(0, { kind: "input", rest: options.stdin });
     this.#descriptors.set(1, { kind: "log", line: "" });
     this.#descriptors.set(2, { kind: "log", line: "" });
     this.#descriptors.set(ROOT_FD, { kind: "directory", path: "/", entries: [] });
@@ -120,8 +141,11 @@ export class Wasi {
   /** The functions for `wasi_snapshot_preview1`. */
   get imports(): Record<string, Import> {
     const imports: Record<string, Import> = {
-      environ_get: this.#environGet,
-      environ_sizes_get: this.#environSizesGet,
+      args_get: (pointers: number, buffer: number) => this.#strings(this.#args, pointers, buffer),
+      args_sizes_get: (count: number, size: number) => this.#sizes(this.#args, count, size),
+      environ_get: (pointers: number, buffer: number) =>
+        this.#strings(this.#env, pointers, buffer),
+      environ_sizes_get: (count: number, size: number) => this.#sizes(this.#env, count, size),
       clock_time_get: this.#clockTimeGet,
       random_get: this.#randomGet,
       poll_oneoff: this.#pollOneoff,
@@ -131,6 +155,7 @@ export class Wasi {
       },
       fd_close: this.#fdClose,
       fd_fdstat_get: this.#fdFdstatGet,
+      fd_fdstat_set_flags: this.#fdFdstatSetFlags,
       fd_filestat_get: this.#fdFilestatGet,
       fd_filestat_set_size: this.#fdFilestatSetSize,
       fd_prestat_get: this.#fdPrestatGet,
@@ -142,10 +167,13 @@ export class Wasi {
       fd_write: this.#fdWrite,
       path_create_directory: this.#pathCreateDirectory,
       path_filestat_get: this.#pathFilestatGet,
+      path_filestat_set_times: this.#pathFilestatSetTimes,
       path_link: () => Errno.NOTSUP,
       path_open: this.#pathOpen,
+      path_readlink: this.#pathReadlink,
       path_remove_directory: this.#pathRemoveDirectory,
       path_rename: this.#pathRename,
+      path_symlink: () => Errno.NOTSUP,
       path_unlink_file: this.#pathUnlinkFile,
     };
     for (const [name, operation] of Object.entries(imports)) {
@@ -273,17 +301,17 @@ export class Wasi {
 
   // --- environment, clocks, random numbers -----------------------------------
 
-  #environSizesGet(count: number, size: number): number {
-    this.#setU32(count, this.#env.length);
+  #sizes(strings: Uint8Array[], count: number, size: number): number {
+    this.#setU32(count, strings.length);
     this.#setU32(
       size,
-      this.#env.reduce((sum, entry) => sum + entry.length, 0),
+      strings.reduce((sum, entry) => sum + entry.length, 0),
     );
     return Errno.SUCCESS;
   }
 
-  #environGet(pointers: number, buffer: number): number {
-    for (const [index, entry] of this.#env.entries()) {
+  #strings(strings: Uint8Array[], pointers: number, buffer: number): number {
+    for (const [index, entry] of strings.entries()) {
       this.#setU32(pointers + index * 4, buffer);
       this.#bytes(buffer, entry.length).set(entry);
       buffer += entry.length;
@@ -362,6 +390,7 @@ export class Wasi {
       file: FILETYPE_REGULAR_FILE,
       directory: FILETYPE_DIRECTORY,
       log: FILETYPE_CHARACTER_DEVICE,
+      input: FILETYPE_CHARACTER_DEVICE,
     }[descriptor.kind];
     this.#setU8(result, type);
     let rights = ALL_RIGHTS;
@@ -372,6 +401,13 @@ export class Wasi {
     }
     this.#setU64(result + 8, rights);
     this.#setU64(result + 16, rights);
+    return Errno.SUCCESS;
+  }
+
+  #fdFdstatSetFlags(fd: number, flags: number): number {
+    const open = this.#file(fd);
+    if (flags & ~FDFLAGS_APPEND) return Errno.NOTSUP;
+    open.append = flags !== 0;
     return Errno.SUCCESS;
   }
 
@@ -405,6 +441,7 @@ export class Wasi {
         // It may have been removed, which leaves it open and empty.
         return this.#writeStat(result, FILETYPE_DIRECTORY, this.#fs.stat("/"));
       case "log":
+      case "input":
         return this.#writeStat(result, FILETYPE_CHARACTER_DEVICE, {
           size: 0,
           modified: 0,
@@ -437,6 +474,18 @@ export class Wasi {
   }
 
   #fdRead(fd: number, buffers: number, count: number, result: number): number {
+    const input = this.#get(fd);
+    if (input.kind === "input") {
+      let total = 0;
+      for (const buffer of this.#buffers(buffers, count)) {
+        const part = input.rest.subarray(0, buffer.length);
+        buffer.set(part);
+        input.rest = input.rest.subarray(part.length);
+        total += part.length;
+      }
+      this.#setU32(result, total);
+      return Errno.SUCCESS;
+    }
     const open = this.#file(fd);
     if (!open.read) return Errno.BADF;
     let total = 0;
@@ -456,7 +505,8 @@ export class Wasi {
     let total = 0;
     if (descriptor.kind === "log") {
       for (const buffer of this.#buffers(buffers, count)) {
-        descriptor.line += new TextDecoder().decode(buffer.slice());
+        if (this.#output) this.#output(buffer);
+        else descriptor.line += new TextDecoder().decode(buffer.slice());
         total += buffer.length;
       }
       const lines = descriptor.line.split("\n");
@@ -590,6 +640,27 @@ export class Wasi {
       stat.directory ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE,
       stat,
     );
+  }
+
+  #pathFilestatSetTimes(
+    fd: number,
+    _lookup: number,
+    pointer: number,
+    length: number,
+    _accessed: bigint,
+    modified: bigint,
+    flags: number,
+  ): number {
+    const file = this.#fs.lookup(this.#filePath(fd, pointer, length));
+    if (flags & FSTFLAGS_MTIM) file.modified = Number(modified / 1_000_000n);
+    if (flags & FSTFLAGS_MTIM_NOW) file.modified = Date.now();
+    return Errno.SUCCESS;
+  }
+
+  /** There are no links, so this only tells that a path is none. */
+  #pathReadlink(fd: number, pointer: number, length: number): number {
+    this.#fs.stat(this.#path(fd, pointer, length).path);
+    return Errno.INVAL;
   }
 
   #pathCreateDirectory(fd: number, pointer: number, length: number): number {

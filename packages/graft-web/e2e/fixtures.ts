@@ -29,12 +29,21 @@ const TYPES: Record<string, string> = {
   ".wasm": "application/wasm",
 };
 
+/** Where a path of the server leads, from the directory of the package. */
+function files(path: string): string {
+  if (path === "/") return "e2e/harness.html";
+  // From `just run sqlite build-wasm`.
+  if (path === "/shell.wasm") return "../../target/wasm32-wasip1/release/graft-shell.wasm";
+  if (path.startsWith("/repository/")) return path.replace("/repository/", "../../");
+  return `.${path.replace(/\/$/, "/index.html")}`;
+}
+
 function serveFiles(): Server {
   const root = new URL("../", import.meta.url);
   return createServer((request, response) => {
     const path = new URL(request.url!, "http://localhost").pathname;
     try {
-      const file = path === "/" ? "e2e/harness.html" : `.${path.replace(/\/$/, "/index.html")}`;
+      const file = files(path);
       const content = readFileSync(new URL(file, root));
       response.writeHead(200, { "content-type": TYPES[extname(file)] ?? "text/plain" });
       response.end(content);

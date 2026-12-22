@@ -492,7 +492,7 @@ export class PoolFs {
     if (this.#directories.has(path)) {
       return { directory: true, size: 0, modified: 0, inode: 0, links: 1 };
     }
-    return this.statFile(this.#lookup(path));
+    return this.statFile(this.lookup(path));
   }
 
   statFile(file: PoolFile): Stat {
@@ -554,7 +554,7 @@ export class PoolFs {
 
   unlink(path: string): void {
     if (this.#directories.has(path)) throw new FsError(Errno.ISDIR, path);
-    const file = this.#lookup(path);
+    const file = this.lookup(path);
     this.#guard(() => {
       this.#settle(file);
       file.storePath(null, ++this.#sequence);
@@ -569,7 +569,7 @@ export class PoolFs {
     if (this.#directories.has(from)) {
       throw new FsError(Errno.NOTSUP, "directories cannot be renamed");
     }
-    const file = this.#lookup(from);
+    const file = this.lookup(from);
     if (from === to) return;
     if (this.#directories.has(to)) {
       const inside = from.startsWith(`${to}/`);
@@ -643,7 +643,8 @@ export class PoolFs {
     return new FsError(Errno.NOENT, path);
   }
 
-  #lookup(path: string): PoolFile {
+  /** The file at `path`, which this does not open. */
+  lookup(path: string): PoolFile {
     const file = this.#files.get(path);
     if (!file) throw this.#missing(path);
     return file;

@@ -4,7 +4,7 @@
  */
 import { Errno, FsError } from "./errno.ts";
 import type { Http } from "./http.ts";
-import { Instance } from "./instance.ts";
+import { Instance, ModuleError } from "./instance.ts";
 import type { PoolFs } from "./pool-fs.ts";
 import {
   type CredentialsRequest,
@@ -28,7 +28,9 @@ const REMOTE_OPERATIONS = new Set(["push", "pull", "sync", "hydrate"]);
 
 /** The most files that are kept ready. Enough to fetch several GiB at once. */
 const MAX_SPARE = 4096;
-const LOCAL_CHANGES = new Set(["volume-open", "write"]);
+const LOCAL_CHANGES = new Set(["volume-open", "write", "database-open", "sql", "script"]);
+/** These need a connection, which is gone when the instance is replaced. */
+const NEEDS_CONNECTION = new Set(["sql", "script", "database-close"]);
 
 export interface SessionOptions {
   module: WebAssembly.Module;
@@ -78,14 +80,30 @@ export class Session {
       const reason = this.#credentials ? "expiring" : "initial";
       if (!this.#lasts()) await this.#refresh(reason);
     }
+    // Do not let them expire in the middle of a transaction.
+    if (NEEDS_CONNECTION.has(head.op) && this.#credentials && !this.#lasts()) {
+      await this.#refresh("expiring");
+    }
     this.#wanted = null;
     let outcome = await this.#attempt(head, payload);
     // Requests can be repeated. What a push has uploaded is found again, and a
     // write that got to the store before it failed is the same once more.
     //
     // The module could not wait for credentials, so it failed instead.
-    if (this.#wanted && outcome.failed && (await this.#refresh(this.#wanted))) {
+    const connected = NEEDS_CONNECTION.has(head.op);
+    while (this.#wanted && outcome.failed) {
+      const { resume } = outcome.error instanceof ModuleError ? outcome.error : {};
+      const refreshed = await this.#refresh(this.#wanted);
+      if (!refreshed) break;
+      if (connected) {
+        // A statement in a transaction cannot be repeated: SQLite may have
+        // rolled back what was before it. The next transaction will work.
+        if (resume === undefined || resume === head.start) break;
+        head = { ...head, start: resume };
+      }
+      this.#wanted = null;
       outcome = await this.#attempt(head, payload);
+      if (!connected) break;
     }
     // A push stores what it pushes once more. If that is not too much, there is
     // the space that is kept for opening the store.
@@ -95,6 +113,7 @@ export class Session {
     // The same goes for files, of which more can be created only between calls.
     while (this.#options.fs.outOfFiles && outcome.failed && this.#options.fs.spare < MAX_SPARE) {
       this.#options.fs.grow();
+      if (connected) break;
       outcome = await this.#attempt(head, payload);
     }
     if (outcome.error) throw outcome.error;

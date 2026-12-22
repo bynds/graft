@@ -16,8 +16,11 @@ crate-type = ["cdylib", "rlib"]
 bytes = { workspace = true }
 fjall = { workspace = true }
 graft = { path = "../graft" }
+graft-sqlite = { path = "../graft-sqlite" }
+rusqlite = { workspace = true, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sqlite-plugin = { workspace = true, features = ["static"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
