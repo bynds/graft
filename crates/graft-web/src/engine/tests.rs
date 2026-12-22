@@ -442,3 +442,131 @@ fn hostile_databases_are_contained() {
     };
     assert_eq!(trusted, json!([1, 0, 0, 0, 0, 0, 0, 0, 0]));
 }
+
+fn database(engine: &mut Engine, dir: &Path) {
+    ok(engine, open(dir, json!({ "type": "memory" })));
+    ok(
+        engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+}
+
+/// SQLite runs a pragma of Graft while it prepares the statement, so a
+/// statement must be prepared once.
+#[test]
+fn a_pragma_runs_once() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    let count = |engine: &mut Engine| {
+        ok(engine, json!({ "op": "volumes" }))
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = count(&mut engine);
+    let (response, _) = sql(&mut engine, "PRAGMA graft_new");
+    assert!(response.get("ok").is_some(), "{response}");
+    assert_eq!(count(&mut engine), before + 1);
+    let script = json!({ "op": "script", "db": 1, "sql": "PRAGMA graft_new; PRAGMA graft_new" });
+    ok(&mut engine, script);
+    assert_eq!(count(&mut engine), before + 3);
+}
+
+/// It has a result without a name, which must not end the module.
+#[test]
+fn a_pragma_without_a_result_is_no_failure() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    sql(&mut engine, "CREATE TABLE t(a)");
+    let (response, _) = sql(&mut engine, "PRAGMA graft_hydrate");
+    assert!(response.get("ok").is_some(), "{response}");
+    let script = json!({ "op": "script", "db": 1, "sql": "PRAGMA graft_hydrate; SELECT 1" });
+    ok(&mut engine, script);
+}
+
+/// SQLite takes these for something else than a file of that name.
+#[test]
+fn names_that_sqlite_reads_differently_are_refused() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    for name in [":memory:", "file:notes", "FILE:notes?mode=memory", "file:"] {
+        let request = json!({ "op": "database-open", "db": 1, "name": name });
+        assert_eq!(code(&mut engine, request), "invalid", "{name}");
+    }
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "files:memory:" }),
+    );
+}
+
+#[test]
+fn nothing_of_a_statement_is_skipped_silently() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    sql(&mut engine, "CREATE TABLE t(a)");
+    // SQLite stops reading at a NUL.
+    for op in ["sql", "script"] {
+        let head = json!({ "op": op, "db": 1, "sql": "INSERT INTO t VALUES (1);\0 INSERT INTO t VALUES (2)" });
+        assert_eq!(code(&mut engine, head), "invalid");
+    }
+    // A request for one statement does not drop the others.
+    for more in [
+        "; INSERT INTO t VALUES (2)",
+        "; SELECT 1 -- x",
+        ";;\n/* */ SELECT 1",
+    ] {
+        let sql = format!("INSERT INTO t VALUES (1){more}");
+        let head = json!({ "op": "sql", "db": 1, "sql": sql, "single": true });
+        assert_eq!(code(&mut engine, head), "invalid", "{more}");
+    }
+    for blank in ["", ";", " ; ;\n-- a comment", "; /* one */ /* two", ";\n--"] {
+        let sql = format!("INSERT INTO t VALUES (1){blank}");
+        ok(
+            &mut engine,
+            json!({ "op": "sql", "db": 1, "sql": sql, "single": true }),
+        );
+    }
+    // A name that is not given would be NULL.
+    let named = json!({ "op": "sql", "db": 1, "sql": "SELECT :a, :b", "names": [":a"] });
+    let (response, _) = send(&mut engine, named, &[Bytes::from_static(&[0])]);
+    assert_eq!(response["error"]["code"], "invalid", "{response}");
+    let (_, values) = sql(&mut engine, "SELECT count(*) FROM t");
+    assert_eq!(values[..9], [1, 5, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// The names of columns are bytes that whoever wrote the database chose.
+#[test]
+fn a_column_name_that_is_not_text_is_no_failure() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    sql(&mut engine, "CREATE TABLE t(abcdefgh)");
+    sql(&mut engine, "INSERT INTO t VALUES (5)");
+    ok(&mut engine, json!({ "op": "database-close", "db": 1 }));
+    let vid = ok(&mut engine, json!({ "op": "volume-open", "tag": "main" }))["vid"].clone();
+    let (_, first) = send(
+        &mut engine,
+        json!({ "op": "read", "vid": vid, "pages": [1] }),
+        &[],
+    );
+    let mut first = first.to_vec();
+    let at = first
+        .windows(8)
+        .position(|window| window == b"abcdefgh")
+        .expect("the schema is on the first page");
+    first[at] = 0xff;
+    let write = json!({ "op": "write", "vid": vid, "pages": [1] });
+    let (response, _) = send(&mut engine, write, &[Bytes::from(first)]);
+    assert!(response.get("ok").is_some(), "{response}");
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+    let (response, _) = sql(&mut engine, "SELECT * FROM t");
+    assert_eq!(response["ok"]["columns"], json!(["\u{fffd}bcdefgh"]));
+    assert_eq!(response["ok"]["rows"], 1);
+}

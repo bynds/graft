@@ -69,7 +69,8 @@ export class Database {
     const positional = Array.isArray(parameters);
     const values = positional ? parameters : Object.values(parameters);
     const names = positional ? [] : Object.keys(parameters);
-    const head = { op: "sql", db: this.#db, sql, names, ...options };
+    // `single`: a second statement would be dropped without a word.
+    const head = { op: "sql", db: this.#db, sql, names, single: true, ...options };
     const { value, payload } = await this.#request(head, encodeValues(values));
     const { columns, rows, changes, lastInsertRowid, inTransaction } = value as Outcome;
     return {

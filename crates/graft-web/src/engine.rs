@@ -139,6 +139,9 @@ enum Request {
         start: usize,
         #[serde(default)]
         names: Vec<String>,
+        /// Whether a second statement after this one is an error.
+        #[serde(default)]
+        single: bool,
         /// In milliseconds.
         #[serde(default)]
         timeout: Option<u32>,
@@ -275,11 +278,11 @@ impl Engine {
                 let outcome = self.databases()?.run_script(db, &sql, start, timeout)?;
                 Ok(json!(outcome).into())
             }
-            Request::Sql { db, sql, start, names, timeout } => {
+            Request::Sql { db, sql, start, names, single, timeout } => {
                 let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
                 let (outcome, values) = self
                     .databases()?
-                    .run(db, &sql, start, &names, payload, timeout)?;
+                    .run(db, &sql, start, &names, payload, single, timeout)?;
                 Ok(Answer {
                     value: json!(outcome),
                     payload: vec![values.into()],
