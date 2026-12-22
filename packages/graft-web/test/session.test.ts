@@ -75,6 +75,7 @@ class Client {
       http: http ?? s3?.http ?? noNetwork,
       remote: s3 ? remoteOf(s3) : { type: "memory" },
       requireLeafHashes: false,
+      reopen: async () => (client.fs = await PoolFs.open(source, 64, options.reserve ?? 0)),
       requestCredentials: async (reason) => {
         client.reasons.push(reason);
         return provide ? provide(reason) : s3!.issue();
@@ -192,6 +193,68 @@ test("credentials are asked for when they are needed, and before they expire", a
   assert.deepEqual(client.reasons, ["initial", "rejected"]);
   await client.do("pull", vid);
   assert.deepEqual(client.reasons, ["initial", "rejected", "expiring"]);
+});
+
+/** Runs with a clock of the client that is off by some milliseconds. */
+async function withClock(offset: number, run: (advance: (by: number) => void) => Promise<void>) {
+  const real = Date.now;
+  let passed = 0;
+  Date.now = () => real() + passed + offset;
+  try {
+    await run((by) => (passed += by));
+  } finally {
+    Date.now = real;
+  }
+}
+
+for (const [name, offset] of [["slow", -2], ["fast", 2]] as const) {
+  test(`a client whose clock is two hours ${name} keeps its access to the remote`, async () => {
+    const real = Date.now;
+    await withClock(offset * 3_600_000, async (advance) => {
+      const s3 = new FakeS3();
+      let passed = 0;
+      s3.clock = () => real() + passed;
+      const client = await Client.open({ s3 });
+      const { vid } = await client.volume();
+      await client.write(vid, [1], 1);
+      await client.do("push", vid);
+      await client.do("pull", vid);
+      const asked = client.reasons.length;
+      // An hour later the credentials have expired, whatever the client's
+      // clock says.
+      advance(3_660_000);
+      passed += 3_660_000;
+      await client.write(vid, [1], 2);
+      await client.do("push", vid);
+      await client.do("pull", vid);
+      assert.ok(client.reasons.length > asked, `${client.reasons}`);
+      // A wrong clock must not make every request ask the page.
+      assert.ok(client.reasons.length <= asked + 3, `${client.reasons}`);
+    });
+  });
+}
+
+test("local statements do not ask for credentials again and again", async () => {
+  const s3 = new FakeS3();
+  let offline = false;
+  const client = await Client.open({
+    s3,
+    provide: async () => {
+      if (offline) throw new Error("offline");
+      return s3.issue(1000);
+    },
+  });
+  const { vid } = await client.volume({ tag: "main" });
+  await client.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(client, 1, "CREATE TABLE t(a)");
+  await client.do("push", vid);
+  offline = true;
+  client.reasons.length = 0;
+  await withClock(3_600_000, async () => {
+    for (let i = 0; i < 10; i++) await sql(client, 1, "INSERT INTO t VALUES (?)", [i]);
+  });
+  assert.ok(client.reasons.length <= 1, `${client.reasons}`);
+  assert.deepEqual(await sql(client, 1, "SELECT count(*) FROM t", []), [[10]]);
 });
 
 test("rejected credentials are replaced and the request is repeated", async () => {
@@ -392,6 +455,20 @@ test("a failing disk is reported, and the store is opened again", async () => {
   assert.ok(found === 1 || found === 2);
   await client.write(vid, [1], 3);
   assert.deepEqual(await client.read(vid, [1]), [3]);
+});
+
+test("a store whose files the browser closed is opened again", async () => {
+  const client = await Client.open();
+  const { vid } = await client.volume({ tag: "main" });
+  await client.write(vid, [1], 1);
+  // As when the browser suspends the page, or clears its storage process.
+  for (const file of client.source.files.values()) file.open = false;
+  await rejects("storage", client.write(vid, [1], 2));
+  await client.write(vid, [1], 3);
+  assert.deepEqual(await client.read(vid, [1]), [3]);
+  assert.equal((await client.volume({ tag: "main" })).vid, vid);
+  client.session.close();
+  client.fs.close();
 });
 
 test("a module that traps is replaced", async () => {

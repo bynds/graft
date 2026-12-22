@@ -328,7 +328,7 @@ impl Client {
                     }
                     credentials = self
                         .credentials
-                        .replace(&credentials, self.now())
+                        .replace(&credentials)
                         .map_err(no_credentials)?;
                 }
                 Outcome::Skewed(server_time, err) => {

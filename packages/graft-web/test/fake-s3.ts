@@ -24,6 +24,8 @@ export class FakeS3 {
   readonly requests: string[] = [];
   /** Answers instead of the bucket, or throws for a lost connection. */
   intercept: (request: HttpRequest, index: number) => HttpResponse | null = () => null;
+  /** The time of the store, which need not be the time of the client. */
+  clock: () => number = () => Date.now();
 
   constructor(bucket = "bucket") {
     this.bucket = bucket;
@@ -36,7 +38,7 @@ export class FakeS3 {
       accessKeyId: `KEY${number}`,
       secretAccessKey: `secret+/${number}`,
       sessionToken: `token/+=${number}`,
-      expiration: Date.now() + lifetime,
+      expiration: this.clock() + lifetime,
     };
     this.accounts.set(credentials.accessKeyId, credentials);
     return credentials;
@@ -121,7 +123,14 @@ export class FakeS3 {
     if (hmac(secret as Buffer, text).toString("hex") !== signature) {
       return failure(403, "SignatureDoesNotMatch");
     }
-    if (account.expiration! <= Date.now()) {
+    // Like S3, which tells the time when a request is more than 15 minutes off.
+    const [, y, mo, d, h, mi, sec] = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(time)!;
+    const sent = Date.UTC(+y!, +mo! - 1, +d!, +h!, +mi!, +sec!);
+    if (Math.abs(sent - this.clock()) > 900_000) {
+      const now = new Date(this.clock()).toISOString().replace(/\.\d+Z$/, "Z");
+      return failure(403, "RequestTimeTooSkewed", `too large</Message><ServerTime>${now}</ServerTime><Message>`);
+    }
+    if (account.expiration! <= this.clock()) {
       return failure(400, "ExpiredToken", "The provided token has expired.");
     }
     return null;
