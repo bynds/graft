@@ -157,8 +157,20 @@ not have, and do not compile for it.
   created a database left one that could never be opened. The marker is now
   written under another name and renamed, and a leftover journal is replaced
   if it holds no data.
+- `Database::create_new` refuses a database that is complete, with the lock
+  held. The release got this from the two steps that the point above made
+  repeatable; without it, someone who looked for the marker before another
+  process wrote it would start a new database over the keyspaces of that one.
+- A journal value is read as far as the file has bytes for it. Its length is
+  covered by a checksum only at the end of its batch, and the release
+  allocated what a damaged length said: on a 32-bit target that ends the
+  process, at every start. Two lengths that contradict each other are an
+  error instead of a debug assertion.
 - `DatabaseBuilder::inline_maintenance` turns the inline mode on for tests. It
-  is off by default outside WASI.
+  is off by default outside WASI. A failure of the work that recovery queues
+  poisons the database and does not fail the recovery, as with workers: what
+  is stored can still be read, and a store that is out of space, or has one
+  damaged table, can still be opened.
 - `Cargo.toml` turns the integration tests on, silences lints (cargo does that
   for registry crates but not for path dependencies) and drops lsm-tree's
   unused `criterion` dev-dependency.
@@ -182,7 +194,8 @@ not start.
 ## Regenerating the patches
 
 Each `.patch` file is the diff between the unmodified upstream files and the
-files kept here. After changing a vendored source, regenerate them:
+files kept here. Files that upstream does not have are not in it: for fjall
+that is `tests/interrupted_creation.rs`. After changing a vendored source, regenerate them:
 
 ```sh
 mkdir /tmp/upstream

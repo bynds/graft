@@ -52,3 +52,20 @@ fn journal_with_data_is_kept() -> fjall::Result<()> {
 
     Ok(())
 }
+
+/// A database that is complete is never created again, also not by someone
+/// who looked for it before it was there: its keyspaces are not in the journal
+/// that a new database starts with.
+#[test]
+fn complete_database_is_not_created_again() -> fjall::Result<()> {
+    let folder = tempfile::tempdir()?;
+    {
+        let db = Database::builder(folder.path()).open()?;
+        db.keyspace("a", KeyspaceCreateOptions::default)?;
+    }
+    assert!(Database::create_new(Database::builder(folder.path()).into_config()).is_err());
+
+    let db = Database::builder(folder.path()).open()?;
+    assert!(db.keyspace_exists("a"));
+    Ok(())
+}

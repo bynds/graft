@@ -487,6 +487,63 @@ mod tests {
         Ok(())
     }
 
+    /// The same failure while the database is opened must not keep it from
+    /// opening: what is in it can still be read, as with workers, whose
+    /// failures do not fail `open` either. Without this, a store that is out
+    /// of space, or has one damaged table, could never be opened again.
+    #[cfg(unix)]
+    #[test]
+    fn inline_maintenance_failure_in_recovery_poisons_database() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        // Tables that are due for a compaction, which recovery queues. The
+        // compaction is left undone: there are no workers.
+        let keyspace = {
+            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
+            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+            for key in ["a", "b", "c", "d", "e", "f"] {
+                ks.insert(key, key)?;
+                assert!(ks.rotate_memtable()?);
+                let lock = ks.tree.get_flush_lock();
+                lsm_tree::AbstractTree::flush(&ks.tree, &lock, 0)?;
+            }
+            ks.path().to_path_buf()
+        };
+        // A flush ends with a new version file; make that impossible.
+        let latest = std::fs::read_dir(&keyspace)?
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix('v')?.parse().ok())
+            .max()
+            .unwrap_or(0_u64);
+        let blocked: Vec<_> = (1..4).map(|n| keyspace.join(format!("v{}", latest + n))).collect();
+        for path in &blocked {
+            std::fs::create_dir(path)?;
+        }
+
+        let open = || {
+            Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .inline_maintenance(true)
+                .open()
+        };
+        {
+            let db = open()?;
+            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+            assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
+            assert!(db.is_poisoned.is_poisoned());
+        }
+
+        // Once the reason is gone, the next start does the work.
+        for path in &blocked {
+            std::fs::remove_dir(path)?;
+        }
+        let db = open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        assert!(!db.is_poisoned.is_poisoned());
+        assert_eq!(0, ks.tree.sealed_memtable_count());
+        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
+        ks.insert("b", "b")?;
+        Ok(())
+    }
+
     /// Every worker that is actually spawned holds exactly one slot.
     #[test]
     fn claim_and_spawn_claims_one_slot_per_worker() {

@@ -104,8 +104,9 @@ unused_lifetimes = "warn"
 [patch.crates-io]
 splinter-rs = { path = "vendor/splinter-rs" }
 # fjall and lsm-tree with support for wasm32-wasip1, which has no threads and
-# no file locks (vendor/fjall.patch, vendor/lsm-tree.patch). Their behavior is
-# unchanged on every other target.
+# no file locks (vendor/fjall.patch, vendor/lsm-tree.patch). vendor/README.md
+# lists the few fixes that apply on every target; the file formats are
+# unchanged.
 fjall = { path = "vendor/fjall" }
 lsm-tree = { path = "vendor/lsm-tree" }
 

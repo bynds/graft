@@ -1,3 +1,6 @@
+Binary files a/fjall/.test/asd/keyspaces/0/current and b/fjall/.test/asd/keyspaces/0/current differ
+Binary files a/fjall/.test/asd/keyspaces/0/tables/0 and b/fjall/.test/asd/keyspaces/0/tables/0 differ
+Binary files a/fjall/.test/asd/keyspaces/0/v2 and b/fjall/.test/asd/keyspaces/0/v2 differ
 --- a/fjall/Cargo.toml
 +++ b/fjall/Cargo.toml
 @@ -7,7 +7,9 @@
@@ -109,24 +112,51 @@
  impl Drop for DatabaseInner {
      fn drop(&mut self) {
          log::debug!("Dropping database");
-@@ -843,6 +870,16 @@
+@@ -843,6 +870,25 @@
              &db.active_thread_counter,
          )?;
  
 +        if db.config.inline_maintenance {
-+            // No workers: run work queued by recovery (flushes, compactions) now
-+            crate::worker_pool::run_pending_inline(
++            // No workers: run work queued by recovery (flushes, compactions) now.
++            //
++            // A failure poisons the database, as the failure of a worker
++            // does, and does not fail the recovery: what is stored can still
++            // be read, and the work is queued again by the next recovery.
++            // Failing here would keep a database that is out of space, or has
++            // one damaged table, from ever being opened again.
++            if let Err(e) = crate::worker_pool::run_pending_inline(
 +                &db.worker_pool.rx,
 +                &db.worker_pool.sender,
 +                &db.supervisor,
 +                &db.stats,
-+            )?;
++            ) {
++                log::error!("Inline maintenance failed during recovery: {e:?}");
++                db.is_poisoned.poison();
++            }
 +        }
 +
          log::trace!("Database recovery successful");
  
          Ok(db)
-@@ -862,6 +899,7 @@
+@@ -856,12 +902,25 @@
+ 
+         let lock_file = LockedFileGuard::create_new(&config.path.join(LOCK_FILE))?;
+ 
++        // With the lock held: someone may have created the database since
++        // the caller looked for the marker. What follows is for the remains
++        // of a creation that was interrupted, and would take a database
++        // whose journal happens to be empty for one, although its keyspaces
++        // exist.
++        if config.path.join(VERSION_MARKER).try_exists()? {
++            return Err(crate::Error::Io(std::io::Error::new(
++                std::io::ErrorKind::AlreadyExists,
++                "the database exists already",
++            )));
++        }
++
+         let journal_folder_path = &config.path;
+         let keyspaces_folder_path = config.path.join(KEYSPACES_FOLDER);
+ 
          std::fs::create_dir_all(&keyspaces_folder_path)?;
  
          let active_journal_path = journal_folder_path.join("0.jnl");
@@ -134,7 +164,7 @@
          let journal = Journal::create_new(&active_journal_path)?.with_compression(
              config.journal_compression_type,
              config.journal_compression_threshold,
-@@ -869,9 +907,16 @@
+@@ -869,9 +928,16 @@
          let journal = Arc::new(journal);
  
          // NOTE: Lastly, fsync version marker, which contains the version
@@ -235,6 +265,122 @@
          log::error!("Failed to fsync directory at {}: {e:?}", path.display());
      })
  }
+--- a/fjall/src/journal/entry.rs
++++ b/fjall/src/journal/entry.rs
+@@ -187,14 +187,28 @@
+ 
+                 let value = match compression {
+                     CompressionType::None => {
+-                        debug_assert_eq!(value_len, on_disk_value_len);
+-                        Slice::from_reader(reader, on_disk_value_len as usize)?
++                        // Damage, which the checksum of the batch would
++                        // report as well. Not an assertion: this is input.
++                        if value_len != on_disk_value_len {
++                            return Err(crate::Error::Io(std::io::Error::new(
++                                std::io::ErrorKind::InvalidData,
++                                "journal item has two different lengths",
++                            )));
++                        }
++                        read_value(reader, on_disk_value_len as usize)?
+                     }
+ 
+                     #[cfg(feature = "lz4")]
+                     CompressionType::Lz4 => {
+-                        let compressed_value =
+-                            Slice::from_reader(reader, on_disk_value_len as usize)?;
++                        let compressed_value = read_value(reader, on_disk_value_len as usize)?;
++
++                        // LZ4 cannot make a block more than 255 times smaller,
++                        // so a larger claim is damage, and must not decide how
++                        // much is allocated.
++                        if u64::from(value_len) > u64::from(on_disk_value_len) * 255 + 64 {
++                            log::error!("Decompressed size is impossible for the compressed size");
++                            return Err(crate::Error::Decompress(CompressionType::Lz4));
++                        }
+ 
+                         #[warn(unsafe_code)]
+                         let mut value = unsafe { Slice::builder_unzeroed(value_len as usize) };
+@@ -243,12 +257,80 @@
+     }
+ }
+ 
++/// Reads a value of `len` bytes.
++///
++/// The length comes from the file, and is covered by a checksum only at the
++/// end of its batch. A damaged one must not decide how much is allocated: a
++/// length of some GiB aborts a 32-bit process, which for a WebAssembly module
++/// is the end of it, on every start. So a long value is read as far as there
++/// are bytes for it.
++fn read_value<R: Read>(reader: &mut R, len: usize) -> std::io::Result<Slice> {
++    const AT_ONCE: usize = 1 << 20;
++
++    if len <= AT_ONCE {
++        return Slice::from_reader(reader, len);
++    }
++
++    let mut bytes = Vec::with_capacity(AT_ONCE);
++    let read = reader.by_ref().take(len as u64).read_to_end(&mut bytes)?;
++    if read != len {
++        return Err(std::io::ErrorKind::UnexpectedEof.into());
++    }
++    Ok(Slice::from(bytes))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use test_log::test;
+ 
+     #[test]
++    fn test_damaged_value_length_is_eof() {
++        let item = Entry::Item {
++            keyspace_id: 0,
++            key: vec![1, 2, 3].into(),
++            value: vec![7; 100].into(),
++            value_type: ValueType::Value,
++            compression: CompressionType::None,
++        };
++        let mut data = item.encode_into_vec();
++        // tag, value type, compression, keyspace, key length, value length
++        let on_disk_len = 1 + 1 + 1 + 8 + 2 + 4;
++        for len in [u32::MAX, 1 << 31, (1 << 20) + 1, 101] {
++            // only the length on disk, which contradicts the other one
++            data[on_disk_len..on_disk_len + 4].copy_from_slice(&len.to_le_bytes());
++            match Entry::decode_from(&mut &data[..]) {
++                Err(crate::Error::Io(e)) => {
++                    assert_eq!(std::io::ErrorKind::InvalidData, e.kind());
++                }
++                _ => panic!("should throw InvalidData"),
++            }
++            // both lengths
++            data[on_disk_len - 4..on_disk_len].copy_from_slice(&len.to_le_bytes());
++            match Entry::decode_from(&mut &data[..]) {
++                Err(crate::Error::Io(e)) => {
++                    assert_eq!(std::io::ErrorKind::UnexpectedEof, e.kind());
++                }
++                _ => panic!("should throw UnexpectedEof"),
++            }
++        }
++    }
++
++    #[test]
++    fn test_long_value_roundtrip() -> crate::Result<()> {
++        let item = Entry::Item {
++            keyspace_id: 5,
++            key: vec![1, 2, 3].into(),
++            value: (0..3_000_000u32).map(|i| i as u8).collect::<Vec<_>>().into(),
++            value_type: ValueType::Value,
++            compression: CompressionType::None,
++        };
++        let data = item.encode_into_vec();
++        assert_eq!(item, Entry::decode_from(&mut &data[..])?);
++        Ok(())
++    }
++
++    #[test]
+     fn test_serialize_and_deserialize_success() -> crate::Result<()> {
+         let item = Entry::Item {
+             keyspace_id: 0,
 --- a/fjall/src/journal/writer.rs
 +++ b/fjall/src/journal/writer.rs
 @@ -16,8 +16,14 @@
@@ -596,11 +742,10 @@
      match item {
          WorkerMessage::Close => {
              return Ok(true);
-@@ -308,6 +367,125 @@
- 
+@@ -309,6 +368,182 @@
          Ok(())
      }
-+
+ 
 +    /// Inline maintenance does everything background workers do, on the writing
 +    /// thread: it flushes, compacts, and leaves a database that reopens, with
 +    /// or without workers.
@@ -719,6 +864,64 @@
 +
 +        Ok(())
 +    }
- 
++
++    /// The same failure while the database is opened must not keep it from
++    /// opening: what is in it can still be read, as with workers, whose
++    /// failures do not fail `open` either. Without this, a store that is out
++    /// of space, or has one damaged table, could never be opened again.
++    #[cfg(unix)]
++    #[test]
++    fn inline_maintenance_failure_in_recovery_poisons_database() -> crate::Result<()> {
++        let folder = tempfile::tempdir()?;
++        // Tables that are due for a compaction, which recovery queues. The
++        // compaction is left undone: there are no workers.
++        let keyspace = {
++            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
++            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            for key in ["a", "b", "c", "d", "e", "f"] {
++                ks.insert(key, key)?;
++                assert!(ks.rotate_memtable()?);
++                let lock = ks.tree.get_flush_lock();
++                lsm_tree::AbstractTree::flush(&ks.tree, &lock, 0)?;
++            }
++            ks.path().to_path_buf()
++        };
++        // A flush ends with a new version file; make that impossible.
++        let latest = std::fs::read_dir(&keyspace)?
++            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix('v')?.parse().ok())
++            .max()
++            .unwrap_or(0_u64);
++        let blocked: Vec<_> = (1..4).map(|n| keyspace.join(format!("v{}", latest + n))).collect();
++        for path in &blocked {
++            std::fs::create_dir(path)?;
++        }
++
++        let open = || {
++            Database::builder(&folder)
++                .worker_threads_unchecked(0)
++                .inline_maintenance(true)
++                .open()
++        };
++        {
++            let db = open()?;
++            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
++            assert!(db.is_poisoned.is_poisoned());
++        }
++
++        // Once the reason is gone, the next start does the work.
++        for path in &blocked {
++            std::fs::remove_dir(path)?;
++        }
++        let db = open()?;
++        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        assert!(!db.is_poisoned.is_poisoned());
++        assert_eq!(0, ks.tree.sealed_memtable_count());
++        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
++        ks.insert("b", "b")?;
++        Ok(())
++    }
++
      /// Every worker that is actually spawned holds exactly one slot.
      #[test]
+     fn claim_and_spawn_claims_one_slot_per_worker() {
