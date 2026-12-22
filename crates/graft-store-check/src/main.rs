@@ -19,7 +19,7 @@
 //!
 //! `verify` opens a store whose writer was killed. It must hold exactly the
 //! state after some step that is not earlier than the last acknowledged one,
-//! and at most one later than it. `tasks/wasm/store-crash.mjs` kills a wasm
+//! and at most one later than it. `tasks/wasm/crash.mjs` kills a wasm
 //! writer at chosen points of its file system calls and runs this.
 //!
 //! Exit code 1 means the store differs from the model.

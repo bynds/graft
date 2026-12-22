@@ -1,29 +1,33 @@
-//! A minimal, **read-only** `OpenDAL` service backed by blocking `std::fs`
+//! A minimal `OpenDAL` service backed by blocking `std::fs`
 //! calls, for hosts (`WASI` preview 1) where `OpenDAL`'s own `Fs` service
 //! cannot be used: it needs `tokio::fs`, a blocking thread pool, which
 //! `tokio` does not build on wasm.
 //!
-//! `WASI` preview 1 file I/O is synchronous, so doing the reads inline in the
+//! `WASI` preview 1 file I/O is synchronous, so doing the work inline in the
 //! single-threaded executor is what a wasm build has to do anyway.
 //!
-//! Only `stat` and `read` exist. Every other operation (write, delete, list,
-//! ...) is left at `OpenDAL`'s default, which fails with
-//! `ErrorKind::Unsupported`: a client built on this service cannot push.
+//! It can read and write objects, which is all Graft does with a remote.
+//! Deleting, listing and the rest are left at `OpenDAL`'s default, which fails
+//! with `ErrorKind::Unsupported`. An object is written to a temporary file and
+//! appears under its name complete or not at all. Commits are published by
+//! `FsRemote::publish_commit`, as natively.
 //!
 //! The module only needs `std::fs`, so it is also compiled for native test
 //! builds, where its unit tests run. See `docs/wasm.md`.
 
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
 use opendal::{
     Buffer, Builder, Capability, EntryMode, Error, ErrorKind, Metadata, Result,
-    raw::{Access, AccessorInfo, OpRead, OpStat, RpRead, RpStat, oio},
+    raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
 };
+
+use super::FS_TMP_DIR;
 
 /// Most bytes one call to the reader returns. A caller that streams an
 /// object (as `Remote::get_commit` does, to enforce its size limit) holds at
@@ -76,6 +80,10 @@ impl Builder for WasiFsBuilder {
             .set_native_capability(Capability {
                 read: true,
                 stat: true,
+                write: true,
+                write_can_empty: true,
+                write_can_multi: true,
+                write_with_if_not_exists: true,
                 ..Default::default()
             });
         Ok(WasiFs {
@@ -100,6 +108,7 @@ fn io_err(what: &'static str, path: &str, err: std::io::Error) -> Error {
     let kind = match err.kind() {
         std::io::ErrorKind::NotFound => ErrorKind::NotFound,
         std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+        std::io::ErrorKind::AlreadyExists => ErrorKind::ConditionNotMatch,
         _ => ErrorKind::Unexpected,
     };
     Error::new(kind, what)
@@ -136,7 +145,7 @@ impl WasiFs {
 
 impl Access for WasiFs {
     type Reader = WasiFsReader;
-    type Writer = ();
+    type Writer = WasiFsWriter;
     type Lister = ();
     type Deleter = ();
 
@@ -181,6 +190,86 @@ impl Access for WasiFs {
             bytes_read: self.bytes_read.clone(),
         };
         Ok((RpRead::new(), reader))
+    }
+
+    async fn write(&self, path: &str, args: OpWrite) -> Result<(RpWrite, Self::Writer)> {
+        let target = self.resolve(path)?;
+        if target == self.root {
+            return Err(Error::new(ErrorKind::IsADirectory, "write").with_context("path", path));
+        }
+        let tmp_dir = self.root.join(FS_TMP_DIR);
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| io_err("create directory", path, e))?;
+        let tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
+            .map_err(|e| io_err("create temporary file", path, e))?;
+        let writer = WasiFsWriter {
+            tmp: Some(tmp),
+            written: 0,
+            target,
+            if_not_exists: args.if_not_exists(),
+            path: path.to_string(),
+        };
+        Ok((RpWrite::new(), writer))
+    }
+}
+
+/// Writes an object to a temporary file, which `close` syncs and gives its
+/// name. A writer that is dropped or aborted before that leaves nothing.
+pub(crate) struct WasiFsWriter {
+    /// Taken when the writer is closed or aborted.
+    tmp: Option<tempfile::NamedTempFile>,
+    written: u64,
+    target: PathBuf,
+    if_not_exists: bool,
+    path: String,
+}
+
+impl WasiFsWriter {
+    fn finished(&self) -> Error {
+        Error::new(ErrorKind::Unexpected, "the writer is closed").with_context("path", &self.path)
+    }
+
+    /// Gives the file its name: with a hard link, which fails if the name is
+    /// taken, or by replacing whatever has it.
+    fn publish(&self, tmp: tempfile::NamedTempFile) -> std::io::Result<()> {
+        tmp.as_file().sync_all()?;
+        let parent = self.target.parent().expect("the target is below the root");
+        std::fs::create_dir_all(parent)?;
+        if self.if_not_exists {
+            // `tmp` removes the temporary name when it is dropped.
+            std::fs::hard_link(tmp.path(), &self.target)
+        } else {
+            let (_, tmp) = tmp.into_parts();
+            std::fs::rename(&tmp, &self.target)?;
+            // The path no longer exists, so there is nothing to clean up.
+            let _ = tmp.keep();
+            Ok(())
+        }
+    }
+}
+
+impl oio::Write for WasiFsWriter {
+    async fn write(&mut self, data: Buffer) -> Result<()> {
+        let Some(tmp) = &mut self.tmp else {
+            return Err(self.finished());
+        };
+        for chunk in data {
+            tmp.write_all(&chunk)
+                .map_err(|e| io_err("write", &self.path, e))?;
+            self.written += chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<Metadata> {
+        let tmp = self.tmp.take().ok_or_else(|| self.finished())?;
+        self.publish(tmp)
+            .map_err(|e| io_err("publish", &self.path, e))?;
+        Ok(Metadata::new(EntryMode::FILE).with_content_length(self.written))
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+        self.tmp = None;
+        Ok(())
     }
 }
 
@@ -468,31 +557,108 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::IsADirectory);
     }
 
+    /// The names of the files below `dir`, relative to it.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if path.is_dir() {
+                found.extend(files(&path).into_iter().map(|f| format!("{name}/{f}")));
+            } else {
+                found.push(name);
+            }
+        }
+        found.sort();
+        found
+    }
+
     #[tokio::test]
-    async fn writes_deletes_and_lists_are_refused() {
+    async fn an_object_appears_when_its_writer_is_closed() {
+        let fx = Fixture::new();
+        let op = fx.operator();
+        let mut writer = op.writer_with("a/b").if_not_exists(true).await.unwrap();
+        writer.write(pattern(3000)).await.unwrap();
+        writer.write(pattern(100)).await.unwrap();
+        assert!(!fx.dir.path().join("a/b").exists());
+        let written = writer.close().await.unwrap();
+        assert_eq!(written.content_length(), 3100);
+        assert_eq!(files(fx.dir.path()), ["a/b"]);
+        let expected = [pattern(3000), pattern(100)].concat();
+        assert_eq!(op.read("a/b").await.unwrap().to_vec(), expected);
+
+        op.write("empty", "").await.unwrap();
+        assert_eq!(files(fx.dir.path()), ["a/b", "empty"]);
+    }
+
+    /// A second writer that must create the object fails and changes nothing,
+    /// also if the object appeared after it was opened.
+    #[tokio::test]
+    async fn an_existing_object_is_kept() {
+        let fx = Fixture::new();
+        let op = fx.operator();
+        let mut early = op.writer_with("object").if_not_exists(true).await.unwrap();
+        early.write("early").await.unwrap();
+        op.write_with("object", "first")
+            .if_not_exists(true)
+            .await
+            .unwrap();
+        let err = early.close().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+        let err = op
+            .write_with("object", "second")
+            .if_not_exists(true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+        assert_eq!(op.read("object").await.unwrap().to_vec(), b"first");
+        // Without the condition the object is replaced.
+        op.write("object", "third").await.unwrap();
+        assert_eq!(op.read("object").await.unwrap().to_vec(), b"third");
+        assert_eq!(files(fx.dir.path()), ["object"]);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_write_leaves_nothing() {
+        let fx = Fixture::new();
+        let op = fx.operator();
+        let mut dropped = op.writer("dropped").await.unwrap();
+        dropped.write("data").await.unwrap();
+        drop(dropped);
+        let mut aborted = op.writer("aborted").await.unwrap();
+        aborted.write("data").await.unwrap();
+        aborted.abort().await.unwrap();
+        assert!(files(fx.dir.path()).is_empty());
+
+        let fs = fx.builder().build().unwrap();
+        let (_, mut writer) = fs.write("object", OpWrite::new()).await.unwrap();
+        oio::Write::close(&mut writer).await.unwrap();
+        assert!(oio::Write::close(&mut writer).await.is_err());
+        assert!(oio::Write::write(&mut writer, "x".into()).await.is_err());
+        for path in ["../outside", "/", ""] {
+            assert!(fs.write(path, OpWrite::new()).await.is_err(), "{path:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deletes_and_lists_are_refused() {
         let fx = Fixture::new();
         fx.write("object", b"data");
         let op = fx.operator();
         let capability = op.info().full_capability();
-        assert!(capability.read && capability.stat);
-        assert!(!capability.write && !capability.delete && !capability.list);
+        assert!(capability.read && capability.stat && capability.write);
+        assert!(!capability.delete && !capability.list);
 
-        for path in ["object", "new"] {
-            let err = op.write(path, "changed").await.unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::Unsupported, "write {path}");
-        }
         let err = op.delete("object").await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
         let err = op.list("/").await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
         let err = op.create_dir("d/").await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);
-
         assert_eq!(
             std::fs::read(fx.dir.path().join("object")).unwrap(),
             b"data"
         );
-        assert!(!fx.dir.path().join("new").exists());
     }
 
     /// `Remote::get_commit` streams a commit object so that one larger than

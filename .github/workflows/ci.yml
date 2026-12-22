@@ -236,18 +236,20 @@ jobs:
       - name: Store operations, native and wasm
         run: tasks/wasm/store-diff
 
-      - name: Store crash consistency
+      # Every call while a store is created, then samples.
+      - name: Crash consistency of the store and of pushes
         run: |
           set -euo pipefail
-          cargo build -p graft-store-check
-          cargo build -p graft-store-check --target wasm32-wasip1 --release
-          run() {
-            node --no-warnings tasks/wasm/store-crash.mjs \
-              target/wasm32-wasip1/release/graft-store-check.wasm \
-              target/debug/graft-store-check "$@"
+          packages=(-p graft-store-check -p graft-wasm-smoke)
+          cargo build "${packages[@]}"
+          cargo build "${packages[@]}" --target wasm32-wasip1 --release
+          crash() {
+            node --no-warnings tasks/wasm/crash.mjs "$1" \
+              "target/wasm32-wasip1/release/$2.wasm" "target/debug/$2" "$3"
           }
-          run 0-60
-          run 600
+          crash store graft-store-check 0-60
+          crash store graft-store-check 600
+          crash push pusher 600
 
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).
@@ -281,7 +283,9 @@ jobs:
       - name: fjall tests
         run: vendor/test-vendored.sh fjall --all-features --lib --tests
 
-  # Native macOS: the same build and tests as the Linux `build` job.
+  # Native macOS: the same build and tests as the Linux `build` job. Runners
+  # with Apple silicon are at times not available at all, so Intel ones run it
+  # too.
   macos:
     name: macOS build and tests (${{ matrix.runner }})
     strategy:

@@ -4,7 +4,6 @@ use std::{
     ffi::CString,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, MutexGuard, Once},
-    thread::JoinHandle,
 };
 
 use graft::core::LogId;
@@ -15,10 +14,10 @@ use graft::{
 };
 use graft_sqlite::vfs::GraftVfs;
 use graft_tracing::{SubscriberInitExt, TracingConsumer, setup_tracing_with_writer};
+#[cfg(not(target_family = "wasm"))]
 use precept::dispatch::test::TestDispatch;
 use rusqlite::{Connection, ToSql};
 use sqlite_plugin::vfs::{RegisterOpts, register_static};
-use tokio::sync::Notify;
 use tracing_subscriber::fmt::TestWriter;
 
 /// Serialises tests that arm precept faults.
@@ -52,8 +51,10 @@ impl Drop for FaultLockGuard {
     }
 }
 
-/// Clears pending trips and disables random tripping for every fault.
+/// Clears pending trips and disables random tripping for every fault. There
+/// are none on wasm.
 fn disarm_all_faults() {
+    #[cfg(not(target_family = "wasm"))]
     for fault in precept::fault::FAULT_CATALOG {
         fault.set_pending(0);
         fault.disable();
@@ -66,17 +67,51 @@ pub fn ensure_test_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         setup_tracing_with_writer(TracingConsumer::Test, TestWriter::default(), None).init();
+        #[cfg(not(target_family = "wasm"))]
         precept::init(&TestDispatch).expect("failed to setup precept");
         precept::fault::disable_all();
+        #[cfg(not(target_family = "wasm"))]
         graft::fault::set_crash_mode(graft::fault::CrashMode::Panic);
     });
 }
 
+/// A thread that drives a Tokio runtime continuously, with a paused clock that
+/// advances whenever it is idle.
+#[cfg(not(target_family = "wasm"))]
+struct Driver {
+    thread: std::thread::JoinHandle<()>,
+    shutdown_tx: Arc<tokio::sync::Notify>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Driver {
+    fn start() -> (Self, tokio::runtime::Handle) {
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .start_paused(true)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = tokio_rt.handle().clone();
+        let shutdown_tx = Arc::new(tokio::sync::Notify::const_new());
+        let shutdown_rx = shutdown_tx.clone();
+        let thread = std::thread::Builder::new()
+            .name("graft-runtime".to_string())
+            .spawn(move || tokio_rt.block_on(async { shutdown_rx.notified().await }))
+            .expect("failed to spawn backend thread");
+        (Self { thread, shutdown_tx }, handle)
+    }
+
+    fn stop(self) -> std::thread::Result<()> {
+        self.shutdown_tx.notify_one();
+        self.thread.join()
+    }
+}
+
 pub struct GraftTestRuntime {
-    thread: JoinHandle<()>,
+    #[cfg(not(target_family = "wasm"))]
+    driver: Driver,
     runtime: Runtime,
     remote: Arc<Remote>,
-    shutdown_tx: Arc<tokio::sync::Notify>,
 
     // this is set the first time a vfs is created for this test runtime
     vfs_id: Option<CString>,
@@ -102,40 +137,21 @@ impl GraftTestRuntime {
         Self::with_remote(remote)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub fn with_remote(remote: Arc<Remote>) -> GraftTestRuntime {
-        let thread_builder = std::thread::Builder::new().name("graft-runtime".to_string());
-
-        let tokio_rt = tokio::runtime::Builder::new_current_thread()
-            .start_paused(true)
-            .enable_all()
-            .build()
-            .unwrap();
-
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        // The runtime is driven continuously by the thread spawned below,
-        // with a paused clock that advances whenever it is idle.
-        let runtime = Runtime::new_with_driven_handle(
-            tokio_rt.handle().clone(),
-            remote.clone(),
-            storage,
-            None,
-            false,
-        );
+        let (driver, handle) = Driver::start();
+        let runtime =
+            Runtime::new_with_driven_handle(handle, remote.clone(), storage, None, false).unwrap();
+        GraftTestRuntime { driver, runtime, remote, vfs_id: None }
+    }
 
-        let shutdown_tx = Arc::new(Notify::const_new());
-        let shutdown_rx = shutdown_tx.clone();
-
-        let thread = thread_builder
-            .spawn(move || tokio_rt.block_on(async { shutdown_rx.notified().await }))
-            .expect("failed to spawn backend thread");
-
-        GraftTestRuntime {
-            thread,
-            runtime,
-            remote,
-            shutdown_tx,
-            vfs_id: None,
-        }
+    /// On wasm the calling thread drives the runtime.
+    #[cfg(target_family = "wasm")]
+    pub fn with_remote(remote: Arc<Remote>) -> GraftTestRuntime {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(remote.clone(), storage, None, false).unwrap();
+        GraftTestRuntime { runtime, remote, vfs_id: None }
     }
 
     /// Spawn a new runtime connected to the same remote as this runtime
@@ -159,8 +175,9 @@ impl GraftTestRuntime {
     }
 
     pub fn shutdown(self) -> std::thread::Result<()> {
-        self.shutdown_tx.notify_one();
-        self.thread.join()
+        #[cfg(not(target_family = "wasm"))]
+        self.driver.stop()?;
+        Ok(())
     }
 
     /// Ensures the VFS is registered and returns its name.

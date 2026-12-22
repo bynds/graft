@@ -1,3 +1,4 @@
+#[cfg(not(target_family = "wasm"))]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use anyhow::Ok;
@@ -61,6 +62,7 @@ fn test_snapshot_correct_after_pull() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_family = "wasm"))] // injects a fault
 #[test]
 fn test_latest_snapshot_correct_after_pull() -> anyhow::Result<()> {
     let _fault_lock = graft_test::fault_lock();

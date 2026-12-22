@@ -1,4 +1,5 @@
-//! Read-only client. Builds natively and for wasm32-wasip1.
+//! Reads a volume from a remote and checks it. Builds natively and for
+//! wasm32-wasip1.
 //!
 //! usage: reader <remote-dir> <log-id> [hydrate|lazy|probe]
 //!
@@ -113,11 +114,11 @@ fn main() {
     println!("OK: {checked} pages read back and equal to what was written (mode={mode})");
 }
 
-/// Checks the write side: local commits work everywhere; on wasm autosync and
-/// push fail with their documented errors, natively both work. Returns
+/// Checks the write side: local commits, pushes and explicit syncs work
+/// everywhere; autosync fails with its documented error on wasm. Returns
 /// whether everything behaved as expected.
 fn probe(runtime: &Runtime) -> bool {
-    use graft::{LogicalErr, core::page::Page, volume_writer::VolumeWrite};
+    use graft::{core::page::Page, volume_writer::VolumeWrite};
 
     let wasm = cfg!(target_family = "wasm");
     let mut ok = true;
@@ -159,14 +160,14 @@ fn probe(runtime: &Runtime) -> bool {
         Err(e) => check("local commit", false, format!("Err({e})")),
     }
 
-    // 3. Push: refused up front on wasm with a specific error.
+    // 3. Push, and a sync that then has nothing to do.
     match runtime.volume_push(volume.vid) {
-        Ok(()) => check("volume_push", !wasm, "Ok".into()),
-        Err(e) => check(
-            "volume_push",
-            wasm && matches!(e, GraftErr::Logical(LogicalErr::PushUnsupported)),
-            format!("Err({e})"),
-        ),
+        Ok(()) => check("volume_push", true, "Ok".into()),
+        Err(e) => check("volume_push", false, format!("Err({e})")),
+    }
+    match runtime.sync_volumes() {
+        Ok(failures) => check("sync_volumes", failures.is_empty(), format!("{failures:?}")),
+        Err(e) => check("sync_volumes", false, format!("Err({e})")),
     }
 
     // 4. A remote root that does not exist is a configuration error, not an

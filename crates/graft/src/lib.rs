@@ -6,6 +6,7 @@ pub mod rt {
     pub mod runtime;
 
     mod action;
+    pub(crate) mod blocking;
     mod task;
 }
 

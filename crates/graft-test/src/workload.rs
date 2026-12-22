@@ -7,6 +7,17 @@ use graft::{
 use rand::{Rng, RngExt};
 use rusqlite::Connection;
 
+/// Checks an invariant of the workload: reported to precept, which panics in a
+/// test. Without precept (on wasm) its macro checks nothing, so assert there.
+macro_rules! always {
+    ($condition:expr, $name:literal, $details:tt) => {{
+        #[cfg(not(target_family = "wasm"))]
+        precept::expect_always_or_unreachable!($condition, $name, $details);
+        #[cfg(target_family = "wasm")]
+        assert!($condition, $name);
+    }};
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum WorkloadErr {
     #[error(transparent)]
@@ -211,9 +222,10 @@ pub fn bank_tx<R: Rng>(env: &mut Env<R>) -> Result<(), WorkloadErr> {
     }
 
     let status = runtime.volume_status(vid)?;
-    let snapshot = runtime.volume_snapshot(vid)?;
     let changes = status.local_status.changes();
-    precept::expect_always_or_unreachable!(
+    #[cfg(not(target_family = "wasm"))]
+    let snapshot = runtime.volume_snapshot(vid)?;
+    always!(
         changes.is_some(),
         "bank tx always pushes some valid txns",
         { "snapshot": format!("{snapshot:?}") }
@@ -250,7 +262,7 @@ pub fn bank_validate<R: Rng>(env: &mut Env<R>) -> Result<(), WorkloadErr> {
         .sqlite
         .query_row("SELECT SUM(balance) FROM accounts", [], |row| row.get(0))?;
 
-    precept::expect_always_or_unreachable!(
+    always!(
         total as u64 == TOTAL_BALANCE,
         "validate: bank is balanced",
         { "expected": TOTAL_BALANCE, "actual": total, "cid": env.cid }
@@ -268,7 +280,7 @@ pub fn bank_validate<R: Rng>(env: &mut Env<R>) -> Result<(), WorkloadErr> {
         |row| row.get(0),
     )?;
 
-    precept::expect_always_or_unreachable!(
+    always!(
         mismatched_accounts == 0,
         "validate: account balances match transfers",
         { "mismatched_accounts": mismatched_accounts, "cid": env.cid }
@@ -280,7 +292,7 @@ pub fn bank_validate<R: Rng>(env: &mut Env<R>) -> Result<(), WorkloadErr> {
         results.push(r.get(0)?);
         Ok(())
     })?;
-    precept::expect_always_or_unreachable!(
+    always!(
         results == ["ok"],
         "validate: sqlite database is not corrupt",
         { "vid": env.vid, "results": results }

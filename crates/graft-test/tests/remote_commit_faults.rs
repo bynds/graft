@@ -1,3 +1,8 @@
+//! Pushes interrupted by injected faults. A crash is a panic that the test
+//! catches, which wasm cannot do; there `tasks/wasm/crash.mjs push` ends the
+//! instance at every file system call of a push instead.
+#![cfg(not(target_family = "wasm"))]
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use graft::{

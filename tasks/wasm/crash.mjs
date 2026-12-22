@@ -1,20 +1,25 @@
-// Crash consistency of the local store on wasm32-wasip1.
+// Crash consistency on wasm32-wasip1: of the local store, and of pushes.
 //
-//   node store-crash.mjs <graft-store-check.wasm> <native graft-store-check> [points] [steps]
+//   node crash.mjs store|push <module.wasm> <native program> [points]
+//
+// Runs a program once to record its file system calls, then again for each
+// chosen crash point: the program is stopped at that call, as if its process
+// had been killed there, and what it left behind is opened and checked.
+//
+// - `store` runs `graft-store-check`: the store must hold the state after the
+//   last acknowledged write, or after the one that was in progress.
+// - `push` runs `pusher` of `graft-wasm-smoke` on a store and a filesystem
+//   remote: no acknowledged commit or push may be lost, the volume must sync,
+//   and a new client must read what the store holds.
 //
 // `points` is a number, or a range of calls such as 0-40 to stop at every one
-// of them in every way.
-//
-// Runs `graft-store-check run` once to record its file system calls, then
-// again for each chosen crash point: the writer is stopped at that call, as if
-// its process had been killed there, and the store it left behind is opened
-// and checked with `verify`. Crash points are every kind of call that changes
-// the directory tree, and evenly spread points over all calls that change
+// of them in every way. A number spreads the points over every kind of call
+// that changes the directory tree and evenly over all calls that change
 // anything. A write at a crash point is done in full, in half, or not at all.
-// Some stores are then crashed a second time while they recover, and some are
-// verified by the native build instead.
+// Some programs are then stopped again while they recover, and some results
+// are checked by the native build instead.
 //
-// Everything the dead writer handed to the host counts as written: this is
+// Everything the dead program handed to the host counts as written: this is
 // the crash of a process, not of the machine.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
@@ -42,6 +47,35 @@ const DATA_CALLS = new Set([
 const OFLAGS_CREAT = 1;
 const SEED = 11;
 
+/** The last number printed as `<word> <number>`. */
+const last = (output, word) =>
+  Number([...output.matchAll(new RegExp(`^${word} (\\d+)$`, "gm"))].at(-1)?.[1] ?? 0);
+
+/**
+ * How to run a program and check what it left. `root` is the working directory
+ * as the program sees it.
+ */
+const WORKLOADS = {
+  store: {
+    run: (root) => ["run", `${root}/db`, `${SEED}`, "260", "ack"],
+    ranAsIntended: (output) => output.includes("compactions ran"),
+    recover: (root, output) => ["run", `${root}/db`, `${SEED}`, `${last(output, "ack")}`],
+    verify: (root, output) => ["verify", `${root}/db`, `${SEED}`, `${last(output, "ack")}`],
+  },
+  push: {
+    run: (root) => ["run", `${root}/remote`, `${root}/db`, "5"],
+    ranAsIntended: (output) => last(output, "pushed") === 5,
+    recover: (root, output) => WORKLOADS.push.verify(root, output),
+    verify: (root, output) => [
+      "recover",
+      `${root}/remote`,
+      `${root}/db`,
+      `${last(output, "committed")}`,
+      `${last(output, "pushed")}`,
+    ],
+  },
+};
+
 class Killed extends Error {}
 
 /** Deterministic pseudo-random numbers, so a failure can be reproduced. */
@@ -61,10 +95,11 @@ function rng(seed) {
  * "tear" (write half of it, then stop) or "kill-after".
  */
 async function run(module, dir, args, onCall = () => "go") {
+  const tmp = join(dir, "tmp");
   const wasi = new WASI({
     version: "preview1",
-    args: ["graft-store-check", ...args],
-    preopens: { "/store": dir },
+    args: ["program", ...args],
+    preopens: { "/work": dir, "/tmp": tmp },
     returnOnExit: true,
   });
   const { wasi_snapshot_preview1: host } = wasi.getImportObject();
@@ -115,35 +150,39 @@ async function run(module, dir, args, onCall = () => "go") {
   }
 }
 
-const lastAck = (output) => Number([...output.matchAll(/^ack (\d+)$/gm)].at(-1)?.[1] ?? 0);
-
 /** The host knows that the writer is dead; a new instance cannot. */
 const releaseOwner = (dir) => rmSync(join(dir, "db", "lock.owner"), { force: true });
 
-async function crashAt({ index, action }, { module, native, work, steps }) {
+/** A directory for one run, with everything the host has to provide. */
+function makeWorkDir(work, name) {
+  const dir = mkdtempSync(join(work, name));
+  mkdirSync(join(dir, "tmp"));
+  mkdirSync(join(dir, "remote"));
+  return dir;
+}
+
+async function crashAt({ index, action }, { workload, module, native, work }) {
   const random = rng(index * 31 + action.length);
-  const dir = mkdtempSync(join(work, "crash-"));
+  const dir = makeWorkDir(work, "crash-");
   const label = `call ${index} (${action})`;
-  const crashed = await run(module, dir, ["run", "/store/db", `${SEED}`, `${steps}`, "ack"], (_, i) =>
+  const crashed = await run(module, dir, workload.run("/work"), (_, i) =>
     i === index ? action : "go",
   );
   if (crashed.status !== "killed") return `${label}: not reached: ${crashed.status}`;
-  const acked = lastAck(crashed.output);
+  const verify = (root) => workload.verify(root, crashed.output);
 
   if (existsSync(join(dir, "db", "lock.owner"))) {
-    const second = await run(module, dir, ["verify", "/store/db", `${SEED}`, `${acked}`]);
-    if (second.status !== 1 || !second.output.includes("open: Fjall")) {
-      if (!/Locked/.test(second.output)) {
-        return `${label}: a store with an owner was opened: ${second.output}`;
-      }
+    const second = await run(module, dir, verify("/work"));
+    if (second.status === 0 || !second.output.includes("Locked")) {
+      return `${label}: a store with an owner was opened: ${second.status}: ${second.output}`;
     }
   }
   releaseOwner(dir);
 
   let note = "";
   for (let crashes = random(3); crashes > 0; crashes--) {
-    const at = random(40);
-    const recovery = await run(module, dir, ["run", "/store/db", `${SEED}`, `${acked}`], (_, i) =>
+    const at = random(60);
+    const recovery = await run(module, dir, workload.recover("/work", crashed.output), (_, i) =>
       i === at ? "kill" : "go",
     );
     note += `, recovery stopped at ${at}`;
@@ -156,17 +195,13 @@ async function crashAt({ index, action }, { module, native, work, steps }) {
   let result;
   if (random(4) === 0) {
     note += ", verified natively";
-    const { status, stdout, stderr } = spawnSync(
-      native,
-      ["verify", join(dir, "db"), `${SEED}`, `${acked}`],
-      { encoding: "utf8" },
-    );
+    const { status, stdout, stderr } = spawnSync(native, verify(dir), { encoding: "utf8" });
     result = { status, output: stdout + stderr };
   } else {
-    result = await run(module, dir, ["verify", "/store/db", `${SEED}`, `${acked}`]);
+    result = await run(module, dir, verify("/work"));
   }
   if (result.status !== 0 || !result.output.includes("verified: ")) {
-    return `${label}${note}: acked ${acked}: ${result.status}: ${result.output}`;
+    return `${label}${note}: ${result.status}: ${result.output}`;
   }
   rmSync(dir, { recursive: true });
   return null;
@@ -199,13 +234,14 @@ function choosePoints(calls, wanted) {
 }
 
 async function main() {
-  const [, , wasmPath, native, wanted = "160", steps = "260", part] = process.argv;
+  const [, , name, wasmPath, native, wanted = "160", part] = process.argv;
+  const workload = WORKLOADS[name];
   const module = await WebAssembly.compile(readFileSync(wasmPath));
   if (part) {
     const { points, work } = JSON.parse(part);
     let failed = 0;
     for (const point of points) {
-      const failure = await crashAt(point, { module, native, work, steps });
+      const failure = await crashAt(point, { workload, module, native, work });
       if (failure) {
         failed++;
         console.log(`FAILED at ${failure}`);
@@ -216,18 +252,16 @@ async function main() {
 
   const work = mkdtempSync(join(tmpdir(), "store-crash-"));
   const calls = [];
-  const clean = join(work, "clean");
-  mkdirSync(clean);
-  const full = await run(module, clean, ["run", "/store/db", `${SEED}`, steps, "ack"], (name) => {
-    calls.push(name);
+  const full = await run(module, makeWorkDir(work, "clean-"), workload.run("/work"), (call) => {
+    calls.push(call);
     return "go";
   });
-  if (full.status !== 0 || !full.output.includes("compactions ran")) {
-    console.log(`the uninterrupted run failed or compacted nothing: ${full.status}\n${full.output}`);
+  if (full.status !== 0 || !workload.ranAsIntended(full.output)) {
+    console.log(`the uninterrupted run did not do its work: ${full.status}\n${full.output}`);
     process.exit(1);
   }
   const counts = {};
-  for (const name of calls) counts[name] = (counts[name] ?? 0) + 1;
+  for (const call of calls) counts[call] = (counts[call] ?? 0) + 1;
   console.log(`${calls.length} calls change files:`, counts);
 
   // Each crash leaks the dead writer's file descriptors into this process, so
@@ -242,7 +276,7 @@ async function main() {
     for (let next = parts.pop(); next; next = parts.pop()) {
       const child = spawn(
         process.execPath,
-        ["--no-warnings", fileURLToPath(import.meta.url), wasmPath, native, wanted, steps, JSON.stringify({ points: next, work })],
+        ["--no-warnings", fileURLToPath(import.meta.url), name, wasmPath, native, wanted, JSON.stringify({ points: next, work })],
         { stdio: "inherit" },
       );
       const code = await new Promise((done) => child.on("exit", done));
@@ -251,11 +285,11 @@ async function main() {
   };
   await Promise.all(Array.from({ length: Math.min(4, availableParallelism()) }, worker));
   if (failed) {
-    console.log(`crash consistency: FAILED in ${failed} of ${chunks} groups; stores kept in ${work}`);
+    console.log(`crash consistency of ${name}: FAILED in ${failed} of ${chunks} groups; work directories kept in ${work}`);
     process.exit(1);
   }
   rmSync(work, { recursive: true });
-  console.log(`crash consistency: ok (${total} crash points)`);
+  console.log(`crash consistency of ${name}: ok (${total} crash points)`);
 }
 
 await main();

@@ -124,12 +124,6 @@ pub enum LogicalErr {
     #[error("The Tokio runtime that Graft runs on has shut down")]
     RuntimeShutDown,
 
-    #[error(
-        "Push is not supported on wasm targets: building a segment needs a blocking thread, \
-         which this target cannot spawn. A wasm build of Graft is a read-only client"
-    )]
-    PushUnsupported,
-
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
 }
