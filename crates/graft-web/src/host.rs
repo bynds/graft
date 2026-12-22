@@ -13,7 +13,9 @@ mod imports {
     #[link(wasm_import_module = "graft_host")]
     unsafe extern "C" {
         /// Sends a request and waits for the response. `head` is JSON:
-        /// `{"method": ..., "url": ..., "headers": [[name, value], ...]}`.
+        /// `{"method": ..., "url": ..., "headers": [[name, value], ...],
+        /// "maxResponse": bytes}`. No more than `maxResponse` bytes of a body
+        /// are kept.
         /// Returns the HTTP status, or 0 if there was no response. The body,
         /// or a reason, is then kept for `take`, and its length is written to
         /// `length`. The `content-length` header, or -1, is written to
@@ -62,6 +64,9 @@ impl S3Host for WorkerHost {
             "method": request.method,
             "url": request.url,
             "headers": headers,
+            // The worker drops what is beyond it, so that a store cannot
+            // make the module allocate whatever it likes.
+            "maxResponse": request.max_response,
         })
         .to_string();
         let mut length = 0;

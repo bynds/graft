@@ -9,3 +9,6 @@
 /.graft
 /.claude/plans
 .DS_Store
+
+# what the tests of the vendored crates leave behind
+/vendor/*/.test/

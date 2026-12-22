@@ -2,7 +2,13 @@
 //! response is one, and the store can still be used.
 //!
 //! Statements are fixed: SQLite is fuzzed elsewhere, and its statements could
-//! write files or never end. So are the requests that open and close stores.
+//! write files or never end. So are the requests that open and close stores:
+//! arbitrary frames with those operations are not sent.
+//!
+//! There are two databases. Statements for the first find it as SQLite left
+//! it. The volume of the second also gets arbitrary pages, as a database from
+//! a bucket that others write to can have, and its statements must fail
+//! without harm. Pages that are only read and written go to a third volume.
 #![no_main]
 
 use std::{cell::RefCell, sync::Arc};
@@ -39,7 +45,10 @@ impl S3Host for Offline {
 
 struct State {
     engine: Engine,
+    /// A volume of pages that nothing interprets.
     vid: String,
+    /// The volume of the database that is damaged on purpose.
+    damaged: String,
     requests: u32,
     _directory: tempfile::TempDir,
 }
@@ -56,11 +65,22 @@ impl State {
             head.get("ok").unwrap_or_else(|| panic!("{head}")).clone()
         };
         ok(json!({ "op": "open", "path": directory.path(), "remote": { "type": "memory" } }));
-        ok(json!({ "op": "database-open", "db": 1, "name": "main" }));
-        ok(json!({ "op": "script", "db": 1, "sql": "CREATE TABLE t(a)" }));
-        let volume = ok(json!({ "op": "volume-open", "tag": "main" }));
-        let vid = volume["vid"].as_str().unwrap().to_owned();
-        Self { engine, vid, requests: 0, _directory: directory }
+        for (db, name) in [(1, "main"), (2, "damaged")] {
+            ok(json!({ "op": "database-open", "db": db, "name": name }));
+            ok(json!({ "op": "script", "db": db, "sql": "CREATE TABLE t(a)" }));
+        }
+        let mut volume = |tag: &str| {
+            let volume = ok(json!({ "op": "volume-open", "tag": tag }));
+            volume["vid"].as_str().unwrap().to_owned()
+        };
+        let (vid, damaged) = (volume("pages"), volume("damaged"));
+        Self {
+            engine,
+            vid,
+            damaged,
+            requests: 0,
+            _directory: directory,
+        }
     }
 }
 
@@ -103,7 +123,7 @@ fn run(state: &mut State, data: &[u8]) {
             .collect()
     };
     let vid = &state.vid;
-    let (head, payload) = match kind % 5 {
+    let (head, payload) = match kind % 6 {
         0 => {
             if harmless(rest) {
                 send(&mut state.engine, rest);
@@ -115,6 +135,17 @@ fn run(state: &mut State, data: &[u8]) {
             let pages: Vec<u32> = rest.iter().take(20).map(|&b| b.into()).collect();
             let payload = vec![kind; (pages.len() * 4096).saturating_sub(usize::from(kind == 1))];
             (json!({ "op": "write", "vid": vid, "pages": pages }), payload)
+        }
+        5 => {
+            // A page of the damaged database, with whatever the input has.
+            let [page, content @ ..] = rest else {
+                return;
+            };
+            let mut payload = vec![0; 4096];
+            let length = content.len().min(4096);
+            payload[..length].copy_from_slice(&content[..length]);
+            let head = json!({ "op": "write", "vid": state.damaged, "pages": [u32::from(*page % 8) + 1] });
+            (head, payload)
         }
         2 => (
             json!({ "op": "read", "vid": vid, "pages": numbers(20) }),
@@ -131,7 +162,7 @@ fn run(state: &mut State, data: &[u8]) {
             };
             let names = [&[][..], &[":a"], &["$c", "@b", ":a"]][usize::from(names % 3)];
             let head = json!({
-                "op": "sql", "db": 1, "start": start / 8, "names": names,
+                "op": "sql", "db": 1 + (statement >> 7), "start": start / 8, "names": names,
                 "sql": STATEMENTS[usize::from(statement) % STATEMENTS.len()],
             });
             (head, rest[3..].to_vec())

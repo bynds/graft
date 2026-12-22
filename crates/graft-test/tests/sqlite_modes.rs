@@ -67,6 +67,16 @@ fn unsupported_settings_are_refused() {
         ("PRAGMA journal_mode=WAL", "write-ahead"),
         ("PRAGMA main.journal_mode = 'wal'", "write-ahead"),
         ("PRAGMA journal_mode=off", "journal"),
+        // SQLite takes the start of a mode for the mode.
+        ("PRAGMA journal_mode=o", "journal"),
+        ("PRAGMA journal_mode=OF", "journal"),
+        ("PRAGMA journal_mode=w", "write-ahead"),
+        ("PRAGMA journal_mode=wa", "write-ahead"),
+        // The VFS has no memory mapping, and SQLite would call it without
+        // looking.
+        ("PRAGMA mmap_size=268435456", "memory-mapped"),
+        ("PRAGMA main.mmap_size=1", "memory-mapped"),
+        ("PRAGMA mmap_size=-1", "memory-mapped"),
         ("PRAGMA locking_mode=EXCLUSIVE", "exclusive"),
         ("PRAGMA page_size=8192", "4096"),
         ("PRAGMA page_size=512", "4096"),
@@ -82,6 +92,10 @@ fn unsupported_settings_are_refused() {
     assert_eq!(text(&one, "PRAGMA locking_mode").unwrap(), "normal");
     assert_eq!(text(&one, "PRAGMA locking_mode=normal").unwrap(), "normal");
     one.execute_batch("PRAGMA page_size=4096").unwrap();
+    one.execute_batch("PRAGMA mmap_size=0").unwrap();
+    // The start of a mode that works.
+    assert_eq!(text(&one, "PRAGMA journal_mode=m").unwrap(), "memory");
+    assert_eq!(text(&one, "PRAGMA journal_mode=d").unwrap(), "delete");
     works(&one, &two, "after refusals");
     runtime.shutdown().unwrap();
 }
@@ -162,5 +176,57 @@ fn percent_signs_in_messages_are_text() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("graft_%s%s%d%%`"), "{err}");
+    runtime.shutdown().unwrap();
+}
+
+/// A transaction that changes nothing must not count as a local change: a pull
+/// would then find the volume diverged from a remote that it only lags behind.
+#[test]
+fn a_transaction_that_changes_nothing_commits_nothing() {
+    let (runtime, one, two) = setup();
+    works(&one, &two, "before");
+    one.execute_batch("CREATE TABLE u(a UNIQUE); INSERT INTO u VALUES (1);")
+        .unwrap();
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let state = || format!("{:?}", runtime.volume_snapshot(&vid).unwrap());
+    let before = state();
+    one.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+    one.execute_batch("BEGIN IMMEDIATE; COMMIT;").unwrap();
+    one.execute_batch("DELETE FROM u WHERE 0").unwrap();
+    one.execute_batch("INSERT INTO u VALUES (1)").unwrap_err();
+    one.execute_batch("BEGIN; INSERT INTO u VALUES (2); ROLLBACK;")
+        .unwrap();
+    assert_eq!(state(), before);
+    // What does change something still does.
+    one.execute_batch("INSERT INTO u VALUES (3)").unwrap();
+    assert_ne!(state(), before);
+    assert_eq!(text(&two, "SELECT group_concat(a) FROM u").unwrap(), "1,3");
+    runtime.shutdown().unwrap();
+}
+
+/// SQL can name the logs of a new volume. It must not get the remote log of
+/// another volume as a local one, which is read without the checks of a
+/// remote log, and written to.
+#[test]
+fn a_pragma_cannot_make_a_remote_log_local() {
+    let (runtime, one, two) = setup();
+    works(&one, &two, "before");
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let volume = runtime.volume_open(Some(vid), None, None).unwrap();
+    let new = graft::core::VolumeId::random();
+    for (local, remote) in [
+        (volume.remote.to_string(), String::new()),
+        (volume.remote.to_string(), format!(":{}", volume.remote)),
+        (
+            graft::core::LogId::random().to_string(),
+            format!(":{}", volume.local),
+        ),
+    ] {
+        let sql = format!("PRAGMA graft_switch = '{new}:{local}{remote}'");
+        let err = one.execute_batch(&sql).unwrap_err().to_string();
+        assert!(err.contains("cannot be the"), "{sql}: {err}");
+    }
+    // The connection is still on its volume, and that one is as it was.
+    works(&one, &two, "after");
     runtime.shutdown().unwrap();
 }

@@ -50,7 +50,7 @@ const SLOT_BYTES = 4096;
 /** Where the content of a file starts, after the two slots. */
 const DATA_START = 2 * SLOT_BYTES;
 /** The name of the pool file that lists the directories. */
-const DIRECTORIES = "directories";
+export const DIRECTORIES = "directories";
 /**
  * The name of the pool file that only takes space, which is given back when a
  * store that is full has to be opened, or a small change in it pushed.
@@ -171,6 +171,16 @@ function attempt<T>(operation: () => T): T {
   }
 }
 
+let closedHandles = 0;
+
+/**
+ * How often a file turned out to be closed that this code did not close.
+ * Browsers do that to a page that they suspend, and to one whose storage they
+ * clear. The files stay closed, so whoever sees this number grow has to open
+ * the pool again.
+ */
+export const closedHandleErrors = (): number => closedHandles;
+
 function mapError(error: unknown): FsError {
   if (error instanceof FsError) return error;
   const { name, message } = error as DOMException;
@@ -178,6 +188,9 @@ function mapError(error: unknown): FsError {
   // is WebKit's for any write that fails, which rarely has another reason.
   const full =
     name === "QuotaExceededError" || /quota|space|failed to write to file/i.test(message);
+  // WebKit uses this name for a write that fails as well, so the message
+  // decides.
+  if (name === "InvalidStateError" && !full) closedHandles++;
   return new FsError(full ? Errno.NOSPC : Errno.IO, `${name}: ${message}`);
 }
 
@@ -462,7 +475,7 @@ export class PoolFs {
 
   /** Keeps twice as many files ready from the next `maintain` on. */
   grow(): void {
-    this.#spare *= 2;
+    this.#spare = Math.max(1, this.#spare * 2);
   }
 
   get spare(): number {
@@ -700,9 +713,15 @@ export class PoolFs {
     this.#flushDirectories();
     if (file.dirty) file.flush();
     for (const [path, moved] of this.#moved) if (moved === file) this.#moved.delete(path);
-    // The name is on disk, so the files it replaced can go.
+    // The name is on disk, so the files it replaced can go. Their headers
+    // still have the name, and lose against this file's only while it has it
+    // too: once it is deleted or renamed, theirs would be the only ones on
+    // disk, and the old content would be back. So they give it up now, and
+    // durably, also those that are still open.
     for (const replaced of file.replaced.splice(0)) {
       replaced.waiting = false;
+      replaced.storePath(null, ++this.#sequence);
+      replaced.flush();
       this.#drop(replaced);
     }
   }
@@ -736,6 +755,8 @@ export class PoolFs {
       if (file.dirty) file.flush();
       if (file.size > 0) file.resize(0);
       file.deleted = false;
+      // Set on a file that was found replaced when the pool was loaded.
+      file.waiting = false;
       this.#freed.pop();
       this.#free.push(file);
     }

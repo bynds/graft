@@ -21,7 +21,7 @@ use std::{
     fmt::Debug,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -32,7 +32,7 @@ use opendal::{
     raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
 };
 
-use credentials::{CredentialCache, CredentialProvider, Credentials};
+use credentials::{CredentialCache, CredentialProvider, Credentials, Secret};
 use response::ErrorBody;
 use sigv4::{Scope, Unsigned, encode_path, sha256_hex, sign};
 
@@ -43,6 +43,9 @@ const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 4;
 /// The pause after the first transient failure. It doubles each time.
 const FIRST_PAUSE: Duration = Duration::from_millis(200);
+/// The object that shows whether the store refuses to create what exists. It
+/// is below the prefix, where the credentials allow writes.
+const PROBE_KEY: &str = "probe/create-only";
 
 /// Where a bucket is and how to address it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +72,10 @@ pub struct HttpRequest {
     /// Lower-case names. `host` is not included: it follows from the URL.
     pub headers: Vec<(&'static str, Header)>,
     pub body: Bytes,
+    /// The most bytes of the body of the response that are of use. The host
+    /// should drop the rest before it hands the body over: what a store sends
+    /// is not limited by what it was asked for.
+    pub max_response: u64,
 }
 
 /// A header value, of which `Debug` shows only what is not a credential.
@@ -166,6 +173,14 @@ impl S3Config {
         let mut base_path = String::from("/");
         let mut host = host.to_owned();
         if self.virtual_host_style {
+            // Browsers send the name of a host in lower case, and the
+            // signature covers it as it is written here.
+            let label = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c);
+            if !self.bucket.chars().all(label) {
+                return Err(invalid(
+                    "a bucket that is addressed as a host needs a name in lower case, without `_`",
+                ));
+            }
             host = format!("{}.{host}", self.bucket);
         } else {
             base_path = format!("/{}/", self.bucket);
@@ -214,6 +229,11 @@ struct Client {
     /// Seconds to add to the local clock to get the store's, learned when it
     /// refuses a request because of the difference.
     clock_offset: AtomicI64,
+    /// Whether the store was seen to refuse a create-only write of an object
+    /// that exists.
+    creates_checked: AtomicBool,
+    /// Makes each probe for that a different object.
+    probes: AtomicU64,
 }
 
 /// A request before it is signed. It is signed again for each attempt.
@@ -222,6 +242,8 @@ struct Operation {
     path: String,
     headers: Vec<(&'static str, String)>,
     body: Bytes,
+    /// The most bytes of an answer that is not an error.
+    max_response: u64,
 }
 
 /// What to do after an attempt.
@@ -291,6 +313,7 @@ impl Client {
                 .map(|(name, value)| (name, Header(value)))
                 .collect(),
             body: operation.body.clone(),
+            max_response: operation.max_response.max(response::MAX_BODY as u64),
         }
     }
 
@@ -311,7 +334,7 @@ impl Client {
                 Ok(response) if operation.method == "HEAD" && response.status >= 400 => {
                     self.explain(operation, &credentials)
                 }
-                result => classify(result),
+                result => classify(result, &credentials),
             };
             match outcome {
                 Outcome::Done(response) => {
@@ -328,7 +351,7 @@ impl Client {
                     }
                     credentials = self
                         .credentials
-                        .replace(&credentials, self.now())
+                        .replace(&credentials)
                         .map_err(no_credentials)?;
                 }
                 Outcome::Skewed(server_time, err) => {
@@ -347,6 +370,48 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Makes sure that the store refuses to create an object that exists.
+    ///
+    /// Two clients that push to the same log both try to create the commit
+    /// with the next number, and the one that is refused knows that it is
+    /// behind. A store that ignores `If-None-Match` lets the second replace
+    /// the commit of the first, which the first has already reported as
+    /// pushed, and nobody is told. There are stores, gateways and proxies
+    /// that do. So before the first such write this creates an object twice,
+    /// and requires a refusal. The object stays; the client deletes nothing.
+    fn check_creates(&self) -> Result<()> {
+        if self.creates_checked.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let path = self.path(PROBE_KEY)?;
+        let create = || {
+            // Never the same content, or a refusal could be taken for the
+            // answer to a repeated request that had arrived the first time.
+            let nonce = self.probes.fetch_add(1, Ordering::Relaxed);
+            let time = self.now().duration_since(SystemTime::UNIX_EPOCH);
+            let body = format!("{nonce} {}", time.unwrap_or_default().as_nanos());
+            self.send(&Operation {
+                method: "PUT",
+                path: path.clone(),
+                headers: vec![("if-none-match", "*".to_owned())],
+                body: body.into(),
+                max_response: 0,
+            })
+        };
+        // It exists if this is not the first time.
+        let refused = create()?.status == 412 || create()?.status == 412;
+        if !refused {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "the store ignores If-None-Match and would let a push replace the commit of \
+                 another client; Graft cannot push to it",
+            )
+            .with_context("path", &path));
+        }
+        self.creates_checked.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Whether the object is what `operation` writes. When the response to a
@@ -379,9 +444,10 @@ impl Client {
                 ("range", "bytes=0-0".into()),
             ],
             body: Bytes::new(),
+            max_response: 1,
         };
         let request = self.sign(&operation, &sha256_hex(b""), credentials);
-        match classify(self.host.send(&request)) {
+        match classify(self.host.send(&request), credentials) {
             Outcome::Done(response) if response.status != 404 => {
                 // This was not refused, so it may have been a passing problem.
                 Outcome::Transient(Error::new(
@@ -425,6 +491,8 @@ impl Client {
                 ("range", format!("bytes={offset}-{}", offset + len - 1)),
             ],
             body: Bytes::new(),
+            // one more shows that the store sent more than it was asked for
+            max_response: len + 1,
         })?;
         let body = response.body;
         match response.status {
@@ -452,7 +520,10 @@ fn unexpected(status: u16, to: &'static str, path: &str) -> Error {
         .with_context("path", path)
 }
 
-fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
+fn classify(
+    result: std::result::Result<HttpResponse, String>,
+    credentials: &Credentials,
+) -> Outcome {
     let response = match result {
         Ok(response) => response,
         Err(reason) => {
@@ -466,10 +537,18 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
     if matches!(status, 200..=299 | 412 | 416) {
         return Outcome::Done(response);
     }
-    let body = ErrorBody::parse(&response.body);
-    // A missing object is an answer. A missing bucket must not look like an
-    // empty one.
-    if status == 404 && body.code != "NoSuchBucket" {
+    // The store got the credentials with the request, and may repeat them.
+    let secrets = [
+        Some(credentials.access_key_id.as_str()),
+        Some(credentials.secret_access_key.expose()),
+        credentials.session_token.as_ref().map(Secret::expose),
+    ];
+    let body = ErrorBody::parse(&response.body, secrets.into_iter().flatten());
+    // A missing object is an answer, if it is S3 that gives it: a missing
+    // bucket must not look like an empty one, and neither must a proxy that
+    // is in the way or an endpoint that is something else. Who takes those
+    // for "no such commit" drops a commit that the store has.
+    if status == 404 && matches!(body.code.as_str(), "NoSuchKey" | "NotFound") {
         return Outcome::Done(response);
     }
     let error = |kind| {
@@ -495,11 +574,20 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
             Outcome::Skewed(server_time, error(ErrorKind::PermissionDenied))
         }
         (429, ..) | (_, "SlowDown", _) => Outcome::Transient(error(ErrorKind::RateLimited)),
-        (500 | 502 | 503 | 504, ..)
+        // 408 and 520 to 524 are what proxies in front of a store answer when
+        // they do not get an answer themselves.
+        (408 | 500 | 502 | 503 | 504 | 520..=524, ..)
         | (_, "RequestTimeout" | "ConditionalRequestConflict" | "OperationAborted", _) => {
             Outcome::Transient(error(ErrorKind::Unexpected))
         }
         (_, "NoSuchBucket", _) => Outcome::Failed(error(ErrorKind::ConfigInvalid)),
+        (404, ..) => Outcome::Failed(
+            Error::new(
+                ErrorKind::Unexpected,
+                "a 404 response that does not come from S3; is this the endpoint of the bucket?",
+            )
+            .with_context("code", &body.code),
+        ),
         (401 | 403, ..) => Outcome::Failed(error(ErrorKind::PermissionDenied)),
         _ => Outcome::Failed(error(ErrorKind::Unexpected)),
     }
@@ -539,6 +627,8 @@ impl S3Service {
                 host,
                 credentials: CredentialCache::new(credentials),
                 clock_offset: AtomicI64::new(0),
+                creates_checked: AtomicBool::new(false),
+                probes: AtomicU64::new(0),
             }),
             info: Arc::new(info),
         })
@@ -566,6 +656,7 @@ impl Access for S3Service {
             path: path.clone(),
             headers: vec![("cache-control", "no-cache".into())],
             body: Bytes::new(),
+            max_response: 0,
         })?;
         match (response.status, response.content_length) {
             (200, Some(length)) => Ok(RpStat::new(
@@ -671,6 +762,7 @@ impl oio::Write for S3Writer {
         let length = body.len() as u64;
         let mut headers = Vec::new();
         if self.if_not_exists {
+            self.client.check_creates()?;
             headers.push(("if-none-match", "*".to_owned()));
         }
         let response = self.client.send(&Operation {
@@ -678,6 +770,7 @@ impl oio::Write for S3Writer {
             path: self.path.clone(),
             headers,
             body,
+            max_response: 0,
         })?;
         match response.status {
             200..=299 => Ok(Metadata::new(EntryMode::FILE).with_content_length(length)),

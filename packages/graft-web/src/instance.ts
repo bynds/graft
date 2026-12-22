@@ -119,14 +119,20 @@ export class Instance {
     contentLength: number,
   ): number {
     try {
-      const { method, url, headers } = JSON.parse(decoder.decode(this.#bytes(head, headLength)));
+      const { method, url, headers, maxResponse } = JSON.parse(
+        decoder.decode(this.#bytes(head, headLength)),
+      );
       const response = this.#host.http({
         method,
         url,
         headers,
         body: this.#bytes(body, bodyLength),
+        maxResponse,
       });
-      this.#keep(response.body as Uint8Array<ArrayBuffer>, length);
+      // A store can answer with more than it was asked for. The module
+      // copies what it is given into its memory, and ends if that is full.
+      const kept = response.body.subarray(0, maxResponse);
+      this.#keep(kept as Uint8Array<ArrayBuffer>, length);
       new DataView(this.#exports.memory.buffer).setFloat64(
         contentLength >>> 0,
         response.contentLength ?? -1,

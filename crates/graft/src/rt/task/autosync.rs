@@ -118,6 +118,8 @@ pub(crate) async fn sync_volumes(
                 // volume has diverged and requires user/app intervention
                 failures.push(SyncFailure::Diverged { vid: volume.vid });
             } else if remote_changes {
+                // The remote may have more than what is known of it.
+                fetches.insert(volume.remote);
                 actions.push(Subtask::Pull { vid: volume.vid })
             } else if local_changes {
                 fetches.insert(volume.remote);

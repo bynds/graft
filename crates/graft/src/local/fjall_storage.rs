@@ -1383,6 +1383,41 @@ impl<'a> ReadWriteGuard<'a> {
             return self.read.with_log_boundary(volume);
         }
 
+        // A volume reads its own local log without the checks that a remote
+        // log gets, and writes to it. A caller that names the logs, which SQL
+        // can do with `pragma graft_switch`, must not get either by calling a
+        // log local that came from a remote, or the reverse.
+        let conflict = |log: &LogId, is, wanted| {
+            FjallStorageErr::from(LogicalErr::LogRoleConflict { log: log.clone(), is, wanted })
+        };
+        if let (Some(local), Some(remote)) = (&local, &remote)
+            && local == remote
+        {
+            return Err(conflict(local, "remote", "local"));
+        }
+        let mut local_elsewhere = false;
+        for volume in self.read.iter_volumes() {
+            let volume = volume?;
+            if let Some(local) = &local {
+                if volume.remote == *local {
+                    return Err(conflict(local, "remote", "local"));
+                }
+                local_elsewhere |= volume.local == *local;
+            }
+            if let Some(remote) = &remote
+                && volume.local == *remote
+            {
+                return Err(conflict(remote, "local", "remote"));
+            }
+        }
+        // Commits of a log that is no volume's local log were fetched.
+        if let Some(local) = &local
+            && !local_elsewhere
+            && self.read.latest_lsn(local)?.is_some()
+        {
+            return Err(conflict(local, "remote", "local"));
+        }
+
         // determine the local and remote LogIds
         let local = local.unwrap_or_else(LogId::random);
         let remote = remote.unwrap_or_else(LogId::random);

@@ -1,7 +1,13 @@
 /**
- * Measures the client in each browser and fails if it is over budget. The
- * budgets for times are several times what a laptop needs, so that a slow
- * machine passes and a mistake that makes something ten times slower does not.
+ * Measures the client in each browser and fails if it is over budget.
+ *
+ * The budgets for sizes and for numbers of requests are tight: they fail on
+ * a few percent more, or on one request more. The budgets for times are not.
+ * They are the same for every browser and for the slow machines of CI, and
+ * are 10 to 50 times what was measured for most of the numbers (see the
+ * table in docs/wasm.md), so they catch something that got some hundred
+ * times slower, or that does not end, and not a slowdown of ten times. The
+ * numbers that each run prints are what to compare.
  */
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";

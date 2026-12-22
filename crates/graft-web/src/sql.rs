@@ -11,7 +11,7 @@
 
 use std::{
     collections::HashMap,
-    ffi::CString,
+    ffi::{CStr, CString},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -23,7 +23,7 @@ use rusqlite::{
     Connection, OpenFlags,
     config::DbConfig,
     ffi,
-    types::{ToSqlOutput, Value, ValueRef},
+    types::{Value, ValueRef},
 };
 use serde::Serialize;
 use sqlite_plugin::vfs::RegisterOpts;
@@ -59,6 +59,18 @@ pub struct Outcome {
     in_transaction: bool,
 }
 
+/// One statement of a script.
+#[derive(Debug, Clone, Copy)]
+pub struct Query<'a> {
+    pub sql: &'a str,
+    /// Where the statement starts in `sql`, in bytes.
+    pub start: usize,
+    /// The names of the parameters, or empty if they go by position.
+    pub names: &'a [String],
+    /// Whether another statement after it is an error.
+    pub single: bool,
+}
+
 impl Databases {
     /// Registers a VFS for `runtime`. `SQLite` keeps it, and the runtime with
     /// it, until the process or instance ends.
@@ -75,14 +87,19 @@ impl Databases {
     /// Opens the database in the volume with the tag `name`, creating both if
     /// they do not exist.
     pub fn open(&mut self, db: u32, name: &str) -> Result<()> {
-        if name.is_empty() || name.contains('\0') {
+        // SQLite is built to read names that start with `file:` as URIs,
+        // whatever the flags say, and `:memory:` is no file at all: both
+        // would open something else than the volume with that tag.
+        let uri = name
+            .get(..5)
+            .is_some_and(|start| start.eq_ignore_ascii_case("file:"));
+        if name.is_empty() || name.contains('\0') || uri || name == ":memory:" {
             return Err(WebError::invalid("not a name for a database"));
         }
         if self.open.contains_key(&db) {
             return Err(WebError::invalid("the database number is in use"));
         }
         take_last_error();
-        // Not a URI, so that any name is just that.
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
         let open = || {
             let connection = Connection::open_with_flags_and_vfs(name, flags, self.vfs.as_str())?;
@@ -118,24 +135,22 @@ impl Databases {
         connection.close().map_err(|(_, err)| sql_error(err))
     }
 
-    /// Runs the statement that starts at `start` in `sql`. `names` are those
-    /// of the parameters in `values`, or empty if they go by position.
+    /// Runs the statement that `query` describes. `values` are its parameters.
     pub fn run(
         &self,
         db: u32,
-        sql: &str,
-        start: usize,
-        names: &[String],
+        query: &Query<'_>,
         values: Bytes,
         timeout: Option<Duration>,
     ) -> Result<(Outcome, Vec<u8>)> {
+        let Query { sql, start, names, single } = *query;
         let connection = self.connection(db, timeout)?;
         let values = decode(values)?;
         let rest = sql
             .get(start..)
             .ok_or_else(|| WebError::invalid("the statement starts outside of the script"))?;
         let mut payload = Vec::new();
-        let mut outcome = run(connection, rest, names, &values, Some(&mut payload))
+        let mut outcome = run(connection, rest, names, &values, single, Some(&mut payload))
             .map_err(|(err, repeatable)| resumable(err, repeatable, start))?;
         outcome.end += start;
         Ok((outcome, payload))
@@ -156,7 +171,7 @@ impl Databases {
             let rest = sql
                 .get(start..)
                 .ok_or_else(|| WebError::invalid("the script starts outside of itself"))?;
-            let outcome = run(connection, rest, &[], &[], None)
+            let outcome = run(connection, rest, &[], &[], false, None)
                 .map_err(|(err, repeatable)| resumable(err, repeatable, start))?;
             start += outcome.end;
             total = Outcome {
@@ -189,11 +204,226 @@ fn run(
     sql: &str,
     names: &[String],
     values: &[Value],
+    single: bool,
     payload: Option<&mut Vec<u8>>,
 ) -> std::result::Result<Outcome, (WebError, bool)> {
     let repeatable = connection.is_autocommit();
     take_last_error();
-    try_run(connection, sql, names, values, payload).map_err(|err| (err, repeatable))
+    try_run(connection, sql, names, values, single, payload).map_err(|err| (err, repeatable))
+}
+
+/// A statement of `SQLite`, without the checks of `rusqlite` that panic: a
+/// panic ends a WebAssembly module, and what a database calls its columns is up
+/// to whoever wrote it.
+struct Statement<'c> {
+    connection: &'c Connection,
+    raw: *mut ffi::sqlite3_stmt,
+}
+
+impl Drop for Statement<'_> {
+    fn drop(&mut self) {
+        // SAFETY: it was prepared, and is finalized only here.
+        unsafe { ffi::sqlite3_finalize(self.raw) };
+    }
+}
+
+/// The last error of a connection, which `code` is the result of.
+fn failure(connection: &Connection, code: i32) -> rusqlite::Error {
+    // SAFETY: the connection is open. The message is valid until the next
+    // call, and copied here.
+    let (extended, message) = unsafe {
+        let handle = connection.handle();
+        let message = ffi::sqlite3_errmsg(handle);
+        let message =
+            (!message.is_null()).then(|| CStr::from_ptr(message).to_string_lossy().into_owned());
+        (ffi::sqlite3_extended_errcode(handle), message)
+    };
+    let code = if extended & 0xff == code & 0xff {
+        extended
+    } else {
+        code
+    };
+    rusqlite::Error::SqliteFailure(ffi::Error::new(code), message)
+}
+
+fn too_big() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_TOOBIG), None)
+}
+
+impl<'c> Statement<'c> {
+    /// Prepares the first statement in `sql`, once: `SQLite` runs a pragma of
+    /// Graft while it prepares it. Returns it with its length, including what
+    /// goes before it, or `None` if there is none, only comments for example.
+    fn prepare(connection: &'c Connection, sql: &str) -> rusqlite::Result<Option<(Self, usize)>> {
+        let length = i32::try_from(sql.len()).map_err(|_| too_big())?;
+        let start = sql.as_ptr().cast();
+        let mut raw = std::ptr::null_mut();
+        let mut tail = std::ptr::null();
+        // SAFETY: the connection is open, `sql` has `length` bytes, and both
+        // results are only written to.
+        let code = unsafe {
+            ffi::sqlite3_prepare_v2(
+                connection.handle(),
+                start,
+                length,
+                &raw mut raw,
+                &raw mut tail,
+            )
+        };
+        if code != ffi::SQLITE_OK {
+            // SAFETY: finalizing a statement once, or null, is always right.
+            unsafe { ffi::sqlite3_finalize(raw) };
+            return Err(failure(connection, code));
+        }
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let statement = Self { connection, raw };
+        // SAFETY: SQLite sets it to a position in `sql` or to its end.
+        let end = unsafe { tail.offset_from(start) };
+        let end = usize::try_from(end).expect("the tail is after the start");
+        Ok(Some((statement, end)))
+    }
+
+    fn check(&self, code: i32) -> rusqlite::Result<()> {
+        if code == ffi::SQLITE_OK {
+            Ok(())
+        } else {
+            Err(failure(self.connection, code))
+        }
+    }
+
+    fn parameter_count(&self) -> usize {
+        // SAFETY: the statement is live.
+        let count = unsafe { ffi::sqlite3_bind_parameter_count(self.raw) };
+        usize::try_from(count).unwrap_or(0)
+    }
+
+    /// The position of a parameter by its name, with its prefix.
+    fn parameter_index(&self, name: &str) -> Option<i32> {
+        let name = CString::new(name).ok()?;
+        // SAFETY: the statement is live and the name ends with a NUL.
+        let index = unsafe { ffi::sqlite3_bind_parameter_index(self.raw, name.as_ptr()) };
+        (index > 0).then_some(index)
+    }
+
+    fn bind(&self, index: i32, value: &Value) -> rusqlite::Result<()> {
+        // SAFETY: the statement is live. SQLite copies text and blobs before
+        // it returns, as `SQLITE_TRANSIENT` tells it to, and their pointers
+        // are not null, which would bind NULL.
+        let code = unsafe {
+            match value {
+                Value::Null => ffi::sqlite3_bind_null(self.raw, index),
+                Value::Integer(value) => ffi::sqlite3_bind_int64(self.raw, index, *value),
+                Value::Real(value) => ffi::sqlite3_bind_double(self.raw, index, *value),
+                Value::Text(text) => ffi::sqlite3_bind_text(
+                    self.raw,
+                    index,
+                    text.as_ptr().cast(),
+                    i32::try_from(text.len()).map_err(|_| too_big())?,
+                    ffi::SQLITE_TRANSIENT(),
+                ),
+                Value::Blob(blob) if blob.is_empty() => {
+                    ffi::sqlite3_bind_zeroblob(self.raw, index, 0)
+                }
+                Value::Blob(blob) => ffi::sqlite3_bind_blob(
+                    self.raw,
+                    index,
+                    blob.as_ptr().cast(),
+                    i32::try_from(blob.len()).map_err(|_| too_big())?,
+                    ffi::SQLITE_TRANSIENT(),
+                ),
+            }
+        };
+        self.check(code)
+    }
+
+    /// The names of the columns. One without a name, as the result of a
+    /// pragma of Graft that returns nothing has, is empty, and bytes that are
+    /// not UTF-8 are replaced.
+    fn column_names(&self) -> Vec<String> {
+        // SAFETY: the statement is live, the indexes are in range, and a name
+        // is copied before the next call.
+        unsafe {
+            (0..ffi::sqlite3_column_count(self.raw))
+                .map(|column| {
+                    let name = ffi::sqlite3_column_name(self.raw, column);
+                    if name.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(name).to_string_lossy().into_owned()
+                    }
+                })
+                .collect()
+        }
+    }
+
+    /// Goes to the next row. Returns whether there is one.
+    fn step(&self) -> rusqlite::Result<bool> {
+        // SAFETY: the statement is live.
+        match unsafe { ffi::sqlite3_step(self.raw) } {
+            ffi::SQLITE_ROW => Ok(true),
+            ffi::SQLITE_DONE => Ok(false),
+            code => Err(failure(self.connection, code)),
+        }
+    }
+
+    /// Appends the values of the current row to `out`.
+    fn encode_row(&self, out: &mut Vec<u8>) {
+        // SAFETY: the statement is on a row, the indexes are in range, and
+        // text and blobs are copied before the next call. Their lengths are
+        // asked for after their pointers, as SQLite wants it.
+        unsafe {
+            for column in 0..ffi::sqlite3_data_count(self.raw) {
+                let bytes = |pointer: *const u8| {
+                    let length = ffi::sqlite3_column_bytes(self.raw, column);
+                    let length = usize::try_from(length).unwrap_or(0);
+                    if pointer.is_null() || length == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(pointer, length)
+                    }
+                };
+                let value = match ffi::sqlite3_column_type(self.raw, column) {
+                    ffi::SQLITE_INTEGER => {
+                        ValueRef::Integer(ffi::sqlite3_column_int64(self.raw, column))
+                    }
+                    ffi::SQLITE_FLOAT => {
+                        ValueRef::Real(ffi::sqlite3_column_double(self.raw, column))
+                    }
+                    ffi::SQLITE_TEXT => {
+                        ValueRef::Text(bytes(ffi::sqlite3_column_text(self.raw, column)))
+                    }
+                    ffi::SQLITE_BLOB => {
+                        ValueRef::Blob(bytes(ffi::sqlite3_column_blob(self.raw, column).cast()))
+                    }
+                    _ => ValueRef::Null,
+                };
+                encode(value, out);
+            }
+        }
+    }
+}
+
+/// Whether there is no statement in `sql`: only space, semicolons and comments.
+fn is_blank(sql: &str) -> bool {
+    let mut rest = sql.as_bytes();
+    loop {
+        rest = match rest {
+            [] => return true,
+            [b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b';', rest @ ..] => rest,
+            [b'-', b'-', comment @ ..] => match comment.iter().position(|&byte| byte == b'\n') {
+                Some(end) => &comment[end..],
+                None => return true,
+            },
+            // One that is not closed goes to the end.
+            [b'/', b'*', comment @ ..] => match comment.windows(2).position(|pair| pair == b"*/") {
+                Some(end) => &comment[end + 2..],
+                None => return true,
+            },
+            _ => return false,
+        };
+    }
 }
 
 fn try_run(
@@ -201,9 +431,14 @@ fn try_run(
     sql: &str,
     names: &[String],
     values: &[Value],
+    single: bool,
     mut payload: Option<&mut Vec<u8>>,
 ) -> Result<Outcome> {
-    let Some(end) = first_statement(connection, sql).map_err(sql_error)? else {
+    // SQLite stops reading at a NUL, and what follows would count as done.
+    if sql.contains('\0') {
+        return Err(WebError::invalid("there is a NUL in the SQL"));
+    }
+    let Some((statement, end)) = Statement::prepare(connection, sql).map_err(sql_error)? else {
         return Ok(Outcome {
             last_insert_rowid: connection.last_insert_rowid().to_string(),
             end: sql.len(),
@@ -211,54 +446,53 @@ fn try_run(
             ..Outcome::default()
         });
     };
-    let mut statement = connection.prepare(&sql[..end]).map_err(sql_error)?;
+    if single && !is_blank(&sql[end..]) {
+        return Err(WebError::invalid(
+            "more than one statement; a query runs one, use exec for a script",
+        ));
+    }
+    let expected = statement.parameter_count();
     if !names.is_empty() && names.len() != values.len() {
         return Err(WebError::invalid("not one value for each name"));
     }
-    if names.is_empty() {
-        let expected = statement.parameter_count();
-        if expected != values.len() {
-            return Err(WebError::invalid(format!(
-                "the statement has {expected} parameters, not {}",
-                values.len()
-            )));
-        }
+    // Also for names: a parameter that gets no value would be NULL.
+    if expected != values.len() {
+        return Err(WebError::invalid(format!(
+            "the statement has {expected} parameters, not {}",
+            values.len()
+        )));
     }
+    let mut bound = vec![false; expected];
     for (position, value) in values.iter().enumerate() {
         let index = match names.get(position) {
-            None => position + 1,
+            None => i32::try_from(position + 1).map_err(|_| sql_error(too_big()))?,
             Some(name) => statement
                 .parameter_index(name)
-                .map_err(sql_error)?
                 .ok_or_else(|| WebError::invalid(format!("there is no parameter {name:?}")))?,
         };
-        let value = ToSqlOutput::Borrowed(ValueRef::from(value));
-        statement
-            .raw_bind_parameter(index, value)
-            .map_err(sql_error)?;
+        let slot = usize::try_from(index - 1)
+            .ok()
+            .and_then(|slot| bound.get_mut(slot));
+        match slot {
+            Some(slot) if !*slot => *slot = true,
+            _ => return Err(WebError::invalid("a parameter has two values")),
+        }
+        statement.bind(index, value).map_err(sql_error)?;
     }
 
-    let columns: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let columns = statement.column_names();
     let changes = connection.total_changes();
     let mut rows = 0;
-    let mut cursor = statement.raw_query();
-    while let Some(row) = cursor.next().map_err(sql_error)? {
+    while statement.step().map_err(sql_error)? {
         rows += 1;
         let Some(payload) = &mut payload else {
             continue;
         };
-        for column in 0..columns.len() {
-            encode(row.get_ref(column).map_err(sql_error)?, payload);
-        }
+        statement.encode_row(payload);
         if payload.len() > MAX_RESULT_BYTES {
             return Err(WebError::invalid("the result is too large; use LIMIT"));
         }
     }
-    drop(cursor);
     drop(statement);
     Ok(Outcome {
         columns,
@@ -268,42 +502,6 @@ fn try_run(
         end,
         in_transaction: !connection.is_autocommit(),
     })
-}
-
-/// The length of the first statement in `sql`, with what goes before it. `None`
-/// if there is none, only comments for example.
-fn first_statement(connection: &Connection, sql: &str) -> rusqlite::Result<Option<usize>> {
-    let length = i32::try_from(sql.len())
-        .map_err(|_| rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_TOOBIG), None))?;
-    let start = sql.as_ptr().cast();
-    let mut statement = std::ptr::null_mut();
-    let mut tail = std::ptr::null();
-    // SAFETY: the connection is open, `sql` has `length` bytes, and both
-    // results are only written to.
-    let code = unsafe {
-        ffi::sqlite3_prepare_v2(
-            connection.handle(),
-            start,
-            length,
-            &raw mut statement,
-            &raw mut tail,
-        )
-    };
-    let empty = statement.is_null();
-    // SAFETY: finalizing a statement once, or null, is always right.
-    unsafe { ffi::sqlite3_finalize(statement) };
-    if code != ffi::SQLITE_OK {
-        // Preparing it again reports the error with its message.
-        return connection.prepare(sql).map(|_| None);
-    }
-    if empty {
-        return Ok(None);
-    }
-    // SAFETY: SQLite sets it to a position in `sql` or to its end.
-    let end = unsafe { tail.offset_from(start) };
-    Ok(Some(
-        usize::try_from(end).expect("the tail is after the start"),
-    ))
 }
 
 /// What Graft reported, if it was the reason, or else what `SQLite` did.

@@ -31,6 +31,8 @@ pub struct VolumeWriter {
     runtime: Runtime,
     vid: VolumeId,
     snapshot: Snapshot,
+    /// The size of the volume when the writer was made.
+    base_page_count: PageCount,
     pages: BTreeMap<PageIdx, Page>,
 }
 
@@ -39,6 +41,7 @@ impl VolumeWriter {
         Self {
             runtime,
             vid,
+            base_page_count: snapshot.page_count,
             snapshot,
             pages: Default::default(),
         }
@@ -82,6 +85,13 @@ impl VolumeWrite for VolumeWriter {
 
     fn commit(self) -> Result<VolumeReader, GraftErr> {
         let page_count = self.snapshot.page_count;
+        // Nothing was written: a commit would be a local change that changes
+        // nothing, and enough to make the volume diverge from a remote that
+        // it only lags behind. SQLite ends up here for a transaction that it
+        // rolled back, or that had nothing to do.
+        if self.pages.is_empty() && page_count == self.base_page_count {
+            return Ok(VolumeReader::new(self.runtime, self.vid, self.snapshot));
+        }
         let snapshot = self.runtime.storage().read_write().commit(
             &self.vid,
             self.snapshot,

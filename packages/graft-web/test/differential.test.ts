@@ -163,7 +163,7 @@ class WasmPeer implements Peer {
       fs: await PoolFs.open(this.#source, 64, 0),
       http: this.#s3.http,
       remote: this.#remote,
-      requireLeafHashes: false,
+      requireLeafHashes: true,
       requestCredentials: async () => this.#s3.issue(),
       log: console.log,
     });

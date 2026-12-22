@@ -5,7 +5,7 @@
 import { Errno, FsError } from "./errno.ts";
 import type { Http } from "./http.ts";
 import { Instance, ModuleError } from "./instance.ts";
-import type { PoolFs } from "./pool-fs.ts";
+import { closedHandleErrors, type PoolFs } from "./pool-fs.ts";
 import {
   type CredentialsRequest,
   GraftError,
@@ -38,6 +38,11 @@ export interface SessionOptions {
   http: Http;
   remote: RemoteOptions;
   requireLeafHashes: boolean;
+  /**
+   * Opens the files once more, after the session closed `fs`. Browsers close
+   * files under a page that they suspend, and those stay closed.
+   */
+  reopen?(): Promise<PoolFs>;
   /** Asks the page. */
   requestCredentials(reason: CredentialsRequest["reason"]): Promise<PlainCredentials>;
   log(line: string): void;
@@ -52,9 +57,21 @@ export class Session {
   /** Set when the module needed credentials that were not there. */
   #wanted: CredentialsRequest["reason"] | null = null;
   #providerFailure = "";
+  /** The credentials that the page was last asked to replace ahead of time. */
+  #askedFor: PlainCredentials | null = null;
+
+  #fs: PoolFs;
+  /** Whether the browser closed the files, so that they are of no use any more. */
+  #suspect = false;
 
   private constructor(options: SessionOptions) {
     this.#options = options;
+    this.#fs = options.fs;
+  }
+
+  /** The files in use, which change when they had to be opened again. */
+  get fs(): PoolFs {
+    return this.#fs;
   }
 
   /**
@@ -68,21 +85,28 @@ export class Session {
         await session.#ready();
         return session;
       } catch (error) {
-        if (!options.fs.outOfFiles || options.fs.spare >= MAX_SPARE) throw error;
-        options.fs.grow();
+        if (!session.#fs.outOfFiles || session.#fs.spare >= MAX_SPARE) throw error;
+        session.#fs.grow();
       }
     }
   }
 
   /** Requests must not overlap. */
   async request(head: RequestHead, payload?: Uint8Array): Promise<Reply> {
-    if (REMOTE_OPERATIONS.has(head.op) && this.#options.remote.type === "s3") {
-      const reason = this.#credentials ? "expiring" : "initial";
-      if (!this.#lasts()) await this.#refresh(reason);
-    }
-    // Do not let them expire in the middle of a transaction.
-    if (NEEDS_CONNECTION.has(head.op) && this.#credentials && !this.#lasts()) {
-      await this.#refresh("expiring");
+    // Before a request to the remote, and so that they do not expire in the
+    // middle of a transaction. This is a guess by the clock of the device,
+    // which may be wrong: when they are in fact refused, the module says so.
+    const remote = REMOTE_OPERATIONS.has(head.op) && this.#options.remote.type === "s3";
+    // A statement that stays local must not wait for the page each time while
+    // there is no network, so for those the page is asked once for each set.
+    const local =
+      NEEDS_CONNECTION.has(head.op) &&
+      this.#credentials !== null &&
+      this.#askedFor !== this.#credentials;
+    if ((remote || local) && !this.#lasts()) {
+      this.#askedFor = this.#credentials;
+      const refreshed = await this.#refresh(this.#credentials ? "expiring" : "initial");
+      if (refreshed) this.#askedFor = this.#credentials;
     }
     this.#wanted = null;
     let outcome = await this.#attempt(head, payload);
@@ -107,12 +131,12 @@ export class Session {
     }
     // A push stores what it pushes once more. If that is not too much, there is
     // the space that is kept for opening the store.
-    if (this.#options.fs.outOfSpace && outcome.failed && head.op === "push") {
+    if (this.#fs.outOfSpace && outcome.failed && head.op === "push") {
       outcome = await this.#attempt(head, payload, true);
     }
     // The same goes for files, of which more can be created only between calls.
-    while (this.#options.fs.outOfFiles && outcome.failed && this.#options.fs.spare < MAX_SPARE) {
-      this.#options.fs.grow();
+    while (this.#fs.outOfFiles && outcome.failed && this.#fs.spare < MAX_SPARE) {
+      this.#fs.grow();
       if (connected) break;
       outcome = await this.#attempt(head, payload);
     }
@@ -136,7 +160,7 @@ export class Session {
   ): Promise<{ reply?: Reply; error?: GraftError; failed: boolean }> {
     try {
       const instance = await this.#ready();
-      if (useReserve) this.#options.fs.releaseReserve();
+      if (useReserve) this.#fs.releaseReserve();
       const reply = this.#call(instance, head, payload);
       const failed = head.op === "sync" && (reply.value as SyncFailure[]).length > 0;
       return { reply, failed };
@@ -148,28 +172,56 @@ export class Session {
 
   /** Opens the store if it is not open. */
   async #ready(): Promise<Instance> {
-    const { fs } = this.#options;
+    if (this.#suspect && this.#options.reopen) {
+      this.#discard();
+      try {
+        this.#fs.close();
+      } catch {
+        // Closed already, which is the reason.
+      }
+      try {
+        this.#fs = await this.#options.reopen();
+      } catch (error) {
+        if (error instanceof GraftError) throw error;
+        throw new GraftError("storage", `the files do not open: ${(error as Error).message}`);
+      }
+      this.#suspect = false;
+    }
+    const fs = this.#fs;
     await fs.maintain();
     if (this.#instance) return this.#instance;
     try {
       await this.#start();
+      // The store opens also when the work that it does first found no space.
+      // It is of no use like that, and closed again.
+      if (!this.#instance) throw new GraftError("quota", "there is no space to open the store");
     } catch (error) {
       // What is stored can be opened however little space there is.
       if (!fs.outOfSpace || !fs.releaseReserve()) throw error;
       await this.#start();
     }
+    // Opening may have used up the space, which closes the store again.
+    if (!this.#instance) {
+      throw new GraftError(
+        fs.outOfSpace ? "quota" : "storage",
+        "the store was opened, but there is no space to use it",
+      );
+    }
     // Whatever comes next must leave enough to do this again.
     fs.fillReserve();
-    return this.#instance!;
+    return this.#instance;
   }
 
   async #start(): Promise<void> {
-    const { fs, http, log, module, remote, requireLeafHashes } = this.#options;
+    const { http, log, module, remote, requireLeafHashes } = this.#options;
+    const fs = this.#fs;
+    const closed = closedHandleErrors();
     // The last owner was an instance that is gone.
     try {
       fs.unlink(`${STORE}/lock.owner`);
     } catch (error) {
       if (!(error instanceof FsError) || error.errno !== Errno.NOENT) {
+        if (closedHandleErrors() !== closed) this.#suspect = true;
         throw new GraftError("storage", `the last owner stays: ${(error as Error).message}`);
       }
     }
@@ -184,9 +236,11 @@ export class Session {
   }
 
   #call(instance: Instance, head: RequestHead, payload?: Uint8Array): Reply {
-    const { fs, log } = this.#options;
+    const { log } = this.#options;
+    const fs = this.#fs;
     fs.outOfSpace = false;
     fs.outOfFiles = false;
+    const closed = closedHandleErrors();
     try {
       const reply = instance.call(head, payload);
       // Graft leaves it to the system when local commits get to disk. Here a
@@ -207,6 +261,8 @@ export class Session {
       if (broken || code === "storage" || code === "quota") {
         this.#discard();
       }
+      // Not a full disk or a passing failure: the files are closed for good.
+      if (closedHandleErrors() !== closed) this.#suspect = true;
       if (fs.outOfSpace) {
         throw new GraftError("quota", "the browser refuses to store more for this origin");
       }
@@ -242,12 +298,11 @@ export class Session {
 
   /** Answers the module, which cannot wait. */
   #provide(rejected: boolean): string {
+    // Whether they have expired is for the store to say, not for the clock
+    // of the device, which can be wrong by hours.
     if (this.#credentials && !(rejected && this.#handedOut)) {
-      const { expiration } = this.#credentials;
-      if (expiration === undefined || expiration > Date.now()) {
-        this.#handedOut = true;
-        return JSON.stringify(this.#credentials);
-      }
+      this.#handedOut = true;
+      return JSON.stringify(this.#credentials);
     }
     this.#wanted = rejected ? "rejected" : this.#credentials ? "expiring" : "initial";
     throw new Error(`the page provided no valid credentials${this.#providerFailure}`);

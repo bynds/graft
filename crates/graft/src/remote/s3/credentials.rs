@@ -143,15 +143,11 @@ impl CredentialCache {
             return Ok(credentials.clone());
         }
         let credentials = self.provider.credentials(CredentialsNeeded::Fresh)?;
-        Self::accept(&mut current, credentials, now)
+        Self::accept(&mut current, credentials)
     }
 
     /// Replaces credentials that the store refused as expired.
-    pub(super) fn replace(
-        &self,
-        rejected: &Credentials,
-        now: SystemTime,
-    ) -> Result<Credentials, String> {
+    pub(super) fn replace(&self, rejected: &Credentials) -> Result<Credentials, String> {
         let mut current = self.current.lock();
         // another request may have replaced them already
         if let Some(credentials) = &*current
@@ -164,21 +160,21 @@ impl CredentialCache {
         if &credentials == rejected {
             return Err("the provider returned the credentials that were refused".into());
         }
-        Self::accept(&mut current, credentials, now)
+        Self::accept(&mut current, credentials)
     }
 
     fn accept(
         current: &mut Option<Credentials>,
         credentials: Credentials,
-        now: SystemTime,
     ) -> Result<Credentials, String> {
         *current = None;
         credentials.check()?;
-        // Shorter than the margin is fine, just not kept: the provider is
-        // asked again for the next request.
-        if !credentials.valid_for(now, Duration::ZERO) {
-            return Err("the provider returned credentials that have expired".into());
-        }
+        // The clock only decides when to ask again, never whether what the
+        // provider just returned can be used: the clock of a device can be
+        // wrong by hours, and the store says so only in answer to a request.
+        // Credentials that did expire are refused by the store, and then
+        // replaced. Ones that are not valid for the margin are asked for
+        // again for the next request.
         *current = Some(credentials.clone());
         Ok(credentials)
     }
@@ -238,15 +234,15 @@ mod tests {
         let (old, new) = (key("OLD"), key("NEW"));
         let (cache, calls) = cache(vec![Ok(old.clone()), Ok(new.clone()), Ok(new.clone())]);
         cache.get(NOW).unwrap();
-        assert_eq!(cache.replace(&old, NOW).unwrap(), new);
+        assert_eq!(cache.replace(&old).unwrap(), new);
         // a request that was signed with the old ones meanwhile
-        assert_eq!(cache.replace(&old, NOW).unwrap(), new);
+        assert_eq!(cache.replace(&old).unwrap(), new);
         assert_eq!(
             *calls.lock(),
             [CredentialsNeeded::Fresh, CredentialsNeeded::Rejected]
         );
         // the provider has nothing better
-        let err = cache.replace(&new, NOW).unwrap_err();
+        let err = cache.replace(&new).unwrap_err();
         assert!(err.contains("refused"), "{err}");
     }
 
@@ -254,7 +250,6 @@ mod tests {
     fn unusable_credentials_are_refused_and_not_kept() {
         let bad = [
             (Err("offline".to_owned()), "offline"),
-            (Ok(key("A").expiring_at(NOW)), "have expired"),
             (Ok(key("")), "access key ID"),
             (Ok(key("a/b")), "access key ID"),
             (Ok(key("a\nb")), "access key ID"),
@@ -273,6 +268,17 @@ mod tests {
             assert!(!err.contains("secret-"), "{err}");
         }
         assert_eq!(calls.lock().len(), expected.len());
+    }
+
+    /// The clock may be wrong, so it is the store that refuses them.
+    #[test]
+    fn credentials_that_the_clock_calls_expired_are_used_and_asked_for_again() {
+        let old = key("A").expiring_at(NOW);
+        let (cache, calls) = cache(vec![Ok(old.clone()), Ok(old.clone()), Ok(key("B"))]);
+        assert_eq!(cache.get(after(7200)).unwrap(), old);
+        assert_eq!(cache.get(after(7200)).unwrap(), old);
+        assert_eq!(calls.lock().len(), 2);
+        assert_eq!(cache.replace(&old).unwrap(), key("B"));
     }
 
     #[test]

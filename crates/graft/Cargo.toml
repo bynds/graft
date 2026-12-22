@@ -61,8 +61,8 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 # reqwest, rustls or tokio fs.
 [target.'cfg(target_family = "wasm")'.dependencies]
 # No services, layers or TLS: only the always-on memory service and
-# raw::Access, on top of which `remote::wasi_fs` implements a read-only
-# std::fs service. Same revision as the workspace dependency.
+# raw::Access, on top of which `remote::wasi_fs` implements a std::fs
+# service and `remote::s3` one for S3. Same revision as the workspace dependency.
 opendal = { git = "https://github.com/apache/opendal", rev = "06f088d93e38e1150a3f1558f327ec0252446302", default-features = false }
 
 [dev-dependencies]

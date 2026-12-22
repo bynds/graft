@@ -24,6 +24,10 @@ export class FakeS3 {
   readonly requests: string[] = [];
   /** Answers instead of the bucket, or throws for a lost connection. */
   intercept: (request: HttpRequest, index: number) => HttpResponse | null = () => null;
+  /** Whether it replaces an object that was to be created only, as some stores do. */
+  ignoresConditions = false;
+  /** The time of the store, which need not be the time of the client. */
+  clock: () => number = () => Date.now();
 
   constructor(bucket = "bucket") {
     this.bucket = bucket;
@@ -36,7 +40,7 @@ export class FakeS3 {
       accessKeyId: `KEY${number}`,
       secretAccessKey: `secret+/${number}`,
       sessionToken: `token/+=${number}`,
-      expiration: Date.now() + lifetime,
+      expiration: this.clock() + lifetime,
     };
     this.accounts.set(credentials.accessKeyId, credentials);
     return credentials;
@@ -57,7 +61,7 @@ export class FakeS3 {
     const object = this.objects.get(key);
     switch (request.method) {
       case "PUT":
-        if (object && headers.get("if-none-match") === "*") {
+        if (object && headers.get("if-none-match") === "*" && !this.ignoresConditions) {
           return failure(412, "PreconditionFailed");
         }
         this.objects.set(key, request.body.slice());
@@ -121,7 +125,14 @@ export class FakeS3 {
     if (hmac(secret as Buffer, text).toString("hex") !== signature) {
       return failure(403, "SignatureDoesNotMatch");
     }
-    if (account.expiration! <= Date.now()) {
+    // Like S3, which tells the time when a request is more than 15 minutes off.
+    const [, y, mo, d, h, mi, sec] = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/.exec(time)!;
+    const sent = Date.UTC(+y!, +mo! - 1, +d!, +h!, +mi!, +sec!);
+    if (Math.abs(sent - this.clock()) > 900_000) {
+      const now = new Date(this.clock()).toISOString().replace(/\.\d+Z$/, "Z");
+      return failure(403, "RequestTimeTooSkewed", `too large</Message><ServerTime>${now}</ServerTime><Message>`);
+    }
+    if (account.expiration! <= this.clock()) {
       return failure(400, "ExpiredToken", "The provided token has expired.");
     }
     return null;

@@ -74,7 +74,8 @@ class Client {
       fs: client.fs,
       http: http ?? s3?.http ?? noNetwork,
       remote: s3 ? remoteOf(s3) : { type: "memory" },
-      requireLeafHashes: false,
+      requireLeafHashes: true,
+      reopen: async () => (client.fs = await PoolFs.open(source, 64, options.reserve ?? 0)),
       requestCredentials: async (reason) => {
         client.reasons.push(reason);
         return provide ? provide(reason) : s3!.issue();
@@ -192,6 +193,68 @@ test("credentials are asked for when they are needed, and before they expire", a
   assert.deepEqual(client.reasons, ["initial", "rejected"]);
   await client.do("pull", vid);
   assert.deepEqual(client.reasons, ["initial", "rejected", "expiring"]);
+});
+
+/** Runs with a clock of the client that is off by some milliseconds. */
+async function withClock(offset: number, run: (advance: (by: number) => void) => Promise<void>) {
+  const real = Date.now;
+  let passed = 0;
+  Date.now = () => real() + passed + offset;
+  try {
+    await run((by) => (passed += by));
+  } finally {
+    Date.now = real;
+  }
+}
+
+for (const [name, offset] of [["slow", -2], ["fast", 2]] as const) {
+  test(`a client whose clock is two hours ${name} keeps its access to the remote`, async () => {
+    const real = Date.now;
+    await withClock(offset * 3_600_000, async (advance) => {
+      const s3 = new FakeS3();
+      let passed = 0;
+      s3.clock = () => real() + passed;
+      const client = await Client.open({ s3 });
+      const { vid } = await client.volume();
+      await client.write(vid, [1], 1);
+      await client.do("push", vid);
+      await client.do("pull", vid);
+      const asked = client.reasons.length;
+      // An hour later the credentials have expired, whatever the client's
+      // clock says.
+      advance(3_660_000);
+      passed += 3_660_000;
+      await client.write(vid, [1], 2);
+      await client.do("push", vid);
+      await client.do("pull", vid);
+      assert.ok(client.reasons.length > asked, `${client.reasons}`);
+      // A wrong clock must not make every request ask the page.
+      assert.ok(client.reasons.length <= asked + 3, `${client.reasons}`);
+    });
+  });
+}
+
+test("local statements do not ask for credentials again and again", async () => {
+  const s3 = new FakeS3();
+  let offline = false;
+  const client = await Client.open({
+    s3,
+    provide: async () => {
+      if (offline) throw new Error("offline");
+      return s3.issue(1000);
+    },
+  });
+  const { vid } = await client.volume({ tag: "main" });
+  await client.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(client, 1, "CREATE TABLE t(a)");
+  await client.do("push", vid);
+  offline = true;
+  client.reasons.length = 0;
+  await withClock(3_600_000, async () => {
+    for (let i = 0; i < 10; i++) await sql(client, 1, "INSERT INTO t VALUES (?)", [i]);
+  });
+  assert.ok(client.reasons.length <= 1, `${client.reasons}`);
+  assert.deepEqual(await sql(client, 1, "SELECT count(*) FROM t", []), [[10]]);
 });
 
 test("rejected credentials are replaced and the request is repeated", async () => {
@@ -394,6 +457,68 @@ test("a failing disk is reported, and the store is opened again", async () => {
   assert.deepEqual(await client.read(vid, [1]), [3]);
 });
 
+test("a store whose files the browser closed is opened again", async () => {
+  const client = await Client.open();
+  const { vid } = await client.volume({ tag: "main" });
+  await client.write(vid, [1], 1);
+  // As when the browser suspends the page, or clears its storage process.
+  for (const file of client.source.files.values()) file.open = false;
+  await rejects("storage", client.write(vid, [1], 2));
+  await client.write(vid, [1], 3);
+  assert.deepEqual(await client.read(vid, [1]), [3]);
+  assert.equal((await client.volume({ tag: "main" })).vid, vid);
+  client.session.close();
+  client.fs.close();
+});
+
+test("an answer that is far too long is refused, and not handed to the module", async () => {
+  const s3 = new FakeS3();
+  const one = await Client.open({ s3 });
+  const { log, vid } = await one.volume();
+  await one.write(vid, [1], 1);
+  await one.do("push", vid);
+  const two = await Client.open({ s3 });
+  const { vid: copy } = await two.volume({ log });
+  // Far more than was asked for. What the module gets of it is noted.
+  const kept: number[] = [];
+  class Flood extends Uint8Array {
+    override subarray(begin?: number, end?: number) {
+      const part = new Uint8Array(this.buffer).subarray(begin, end);
+      kept.push(part.length);
+      return part as never;
+    }
+  }
+  const flood = new Flood(64 << 20);
+  s3.intercept = (request) => {
+    if (request.method !== "GET") return null;
+    return { status: 206, contentLength: flood.length, body: flood };
+  };
+  await assert.rejects(two.do("pull", copy), (error) => error instanceof GraftError);
+  // One byte more than a read asks for, which is 8 MiB at most.
+  assert.ok(kept.length > 0 && kept.every((length) => length <= (8 << 20) + 1), `${kept}`);
+  assert.doesNotMatch(two.lines.join("\n"), /the module failed/);
+  s3.intercept = () => null;
+  await two.do("pull", copy);
+  assert.deepEqual(await two.read(copy, [1]), [1]);
+});
+
+test("a store that replaces what was to be created is not pushed to", async () => {
+  const s3 = new FakeS3();
+  s3.ignoresConditions = true;
+  const client = await Client.open({ s3 });
+  const { vid } = await client.volume();
+  await client.write(vid, [1], 1);
+  // Two clients could both push the same commit number, and one would be lost.
+  await assert.rejects(client.do("push", vid), /If-None-Match/);
+  assert.equal((await client.status(vid)).localChanges, true);
+  const commits = () => [...s3.objects.keys()].filter((key) => key.includes("/commits/"));
+  assert.deepEqual(commits(), []);
+  s3.ignoresConditions = false;
+  await client.do("push", vid);
+  assert.equal((await client.status(vid)).localChanges, false);
+  assert.equal(commits().length, 1);
+});
+
 test("a module that traps is replaced", async () => {
   const client = await Client.open();
   const { vid } = await client.volume();
@@ -423,7 +548,7 @@ test("an operation that needs many files gets them", async () => {
     fs,
     http: s3.http,
     remote: remoteOf(s3),
-    requireLeafHashes: false,
+    requireLeafHashes: true,
     requestCredentials: async () => s3.issue(),
     log: () => {},
   });

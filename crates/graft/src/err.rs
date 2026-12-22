@@ -65,6 +65,13 @@ pub enum LogicalErr {
         actual: LogId,
     },
 
+    #[error("Log {log} is a {is} log here and cannot be the {wanted} log of a volume")]
+    LogRoleConflict {
+        log: LogId,
+        is: &'static str,
+        wanted: &'static str,
+    },
+
     #[error(
         "Page integrity check failed for segment {sid} page {pageidx}: expected {expected:02x?}, got {actual:02x?}"
     )]

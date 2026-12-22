@@ -187,14 +187,28 @@ impl Entry {
 
                 let value = match compression {
                     CompressionType::None => {
-                        debug_assert_eq!(value_len, on_disk_value_len);
-                        Slice::from_reader(reader, on_disk_value_len as usize)?
+                        // Damage, which the checksum of the batch would
+                        // report as well. Not an assertion: this is input.
+                        if value_len != on_disk_value_len {
+                            return Err(crate::Error::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "journal item has two different lengths",
+                            )));
+                        }
+                        read_value(reader, on_disk_value_len as usize)?
                     }
 
                     #[cfg(feature = "lz4")]
                     CompressionType::Lz4 => {
-                        let compressed_value =
-                            Slice::from_reader(reader, on_disk_value_len as usize)?;
+                        let compressed_value = read_value(reader, on_disk_value_len as usize)?;
+
+                        // LZ4 cannot make a block more than 255 times smaller,
+                        // so a larger claim is damage, and must not decide how
+                        // much is allocated.
+                        if u64::from(value_len) > u64::from(on_disk_value_len) * 255 + 64 {
+                            log::error!("Decompressed size is impossible for the compressed size");
+                            return Err(crate::Error::Decompress(CompressionType::Lz4));
+                        }
 
                         #[warn(unsafe_code)]
                         let mut value = unsafe { Slice::builder_unzeroed(value_len as usize) };
@@ -243,10 +257,78 @@ impl Entry {
     }
 }
 
+/// Reads a value of `len` bytes.
+///
+/// The length comes from the file, and is covered by a checksum only at the
+/// end of its batch. A damaged one must not decide how much is allocated: a
+/// length of some GiB aborts a 32-bit process, which for a WebAssembly module
+/// is the end of it, on every start. So a long value is read as far as there
+/// are bytes for it.
+fn read_value<R: Read>(reader: &mut R, len: usize) -> std::io::Result<Slice> {
+    const AT_ONCE: usize = 1 << 20;
+
+    if len <= AT_ONCE {
+        return Slice::from_reader(reader, len);
+    }
+
+    let mut bytes = Vec::with_capacity(AT_ONCE);
+    let read = reader.by_ref().take(len as u64).read_to_end(&mut bytes)?;
+    if read != len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Slice::from(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use test_log::test;
+
+    #[test]
+    fn test_damaged_value_length_is_eof() {
+        let item = Entry::Item {
+            keyspace_id: 0,
+            key: vec![1, 2, 3].into(),
+            value: vec![7; 100].into(),
+            value_type: ValueType::Value,
+            compression: CompressionType::None,
+        };
+        let mut data = item.encode_into_vec();
+        // tag, value type, compression, keyspace, key length, value length
+        let on_disk_len = 1 + 1 + 1 + 8 + 2 + 4;
+        for len in [u32::MAX, 1 << 31, (1 << 20) + 1, 101] {
+            // only the length on disk, which contradicts the other one
+            data[on_disk_len..on_disk_len + 4].copy_from_slice(&len.to_le_bytes());
+            match Entry::decode_from(&mut &data[..]) {
+                Err(crate::Error::Io(e)) => {
+                    assert_eq!(std::io::ErrorKind::InvalidData, e.kind());
+                }
+                _ => panic!("should throw InvalidData"),
+            }
+            // both lengths
+            data[on_disk_len - 4..on_disk_len].copy_from_slice(&len.to_le_bytes());
+            match Entry::decode_from(&mut &data[..]) {
+                Err(crate::Error::Io(e)) => {
+                    assert_eq!(std::io::ErrorKind::UnexpectedEof, e.kind());
+                }
+                _ => panic!("should throw UnexpectedEof"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_long_value_roundtrip() -> crate::Result<()> {
+        let item = Entry::Item {
+            keyspace_id: 5,
+            key: vec![1, 2, 3].into(),
+            value: (0..3_000_000u32).map(|i| i as u8).collect::<Vec<_>>().into(),
+            value_type: ValueType::Value,
+            compression: CompressionType::None,
+        };
+        let data = item.encode_into_vec();
+        assert_eq!(item, Entry::decode_from(&mut &data[..])?);
+        Ok(())
+    }
 
     #[test]
     fn test_serialize_and_deserialize_success() -> crate::Result<()> {

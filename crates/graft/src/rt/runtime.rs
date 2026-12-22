@@ -1123,6 +1123,105 @@ mod tests {
         assert_eq!(read(&bob, &b[1]), Page::test_filled(2));
     }
 
+    /// A volume reads its own local log without the checks that a remote log
+    /// gets: it holds what this client wrote and did not push yet. So a log
+    /// that came from a remote must not become the local log of a volume,
+    /// which anyone who can name the logs of a new volume could ask for, in
+    /// SQL with `pragma graft_switch`.
+    #[test]
+    fn a_remote_log_cannot_become_a_local_log() {
+        use crate::{GraftErr, LogicalErr, pageidx};
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let peer = || {
+            let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+            Runtime::new(remote.clone(), storage, None, false).unwrap()
+        };
+        let (alice, bob) = (peer(), peer());
+        let log = LogId::random();
+        let a = alice.volume_open(None, None, Some(log.clone())).unwrap();
+        let mut writer = alice.volume_writer(a.vid.clone()).unwrap();
+        writer
+            .write_page(pageidx!(1), Page::test_filled(1))
+            .unwrap();
+        writer.commit().unwrap();
+        alice.volume_push(a.vid).unwrap();
+
+        let refused = |runtime: &Runtime, local: &LogId, remote: Option<&LogId>| {
+            let result = runtime.volume_open(None, Some(local.clone()), remote.cloned());
+            match result {
+                Err(GraftErr::Logical(LogicalErr::LogRoleConflict { log, .. })) => log,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The remote log of a volume, with and without its commits.
+        let b = bob.volume_open(None, None, Some(log.clone())).unwrap();
+        assert_eq!(refused(&bob, &log, None), log);
+        bob.volume_pull(b.vid.clone()).unwrap();
+        assert_eq!(refused(&bob, &log, None), log);
+        // One that was only fetched, and belongs to no volume.
+        let carol = peer();
+        carol.fetch_log(log.clone(), None, None).unwrap();
+        assert_eq!(refused(&carol, &log, None), log);
+        // The same log on both sides.
+        let fresh = LogId::random();
+        assert_eq!(refused(&bob, &fresh, Some(&fresh)), fresh);
+        // And the other way around: a local log as the remote of a volume.
+        match bob.volume_open(None, None, Some(b.local.clone())) {
+            Err(GraftErr::Logical(LogicalErr::LogRoleConflict { log, .. })) => {
+                assert_eq!(log, b.local);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // What worked before still does: new logs, and the volume again.
+        let again = bob
+            .volume_open(Some(b.vid.clone()), None, Some(log.clone()))
+            .unwrap();
+        assert_eq!(again.local, b.local);
+        let named = LogId::random();
+        let c = bob
+            .volume_open(None, Some(named.clone()), Some(log.clone()))
+            .unwrap();
+        assert_eq!((c.local, c.remote), (named, log));
+    }
+
+    /// A volume that knows of commits that it did not apply yet still asks
+    /// the remote for newer ones: an empty list means that every volume is
+    /// where the remote is.
+    #[test]
+    fn sync_volumes_fetches_when_commits_are_already_known() {
+        use crate::pageidx;
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let peer = || {
+            let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+            Runtime::new(remote.clone(), storage, None, false).unwrap()
+        };
+        let (alice, bob) = (peer(), peer());
+        let log = LogId::random();
+        let a = alice
+            .volume_open(None, None, Some(log.clone()))
+            .unwrap()
+            .vid;
+        let b = bob.volume_open(None, None, Some(log.clone())).unwrap().vid;
+        let write = |fill: u8| {
+            let mut writer = alice.volume_writer(a.clone()).unwrap();
+            writer
+                .write_page(pageidx!(1), Page::test_filled(fill))
+                .unwrap();
+            writer.commit().unwrap();
+            assert!(alice.sync_volumes().unwrap().is_empty());
+        };
+        write(1);
+        // Bob learns of the first commit, and does not apply it.
+        bob.fetch_log(log, None, None).unwrap();
+        write(2);
+        assert!(bob.sync_volumes().unwrap().is_empty());
+        let reader = bob.volume_reader(b).unwrap();
+        assert_eq!(reader.read_page(pageidx!(1)).unwrap(), Page::test_filled(2));
+    }
+
     /// Without threads, `Runtime::new` drives its Tokio runtime inside each
     /// call: a call that waits for a timer completes, and background work is
     /// refused instead of never running.

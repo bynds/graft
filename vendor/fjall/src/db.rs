@@ -871,13 +871,22 @@ impl Database {
         )?;
 
         if db.config.inline_maintenance {
-            // No workers: run work queued by recovery (flushes, compactions) now
-            crate::worker_pool::run_pending_inline(
+            // No workers: run work queued by recovery (flushes, compactions) now.
+            //
+            // A failure poisons the database, as the failure of a worker
+            // does, and does not fail the recovery: what is stored can still
+            // be read, and the work is queued again by the next recovery.
+            // Failing here would keep a database that is out of space, or has
+            // one damaged table, from ever being opened again.
+            if let Err(e) = crate::worker_pool::run_pending_inline(
                 &db.worker_pool.rx,
                 &db.worker_pool.sender,
                 &db.supervisor,
                 &db.stats,
-            )?;
+            ) {
+                log::error!("Inline maintenance failed during recovery: {e:?}");
+                db.is_poisoned.poison();
+            }
         }
 
         log::trace!("Database recovery successful");
@@ -892,6 +901,18 @@ impl Database {
         std::fs::create_dir_all(&config.path)?;
 
         let lock_file = LockedFileGuard::create_new(&config.path.join(LOCK_FILE))?;
+
+        // With the lock held: someone may have created the database since
+        // the caller looked for the marker. What follows is for the remains
+        // of a creation that was interrupted, and would take a database
+        // whose journal happens to be empty for one, although its keyspaces
+        // exist.
+        if config.path.join(VERSION_MARKER).try_exists()? {
+            return Err(crate::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "the database exists already",
+            )));
+        }
 
         let journal_folder_path = &config.path;
         let keyspaces_folder_path = config.path.join(KEYSPACES_FOLDER);
