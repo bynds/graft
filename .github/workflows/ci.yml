@@ -196,7 +196,12 @@ jobs:
       - name: system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc \
+            libncurses-dev libreadline-dev
+
+      - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
+        with:
+          just-version: "1.59.0"
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -243,6 +248,12 @@ jobs:
           WASI_RUNTIME: node
         run: tasks/wasm/test
 
+      - name: SQL tests on wasm (wasmtime)
+        run: |
+          set -euo pipefail
+          module=$(just run sqlite build-wasm)
+          GRAFT_SHELL="tasks/sqlite/run-wasm $PWD/$module" just run sqlite test
+
       - name: Store operations, native and wasm
         run: tasks/wasm/store-diff
 
@@ -278,8 +289,12 @@ jobs:
     steps:
       - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
         with:
-          packages: clang libclang-dev llvm wasi-libc build-essential
+          packages: clang libclang-dev llvm wasi-libc build-essential libncurses-dev libreadline-dev
           version: 1.0
+
+      - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
+        with:
+          just-version: "1.59.0"
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -323,6 +338,9 @@ jobs:
       - name: Build the package
         working-directory: packages/graft-web
         run: npm run build
+
+      - name: Build SQLite's shell for the SQL tests
+        run: just run sqlite build-wasm
 
       - name: Tests in Node.js
         working-directory: packages/graft-web

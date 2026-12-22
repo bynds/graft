@@ -30,6 +30,13 @@ pub enum Code {
     Busy,
     /// The volume and its remote both changed.
     Diverged,
+    /// SQLite refused the statement, or it failed. `sqlite` tells why.
+    Sql,
+    /// The statement took longer than it was allowed to.
+    Timeout,
+    /// The database is not open. That is also so after the store failed and was
+    /// opened again.
+    Closed,
     /// Anything else the remote or Graft reports.
     Failed,
 }
@@ -39,11 +46,23 @@ pub enum Code {
 pub struct WebError {
     pub code: Code,
     pub message: String,
+    /// The extended result code of SQLite.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sqlite: Option<i32>,
+    /// Where in a script the statement starts that failed, if it can be
+    /// repeated: it was not part of a transaction, so it did nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<usize>,
 }
 
 impl WebError {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+            sqlite: None,
+            resume: None,
+        }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

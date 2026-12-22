@@ -13,3 +13,4 @@ pub mod error;
 pub mod frame;
 #[cfg(target_os = "wasi")]
 pub mod host;
+pub mod sql;

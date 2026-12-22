@@ -17,6 +17,7 @@ import {
   type VolumeStatus,
 } from "../src/types.ts";
 import { corruptions, type Objects } from "./corruption.ts";
+import { decodeRows, encodeValues, type SqlParameter, type SqlValue } from "../src/values.ts";
 import { FakeS3 } from "./fake-s3.ts";
 import { generator, MemorySource } from "./memory-source.ts";
 
@@ -480,6 +481,114 @@ test("damaged and forged remotes are refused", async () => {
   }
   console.log(Object.fromEntries(codes));
   assert.ok(codes.get("integrity")! > count / 2);
+});
+
+/** Runs a statement, or a script if there are no parameters. */
+async function sql(client: Client, db: number, text: string, parameters?: SqlParameter[]) {
+  if (!parameters) {
+    await client.session.request({ op: "script", db, sql: text });
+    return [];
+  }
+  const head = { op: "sql", db, sql: text };
+  const { value, payload } = await client.session.request(head, encodeValues(parameters));
+  const { rows, columns } = value as { rows: number; columns: string[] };
+  return decodeRows(payload, rows, columns.length);
+}
+
+test("a database is written, reopened, and pulled by another client", async () => {
+  const s3 = new FakeS3();
+  const one = await Client.open({ s3 });
+  const { log, vid } = await one.volume({ tag: "main" });
+  await one.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(one, 1, "CREATE TABLE t(a, b); CREATE INDEX i ON t(a);");
+  const values: SqlValue[] = [null, 1.5, -3, 2n ** 62n, "grüße\0", new Uint8Array([0, 255]), ""];
+  for (const value of values) await sql(one, 1, "INSERT INTO t VALUES (?, ?)", [value, true]);
+  assert.deepEqual(
+    await sql(one, 1, "SELECT a, b FROM t ORDER BY rowid", []),
+    values.map((value) => [value, 1]),
+  );
+  await one.do("push", vid);
+  one.source.kill();
+
+  const again = await Client.open({ s3, source: one.source });
+  await rejects("closed", sql(again, 1, "SELECT 1", []));
+  await again.session.request({ op: "database-open", db: 7, name: "main" });
+  assert.deepEqual(await sql(again, 7, "SELECT count(*) FROM t", []), [[values.length]]);
+  assert.deepEqual(await sql(again, 7, "PRAGMA integrity_check", []), [["ok"]]);
+
+  const two = await Client.open({ s3 });
+  await two.do("pull", (await two.volume({ tag: "copy", log })).vid);
+  await two.session.request({ op: "database-open", db: 1, name: "copy" });
+  assert.deepEqual(await sql(two, 1, "SELECT count(*) FROM t", []), [[values.length]]);
+  const error = await sql(two, 1, "SELECT * FROM none", []).catch((error) => error);
+  assert.equal(error.code, "sql");
+  assert.equal(error.sqliteCode, 1);
+});
+
+test("a script goes on where credentials were missing, a transaction does not", async () => {
+  const s3 = new FakeS3();
+  const one = await Client.open({ s3 });
+  const { log, vid } = await one.volume({ tag: "main" });
+  await one.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(
+    one,
+    1,
+    `CREATE TABLE t(a); CREATE TABLE big(b);
+     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+     INSERT INTO big SELECT randomblob(3000) FROM n;`,
+  );
+  await one.do("push", vid);
+
+  // Statements fetch the pages that they need, for which there are no
+  // credentials any more.
+  const open = async () => {
+    const client = await Client.open({ s3 });
+    await client.do("pull", (await client.volume({ tag: "main", log })).vid);
+    await client.session.request({ op: "database-open", db: 1, name: "main" });
+    s3.accounts.clear();
+    client.reasons.length = 0;
+    return client;
+  };
+  const read = "SELECT sum(length(b)) FROM big";
+  let client = await open();
+  await sql(client, 1, `INSERT INTO t VALUES (1); INSERT INTO t ${read}; INSERT INTO t VALUES (3);`);
+  assert.deepEqual(client.reasons, ["rejected"]);
+  assert.deepEqual(await sql(client, 1, "SELECT a FROM t", []), [[1], [1_200_000], [3]]);
+
+  client = await open();
+  const transaction = `BEGIN; INSERT INTO t VALUES (1); INSERT INTO t ${read}; COMMIT;`;
+  await rejects("denied", sql(client, 1, transaction));
+  await sql(client, 1, "ROLLBACK").catch(() => {});
+  await sql(client, 1, transaction);
+  assert.deepEqual(client.reasons, ["rejected"]);
+  assert.deepEqual(await sql(client, 1, "SELECT count(*) FROM t", []), [[2]]);
+
+  // Without a network it is not a disk error.
+  client = await open();
+  s3.intercept = () => {
+    throw new Error("offline");
+  };
+  await rejects("network", sql(client, 1, read, []), /offline/);
+});
+
+test("a full quota closes databases without losing a commit", async () => {
+  const client = await Client.open({ reserve: 8 * 1024 * 1024 });
+  await client.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(client, 1, "CREATE TABLE t(a, b)");
+  client.source.quota = client.source.used() + 3_000_000;
+  let written = 0;
+  await assert.rejects(async () => {
+    for (; written < 200; written++) {
+      await sql(client, 1, "INSERT INTO t VALUES (?, randomblob(60000))", [written]);
+    }
+  }, { code: "quota" });
+  assert.ok(written > 3);
+  await rejects("closed", sql(client, 1, "SELECT 1", []));
+  await client.session.request({ op: "database-open", db: 2, name: "main" });
+  assert.deepEqual(await sql(client, 2, "SELECT count(*), max(a) FROM t", []), [
+    [written, written - 1],
+  ]);
+  assert.deepEqual(await sql(client, 2, "PRAGMA integrity_check", []), [["ok"]]);
 });
 
 test("wrong requests are refused", async () => {

@@ -170,7 +170,36 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 _ => Err(pragma_fail(format!("invalid graft pragma `{}`", p.name))),
             };
         }
+        refuse_unsupported(p)?;
+        // SQLite handles it
         Err(PragmaErr::NotFound)
+    }
+}
+
+/// Refuses settings of `SQLite` that lose or damage data on Graft.
+fn refuse_unsupported(p: &Pragma<'_>) -> Result<(), PragmaErr> {
+    let Some(arg) = p.arg.map(|arg| arg.trim().to_ascii_lowercase()) else {
+        return Ok(());
+    };
+    match (p.name.to_ascii_lowercase().as_str(), arg.as_str()) {
+        // Needs shared memory, which Graft does not provide.
+        ("journal_mode", "wal") => Err(pragma_fail(
+            "Graft does not support write-ahead logging; use journal_mode=MEMORY",
+        )),
+        // Graft commits what SQLite wrote when it releases the lock, also after
+        // a rollback, which only restores the pages that are in a journal.
+        ("journal_mode", "off") => Err(pragma_fail(
+            "Graft needs a journal to roll back; use journal_mode=MEMORY",
+        )),
+        // The lock is never released, so nothing is committed until the
+        // connection is closed.
+        ("locking_mode", "exclusive") => Err(pragma_fail(
+            "Graft does not support exclusive locking; use locking_mode=NORMAL",
+        )),
+        ("page_size", size) if size.parse() != Ok(PAGESIZE.as_usize()) => {
+            Err(pragma_fail("Graft only supports a page_size of 4096"))
+        }
+        _ => Ok(()),
     }
 }
 

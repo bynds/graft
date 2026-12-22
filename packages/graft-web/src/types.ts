@@ -22,20 +22,27 @@ export type GraftErrorCode =
   | "busy"
   /** The volume and its remote both changed. */
   | "diverged"
+  /** SQLite refused a statement, or it failed. `sqliteCode` tells why. */
+  | "sql"
+  /** A statement took longer than its timeout. */
+  | "timeout"
   /** The browser lacks something that is needed. */
   | "unsupported"
-  /** The client was closed, or its worker ended. */
+  /** The client or the database was closed, or the worker ended. */
   | "closed"
   /** Anything else the remote or Graft reports. */
   | "failed";
 
 export class GraftError extends Error {
   readonly code: GraftErrorCode;
+  /** The extended result code of SQLite, if a statement failed. */
+  readonly sqliteCode: number | undefined;
 
-  constructor(code: GraftErrorCode, message: string) {
+  constructor(code: GraftErrorCode, message: string, sqliteCode?: number) {
     super(message);
     this.name = "GraftError";
     this.code = code;
+    this.sqliteCode = sqliteCode;
   }
 }
 
@@ -151,6 +158,6 @@ export type ToWorker =
 
 export type FromWorker =
   | { type: "reply"; id: number; reply: Reply }
-  | { type: "error"; id: number; code: GraftErrorCode; message: string }
+  | { type: "error"; id: number; code: GraftErrorCode; message: string; sqliteCode?: number }
   | { type: "need-credentials"; reason: CredentialsRequest["reason"] }
   | { type: "log"; line: string };

@@ -437,6 +437,34 @@ test("odd arguments are errors", async () => {
   const fd = open(side, "x", 1);
   assert.equal(side.call("fd_fdstat_get", open(side, "x", 0, ALL, 1), RESULT), 0);
   assert.equal(side.view.getUint16(RESULT + 2, true), 1);
+  const flags = () => {
+    assert.equal(side.call("fd_fdstat_get", fd, RESULT), 0);
+    return side.view.getUint16(RESULT + 2, true);
+  };
+  assert.equal(side.call("fd_fdstat_set_flags", fd, 1), 0);
+  assert.equal(flags(), 1);
+  assert.equal(side.call("fd_fdstat_set_flags", fd, 0), 0);
+  assert.equal(flags(), 0);
+  assert.equal(side.call("fd_fdstat_set_flags", fd, 4), Errno.NOTSUP);
+  assert.equal(side.call("path_symlink", PATH_A, 1, 3, PATH_B, 1), Errno.NOTSUP);
+  for (const [path, errno] of [
+    ["x", Errno.INVAL],
+    [".", Errno.INVAL],
+    ["y", Errno.NOENT],
+  ] as const) {
+    const length = side.text(PATH_A, path);
+    assert.equal(side.call("path_readlink", 3, PATH_A, length, DATA, 100, RESULT), errno);
+  }
+  const setTimes = (flags: number) =>
+    side.call("path_filestat_set_times", 3, 0, PATH_A, side.text(PATH_A, "x"), 0n, 5_000_000n, flags);
+  const modified = () => {
+    assert.equal(side.call("fd_filestat_get", fd, RESULT), 0);
+    return side.view.getBigUint64(RESULT + 48, true);
+  };
+  assert.equal(setTimes(4), 0);
+  assert.equal(modified(), 5_000_000n);
+  assert.equal(setTimes(8), 0);
+  assert.ok(modified() > 5_000_000n);
   assert.equal(side.call("path_link", 3, 0, PATH_A, 1, 3, PATH_B, 1), Errno.NOTSUP);
   assert.equal(side.call("fd_seek", fd, 0n, 3, RESULT), Errno.INVAL);
   assert.equal(side.call("fd_seek", fd, 1n << 62n, 0, RESULT), Errno.INVAL);
@@ -472,4 +500,29 @@ test("closing gives up what is open", async () => {
   await fs.maintain();
   assert.equal(fs.freeFiles, 2);
   assert.equal(side.call("fd_close", 4), Errno.BADF);
+});
+
+test("a command gets its arguments and its input", async () => {
+  const fs = await PoolFs.open(new MemorySource(), 2, 0);
+  const side = new Side((memory) => {
+    const wasi = new Wasi(fs, { args: ["name", "-x"], stdin: new TextEncoder().encode("input") });
+    wasi.setMemory(memory);
+    return wasi.imports as unknown as Imports;
+  });
+  assert.equal(side.call("args_sizes_get", RESULT, RESULT + 4), 0);
+  assert.equal(side.view.getUint32(RESULT, true), 2);
+  assert.equal(side.view.getUint32(RESULT + 4, true), 8);
+  assert.equal(side.call("args_get", RESULT, DATA), 0);
+  assert.equal(new TextDecoder().decode(side.bytes(DATA, 8)), "name\0-x\0");
+  side.view.setUint32(IOVEC, DATA, true);
+  side.view.setUint32(IOVEC + 4, 3, true);
+  for (const expected of ["inp", "ut", ""]) {
+    assert.equal(side.call("fd_read", 0, IOVEC, 1, RESULT), 0);
+    const read = side.view.getUint32(RESULT, true);
+    assert.equal(new TextDecoder().decode(side.bytes(DATA, read)), expected);
+  }
+  assert.equal(side.call("fd_fdstat_get", 0, RESULT), 0);
+  assert.equal(side.view.getUint8(RESULT), 2);
+  assert.equal(side.call("fd_filestat_get", 0, RESULT), 0);
+  assert.equal(side.call("fd_write", 0, IOVEC, 1, RESULT), Errno.BADF);
 });

@@ -9,6 +9,7 @@ use std::{
 use bytes::BytesMut;
 use graft::core::{
     PageIdx, VolumeId,
+    byte_unit::ByteUnit,
     page::{PAGESIZE, Page},
     page_count::PageCount,
 };
@@ -28,6 +29,8 @@ use super::VfsFile;
 // The byte offset of the SQLite file change counter in the database file
 const FILE_CHANGE_COUNTER_OFFSET: usize = 24;
 const VERSION_VALID_FOR_NUMBER_OFFSET: usize = 92;
+// The byte offsets of the file format versions, which are 2 in WAL mode
+const FORMAT_VERSION_OFFSETS: [usize; 2] = [18, 19];
 
 enum VolFileState {
     Idle,
@@ -121,6 +124,16 @@ impl VolFile {
         }
     }
 
+    /// Releases the reserved lock, which this connection holds.
+    fn release_reserved(&self) {
+        // TODO: find a way to assert that this thread actually owns the lock
+        assert!(self.reserved.is_locked(), "reserved lock must be locked");
+        // SAFETY: only called when leaving the Reserved state, so we hold the lock
+        // SAFETY: we depend on the connection not being passed
+        // between threads while holding the lock
+        unsafe { self.reserved.force_unlock() };
+    }
+
     pub fn is_idle(&self) -> bool {
         matches!(self.state, VolFileState::Idle)
     }
@@ -145,6 +158,49 @@ impl VolFile {
             VolFileState::Committing => Err(ErrCtx::InvalidVolumeState),
         }
     }
+}
+
+/// Hashes `value` with the same result everywhere: SQLite writes the change
+/// counter that is made from it into the database.
+///
+/// `DefaultHasher` has a fixed seed. Lengths and discriminants are pointer
+/// sized, so they are widened to what they are on 64-bit targets.
+fn stable_hash(value: &impl Hash) -> u64 {
+    struct Portable(DefaultHasher);
+
+    impl Hasher for Portable {
+        fn finish(&self) -> u64 {
+            self.0.finish()
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes);
+        }
+
+        fn write_usize(&mut self, value: usize) {
+            self.0.write_u64(value as u64);
+        }
+
+        fn write_isize(&mut self, value: isize) {
+            self.0.write_i64(value as i64);
+        }
+    }
+
+    let mut hasher = Portable(DefaultHasher::new());
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The page at `offset` and the offset within it, if the page holds all of `len`.
+fn locate(offset: usize, len: usize) -> Result<(PageIdx, ByteUnit), ErrCtx> {
+    let page = ((offset / PAGESIZE.as_usize()) + 1)
+        .try_into()
+        .map_err(|_| ErrCtx::Unsupported("a file this large"))?;
+    let local_offset = offset % PAGESIZE;
+    if local_offset + len > PAGESIZE {
+        return Err(ErrCtx::Unsupported("a page size other than 4096"));
+    }
+    Ok((page, local_offset))
 }
 
 impl VfsFile for VolFile {
@@ -216,13 +272,15 @@ impl VfsFile for VolFile {
                 }
             }
             LockLevel::Pending | LockLevel::Exclusive => {
-                // SQLite should only request these transitions while we are in the Reserved state
-                assert!(
-                    matches!(self.state, VolFileState::Reserved { .. }),
-                    "bug: invalid lock request {:?} in state {}",
-                    level,
-                    self.state.name()
-                );
+                // SQLite only requests these transitions while we are in the
+                // Reserved state, except in WAL mode, which is not supported
+                if !matches!(self.state, VolFileState::Reserved { .. }) {
+                    tracing::error!(
+                        "invalid lock request {level:?} in state {}",
+                        self.state.name()
+                    );
+                    return Err(ErrCtx::InvalidLockTransition);
+                }
             }
         }
 
@@ -237,6 +295,8 @@ impl VfsFile for VolFile {
                 }
                 VolFileState::Reserved { .. } => {
                     tracing::error!("invalid unlock request Unlocked in state Reserved");
+                    self.state = VolFileState::Idle;
+                    self.release_reserved();
                     return Err(ErrCtx::InvalidLockTransition);
                 }
             },
@@ -248,17 +308,11 @@ impl VfsFile for VolFile {
                     // If we fail the commit, SQLite will subsequently issue an
                     // Unlocked request after handling the error
 
-                    // Commit the writer, downgrading to a reader
-                    let reader = writer.commit()?;
-                    self.state = VolFileState::Shared { reader };
-
-                    // release the reserved lock
-                    // between threads while holding the lock
-                    // TODO: find a way to assert that this thread actually owns the lock
-                    assert!(self.reserved.is_locked(), "reserved lock must be locked");
-                    // SAFETY: we are in the Reserved state, thus we are holding the lock
-                    // SAFETY: we depend on the connection not being passed
-                    unsafe { self.reserved.force_unlock() };
+                    // Commit the writer, downgrading to a reader. The lock is
+                    // released either way, as SQLite does not try again.
+                    let result = writer.commit();
+                    self.release_reserved();
+                    self.state = VolFileState::Shared { reader: result? };
                 } else {
                     tracing::error!(
                         "invalid unlock request Shared in state {}",
@@ -289,17 +343,7 @@ impl VfsFile for VolFile {
     }
 
     fn read(&mut self, offset: usize, data: &mut [u8]) -> Result<usize, ErrCtx> {
-        // locate the page offset of the requested page
-        let pageidx: PageIdx = ((offset / PAGESIZE.as_usize()) + 1)
-            .try_into()
-            .expect("offset out of volume range");
-        // local_offset is the offset *within* the requested page
-        let local_offset = offset % PAGESIZE;
-
-        assert!(
-            local_offset + data.len() <= PAGESIZE,
-            "read must not cross page boundary"
-        );
+        let (pageidx, local_offset) = locate(offset, data.len())?;
 
         // load the page
         let page = match &mut self.state {
@@ -328,12 +372,8 @@ impl VfsFile for VolFile {
             let fcc_offset = FILE_CHANGE_COUNTER_OFFSET - local_offset.as_usize();
 
             // compute the file change counter by hashing the snapshot.
-            // IMPORTANT: we use DefaultHasher which has a fixed seed/secret of
-            // 0 to ensure that the same snapshot gives the same result
             let snapshot = self.snapshot_or_latest()?;
-            let mut hasher = DefaultHasher::new();
-            snapshot.hash(&mut hasher);
-            let hash = hasher.finish();
+            let hash = stable_hash(&snapshot);
             let change_counter = &hash.to_be_bytes()[..4];
 
             // write the latest change counter to the buffer
@@ -349,15 +389,12 @@ impl VfsFile for VolFile {
             return Err(ErrCtx::InvalidVolumeState);
         };
 
-        assert_eq!(
-            size % PAGESIZE.as_usize(),
-            0,
-            "size must be an even multiple of {PAGESIZE}"
-        );
-
+        if !size.is_multiple_of(PAGESIZE.as_usize()) {
+            return Err(ErrCtx::Unsupported("a page size other than 4096"));
+        }
         let pages: PageCount = (size / PAGESIZE.as_usize())
             .try_into()
-            .expect("size too large");
+            .map_err(|_| ErrCtx::Unsupported("a file this large"))?;
 
         writer.soft_truncate(pages)?;
         Ok(())
@@ -369,17 +406,17 @@ impl VfsFile for VolFile {
             return Err(ErrCtx::InvalidVolumeState);
         };
 
-        // locate the requested page index
-        let page_idx: PageIdx = ((offset / PAGESIZE.as_usize()) + 1)
-            .try_into()
-            .expect("offset out of volume range");
-        // local_offset is the offset *within* the requested page
-        let local_offset = offset % PAGESIZE;
+        let (page_idx, local_offset) = locate(offset, data.len())?;
 
-        assert!(
-            local_offset + data.len() <= PAGESIZE,
-            "write must not cross page boundary"
-        );
+        // a database whose header says so would be opened in WAL mode from now on
+        if page_idx == PageIdx::FIRST
+            && local_offset == 0
+            && FORMAT_VERSION_OFFSETS
+                .iter()
+                .any(|&at| data.get(at).is_some_and(|&version| version > 1))
+        {
+            return Err(ErrCtx::Unsupported("WAL mode"));
+        }
 
         // if this is a write to the first page, and the write only changes the
         // file change counter and the version valid for number, we can ignore this write
@@ -424,5 +461,24 @@ impl VfsFile for VolFile {
 
         writer.write_page(page_idx, page)?;
         Ok(data.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers are those of `DefaultHasher` on a 64-bit target. The test
+    /// runs on wasm too.
+    #[test]
+    fn hashes_do_not_depend_on_the_pointer_size() {
+        let value = (vec![1u8, 2, 3], Some("text"), [7u64].as_slice(), -3isize);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            assert_eq!(stable_hash(&value), hasher.finish());
+        }
+        assert_eq!(stable_hash(&value), 11_714_476_663_631_616_630);
     }
 }

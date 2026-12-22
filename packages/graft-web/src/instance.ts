@@ -27,6 +27,17 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const reasonOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+/** An error from the module. */
+export class ModuleError extends GraftError {
+  /** Where a script can continue, if the failed statement can be repeated. */
+  readonly resume: number | undefined;
+
+  constructor(code: GraftErrorCode, message: string, sqliteCode?: number, resume?: number) {
+    super(code, message, sqliteCode);
+    this.resume = resume;
+  }
+}
+
 export class Instance {
   readonly #wasi: Wasi;
   readonly #host: InstanceHost;
@@ -80,10 +91,13 @@ export class Instance {
     const headLength = view.getUint32(response + 4, true);
     const answer = JSON.parse(decoder.decode(frame.subarray(4, 4 + headLength))) as
       | { ok: unknown }
-      | { error: { code: GraftErrorCode; message: string } };
+      | { error: { code: GraftErrorCode; message: string; sqlite?: number; resume?: number } };
     const reply = frame.slice(4 + headLength);
     graft_free(response);
-    if ("error" in answer) throw new GraftError(answer.error.code, answer.error.message);
+    if ("error" in answer) {
+      const { code, message, sqlite, resume } = answer.error;
+      throw new ModuleError(code, message, sqlite, resume);
+    }
     return { value: answer.ok, payload: reply };
   }
 

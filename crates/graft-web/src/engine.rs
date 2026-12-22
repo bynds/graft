@@ -1,6 +1,6 @@
 //! Carries out requests on a Graft runtime.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use graft::{
@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     error::{Code, WebError},
     frame,
+    sql::Databases,
 };
 
 type Result<T> = std::result::Result<T, WebError>;
@@ -112,6 +113,36 @@ enum Request {
     Verify {
         vid: String,
     },
+    /// Opens an `SQLite` database. The worker chooses its number.
+    DatabaseOpen {
+        db: u32,
+        name: String,
+    },
+    DatabaseClose {
+        db: u32,
+    },
+    /// Runs the statements of a script, from `start` on.
+    Script {
+        db: u32,
+        sql: String,
+        #[serde(default)]
+        start: usize,
+        /// In milliseconds.
+        #[serde(default)]
+        timeout: Option<u32>,
+    },
+    /// Runs one statement of a script. The payload has the parameters.
+    Sql {
+        db: u32,
+        sql: String,
+        #[serde(default)]
+        start: usize,
+        #[serde(default)]
+        names: Vec<String>,
+        /// In milliseconds.
+        #[serde(default)]
+        timeout: Option<u32>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -147,11 +178,13 @@ impl From<Value> for Answer {
 pub struct Engine {
     host: Host,
     runtime: Option<Runtime>,
+    /// Set when a database is opened for the first time.
+    databases: Option<Databases>,
 }
 
 impl Engine {
     pub fn new(host: Host) -> Self {
-        Self { host, runtime: None }
+        Self { host, runtime: None, databases: None }
     }
 
     /// Handles one request frame and returns a response frame, whose head is
@@ -168,7 +201,7 @@ impl Engine {
             frame::split(request).ok_or_else(|| WebError::invalid("incomplete request"))?;
         let request: Request = serde_json::from_slice(&head)
             .map_err(|err| WebError::invalid(format!("invalid request: {err}")))?;
-        if !payload.is_empty() && !matches!(request, Request::Write { .. }) {
+        if !payload.is_empty() && !matches!(request, Request::Write { .. } | Request::Sql { .. }) {
             return Err(WebError::invalid("the request takes no payload"));
         }
         match request {
@@ -176,7 +209,9 @@ impl Engine {
                 self.open(&path, remote, require_leaf_hashes)
             }
             Request::Close {} => {
-                // The last clone: drops the store, which gives up its owner file.
+                // The last clone, unless a database was opened: drops the store,
+                // which gives up its owner file.
+                self.databases = None;
                 self.runtime = None;
                 Ok(Answer::default())
             }
@@ -224,7 +259,39 @@ impl Engine {
                 runtime.verify_snapshot_commit_hashes(&snapshot)?;
                 Ok(Answer::default())
             }
+            Request::DatabaseOpen { db, name } => {
+                if self.databases.is_none() {
+                    self.databases = Some(Databases::new(self.runtime()?.clone())?);
+                }
+                self.databases()?.open(db, &name)?;
+                Ok(Answer::default())
+            }
+            Request::DatabaseClose { db } => {
+                self.databases()?.close(db)?;
+                Ok(Answer::default())
+            }
+            Request::Script { db, sql, start, timeout } => {
+                let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
+                let outcome = self.databases()?.run_script(db, &sql, start, timeout)?;
+                Ok(json!(outcome).into())
+            }
+            Request::Sql { db, sql, start, names, timeout } => {
+                let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
+                let (outcome, values) = self
+                    .databases()?
+                    .run(db, &sql, start, &names, payload, timeout)?;
+                Ok(Answer {
+                    value: json!(outcome),
+                    payload: vec![values.into()],
+                })
+            }
         }
+    }
+
+    fn databases(&mut self) -> Result<&mut Databases> {
+        self.databases
+            .as_mut()
+            .ok_or_else(|| WebError::new(Code::Closed, "no database is open"))
     }
 
     fn runtime(&self) -> Result<&Runtime> {

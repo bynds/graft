@@ -194,3 +194,198 @@ fn an_open_store_is_locked() {
     ok(&mut first, json!({ "op": "close" }));
     ok(&mut second, request);
 }
+
+/// Runs one statement and returns the head and the values of the response.
+fn sql(engine: &mut Engine, sql: &str) -> (Value, Bytes) {
+    send(engine, json!({ "op": "sql", "db": 1, "sql": sql }), &[])
+}
+
+#[test]
+fn a_database_runs_statements() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    let database = json!({ "op": "database-open", "db": 1, "name": "a?b#c" });
+    assert_eq!(code(&mut engine, database.clone()), "invalid", "no store");
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    let select = json!({ "op": "sql", "db": 1, "sql": "SELECT 1" });
+    assert_eq!(code(&mut engine, select.clone()), "closed");
+    ok(&mut engine, database.clone());
+    assert_eq!(code(&mut engine, database), "invalid", "the number is used");
+    let empty = json!({ "op": "database-open", "db": 2, "name": "" });
+    assert_eq!(code(&mut engine, empty), "invalid");
+
+    // A script, one statement at a time.
+    let script = " -- first\n CREATE TABLE t(a, b); INSERT INTO t VALUES (?, ?) ;;\nBEGIN; -- end";
+    let run = |engine: &mut Engine, start: usize, values: &'static [u8]| {
+        let head = json!({ "op": "sql", "db": 1, "sql": script, "start": start });
+        send(engine, head, &[Bytes::from_static(values)]).0["ok"].clone()
+    };
+    let created = run(&mut engine, 0, &[]);
+    let start = created["end"].as_u64().unwrap() as usize;
+    assert_eq!(&script[start..start + 7], " INSERT");
+    let inserted = run(&mut engine, start, &[1, 7, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(inserted["changes"], 1);
+    assert_eq!(inserted["lastInsertRowid"], "1");
+    assert_eq!(inserted["inTransaction"], false);
+    let begun = run(&mut engine, inserted["end"].as_u64().unwrap() as usize, &[]);
+    assert_eq!(begun["inTransaction"], true);
+    let end = begun["end"].as_u64().unwrap() as usize;
+    let nothing = run(&mut engine, end, &[]);
+    assert_eq!(nothing["end"], script.len());
+    assert_eq!(nothing["inTransaction"], true);
+
+    // It ends the transaction, as errors in a commit may.
+    let (rolled_back, _) = sql(&mut engine, "ROLLBACK");
+    assert_eq!(rolled_back["ok"]["inTransaction"], false);
+
+    let (rows, values) = sql(&mut engine, "SELECT a, b, 'x' AS c FROM t");
+    assert_eq!(rows["ok"]["columns"], json!(["a", "b", "c"]));
+    assert_eq!(rows["ok"]["rows"], 1);
+    assert_eq!(
+        values[..],
+        [1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 1, 0, 0, 0, b'x']
+    );
+
+    let named = json!({
+        "op": "sql", "db": 1, "sql": "SELECT :x, $y", "names": ["$y", ":x"],
+    });
+    let (_, values) = send(
+        &mut engine,
+        named,
+        &[Bytes::from_static(&[0, 4, 0, 0, 0, 0])],
+    );
+    assert_eq!(values[..], [4, 0, 0, 0, 0, 0]);
+
+    ok(&mut engine, json!({ "op": "database-close", "db": 1 }));
+    assert_eq!(code(&mut engine, select), "closed");
+}
+
+#[test]
+fn failing_statements_say_why() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    let remote = json!({
+        "type": "s3", "endpoint": "https://s3.example.com", "region": "r", "bucket": "bucket",
+    });
+    ok(&mut engine, open(dir.path(), remote));
+    for db in [1, 2] {
+        ok(
+            &mut engine,
+            json!({ "op": "database-open", "db": db, "name": "main" }),
+        );
+    }
+    sql(&mut engine, "CREATE TABLE t(a UNIQUE)");
+    let mut failure = |statement: &str| {
+        let (response, _) = sql(&mut engine, statement);
+        let error = &response["error"];
+        let code = error["code"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        (
+            code.to_owned(),
+            error["sqlite"].as_i64(),
+            error["message"].to_string(),
+        )
+    };
+    let (code, number, message) = failure("SELEC 1");
+    assert_eq!((code.as_str(), number), ("sql", Some(1)));
+    assert!(message.contains("syntax error"), "{message}");
+    // SQLITE_CONSTRAINT_UNIQUE
+    let (code, number, _) = failure("INSERT INTO t VALUES (1), (1)");
+    assert_eq!((code.as_str(), number), ("sql", Some(2067)));
+    assert_eq!(failure("SELECT ?").0, "invalid", "a value is missing");
+    let (code, _, message) = failure("PRAGMA journal_mode=wal");
+    assert_eq!(code, "sql");
+    assert!(message.contains("write-ahead"), "{message}");
+    // Not a disk I/O error.
+    let (code, _, message) = failure("PRAGMA graft_push");
+    assert_eq!(code, "network", "{message}");
+    let large = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
+                 SELECT zeroblob(50000000) FROM n";
+    assert_eq!(failure(large).0, "invalid");
+
+    ok(
+        &mut engine,
+        json!({ "op": "sql", "db": 2, "sql": "BEGIN IMMEDIATE" }),
+    );
+    let start = std::time::Instant::now();
+    let (response, _) = sql(&mut engine, "INSERT INTO t VALUES (3)");
+    assert_eq!(response["error"]["code"], "busy");
+    assert!(start.elapsed().as_secs() < 2, "it waited for nobody");
+
+    for (head, payload) in [
+        (
+            json!({ "op": "sql", "db": 1, "sql": "SELECT 1", "start": 9 }),
+            &[][..],
+        ),
+        (json!({ "op": "sql", "db": 1, "sql": "ü", "start": 1 }), &[]),
+        (
+            json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":b"] }),
+            &[0],
+        ),
+        (
+            json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":a"] }),
+            &[0, 0],
+        ),
+        (json!({ "op": "sql", "db": 1, "sql": "SELECT ?" }), &[9]),
+    ] {
+        let (response, _) = send(&mut engine, head, &[Bytes::from_static(payload)]);
+        assert_eq!(response["error"]["code"], "invalid", "{response}");
+    }
+}
+
+#[test]
+fn a_script_stops_where_it_can_go_on() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+    let script = |engine: &mut Engine, sql: &str, start: usize| {
+        let head = json!({ "op": "script", "db": 1, "sql": sql, "start": start });
+        send(engine, head, &[]).0
+    };
+    let sql = "CREATE TABLE t(a UNIQUE); INSERT INTO t VALUES (1), (2); SELECT * FROM t; ";
+    let done = script(&mut engine, sql, 0);
+    assert_eq!(done["ok"]["changes"], 2, "{done}");
+    assert_eq!(done["ok"]["end"], sql.len());
+    assert_eq!(done["ok"]["rows"], 0);
+
+    let sql = "INSERT INTO t VALUES (3); INSERT INTO t VALUES (1); DELETE FROM t;";
+    let failed = script(&mut engine, sql, 0);
+    assert_eq!(failed["error"]["sqlite"], 2067);
+    let resume = failed["error"]["resume"].as_u64().unwrap() as usize;
+    assert_eq!(&sql[resume..resume + 24], " INSERT INTO t VALUES (1");
+    let rest = sql.rfind(" DELETE").unwrap();
+    assert_eq!(script(&mut engine, sql, rest)["ok"]["changes"], 3);
+
+    let failed = script(&mut engine, "BEGIN; INSERT INTO t VALUES (1), (1);", 0);
+    assert_eq!(failed["error"].get("resume"), None, "{failed}");
+    let ended = script(&mut engine, "COMMIT", 0);
+    assert_eq!(ended["ok"]["inTransaction"], false, "{ended}");
+    assert_eq!(script(&mut engine, "", 0)["ok"]["end"], 0);
+    assert_eq!(script(&mut engine, "", 1)["error"]["code"], "invalid");
+}
+
+#[test]
+fn a_statement_can_time_out() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+    let endless = "SELECT 1; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i FROM n)
+                   SELECT count(*) FROM n";
+    let script = json!({ "op": "script", "db": 1, "sql": endless, "timeout": 50 });
+    assert_eq!(code(&mut engine, script), "timeout");
+    let one = json!({ "op": "sql", "db": 1, "sql": &endless[9..], "timeout": 0 });
+    assert_eq!(code(&mut engine, one), "timeout");
+    // Only for that request.
+    let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+                SELECT count(*) FROM n";
+    assert_eq!(sql(&mut engine, long).0["ok"]["rows"], 1);
+}

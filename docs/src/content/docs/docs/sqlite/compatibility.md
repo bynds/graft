@@ -40,7 +40,10 @@ SQLite includes several [`journal_mode`]s (`DELETE`, `TRUNCATE`, `PERSIST`, `MEM
 Set `PRAGMA journal_mode = MEMORY` when initializing the database. This makes redundant journaling work much cheaper while still preserving atomicity and durability through Graft.
 
 **Note on `WAL` mode:**
-Write-Ahead Logging (WAL) is **not supported** with Graft. It relies on shared memory and filesystem-level WAL files, which Graft does not provide.
+Write-Ahead Logging (WAL) is **not supported** with Graft. It relies on shared memory and filesystem-level WAL files, which Graft does not provide. `PRAGMA journal_mode = WAL` returns an error.
+
+**Note on `OFF` mode:**
+Without a journal, SQLite cannot undo what a transaction has already written, so a rollback would leave a damaged database. `PRAGMA journal_mode = OFF` returns an error.
 
 [`journal_mode`]: https://www.sqlite.org/pragma.html#pragma_journal_mode
 
@@ -60,7 +63,11 @@ This setting controls SQLite’s use of `fsync`, which Graft fully handles. Chan
 
 **[`locking_mode`]**
 **Suggested:** `NORMAL`
-Do **not** use `EXCLUSIVE` mode. It causes SQLite to hold the database file open in a way that prevents Graft from syncing intermediate state. This results in all transient writes being buffered in memory until the lock is released, increasing memory usage and risk of data loss on crash.
+Do **not** use `EXCLUSIVE` mode. It causes SQLite to hold the database file open in a way that prevents Graft from syncing intermediate state. This results in all transient writes being buffered in memory until the lock is released, increasing memory usage and risk of data loss on crash. `PRAGMA locking_mode = EXCLUSIVE` returns an error.
+
+**[`page_size`]**
+**Suggested:** Default
+Graft stores pages of 4096 bytes, SQLite's default. Setting any other `page_size` returns an error.
 
 **[`cache_size`]**
 **Suggested:** Default
@@ -73,6 +80,7 @@ Graft provides an in-memory temporary filesystem for temporary objects. This set
 [`journal_mode`]: https://www.sqlite.org/pragma.html#pragma_journal_mode
 [`synchronous`]: https://www.sqlite.org/pragma.html#pragma_synchronous
 [`locking_mode`]: https://www.sqlite.org/pragma.html#pragma_locking_mode
+[`page_size`]: https://www.sqlite.org/pragma.html#pragma_page_size
 [`cache_size`]: https://www.sqlite.org/pragma.html#pragma_cache_size
 [`temp_store`]: https://www.sqlite.org/pragma.html#pragma_temp_store
 

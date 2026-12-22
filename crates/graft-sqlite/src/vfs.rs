@@ -1,4 +1,4 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Debug, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Debug, sync::Arc};
 
 use graft::{GraftErr, LogicalErr, rt::runtime::Runtime};
 use parking_lot::Mutex;
@@ -40,6 +40,9 @@ pub enum ErrCtx {
     #[error("Invalid lock transition")]
     InvalidLockTransition,
 
+    #[error("Graft does not support {0}")]
+    Unsupported(&'static str),
+
     #[error("Invalid volume state")]
     InvalidVolumeState,
 
@@ -50,12 +53,29 @@ pub enum ErrCtx {
     FmtErr(#[from] std::fmt::Error),
 }
 
+thread_local! {
+    static LAST_ERROR: RefCell<Option<ErrCtx>> = const { RefCell::new(None) };
+}
+
+/// Takes the last error that the VFS returned to `SQLite` on this thread.
+///
+/// `SQLite` only passes on a number, and reports, for example, a remote that
+/// cannot be reached as a "disk I/O error". An embedder that takes the error
+/// before and after a statement can tell why it failed.
+pub fn take_last_error() -> Option<ErrCtx> {
+    LAST_ERROR.take()
+}
+
 impl ErrCtx {
     #[inline]
     fn wrap<T>(cb: impl FnOnce() -> Result<T, ErrCtx>) -> VfsResult<T> {
         match cb() {
             Ok(t) => Ok(t),
-            Err(err) => Err(err.sqlite_err()),
+            Err(err) => {
+                let code = err.sqlite_err();
+                LAST_ERROR.set(Some(err));
+                Err(code)
+            }
         }
     }
 
@@ -109,6 +129,7 @@ pub struct GraftVfs {
 }
 
 impl GraftVfs {
+    /// The VFS keeps `runtime` for as long as it is registered.
     pub fn new(runtime: Runtime) -> Self {
         Self { runtime, locks: Default::default() }
     }
@@ -234,7 +255,11 @@ impl Vfs for GraftVfs {
         if let FileHandle::VolFile(file) = handle {
             match GraftPragma::try_from(&pragma)?.eval(&self.runtime, file) {
                 Ok(val) => Ok(val),
-                Err(err) => Err(PragmaErr::Fail(err.sqlite_err(), Some(format!("{err}")))),
+                Err(err) => {
+                    let failure = PragmaErr::Fail(err.sqlite_err(), Some(format!("{err}")));
+                    LAST_ERROR.set(Some(err));
+                    Err(failure)
+                }
             }
         } else {
             Err(PragmaErr::NotFound)

@@ -30,7 +30,19 @@ await graft.write(vid, [{ page: 1, data: new Uint8Array(4096) }]);
 await graft.push(vid);
 ```
 
-Another client opens the volume with `openVolume({ log })` and `pull`.
+A volume can hold an SQLite database:
+
+```js
+const db = await graft.openDatabase("notes");
+await db.exec("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text)");
+await db.query("INSERT INTO notes(text) VALUES (?)", ["hello"]);
+const { columns, rows } = await db.query("SELECT * FROM notes");
+await db.push();
+```
+
+Another client opens the volume with `openVolume({ log })` and `pull`,
+or the database with `openDatabase("notes", { log })`. `log` is a property of
+the volume, and of `db.volume`.
 
 `write` returns once the commit is on disk. Errors are `GraftError`s with a
 `code`; `src/types.ts` lists them. The bucket needs a CORS policy such as
@@ -43,6 +55,7 @@ Another client opens the volume with `openVolume({ log })` and `pull`.
 | `src/index.ts` | The client, on the main thread |
 | `src/worker.ts` | The worker: locks, requests one at a time |
 | `src/session.ts` | Credentials, repeated requests, replacing a failed instance |
+| `src/database.ts`, `src/values.ts` | SQLite, and its values as bytes |
 | `src/instance.ts` | Calls into the module, see `crates/graft-web` |
 | `src/wasi.ts`, `src/pool-fs.ts`, `src/opfs.ts` | WASI, over a file system, over pool files |
 | `src/http.ts` | Blocking requests |
@@ -54,6 +67,7 @@ Another client opens the volume with `openVolume({ log })` and `pull`.
 npm ci
 npm run build    # needs a C toolchain for wasm32-wasi, see docs/wasm.md
 npm run check
+just run sqlite build-wasm    # SQLite's shell, for the SQL tests
 npm test         # in Node.js 22 or later, with the module but no browser
 MINIO=/path/to/minio npm run e2e -- --trace off
 ```
