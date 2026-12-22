@@ -75,10 +75,10 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 5 (browser host) on `wasm/05-browser-host` is done. Next step:
-milestone 6 on `wasm/06-sqlite`: build SQLite and `graft-sqlite` into the web
-module, expose exec and query through the worker, and run `tests/sql` under a
-WASI runtime and in the browsers.
+Milestone 6 (SQLite in the browser) on `wasm/06-sqlite` is done. Next step:
+milestone 7 on `wasm/07-hardening`: fuzz targets for S3 responses, SigV4 and
+the requests of the web module; long random runs of native and wasm clients on
+one remote; budgets and a benchmark in CI; the security review.
 
 ## Done
 
@@ -232,6 +232,39 @@ Found by testing with real browsers:
 - A `HEAD` response has no body, so an expired token looked like a refusal.
 - An upload whose response was lost failed the push when it was repeated.
 
+### Milestone 6: `wasm/06-sqlite`
+
+SQLite and the Graft VFS are in the web module. The package opens databases,
+runs statements with parameters and scripts, with timeouts, and reports what
+Graft failed with instead of a disk I/O error.
+
+Ran and passed, locally:
+
+- `tests/sql`, unchanged and with the same expected output, in SQLite's own
+  shell on wasm32-wasip1: under wasmtime, over the shim in Node.js, and in
+  workers of Chromium, Firefox and WebKit over OPFS. One line differs, the size
+  of a C struct with pointers;
+- `crates/graft-test/tests/sqlite_modes.rs`: journal modes, locks and page
+  sizes with two connections, natively and on wasm;
+- databases through the worker in all three browsers: reload, a second browser
+  that pulls, two connections, a full quota, credentials that run out in a
+  script and in a transaction;
+- the check list.
+
+Coverage of changed Rust lines: 98.4% (558 of 567). TypeScript in Node.js: 99.0% of all
+lines; `database.ts` runs only in the browser tests.
+
+Found and fixed, on native targets too:
+
+- `journal_mode=OFF` and a rollback damaged the database, `WAL` made it
+  unusable and aborted the process, `locking_mode=EXCLUSIVE` hid commits from
+  Graft, and pages above 4096 bytes aborted the process. These settings are
+  errors now.
+- After a commit that failed, the write lock was never released.
+- The file change counter came from a hash of pointer-sized lengths, so the
+  same operations wrote other bytes on 32-bit targets. It is now what 64-bit
+  targets always wrote.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -290,6 +323,15 @@ Found by testing with real browsers:
 - **No MinIO binary**: its download site no longer has them, so CI builds a
   fixed version from source through the Go module proxy.
 
+- **Settings of SQLite that Graft cannot honour are errors**, not ignored. The
+  documentation already advised against them. An application that sets one, and
+  so far lost data without noticing, now fails when it sets it.
+- **SQLite is always part of the web module.** It adds 2.0 MB, 0.7 MB
+  compressed. A second module without it would double what is built and tested.
+- **Connections do not survive a store that was opened again.** They could be
+  opened again silently, but temporary tables, settings and a transaction would
+  be gone.
+
 ## Blocked or needs the owner
 
 Nothing is blocked.
@@ -314,3 +356,8 @@ Nothing is blocked.
   bucket can use up memory.
 - With a full quota, the store can be read, but a push may need more space than
   there is.
+- WebKit does not interrupt a running module, even when its worker is
+  terminated or the page is closed. A query without a timeout that does not end
+  keeps the store locked until the browser is closed.
+- `VACUUM INTO` a Graft database from one with smaller pages than 4096 bytes is
+  not refused as clearly as other page sizes are.
