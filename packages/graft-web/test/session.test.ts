@@ -74,7 +74,7 @@ class Client {
       fs: client.fs,
       http: http ?? s3?.http ?? noNetwork,
       remote: s3 ? remoteOf(s3) : { type: "memory" },
-      requireLeafHashes: false,
+      requireLeafHashes: true,
       reopen: async () => (client.fs = await PoolFs.open(source, 64, options.reserve ?? 0)),
       requestCredentials: async (reason) => {
         client.reasons.push(reason);
@@ -531,7 +531,7 @@ test("an operation that needs many files gets them", async () => {
     fs,
     http: s3.http,
     remote: remoteOf(s3),
-    requireLeafHashes: false,
+    requireLeafHashes: true,
     requestCredentials: async () => s3.issue(),
     log: () => {},
   });

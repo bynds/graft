@@ -1,5 +1,5 @@
 /** Pool files in the origin private file system, and who may use them. */
-import type { HandleSource, SyncHandle } from "./pool-fs.ts";
+import { DIRECTORIES, type HandleSource, type SyncHandle } from "./pool-fs.ts";
 import { GraftError } from "./types.ts";
 
 const ROOT = "graft-web";
@@ -136,12 +136,34 @@ export class OpfsSource implements HandleSource {
 export async function deleteStore(name: string, lockTimeout: number): Promise<void> {
   const path = directoryName(name);
   const release = await lockStore(name, lockTimeout);
+  const deadline = performance.now() + lockTimeout;
   try {
     const root = await navigator.storage.getDirectory();
     const stores = await root.getDirectoryHandle(ROOT, { create: true });
-    await stores.removeEntry(path, { recursive: true });
-  } catch (error) {
-    if ((error as DOMException).name !== "NotFoundError") throw error;
+    while (true) {
+      try {
+        const directory = await stores.getDirectoryHandle(path);
+        // First the file that says which directories the store has: without
+        // it every other file is unused, so a store that is deleted in part,
+        // because the tab was closed meanwhile, is an empty one and not a
+        // damaged one.
+        try {
+          await directory.removeEntry(DIRECTORIES);
+        } catch (error) {
+          if ((error as DOMException).name !== "NotFoundError") throw error;
+        }
+        await stores.removeEntry(path, { recursive: true });
+        return;
+      } catch (error) {
+        const { name: kind, message } = error as DOMException;
+        if (kind === "NotFoundError") return;
+        // Firefox gives up the lock of a tab that was closed before its
+        // files, as in `openAll`.
+        if (!isInUse(error)) throw new GraftError("storage", `not deleted: ${kind}: ${message}`);
+        if (performance.now() > deadline) throw locked(name);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
   } finally {
     release();
   }
