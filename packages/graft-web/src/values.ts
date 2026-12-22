@@ -11,7 +11,10 @@ export type SqlValue = null | number | bigint | string | Uint8Array;
 export type SqlParameter = SqlValue | boolean;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Without `ignoreBOM`, a U+FEFF at the start of a text would be dropped.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+/** A surrogate that is not half of a pair. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export function encodeValues(values: readonly SqlParameter[]): Uint8Array {
   const parts = values.map(encodeValue);
@@ -27,7 +30,11 @@ export function encodeValues(values: readonly SqlParameter[]): Uint8Array {
 function encodeValue(value: SqlParameter): Uint8Array {
   if (value === null) return Uint8Array.of(0);
   if (typeof value === "boolean") value = Number(value);
-  if (typeof value === "bigint" || (typeof value === "number" && Number.isSafeInteger(value))) {
+  // Negative zero is a real: as an integer it would lose its sign.
+  if (
+    typeof value === "bigint" ||
+    (typeof value === "number" && Number.isSafeInteger(value) && !Object.is(value, -0))
+  ) {
     if (BigInt.asIntN(64, BigInt(value)) !== BigInt(value)) {
       throw new GraftError("invalid", "an integer does not fit in 64 bits");
     }
@@ -38,7 +45,13 @@ function encodeValue(value: SqlParameter): Uint8Array {
     if (Number.isNaN(value)) throw new GraftError("invalid", "NaN is not an SQL value");
     return number(2, (view) => view.setFloat64(1, value, true));
   }
-  if (typeof value === "string") return content(3, encoder.encode(value));
+  if (typeof value === "string") {
+    // The encoder would store U+FFFD in its place, without a word.
+    if (LONE_SURROGATE.test(value)) {
+      throw new GraftError("invalid", "a text with a lone surrogate is not an SQL value");
+    }
+    return content(3, encoder.encode(value));
+  }
   if (value instanceof Uint8Array) return content(4, value);
   throw new GraftError("invalid", `${typeof value} is not an SQL value`);
 }

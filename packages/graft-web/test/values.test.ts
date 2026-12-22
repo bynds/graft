@@ -46,3 +46,22 @@ test("damaged bytes give values or an error", () => {
     }
   }
 });
+
+test("text keeps a byte order mark at its start", () => {
+  // `TextDecoder` drops one unless it is told not to.
+  for (const value of ["\uFEFFabc", "\uFEFF", "\uFEFF\uFEFF", "a\uFEFFb"]) {
+    assert.equal(roundTrip(value), value);
+  }
+});
+
+test("negative zero stays a real", () => {
+  assert.ok(Object.is(roundTrip(-0), -0));
+  assert.ok(Object.is(roundTrip(0), 0));
+});
+
+test("text that is not Unicode is refused, not changed", () => {
+  for (const value of ["\uD800", "a\uDC00b", "\uD83D"]) {
+    assert.throws(() => encodeValues([value]), { code: "invalid" });
+  }
+  assert.equal(roundTrip("\u{1F600}"), "\u{1F600}");
+});
