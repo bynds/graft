@@ -451,7 +451,7 @@ fn database(engine: &mut Engine, dir: &Path) {
     );
 }
 
-/// SQLite runs a pragma of Graft while it prepares the statement, so a
+/// `SQLite` runs a pragma of Graft while it prepares the statement, so a
 /// statement must be prepared once.
 #[test]
 fn a_pragma_runs_once() {
@@ -486,7 +486,7 @@ fn a_pragma_without_a_result_is_no_failure() {
     ok(&mut engine, script);
 }
 
-/// SQLite takes these for something else than a file of that name.
+/// `SQLite` takes these for something else than a file of that name.
 #[test]
 fn names_that_sqlite_reads_differently_are_refused() {
     let dir = tempdir().unwrap();
@@ -569,4 +569,46 @@ fn a_column_name_that_is_not_text_is_no_failure() {
     let (response, _) = sql(&mut engine, "SELECT * FROM t");
     assert_eq!(response["ok"]["columns"], json!(["\u{fffd}bcdefgh"]));
     assert_eq!(response["ok"]["rows"], 1);
+}
+
+/// Every kind of value goes in as a parameter and comes back as it was.
+#[test]
+fn values_of_every_type_are_bound_and_returned() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    // null, an integer, a real, a text, an empty text, a blob, an empty blob
+    let mut values = vec![0];
+    values.extend([1, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    values.push(2);
+    values.extend(1.5_f64.to_le_bytes());
+    values.extend([3, 6, 0, 0, 0]);
+    values.extend("grüß".as_bytes());
+    values.extend([3, 0, 0, 0, 0]);
+    values.extend([4, 3, 0, 0, 0, 0, 255, 7]);
+    values.extend([4, 0, 0, 0, 0]);
+    let select = "SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7";
+    let head = json!({ "op": "sql", "db": 1, "sql": select, "single": true });
+    let (response, returned) = send(&mut engine, head, &[Bytes::from(values.clone())]);
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    assert_eq!(returned[..], values[..]);
+    let types = "SELECT typeof(?1), typeof(?5), typeof(?7), length(?6), length(?7)";
+    let head = json!({ "op": "sql", "db": 1, "sql": types });
+    let (response, returned) = send(&mut engine, head, &[Bytes::from(values)]);
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    let mut expected = Vec::new();
+    for text in ["null", "text", "blob"] {
+        expected.extend([3, 4, 0, 0, 0]);
+        expected.extend(text.as_bytes());
+    }
+    expected.extend([1, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(returned[..], expected[..]);
+
+    // A value has one parameter, and a parameter one value.
+    let twice = json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":a", ":a"] });
+    let (response, _) = send(&mut engine, twice, &[Bytes::from_static(&[0, 0])]);
+    assert_eq!(response["error"]["code"], "invalid", "{response}");
+    let unknown = json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":b"] });
+    let (response, _) = send(&mut engine, unknown, &[Bytes::from_static(&[0])]);
+    assert_eq!(response["error"]["code"], "invalid", "{response}");
 }

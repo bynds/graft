@@ -30,6 +30,8 @@ test("a page uses a database, another browser pulls it", async ({
   newProfile,
   remote,
 }) => {
+  // Firefox takes seconds to give up on each request that gets no answer.
+  test.slow();
   const page = await profile.tab();
   const log = await page.evaluate(async (remote) => {
     await window.openStore({ name: "store", remote });
@@ -96,6 +98,40 @@ test("a page uses a database, another browser pulls it", async ({
     found: [["hello world"]],
     check: [["ok"]],
   });
+
+  // The copy is opened the same way later, without a network, and when both
+  // sides have changed.
+  const reopen = () =>
+    second.evaluate(
+      async ({ remote, log }) => {
+        // The same client: a page that is offline cannot load a worker here.
+        const db = await window.clients.store!.openDatabase("copy", { log });
+        const { rows } = await db.query("SELECT count(*) FROM notes");
+        await db.query("INSERT INTO notes(text) VALUES ('local')");
+        const pull = await window.failure(() => db.pull());
+        await db.close();
+        return { rows, pull: pull?.code ?? null };
+      },
+      { remote: remote.options, log },
+    );
+  // No answer from the bucket, as without a network.
+  remote.proxy.fault = () => "lost";
+  expect(await reopen()).toEqual({ rows: [[1]], pull: "network" });
+  remote.proxy.fault = () => null;
+  await page.evaluate(async (remote) => {
+    const db = await window.clients.store!.openDatabase("notes");
+    await db.query("INSERT INTO notes(text) VALUES ('remote')");
+    await db.push();
+  }, remote.options);
+  expect(await reopen()).toEqual({ rows: [[2]], pull: "diverged" });
+  // A multi-statement query does not drop what follows the first.
+  const many = await second.evaluate(() =>
+    window.failure(async () => {
+      const db = await window.clients.store!.openDatabase("copy");
+      await db.query("INSERT INTO notes(text) VALUES ('a'); INSERT INTO notes(text) VALUES ('b')");
+    }),
+  );
+  expect(many).toMatchObject({ code: "invalid" });
 });
 
 test("a query that does not end can be stopped", async ({ profile, remote, browserName }) => {

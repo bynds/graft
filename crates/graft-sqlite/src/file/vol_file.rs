@@ -468,8 +468,8 @@ impl VfsFile for VolFile {
 }
 
 /// The size of a file of `pages` pages. On a 32-bit target, a volume of 4 GiB
-/// has no size that fits: a product that wraps would tell SQLite that the
-/// database is smaller than it is, or empty, and SQLite would write over it.
+/// has no size that fits: a product that wraps would tell `SQLite` that the
+/// database is smaller than it is, or empty, and `SQLite` would write over it.
 fn size_in_bytes<T: TryFrom<u64>>(pages: u64) -> Result<T, ErrCtx> {
     pages
         .checked_mul(PAGESIZE.as_usize() as u64)

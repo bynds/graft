@@ -59,6 +59,18 @@ pub struct Outcome {
     in_transaction: bool,
 }
 
+/// One statement of a script.
+#[derive(Debug, Clone, Copy)]
+pub struct Query<'a> {
+    pub sql: &'a str,
+    /// Where the statement starts in `sql`, in bytes.
+    pub start: usize,
+    /// The names of the parameters, or empty if they go by position.
+    pub names: &'a [String],
+    /// Whether another statement after it is an error.
+    pub single: bool,
+}
+
 impl Databases {
     /// Registers a VFS for `runtime`. `SQLite` keeps it, and the runtime with
     /// it, until the process or instance ends.
@@ -123,19 +135,15 @@ impl Databases {
         connection.close().map_err(|(_, err)| sql_error(err))
     }
 
-    /// Runs the statement that starts at `start` in `sql`. `names` are those
-    /// of the parameters in `values`, or empty if they go by position. With
-    /// `single`, another statement after it is an error.
+    /// Runs the statement that `query` describes. `values` are its parameters.
     pub fn run(
         &self,
         db: u32,
-        sql: &str,
-        start: usize,
-        names: &[String],
+        query: &Query<'_>,
         values: Bytes,
-        single: bool,
         timeout: Option<Duration>,
     ) -> Result<(Outcome, Vec<u8>)> {
+        let Query { sql, start, names, single } = *query;
         let connection = self.connection(db, timeout)?;
         let values = decode(values)?;
         let rest = sql

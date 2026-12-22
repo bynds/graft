@@ -5,7 +5,7 @@
 import { Errno, FsError } from "./errno.ts";
 import type { Http } from "./http.ts";
 import { Instance, ModuleError } from "./instance.ts";
-import type { PoolFs } from "./pool-fs.ts";
+import { closedHandleErrors, type PoolFs } from "./pool-fs.ts";
 import {
   type CredentialsRequest,
   GraftError,
@@ -61,7 +61,7 @@ export class Session {
   #askedFor: PlainCredentials | null = null;
 
   #fs: PoolFs;
-  /** Whether the files may be of no use any more, after an error of theirs. */
+  /** Whether the browser closed the files, so that they are of no use any more. */
   #suspect = false;
 
   private constructor(options: SessionOptions) {
@@ -95,14 +95,16 @@ export class Session {
   async request(head: RequestHead, payload?: Uint8Array): Promise<Reply> {
     // Before a request to the remote, and so that they do not expire in the
     // middle of a transaction. This is a guess by the clock of the device,
-    // which may be wrong, so the page is asked once for each set: when they
-    // are in fact refused, the module says so.
+    // which may be wrong: when they are in fact refused, the module says so.
     const remote = REMOTE_OPERATIONS.has(head.op) && this.#options.remote.type === "s3";
-    const local = NEEDS_CONNECTION.has(head.op) && this.#credentials !== null;
-    if ((remote || local) && !this.#lasts() && (this.#askedFor !== this.#credentials || !this.#credentials)) {
-      // A statement that stays local must not wait for the page each time
-      // while there is no network.
-      if (local && !remote) this.#askedFor = this.#credentials;
+    // A statement that stays local must not wait for the page each time while
+    // there is no network, so for those the page is asked once for each set.
+    const local =
+      NEEDS_CONNECTION.has(head.op) &&
+      this.#credentials !== null &&
+      this.#askedFor !== this.#credentials;
+    if ((remote || local) && !this.#lasts()) {
+      this.#askedFor = this.#credentials;
       const refreshed = await this.#refresh(this.#credentials ? "expiring" : "initial");
       if (refreshed) this.#askedFor = this.#credentials;
     }
@@ -190,25 +192,36 @@ export class Session {
     if (this.#instance) return this.#instance;
     try {
       await this.#start();
+      // The store opens also when the work that it does first found no space.
+      // It is of no use like that, and closed again.
+      if (!this.#instance) throw new GraftError("quota", "there is no space to open the store");
     } catch (error) {
       // What is stored can be opened however little space there is.
       if (!fs.outOfSpace || !fs.releaseReserve()) throw error;
       await this.#start();
     }
+    // Opening may have used up the space, which closes the store again.
+    if (!this.#instance) {
+      throw new GraftError(
+        fs.outOfSpace ? "quota" : "storage",
+        "the store was opened, but there is no space to use it",
+      );
+    }
     // Whatever comes next must leave enough to do this again.
     fs.fillReserve();
-    return this.#instance!;
+    return this.#instance;
   }
 
   async #start(): Promise<void> {
     const { http, log, module, remote, requireLeafHashes } = this.#options;
     const fs = this.#fs;
+    const closed = closedHandleErrors();
     // The last owner was an instance that is gone.
     try {
       fs.unlink(`${STORE}/lock.owner`);
     } catch (error) {
       if (!(error instanceof FsError) || error.errno !== Errno.NOENT) {
-        this.#suspect = true;
+        if (closedHandleErrors() !== closed) this.#suspect = true;
         throw new GraftError("storage", `the last owner stays: ${(error as Error).message}`);
       }
     }
@@ -227,6 +240,7 @@ export class Session {
     const fs = this.#fs;
     fs.outOfSpace = false;
     fs.outOfFiles = false;
+    const closed = closedHandleErrors();
     try {
       const reply = instance.call(head, payload);
       // Graft leaves it to the system when local commits get to disk. Here a
@@ -247,8 +261,8 @@ export class Session {
       if (broken || code === "storage" || code === "quota") {
         this.#discard();
       }
-      // Not a full disk: the files themselves may be gone or closed.
-      if ((file || code === "storage") && !fs.outOfSpace && !fs.outOfFiles) this.#suspect = true;
+      // Not a full disk or a passing failure: the files are closed for good.
+      if (closedHandleErrors() !== closed) this.#suspect = true;
       if (fs.outOfSpace) {
         throw new GraftError("quota", "the browser refuses to store more for this origin");
       }

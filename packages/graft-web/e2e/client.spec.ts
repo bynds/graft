@@ -273,7 +273,65 @@ test("a redirected request is not used", async ({ profile, remote }) => {
   expect(await call(page, "push", vid)).toMatchObject({ code: "network" });
   remote.proxy.fault = () => null;
   expect(await call(page, "push", vid)).toBeNull();
-  expect(redirected).toBeGreaterThanOrEqual(0);
+  // The browser did follow it, and the answer was not used all the same.
+  expect(redirected).toBeGreaterThan(0);
+});
+
+test("the lock alone keeps a second client out", async ({ profile, remote }) => {
+  const page = await profile.tab();
+  // Someone has the lock and no file open, as a client that is just starting.
+  await page.evaluate(() => {
+    const held = new Promise<void>((release) => Object.assign(window, { releaseLock: release }));
+    void navigator.locks.request("graft-web:store", () => held);
+  });
+  const started = Date.now();
+  expect(await openFailure(page, remote, "store", { lockTimeout: 700 })).toMatchObject({
+    code: "locked",
+  });
+  expect(Date.now() - started).toBeGreaterThanOrEqual(650);
+  await page.evaluate(() => (window as unknown as { releaseLock(): void }).releaseLock());
+  await open(page, remote);
+});
+
+test("closing twice is the same as closing once", async ({ profile, remote }) => {
+  const page = await profile.tab();
+  await open(page, remote);
+  const order = await page.evaluate(async () => {
+    const client = window.clients.store!;
+    const order: string[] = [];
+    const first = client.close().then(() => order.push("first"));
+    const second = client.close().then(() => order.push("second"));
+    await Promise.all([first, second]);
+    await client.close();
+    return order;
+  });
+  expect(order).toEqual(["first", "second"]);
+  // The store is free as soon as either has settled.
+  await open(page, remote, "store", { lockTimeout: 0 });
+});
+
+test("asking for persistence gets an answer", async ({ profile, browserName }) => {
+  const page = await profile.tab();
+  // Firefox asks the user, and waits for the answer, which nobody gives here.
+  const granted = await page.evaluate(() =>
+    Promise.race([
+      window.graftWeb.Graft.persist(),
+      new Promise<string>((resolve) => setTimeout(() => resolve("waits for the user"), 2000)),
+    ]),
+  );
+  if (browserName === "firefox") expect(granted).toBe("waits for the user");
+  else expect(typeof granted).toBe("boolean");
+  if (typeof granted === "boolean") {
+    expect(await page.evaluate(() => navigator.storage.persisted())).toBe(granted);
+  }
+});
+
+test("options that cannot work are refused", async ({ profile, remote }) => {
+  const page = await profile.tab();
+  for (const more of [{ spareFiles: 0 }, { spareFiles: 1.5 }, { spareFiles: -1 }, { requestTimeout: 0 }]) {
+    expect(await openFailure(page, remote, "store", more)).toMatchObject({ code: "invalid" });
+  }
+  await open(page, remote, "store", { spareFiles: 1 });
 });
 
 /**

@@ -11,9 +11,10 @@ export interface HttpRequest {
 
 /**
  * The slowest connection that a transfer is not given up on, in bytes per
- * second. A phone at the edge of its network does better.
+ * second: 1 Mbit/s. Less would make a request that gets no answer at all
+ * block the worker for longer, in each of its attempts.
  */
-const SLOWEST = 32 * 1024;
+const SLOWEST = 128 * 1024;
 
 /**
  * How long a request may take. The timeout of `XMLHttpRequest` is for the

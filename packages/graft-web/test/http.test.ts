@@ -8,5 +8,5 @@ test("a large transfer gets the time that a slow connection needs", () => {
   const upload = timeoutFor(120_000, 50 << 20);
   assert.ok(upload > 140_000 * 2, `${upload}`);
   // One read of a segment is 8 MiB at most.
-  assert.equal(timeoutFor(1000, 8 << 20), 257_000);
+  assert.equal(timeoutFor(1000, 8 << 20), 65_000);
 });

@@ -31,9 +31,14 @@ export async function lockStore(name: string, timeout: number): Promise<() => vo
   if (!navigator.locks) {
     throw new GraftError("unsupported", "the Web Locks API is missing; is this page secure?");
   }
+  // Without a wait, a signal would race the answer, and a store that is free
+  // could look taken.
+  const options: LockOptions =
+    timeout > 0 ? { signal: AbortSignal.timeout(timeout) } : { ifAvailable: true };
   return new Promise((resolve, reject) => {
     navigator.locks
-      .request(lockName(name), { signal: AbortSignal.timeout(timeout) }, () => {
+      .request(lockName(name), options, (lock) => {
+        if (lock === null) return reject(locked(name));
         return new Promise<void>((release) => resolve(release));
       })
       .catch((error: DOMException) => {

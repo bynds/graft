@@ -171,6 +171,16 @@ function attempt<T>(operation: () => T): T {
   }
 }
 
+let closedHandles = 0;
+
+/**
+ * How often a file turned out to be closed that this code did not close.
+ * Browsers do that to a page that they suspend, and to one whose storage they
+ * clear. The files stay closed, so whoever sees this number grow has to open
+ * the pool again.
+ */
+export const closedHandleErrors = (): number => closedHandles;
+
 function mapError(error: unknown): FsError {
   if (error instanceof FsError) return error;
   const { name, message } = error as DOMException;
@@ -178,6 +188,9 @@ function mapError(error: unknown): FsError {
   // is WebKit's for any write that fails, which rarely has another reason.
   const full =
     name === "QuotaExceededError" || /quota|space|failed to write to file/i.test(message);
+  // WebKit uses this name for a write that fails as well, so the message
+  // decides.
+  if (name === "InvalidStateError" && !full) closedHandles++;
   return new FsError(full ? Errno.NOSPC : Errno.IO, `${name}: ${message}`);
 }
 

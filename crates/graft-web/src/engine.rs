@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     error::{Code, WebError},
     frame,
-    sql::Databases,
+    sql::{Databases, Query},
 };
 
 type Result<T> = std::result::Result<T, WebError>;
@@ -280,9 +280,8 @@ impl Engine {
             }
             Request::Sql { db, sql, start, names, single, timeout } => {
                 let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
-                let (outcome, values) = self
-                    .databases()?
-                    .run(db, &sql, start, &names, payload, single, timeout)?;
+                let query = Query { sql: &sql, start, names: &names, single };
+                let (outcome, values) = self.databases()?.run(db, &query, payload, timeout)?;
                 Ok(Answer {
                     value: json!(outcome),
                     payload: vec![values.into()],

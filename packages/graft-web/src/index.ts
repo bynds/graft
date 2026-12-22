@@ -55,7 +55,7 @@ export interface GraftOptions {
   lockTimeout?: number;
   /**
    * How long one attempt of a request to the remote may take, in ms: 120000,
-   * and a second more for every 32 KiB that it sends or may receive. A
+   * and a second more for every 128 KiB that it sends or may receive. A
    * request that fails for a passing reason is tried up to four times, and
    * the worker does nothing else meanwhile.
    */
@@ -148,6 +148,20 @@ export class Graft {
       throw error;
     }
     return graft;
+  }
+
+  /**
+   * Asks the browser not to delete the data of this origin by itself, and
+   * returns whether it agreed. Without that, a browser may delete a store
+   * that the user did not visit for a while, with everything that was not
+   * pushed: Safari after seven days. Browsers decide on their own. Firefox
+   * asks the user, and this waits for the answer, so do not wait for it
+   * before something that must happen; call it when the user does something
+   * worth keeping.
+   */
+  static async persist(): Promise<boolean> {
+    if (!navigator.storage?.persist) return false;
+    return (await navigator.storage.persisted()) || navigator.storage.persist();
   }
 
   /** Deletes a store, with everything that was not pushed. */
