@@ -24,6 +24,8 @@ export type GraftErrorCode =
   | "diverged"
   /** SQLite refused a statement, or it failed. `sqliteCode` tells why. */
   | "sql"
+  /** A statement took longer than its timeout. */
+  | "timeout"
   /** The browser lacks something that is needed. */
   | "unsupported"
   /** The client or the database was closed, or the worker ended. */

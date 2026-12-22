@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use bytes::{Buf, BufMut, Bytes};
@@ -29,6 +30,8 @@ use crate::error::{Code, WebError};
 
 type Result<T> = std::result::Result<T, WebError>;
 
+/// How many instructions of `SQLite`'s machine go between looks at the clock.
+const TIMEOUT_STEPS: i32 = 10_000;
 /// The most bytes of values that one statement returns.
 const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
@@ -82,13 +85,24 @@ impl Databases {
         let open = || {
             let connection = Connection::open_with_flags_and_vfs(name, flags, self.vfs.as_str())?;
             // Nobody else can release a lock while this thread waits for it.
-            connection.busy_timeout(std::time::Duration::ZERO)?;
+            connection.busy_timeout(Duration::ZERO)?;
             // As the documentation of Graft recommends.
             connection.pragma_update(None, "journal_mode", "memory")?;
             Ok(connection)
         };
         self.open.insert(db, open().map_err(sql_error)?);
         Ok(())
+    }
+
+    /// A connection that gives up after `timeout`, from now on.
+    fn connection(&self, db: u32, timeout: Option<Duration>) -> Result<&Connection> {
+        let connection = self.open.get(&db).ok_or_else(closed)?;
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        let handler = deadline.map(|deadline| move || Instant::now() >= deadline);
+        connection
+            .progress_handler(TIMEOUT_STEPS, handler)
+            .map_err(sql_error)?;
+        Ok(connection)
     }
 
     pub fn close(&mut self, db: u32) -> Result<()> {
@@ -106,14 +120,15 @@ impl Databases {
         start: usize,
         names: &[String],
         values: Bytes,
+        timeout: Option<Duration>,
     ) -> Result<(Outcome, Vec<u8>)> {
-        let connection = self.open.get(&db).ok_or_else(closed)?;
+        let connection = self.connection(db, timeout)?;
         let values = decode(values)?;
         let rest = sql
             .get(start..)
             .ok_or_else(|| WebError::invalid("the statement starts outside of the script"))?;
         let mut payload = Vec::new();
-        let mut outcome = run(connection, rest, names, &values, &mut payload)
+        let mut outcome = run(connection, rest, names, &values, Some(&mut payload))
             .map_err(|(err, repeatable)| resumable(err, repeatable, start))?;
         outcome.end += start;
         Ok((outcome, payload))
@@ -121,14 +136,20 @@ impl Databases {
 
     /// Runs every statement of `sql` from `start` on, without parameters, and
     /// drops their rows. What was done before a failure stays.
-    pub fn run_script(&self, db: u32, sql: &str, mut start: usize) -> Result<Outcome> {
-        let connection = self.open.get(&db).ok_or_else(closed)?;
+    pub fn run_script(
+        &self,
+        db: u32,
+        sql: &str,
+        mut start: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Outcome> {
+        let connection = self.connection(db, timeout)?;
         let mut total = Outcome::default();
         loop {
             let rest = sql
                 .get(start..)
                 .ok_or_else(|| WebError::invalid("the script starts outside of itself"))?;
-            let outcome = run(connection, rest, &[], &[], &mut Vec::new())
+            let outcome = run(connection, rest, &[], &[], None)
                 .map_err(|(err, repeatable)| resumable(err, repeatable, start))?;
             start += outcome.end;
             total = Outcome {
@@ -154,14 +175,14 @@ fn resumable(mut err: WebError, repeatable: bool, start: usize) -> WebError {
     err
 }
 
-/// Runs the first statement of `sql`. An error tells whether it may be
-/// repeated.
+/// Runs the first statement of `sql`, and puts its rows into `payload` if there
+/// is one. An error tells whether the statement may be repeated.
 fn run(
     connection: &Connection,
     sql: &str,
     names: &[String],
     values: &[Value],
-    payload: &mut Vec<u8>,
+    payload: Option<&mut Vec<u8>>,
 ) -> std::result::Result<Outcome, (WebError, bool)> {
     let repeatable = connection.is_autocommit();
     take_last_error();
@@ -173,7 +194,7 @@ fn try_run(
     sql: &str,
     names: &[String],
     values: &[Value],
-    payload: &mut Vec<u8>,
+    mut payload: Option<&mut Vec<u8>>,
 ) -> Result<Outcome> {
     let Some(end) = first_statement(connection, sql).map_err(sql_error)? else {
         return Ok(Outcome {
@@ -220,6 +241,9 @@ fn try_run(
     let mut cursor = statement.raw_query();
     while let Some(row) = cursor.next().map_err(sql_error)? {
         rows += 1;
+        let Some(payload) = &mut payload else {
+            continue;
+        };
         for column in 0..columns.len() {
             encode(row.get_ref(column).map_err(sql_error)?, payload);
         }
@@ -292,6 +316,7 @@ fn sql_error(err: rusqlite::Error) -> WebError {
         _ => WebError::new(
             match extended & 0xff {
                 ffi::SQLITE_BUSY | ffi::SQLITE_LOCKED => Code::Busy,
+                ffi::SQLITE_INTERRUPT => Code::Timeout,
                 ffi::SQLITE_CORRUPT | ffi::SQLITE_NOTADB => Code::Integrity,
                 _ => Code::Sql,
             },

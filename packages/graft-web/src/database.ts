@@ -19,6 +19,14 @@ export interface SqlResult {
 /** Values for `?` by position, or for `:name`, `@name` and `$name` by name. */
 export type SqlParameters = readonly SqlParameter[] | Readonly<Record<string, SqlParameter>>;
 
+export interface SqlOptions {
+  /**
+   * How long it may take, in ms. Without it, a query can run forever, and in
+   * WebKit nothing can stop it then but closing the browser.
+   */
+  timeout?: number;
+}
+
 interface Outcome {
   columns: string[];
   rows: number;
@@ -53,11 +61,15 @@ export class Database {
   }
 
   /** Runs one statement and returns its rows. */
-  async query(sql: string, parameters: SqlParameters = []): Promise<SqlResult> {
+  async query(
+    sql: string,
+    parameters: SqlParameters = [],
+    options: SqlOptions = {},
+  ): Promise<SqlResult> {
     const positional = Array.isArray(parameters);
     const values = positional ? parameters : Object.values(parameters);
     const names = positional ? [] : Object.keys(parameters);
-    const head = { op: "sql", db: this.#db, sql, names };
+    const head = { op: "sql", db: this.#db, sql, names, ...options };
     const { value, payload } = await this.#request(head, encodeValues(values));
     const { columns, rows, changes, lastInsertRowid, inTransaction } = value as Outcome;
     return {
@@ -73,8 +85,8 @@ export class Database {
    * Runs all statements of a script and drops their rows. If one fails, those
    * before it stay, unless they are in the same transaction.
    */
-  async exec(sql: string): Promise<{ inTransaction: boolean }> {
-    const { value } = await this.#request({ op: "script", db: this.#db, sql });
+  async exec(sql: string, options: SqlOptions = {}): Promise<{ inTransaction: boolean }> {
+    const { value } = await this.#request({ op: "script", db: this.#db, sql, ...options });
     return { inTransaction: (value as Outcome).inTransaction };
   }
 

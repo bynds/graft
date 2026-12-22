@@ -368,3 +368,24 @@ fn a_script_stops_where_it_can_go_on() {
     assert_eq!(script(&mut engine, "", 0)["ok"]["end"], 0);
     assert_eq!(script(&mut engine, "", 1)["error"]["code"], "invalid");
 }
+
+#[test]
+fn a_statement_can_time_out() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+    let endless = "SELECT 1; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i FROM n)
+                   SELECT count(*) FROM n";
+    let script = json!({ "op": "script", "db": 1, "sql": endless, "timeout": 50 });
+    assert_eq!(code(&mut engine, script), "timeout");
+    let one = json!({ "op": "sql", "db": 1, "sql": &endless[9..], "timeout": 0 });
+    assert_eq!(code(&mut engine, one), "timeout");
+    // Only for that request.
+    let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
+                SELECT count(*) FROM n";
+    assert_eq!(sql(&mut engine, long).0["ok"]["rows"], 1);
+}

@@ -97,3 +97,27 @@ test("a page uses a database, another browser pulls it", async ({
     check: [["ok"]],
   });
 });
+
+test("a query that does not end can be stopped", async ({ profile, remote, browserName }) => {
+  const page = await profile.tab();
+  const result = await page.evaluate(async (remote) => {
+    await window.openStore({ name: "store", remote });
+    const client = window.clients.store!;
+    const db = await client.openDatabase("notes");
+    await db.exec("CREATE TABLE t(a); INSERT INTO t VALUES (1)");
+    const endless = `INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i FROM n)
+                     SELECT count(*) FROM n`;
+    const timeout = await window.failure(() => db.query(endless, [], { timeout: 200 }));
+    const { rows } = await db.query("SELECT a FROM t");
+
+    const running = window.failure(() => db.exec(endless));
+    setTimeout(() => client.terminate(), 300);
+    const terminated = await running;
+    const open = await window.failure(() => window.openStore({ name: "store", remote }));
+    return { codes: [timeout?.code, terminated?.code, open?.code], rows };
+  }, remote.options);
+  // WebKit does not interrupt it, not even when the page is closed, so the
+  // store stays in use.
+  const open = browserName === "webkit" ? "locked" : undefined;
+  expect(result).toEqual({ codes: ["timeout", "closed", open], rows: [[1]] });
+});

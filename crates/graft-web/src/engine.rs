@@ -1,6 +1,6 @@
 //! Carries out requests on a Graft runtime.
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use graft::{
@@ -127,6 +127,9 @@ enum Request {
         sql: String,
         #[serde(default)]
         start: usize,
+        /// In milliseconds.
+        #[serde(default)]
+        timeout: Option<u32>,
     },
     /// Runs one statement of a script. The payload has the parameters.
     Sql {
@@ -136,6 +139,9 @@ enum Request {
         start: usize,
         #[serde(default)]
         names: Vec<String>,
+        /// In milliseconds.
+        #[serde(default)]
+        timeout: Option<u32>,
     },
 }
 
@@ -264,12 +270,16 @@ impl Engine {
                 self.databases()?.close(db)?;
                 Ok(Answer::default())
             }
-            Request::Script { db, sql, start } => {
-                let outcome = self.databases()?.run_script(db, &sql, start)?;
+            Request::Script { db, sql, start, timeout } => {
+                let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
+                let outcome = self.databases()?.run_script(db, &sql, start, timeout)?;
                 Ok(json!(outcome).into())
             }
-            Request::Sql { db, sql, start, names } => {
-                let (outcome, values) = self.databases()?.run(db, &sql, start, &names, payload)?;
+            Request::Sql { db, sql, start, names, timeout } => {
+                let timeout = timeout.map(|ms| Duration::from_millis(ms.into()));
+                let (outcome, values) = self
+                    .databases()?
+                    .run(db, &sql, start, &names, payload, timeout)?;
                 Ok(Answer {
                     value: json!(outcome),
                     payload: vec![values.into()],

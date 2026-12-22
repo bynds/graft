@@ -34,7 +34,7 @@ export {
   type VolumeStatus,
 } from "./types.ts";
 
-export { Database, type SqlParameters, type SqlResult } from "./database.ts";
+export { Database, type SqlOptions, type SqlParameters, type SqlResult } from "./database.ts";
 export type { SqlParameter, SqlValue } from "./values.ts";
 
 export interface GraftOptions {
@@ -226,6 +226,17 @@ export class Graft {
     } finally {
       this.#end(this.#closed);
     }
+  }
+
+  /**
+   * Ends the worker at once, for example because a query takes too long. What
+   * was acknowledged is on disk, everything else fails with the code `closed`.
+   *
+   * WebKit does not interrupt a running query. There the store stays locked
+   * until the browser is closed; give queries a timeout instead.
+   */
+  terminate(): void {
+    this.#end(new GraftError("closed", "the client was terminated"));
   }
 
   #nextId(): number {

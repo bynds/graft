@@ -32,6 +32,8 @@ pub enum Code {
     Diverged,
     /// SQLite refused the statement, or it failed. `sqlite` tells why.
     Sql,
+    /// The statement took longer than it was allowed to.
+    Timeout,
     /// The database is not open. That is also so after the store failed and was
     /// opened again.
     Closed,
