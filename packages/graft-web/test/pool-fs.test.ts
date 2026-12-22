@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Errno, FsError } from "../src/errno.ts";
-import { PoolFs } from "../src/pool-fs.ts";
+import { DIRECTORIES, PoolFs } from "../src/pool-fs.ts";
 import { generator, MemorySource } from "./memory-source.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -263,7 +263,8 @@ test("a power loss leaves each path with a state it had since the last flush", a
         const path = names[pick(4)]!;
         const other = names[pick(4)]!;
         const content = now.get(path)!;
-        switch (pick(6)) {
+        const kind = pick(6);
+        switch (kind) {
           case 0:
           case 1: {
             // A new file. Flushing it makes its name durable too.
@@ -297,7 +298,9 @@ test("a power loss leaves each path with a state it had since the last flush", a
             for (const name of names) may.set(name, new Set([now.get(name)!]));
             break;
         }
-        await fs.maintain();
+        // Not after every step: what a step leaves to be tidied up later must
+        // be right on disk before that happens too. Creating files needs it.
+        if (kind < 2 || random() < 0.5) await fs.maintain();
       }
       const lost = random() < 0.8;
       if (lost) source.loseUnflushed(random);
@@ -331,4 +334,80 @@ test("a file is not lost when its old name is taken before the new one is flushe
     source.loseUnflushed(generator(seed));
     assert.equal(read(await reopen(source), "/b"), "first");
   }
+});
+
+/** `/cur` with old content, replaced by a file that was written elsewhere. */
+async function replaced(keepOpen = false) {
+  const source = new MemorySource();
+  const fs = await PoolFs.open(source, 8, 0);
+  write(fs, "/cur", "old");
+  const old = keepOpen ? fs.openFile("/cur", {}) : null;
+  write(fs, "/tmp", "new");
+  fs.rename("/tmp", "/cur");
+  return { source, fs, old };
+}
+
+test("a file that was replaced does not come back when its successor is deleted", async () => {
+  const { source, fs } = await replaced();
+  fs.unlink("/cur");
+  const next = await reopen(source);
+  assert.equal(read(next, "/cur"), null);
+  assert.equal(read(next, "/tmp"), null);
+});
+
+test("a file that was replaced does not come back when its successor is renamed", async () => {
+  const { source, fs } = await replaced();
+  fs.rename("/cur", "/bak");
+  const next = await reopen(source);
+  assert.equal(read(next, "/cur"), null);
+  assert.equal(read(next, "/bak"), "new");
+});
+
+test("a replaced file that is still open does not come back either, also after a flush", async () => {
+  const { source, fs, old } = await replaced(true);
+  fs.flushNames();
+  await fs.maintain();
+  fs.unlink("/cur");
+  fs.flushNames();
+  await fs.maintain();
+  // What is open is still what it was.
+  const buffer = new Uint8Array(3);
+  fs.read(old!, buffer, 0);
+  assert.equal(new TextDecoder().decode(buffer), "old");
+  const next = await reopen(source);
+  assert.equal(read(next, "/cur"), null);
+});
+
+test("a store that was deleted in part is an empty one", async () => {
+  for (let seed = 0; seed < 20; seed++) {
+    const random = generator(seed);
+    const source = new MemorySource();
+    const fs = await PoolFs.open(source, 32, 0);
+    fs.createDirectory("/store");
+    fs.createDirectory("/store/keyspaces");
+    for (let index = 0; index < 12; index++) {
+      const directory = index % 2 ? "/store" : "/store/keyspaces";
+      write(fs, `${directory}/${index}`, `file ${index}`);
+    }
+    fs.flushNames();
+    fs.close();
+    // As `deleteStore` does it: first the list of directories, then the rest
+    // in whatever order, of which any part may be left.
+    await source.remove(DIRECTORIES);
+    for (const name of [...source.files.keys()]) {
+      if (random() < 0.5) await source.remove(name);
+    }
+    const next = await PoolFs.open(source, 8, 0);
+    assert.deepEqual(next.list("/"), [], `seed ${seed}`);
+    assert.equal(read(next, "/store/1"), null);
+    next.close();
+  }
+});
+
+test("a pool with no spare files grows all the same", async () => {
+  const fs = await PoolFs.open(new MemorySource(), 0, 0);
+  fs.grow();
+  assert.equal(fs.spare, 1);
+  fs.grow();
+  assert.equal(fs.spare, 2);
 });
