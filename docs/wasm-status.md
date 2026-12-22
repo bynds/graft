@@ -398,17 +398,18 @@ Nothing is blocked. For the owner to decide or to know:
   of the native extension will notice. Recommendation: mention it in the release
   notes.
 
-- **macOS and iOS evidence** exists since milestone 5 (run 50936646071): macOS
-  build and tests on Intel, and the iOS build with simulator tests on Apple
-  silicon and Intel. The macOS job for Apple silicon has not got a runner so
-  far. The setup of these
-  jobs was broken on the branches of milestones 1 to 4 (libclang was not found,
-  `~/.cargo/bin` was missing) and only fixed on milestone 5. The fix was
-  carried down on 2026-12-22 as one commit on each branch: `2f412d8`, `4af030e`,
-  `82c91f1` and `77e5afc`. They merge in order without a conflict, and milestone
-  5 does not change by it. No result of these jobs was seen on the four branches
-  when this was written. A job shown as cancelled after 15 minutes never got a
-  runner: GitHub reports a shortage of Apple silicon ones.
+- **macOS and iOS evidence** exists since milestone 5. All four jobs have
+  passed: macOS on Intel and iOS on both kinds of runner in run 50936646071,
+  and macOS on Apple silicon in run 50948041823 (milestone 6, `6376073`). Runners
+  with Apple silicon are scarce; a job shown as cancelled after 15 minutes
+  never got one, and can be run again.
+- **These jobs could not pass on the branches of milestones 1 to 4** until
+  2026-12-22: libclang was not found, and link flags and the iOS deployment
+  target were missing. That was fixed on milestone 5 first, and has been carried
+  down: the tips are now `3b1a170`, `42da2a8`, `811a90f` and `c53650f`. The
+  branches merge in order without a conflict and later ones do not change by
+  it (checked with `git merge-tree`). When this was written, the jobs had not
+  finished on these four commits; the pull requests show the result.
 
 ## Known limits
 
