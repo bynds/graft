@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs the shell that `just run sqlite build-wasm` built, given as the first
+# argument, under wasmtime. It sees the current directory and GRAFT_DATA_DIR.
+# `GRAFT_SHELL="tasks/sqlite/run-wasm <module>"` makes `just run sqlite test`
+# use it.
+set -euo pipefail
+module="$1"
+shift
+env_args=(--env HOME=/)
+while IFS='=' read -r name value; do
+  case "$name" in
+    GRAFT_DATA_DIR) ;;
+    GRAFT_*) env_args+=(--env "$name=$value") ;;
+  esac
+done < <(env)
+exec wasmtime run --dir . --dir "$GRAFT_DATA_DIR::/data" \
+  "${env_args[@]}" --env GRAFT_DATA_DIR=/data "$module" "$@"

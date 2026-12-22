@@ -160,6 +160,37 @@ impl VolFile {
     }
 }
 
+/// Hashes `value` with the same result everywhere: SQLite writes the change
+/// counter that is made from it into the database.
+///
+/// `DefaultHasher` has a fixed seed. Lengths and discriminants are pointer
+/// sized, so they are widened to what they are on 64-bit targets.
+fn stable_hash(value: &impl Hash) -> u64 {
+    struct Portable(DefaultHasher);
+
+    impl Hasher for Portable {
+        fn finish(&self) -> u64 {
+            self.0.finish()
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.write(bytes);
+        }
+
+        fn write_usize(&mut self, value: usize) {
+            self.0.write_u64(value as u64);
+        }
+
+        fn write_isize(&mut self, value: isize) {
+            self.0.write_i64(value as i64);
+        }
+    }
+
+    let mut hasher = Portable(DefaultHasher::new());
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The page at `offset` and the offset within it, if the page holds all of `len`.
 fn locate(offset: usize, len: usize) -> Result<(PageIdx, ByteUnit), ErrCtx> {
     let page = ((offset / PAGESIZE.as_usize()) + 1)
@@ -341,12 +372,8 @@ impl VfsFile for VolFile {
             let fcc_offset = FILE_CHANGE_COUNTER_OFFSET - local_offset.as_usize();
 
             // compute the file change counter by hashing the snapshot.
-            // IMPORTANT: we use DefaultHasher which has a fixed seed/secret of
-            // 0 to ensure that the same snapshot gives the same result
             let snapshot = self.snapshot_or_latest()?;
-            let mut hasher = DefaultHasher::new();
-            snapshot.hash(&mut hasher);
-            let hash = hasher.finish();
+            let hash = stable_hash(&snapshot);
             let change_counter = &hash.to_be_bytes()[..4];
 
             // write the latest change counter to the buffer
@@ -434,5 +461,24 @@ impl VfsFile for VolFile {
 
         writer.write_page(page_idx, page)?;
         Ok(data.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers are those of `DefaultHasher` on a 64-bit target. The test
+    /// runs on wasm too.
+    #[test]
+    fn hashes_do_not_depend_on_the_pointer_size() {
+        let value = (vec![1u8, 2, 3], Some("text"), [7u64].as_slice(), -3isize);
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            assert_eq!(stable_hash(&value), hasher.finish());
+        }
+        assert_eq!(stable_hash(&value), 11_714_476_663_631_616_630);
     }
 }

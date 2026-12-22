@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Builds SQLite's shell for wasm32-wasip1 with Graft linked into it, from the
+# same source as `just run sqlite bin`, and prints the path of the module.
+#
+# Needs clang and the libraries of Ubuntu's wasi-libc package, or WASI_SDK, see
+# docs/wasm.md. GRAFT_SHELL_PROFILE is the cargo profile: release (the default)
+# or dev, which has overflow checks.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+profile="${GRAFT_SHELL_PROFILE:-release}"
+target="${CARGO_TARGET_DIR:-target}/wasm32-wasip1/$([ "$profile" = dev ] && echo debug || echo "$profile")"
+
+# only fetches the source if it is not there
+SQLITE_TEST=1 just run sqlite bin --version >&2
+source="$PWD/target/sqlite-3430000/sqlite-autoconf-3430000"
+
+if [ -n "${WASI_SDK:-}" ]; then
+  cc=("$WASI_SDK/bin/clang" "--sysroot=$WASI_SDK/share/wasi-sysroot" --target=wasm32-wasip1)
+  emulated="$WASI_SDK/share/wasi-sysroot/lib/wasm32-wasip1"
+else
+  cc=(clang --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi)
+  emulated=/usr/lib/wasm32-wasi
+fi
+
+# Only the static library: a cdylib would need SQLite to link.
+cargo rustc --package graft-ext --no-default-features --features static \
+  --crate-type staticlib --target wasm32-wasip1 --profile "$profile" >&2
+
+objects="$target/graft-shell"
+mkdir -p "$objects"
+cat >"$objects/graft.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include "sqlite3.h"
+int graft_static_init(void);
+/* SQLITE_SHELL_INIT_PROC: called when the shell starts. */
+void graft_shell_init(void) {
+  sqlite3_initialize();
+  if (graft_static_init() != 0) {
+    fprintf(stderr, "Graft failed to start\n");
+    exit(1);
+  }
+}
+C
+# WASI has no permissions. Only writefile() and .archive would set them.
+cat >"$objects/compat.h" <<'C'
+#include <errno.h>
+static inline int chmod(const char *path, unsigned mode) {
+  (void)path; (void)mode;
+  errno = ENOSYS;
+  return -1;
+}
+C
+flags=(
+  -O2 -DNDEBUG "-I$source"
+  # as in `just run sqlite bin`
+  -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_BYTECODE_VTAB
+  -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5
+  -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_THREADSAFE=0
+  -DSQLITE_ENABLE_EXPLAIN_COMMENTS -DSQLITE_ENABLE_ATOMIC_WRITE
+  # what WASI lacks
+  -DSQLITE_WASI -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_NOHAVE_SYSTEM
+  -DSQLITE_OMIT_POPEN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS
+  -D_WASI_EMULATED_GETPID
+  -DSQLITE_SHELL_INIT_PROC=graft_shell_init
+)
+"${cc[@]}" "${flags[@]}" -include "$objects/compat.h" -c "$source/shell.c" -o "$objects/shell.o"
+"${cc[@]}" "${flags[@]}" -c "$source/sqlite3.c" -o "$objects/sqlite3.o"
+"${cc[@]}" "${flags[@]}" -c "$objects/graft.c" -o "$objects/graft.o"
+
+# Rust's standard library needs the C library and the linker it comes with.
+sysroot="$(rustc --print sysroot)/lib/rustlib"
+libc="$sysroot/wasm32-wasip1/lib/self-contained"
+"$sysroot/$(rustc --print host-tuple)/bin/rust-lld" -flavor wasm \
+  "$libc/crt1-command.o" "$objects"/{shell,sqlite3,graft}.o "$target/libgraft_ext.a" \
+  "-L$libc" -lc "-L$emulated" \
+  -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid \
+  -z stack-size=1048576 --stack-first --gc-sections --strip-debug \
+  -o "$target/graft-shell.wasm"
+echo "$target/graft-shell.wasm"

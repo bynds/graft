@@ -12,9 +12,12 @@ DIFF_PALETTE="ad=1;38;5;9:de=1;38;5;154"
 # load the filter from the first argument
 FILTER="${1:-}"
 
+# a SQLite shell that has Graft built in, see ./build-wasm
+GRAFT_SHELL="${GRAFT_SHELL:-}"
+
 # build libgraft if it's not specified
 LIBGRAFT="${LIBGRAFT:-}"
-if [ -z "${LIBGRAFT}" ]; then
+if [ -z "${LIBGRAFT}" ] && [ -z "${GRAFT_SHELL}" ]; then
     cargo build --package graft-ext
     if [ $? -ne 0 ]; then
         echo "Cargo build failed"
@@ -50,13 +53,28 @@ fi
 
 ANY_FAILED=0
 
-SQLITE_ARGS=(
-    -cmd ".log stderr"
-    -cmd ".load '${LIBGRAFT}'"
+SQLITE_ARGS=(-cmd ".log stderr")
+if [ -z "${GRAFT_SHELL}" ]; then
+    SQLITE_CMD=(just run sqlite bin)
+    SQLITE_ARGS+=(-cmd ".load '${LIBGRAFT}'")
+else
+    read -ra SQLITE_CMD <<<"${GRAFT_SHELL}"
+fi
+SQLITE_ARGS+=(
     -header
     -table
     -echo
 )
+
+# .vfsinfo shows the size of a C struct with pointers, which the shells with
+# Graft built in have on a 32-bit target. Everything else is the same.
+expected() {
+    if [ -z "${GRAFT_SHELL}" ]; then
+        cat "$1"
+    else
+        sed 's/^vfs.szOsFile   = 144$/vfs.szOsFile   = 92/' "$1"
+    fi
+}
 
 for TEST in ${TESTS}; do
     echo "Running test: ${TEST}"
@@ -69,7 +87,7 @@ for TEST in ${TESTS}; do
     # errors encountered while executing, and some of the tests want to trigger
     # errors on purpose (thus we can't just fail on non-zero exit code).
     set +e
-    OUTPUT=$(just run sqlite bin "${SQLITE_ARGS[@]}" 2>&1 <"${TEST}")
+    OUTPUT=$("${SQLITE_CMD[@]}" "${SQLITE_ARGS[@]}" 2>&1 <"${TEST}")
     EXIT_CODE=$?
     OUTPUT=$(printf "%s\n\n%s\n" "${OUTPUT}" "SQLite Exit Code = ${EXIT_CODE}")
     set -e
@@ -84,7 +102,7 @@ for TEST in ${TESTS}; do
         echo "${OUTPUT}" >"${EXPECTED}"
     elif [ -f "${EXPECTED}" ]; then
         set +e
-        DIFF=$(echo "${OUTPUT}" | diff --color=always --palette="${DIFF_PALETTE}" -u --label "Expected Output" "${EXPECTED}" --label "Actual output" -)
+        DIFF=$(echo "${OUTPUT}" | diff --color=always --palette="${DIFF_PALETTE}" -u --label "Expected Output" <(expected "${EXPECTED}") --label "Actual output" -)
         set -e
         if [ -n "${DIFF}" ]; then
             echo "TEST FAILURE: Diff between actual and expected output for: ${TEST}"
