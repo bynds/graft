@@ -177,15 +177,20 @@ impl S3Host for FakeS3 {
             .lock()
             .push((request.method.to_owned(), request.url.clone()));
         let fault = self.faults.lock().pop_front().flatten();
-        match fault {
-            None => Ok(self.handle(request)),
-            Some(Fault::Lost) => Err("connection refused".into()),
+        let mut response = match fault {
+            None => self.handle(request),
+            Some(Fault::Lost) => return Err("connection refused".into()),
             Some(Fault::ResponseLost) => {
                 self.handle(request);
-                Err("connection reset".into())
+                return Err("connection reset".into());
             }
-            Some(Fault::Status(status, code)) => Ok(answer(status, error_body(code, ""))),
+            Some(Fault::Status(status, code)) => answer(status, error_body(code, "")),
+        };
+        // HTTP has no bodies here, so no error codes either.
+        if request.method == "HEAD" {
+            response.body = Bytes::new();
         }
+        Ok(response)
     }
 
     fn pause(&self, duration: Duration) {
@@ -402,7 +407,8 @@ async fn expired_credentials_are_refreshed() {
     *store.token.lock() = "token-2".into();
     store.methods();
     assert_eq!(op.stat("object").await.unwrap().content_length(), 4);
-    assert_eq!(store.methods(), "HEAD HEAD");
+    // The second request tells why the first one failed.
+    assert_eq!(store.methods(), "HEAD GET HEAD");
     assert_eq!(asked.load(Ordering::Relaxed), 2);
     assert!(store.pauses.lock().is_empty());
 
@@ -415,7 +421,7 @@ async fn expired_credentials_are_refreshed() {
     let err = stale.unwrap().operator().stat("object").await.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     assert!(err.to_string().contains("were refused"), "{err}");
-    assert_eq!(store.methods(), "HEAD");
+    assert_eq!(store.methods(), "HEAD GET");
 
     // It returns new ones that are refused as well.
     let count = AtomicI64::new(100);
@@ -433,7 +439,37 @@ async fn expired_credentials_are_refreshed() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("ExpiredToken"), "{err}");
-    assert_eq!(store.methods(), "HEAD HEAD");
+    assert_eq!(store.methods(), "HEAD GET HEAD GET");
+
+    // What stores answer once they have forgotten them.
+    let (op, asked) = operator(&store);
+    for code in ["InvalidAccessKeyId", "InvalidToken"] {
+        let before = asked.load(Ordering::Relaxed);
+        op.write("object", "data").await.unwrap();
+        *store.token.lock() = format!("token-{code}");
+        store.fail_next([Some(Fault::Status(403, code))]);
+        op.write("object", "data").await.unwrap();
+        assert!(asked.load(Ordering::Relaxed) > before, "{code}");
+    }
+}
+
+/// `HEAD` responses have no body, so another request finds out why one failed.
+#[tokio::test]
+async fn refused_head_requests_are_explained() {
+    let store = FakeS3::new();
+    let (op, _) = operator(&store);
+    let refuse =
+        |status, code| store.fail_next([(); 2].map(|()| Some(Fault::Status(status, code))));
+    refuse(404, "NoSuchBucket");
+    let err = op.stat("object").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+    refuse(403, "AccessDenied");
+    let err = op.stat("object").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("AccessDenied"), "{err}");
+    let err = op.stat("object").await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(store.methods(), "HEAD GET HEAD GET HEAD GET");
 }
 
 #[tokio::test]
@@ -479,7 +515,7 @@ async fn a_wrong_clock_is_corrected() {
             .operator();
         op.stat("object").await.unwrap();
         op.stat("object").await.unwrap();
-        assert_eq!(store.methods(), "HEAD HEAD HEAD", "shift {shift}");
+        assert_eq!(store.methods(), "HEAD GET HEAD HEAD", "shift {shift}");
     }
 }
 

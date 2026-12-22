@@ -1,0 +1,51 @@
+/** Blocking HTTP requests, which only workers may make. */
+
+export interface HttpRequest {
+  method: string;
+  url: string;
+  headers: [string, string][];
+  body: Uint8Array;
+}
+
+export interface HttpResponse {
+  status: number;
+  /** The `content-length` header, if there is a valid one. */
+  contentLength: number | null;
+  body: Uint8Array;
+}
+
+/** Sends a request. Throws if there is no response. */
+export type Http = (request: HttpRequest) => HttpResponse;
+
+export function xhr(timeout: number): Http {
+  return ({ method, url, headers, body }) => {
+    const request = new XMLHttpRequest();
+    request.open(method, url, false);
+    request.responseType = "arraybuffer";
+    request.timeout = timeout;
+    for (const [name, value] of headers) request.setRequestHeader(name, value);
+    // Browsers tell pages nothing about why a request failed, and their
+    // messages contain the URL.
+    const failed = () =>
+      new Error("no response: offline, timed out, or refused by the CORS policy of the bucket");
+    try {
+      // A copy: the body is a view of all of the module's memory.
+      request.send(body.length > 0 ? body.slice() : null);
+    } catch {
+      throw failed();
+    }
+    // Firefox does not throw.
+    if (request.status === 0) throw failed();
+    // Signed requests are for one host. XMLHttpRequest cannot be told not to
+    // follow a redirect, but what comes from one is not used.
+    if (request.responseURL && request.responseURL !== new URL(url).href) {
+      throw new Error("the remote redirected the request");
+    }
+    const length = request.getResponseHeader("content-length");
+    return {
+      status: request.status,
+      contentLength: length !== null && /^\d{1,15}$/.test(length) ? Number(length) : null,
+      body: new Uint8Array((request.response as ArrayBuffer | null) ?? new ArrayBuffer(0)),
+    };
+  };
+}

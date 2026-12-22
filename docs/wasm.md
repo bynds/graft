@@ -79,7 +79,8 @@ know:
   Only compiling is needed; Rust links the module with its own linker and
   libc.
 - To run it: any WASI preview 1 host. The smoke test uses Node.js
-  (`node:wasi`).
+  (`node:wasi`), version 24: version 22 crashes at times, inside V8, when a
+  module's memory grows.
 
 ## Build
 

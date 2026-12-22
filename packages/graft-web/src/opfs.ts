@@ -1,0 +1,115 @@
+/** Pool files in the origin private file system, and who may use them. */
+import type { HandleSource, SyncHandle } from "./pool-fs.ts";
+import { GraftError } from "./types.ts";
+
+const ROOT = "graft-web";
+
+const lockName = (name: string) => `${ROOT}:${name}`;
+/** Any text as a valid file name. */
+const directoryName = (name: string) => encodeURIComponent(name).replaceAll(".", "%2E");
+
+const locked = (name: string) =>
+  new GraftError("locked", `the store "${name}" is open in another tab or worker`);
+
+/**
+ * Gets the exclusive right to a store, which lasts until the returned function
+ * is called or the worker ends. A tab that was just closed or reloaded can
+ * take a moment to give it up, hence the timeout.
+ */
+export async function lockStore(name: string, timeout: number): Promise<() => void> {
+  if (!navigator.locks) {
+    throw new GraftError("unsupported", "the Web Locks API is missing; is this page secure?");
+  }
+  return new Promise((resolve, reject) => {
+    navigator.locks
+      .request(lockName(name), { signal: AbortSignal.timeout(timeout) }, () => {
+        return new Promise<void>((release) => resolve(release));
+      })
+      .catch((error: DOMException) => {
+        const late = error.name === "TimeoutError" || error.name === "AbortError";
+        reject(late ? locked(name) : new GraftError("unsupported", `no lock: ${error.message}`));
+      });
+  });
+}
+
+/** The error of the browser if another handle for the file is open. */
+const isInUse = (error: unknown) =>
+  // Chromium and Firefox; WebKit.
+  ["NoModificationAllowedError", "InvalidStateError"].includes((error as DOMException).name);
+
+export class OpfsSource implements HandleSource {
+  readonly #name: string;
+  readonly #directory: FileSystemDirectoryHandle;
+
+  private constructor(name: string, directory: FileSystemDirectoryHandle) {
+    this.#name = name;
+    this.#directory = directory;
+  }
+
+  static async open(name: string): Promise<OpfsSource> {
+    if (
+      !navigator.storage?.getDirectory ||
+      typeof FileSystemFileHandle === "undefined" ||
+      !("createSyncAccessHandle" in FileSystemFileHandle.prototype)
+    ) {
+      throw new GraftError(
+        "unsupported",
+        "this browser has no origin private file system with synchronous access",
+      );
+    }
+    try {
+      const root = await navigator.storage.getDirectory();
+      const stores = await root.getDirectoryHandle(ROOT, { create: true });
+      const directory = await stores.getDirectoryHandle(directoryName(name), { create: true });
+      return new OpfsSource(name, directory);
+    } catch (error) {
+      const { name, message } = error as DOMException;
+      throw new GraftError(
+        "unsupported",
+        `the origin private file system is not available, as in some private windows: ${name}: ${message}`,
+      );
+    }
+  }
+
+  async openAll(): Promise<Map<string, SyncHandle>> {
+    const files: FileSystemFileHandle[] = [];
+    for await (const handle of this.#directory.values()) {
+      if (handle.kind === "file") files.push(handle as FileSystemFileHandle);
+    }
+    const opened = await Promise.allSettled(files.map((file) => file.createSyncAccessHandle()));
+    const handles = new Map<string, SyncHandle>();
+    let failure: unknown;
+    for (const [index, result] of opened.entries()) {
+      if (result.status === "fulfilled") handles.set(files[index]!.name, result.value);
+      else failure = result.reason;
+    }
+    if (failure) {
+      for (const handle of handles.values()) handle.close();
+      throw isInUse(failure) ? locked(this.#name) : failure;
+    }
+    return handles;
+  }
+
+  async create(name: string): Promise<SyncHandle> {
+    const file = await this.#directory.getFileHandle(name, { create: true });
+    return file.createSyncAccessHandle();
+  }
+
+  async remove(name: string): Promise<void> {
+    await this.#directory.removeEntry(name);
+  }
+}
+
+/** Deletes a store and everything in it that was not pushed. */
+export async function deleteStore(name: string, lockTimeout: number): Promise<void> {
+  const release = await lockStore(name, lockTimeout);
+  try {
+    const root = await navigator.storage.getDirectory();
+    const stores = await root.getDirectoryHandle(ROOT, { create: true });
+    await stores.removeEntry(directoryName(name), { recursive: true });
+  } catch (error) {
+    if ((error as DOMException).name !== "NotFoundError") throw error;
+  } finally {
+    release();
+  }
+}

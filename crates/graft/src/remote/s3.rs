@@ -305,7 +305,13 @@ impl Client {
         let mut attempt = 1;
         loop {
             let request = self.sign(operation, &payload_sha256, &credentials);
-            match classify(self.host.send(&request)) {
+            let outcome = match self.host.send(&request) {
+                Ok(response) if operation.method == "HEAD" && response.status >= 400 => {
+                    self.explain(operation, &credentials)
+                }
+                result => classify(result),
+            };
+            match outcome {
                 Outcome::Done(response) => return Ok(response),
                 Outcome::Failed(err) => return Err(err),
                 Outcome::Expired(err) => {
@@ -332,6 +338,31 @@ impl Client {
                     credentials = self.credentials.get(self.now()).map_err(no_credentials)?;
                 }
             }
+        }
+    }
+
+    /// Why a `HEAD` request failed. Its response has no body to tell, so this
+    /// asks for a byte of the object.
+    fn explain(&self, operation: &Operation, credentials: &Credentials) -> Outcome {
+        let operation = Operation {
+            method: "GET",
+            path: operation.path.clone(),
+            headers: vec![
+                ("cache-control", "no-cache".into()),
+                ("range", "bytes=0-0".into()),
+            ],
+            body: Bytes::new(),
+        };
+        let request = self.sign(&operation, &sha256_hex(b""), credentials);
+        match classify(self.host.send(&request)) {
+            Outcome::Done(response) if response.status != 404 => {
+                // This was not refused, so it may have been a passing problem.
+                Outcome::Transient(Error::new(
+                    ErrorKind::Unexpected,
+                    "S3 refused a HEAD request but not the same GET request",
+                ))
+            }
+            outcome => outcome,
         }
     }
 
@@ -421,9 +452,17 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
             .with_context("message", &body.message)
     };
     match (status, body.code.as_str(), body.server_time) {
-        (_, "ExpiredToken" | "ExpiredTokenException" | "TokenRefreshRequired", _) => {
-            Outcome::Expired(error(ErrorKind::PermissionDenied))
-        }
+        // Stores forget expired temporary credentials after a while, and then
+        // no longer know the key or the token.
+        (
+            _,
+            "ExpiredToken"
+            | "ExpiredTokenException"
+            | "TokenRefreshRequired"
+            | "InvalidToken"
+            | "InvalidAccessKeyId",
+            _,
+        ) => Outcome::Expired(error(ErrorKind::PermissionDenied)),
         (_, "RequestTimeTooSkewed", Some(server_time)) => {
             Outcome::Skewed(server_time, error(ErrorKind::PermissionDenied))
         }
