@@ -17,11 +17,7 @@
 //! - the seed commits decode, and the adversarial commits and fixed
 //!   regression inputs are rejected, all without a panic;
 //! - every file in the directories given (for example a fuzz corpus) decodes
-//!   or is rejected without a panic;
-//! - each input in `graft::remote::fuzzing::KNOWN_PANICS` (and, with
-//!   overflow checks, `OVERFLOW_CHECK_PANICS`), which reach a panic in the
-//!   page set library, still kills a child copy of this program. When one
-//!   stops doing so, the list is out of date.
+//!   or is rejected without a panic.
 //!
 //! `--slow` adds the commits that cost validation the most work and prints
 //! their times.
@@ -35,13 +31,11 @@ use std::{
 
 use bilrost::Message;
 use graft::remote::fuzzing::{
-    KNOWN_PANICS, OVERFLOW_CHECK_PANICS, REGRESSIONS, adversarial_commits, decode_untrusted,
-    exercise, is_contained_panic, max_pages_commit, seed_commits, structured_commit,
-    structured_seeds,
+    PAGESET_REGRESSIONS, REGRESSIONS, adversarial_commits, decode_untrusted, exercise,
+    is_contained_panic, max_pages_commit, seed_commits, structured_commit, structured_seeds,
 };
 
 const PANIC_CHECK_ARG: &str = "--panic-check";
-const DECODE_KNOWN_ARG: &str = "--decode-known-panic";
 const SLOW_ARG: &str = "--slow";
 
 static CURRENT: Mutex<String> = Mutex::new(String::new());
@@ -52,11 +46,6 @@ fn main() -> ExitCode {
         Some(PANIC_CHECK_ARG) => {
             // Under panic = "abort" this never returns.
             let _ = std::panic::catch_unwind(|| panic!("deliberate panic"));
-            return ExitCode::SUCCESS;
-        }
-        Some(DECODE_KNOWN_ARG) => {
-            let index: usize = args[1].parse().expect("index");
-            let _ = decode_untrusted(known_panics()[index].1);
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -86,7 +75,7 @@ fn main() -> ExitCode {
     for (name, bytes) in adversarial_commits() {
         checker.check(name, &bytes, Expect::Invalid);
     }
-    for (name, bytes) in REGRESSIONS {
+    for (name, bytes) in REGRESSIONS.iter().chain(PAGESET_REGRESSIONS) {
         checker.check(name, bytes, Expect::Invalid);
     }
     if let Some(pos) = args.iter().position(|arg| arg == SLOW_ARG) {
@@ -110,35 +99,15 @@ fn main() -> ExitCode {
     for dir in &args {
         checker.check_dir(Path::new(dir));
     }
-    for (index, (name, _)) in known_panics().iter().enumerate() {
-        if child_survives(&[DECODE_KNOWN_ARG, &index.to_string()]) {
-            checker.failures += 1;
-            eprintln!("{name}: no longer panics; update KNOWN_PANICS");
-        }
-    }
     println!(
-        "decoded {} inputs with panic = \"abort\": {} unexpected results; \
-         {} known panicking inputs abort",
-        checker.checked,
-        checker.failures,
-        known_panics().len()
+        "decoded {} inputs with panic = \"abort\": {} unexpected results",
+        checker.checked, checker.failures
     );
     if checker.failures == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     }
-}
-
-/// The inputs expected to panic in this build: `KNOWN_PANICS`, and
-/// `OVERFLOW_CHECK_PANICS` when overflow checks are on (Cargo turns them on
-/// with debug assertions unless a profile says otherwise).
-fn known_panics() -> Vec<(&'static str, &'static [u8])> {
-    let mut known = KNOWN_PANICS.to_vec();
-    if cfg!(debug_assertions) {
-        known.extend_from_slice(OVERFLOW_CHECK_PANICS);
-    }
-    known
 }
 
 #[derive(Debug, Clone, Copy)]

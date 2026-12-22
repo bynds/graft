@@ -90,7 +90,7 @@ impl<B: BufMut> Encoder<B> {
     pub(crate) fn put_tree_index<L: Level>(&mut self, tree_index_builder: TreeIndexBuilder<L>) {
         let (num_children, segments, offsets, cardinalities) = tree_index_builder.build();
         assert!(
-            num_children > 0 && num_children <= Block::MAX_LEN,
+            num_children > 0 && num_children as u64 <= Block::MAX_LEN,
             "num_children out of range"
         );
 

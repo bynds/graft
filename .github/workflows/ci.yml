@@ -95,12 +95,10 @@ jobs:
         with:
           token: ${{secrets.GITHUB_TOKEN}}
 
-  # Production contains page set decoder panics with catch_unwind, which an
-  # embedder building with panic = "abort" loses. This job decodes seed,
-  # adversarial and regression commits in such a build, where any panic
-  # aborts the process and fails the job. It also checks that each known
-  # panicking input (graft::remote::fuzzing::KNOWN_PANICS) still aborts a
-  # child process, so the list stays current. See fuzz/README.md.
+  # Production wraps commit decoding in catch_unwind, which contains nothing
+  # where panics abort (an embedder's choice natively, always on wasm). This
+  # job decodes seed, adversarial and regression commits in such a build,
+  # where any panic aborts the process and fails the job. See fuzz/README.md.
   decode-panic-abort:
     name: commit decoding under panic = "abort"
     runs-on: ubuntu-24.04
@@ -169,6 +167,37 @@ jobs:
 
       - name: Smoke test (native writer, wasm reader under node:wasi)
         run: crates/graft-wasm-smoke/run-smoke.sh "$RUNNER_TEMP/graft-wasm-smoke"
+
+      - name: Smoke test, wasm modules built in release mode
+        env:
+          SMOKE_PROFILE: release
+        run: crates/graft-wasm-smoke/run-smoke.sh "$RUNNER_TEMP/graft-wasm-smoke-release"
+
+  # The vendored crates are not workspace members; this runs their own test
+  # suites, which cover the patches (see vendor/README.md).
+  vendored:
+    name: vendored crate tests
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    steps:
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: vendored
+
+      - name: splinter-rs tests
+        run: vendor/test-vendored.sh splinter-rs --features testutil
 
   # Native macOS: the same build and tests as the Linux `build` job.
   macos:

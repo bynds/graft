@@ -6,7 +6,7 @@ use u24::u24;
 
 pub trait PartitionRead<L: Level> {
     /// the total number of values accessible via this partition.
-    fn cardinality(&self) -> usize;
+    fn cardinality(&self) -> u64;
 
     /// returns true if this partition is empty
     fn is_empty(&self) -> bool;
@@ -16,14 +16,14 @@ pub trait PartitionRead<L: Level> {
 
     /// returns the 0-based position of the value in the partition if it exists,
     /// otherwise returns None.
-    fn position(&self, value: L::Value) -> Option<usize>;
+    fn position(&self, value: L::Value) -> Option<u64>;
 
     /// returns the number of values contained in this partition up to and
     /// including the value.
-    fn rank(&self, value: L::Value) -> usize;
+    fn rank(&self, value: L::Value) -> u64;
 
     /// returns the value at position `idx`.
-    fn select(&self, idx: usize) -> Option<L::Value>;
+    fn select(&self, idx: u64) -> Option<L::Value>;
 
     /// returns the last value in the partition
     fn last(&self) -> Option<L::Value>;

@@ -4,22 +4,17 @@
 //! it yields exactly the input. Run natively (64-bit) and under node:wasi
 //! (32-bit) and diff the output: the encodings must be byte-identical.
 //!
-//! The near-full ranges are the largest sets a 32-bit target supports:
-//! 2^32 - 2 values (see `vendor/README.md`). They are too large to list, so
+//! Large ranges, up to the full set of 2^32 values, are too large to list, so
 //! they are checked by cardinality, first, last, rank and membership probes
-//! instead of element by element. Ranges well below 2^30 values are also
-//! checked after `optimize`; from about 2^30 values `optimize` overflows its size
-//! estimates on 32-bit targets and panics in a debug build.
+//! instead of element by element.
 //!
-//! Sets beyond that limit cannot be part of the comparison, because they
-//! are exactly where the 32-bit build is not correct: all 2^32 values have
-//! a cardinality that does not fit in a 32-bit `usize`, and a set of
-//! 2^32 - 1 values is turned into `Full`. `splinter_xcheck beyond-limit`
-//! shows what each target does with them; its output is expected to differ
-//! between targets (or to trap on wasm) and is not part of the smoke test.
+//! The last section corrupts encodings with a valid checksum, as an attacker
+//! who can write a commit would, and prints a digest of what each decodes
+//! to. No input may panic (on wasm that traps, and the smoke test fails) and
+//! both targets must accept and refuse the same bytes.
 use std::ops::RangeInclusive;
 
-use splinter_rs::{Optimizable, PartitionRead, Splinter, SplinterRef};
+use splinter_rs::{Encodable, Optimizable, PartitionRead, Splinter, SplinterRef};
 
 fn xorshift(state: &mut u64) -> u64 {
     *state ^= *state << 13;
@@ -56,9 +51,12 @@ fn sets() -> Vec<(&'static str, Vec<u32>)> {
     ]
 }
 
-/// Ranges within the 32-bit limit of 2^32 - 2 values.
+/// Ranges up to every value there is.
 fn ranges() -> Vec<(&'static str, RangeInclusive<u32>)> {
     vec![
+        ("range-full", 0..=u32::MAX),
+        ("range-all-pages", 1..=u32::MAX),
+        ("range-all-but-max", 0..=u32::MAX - 1),
         ("range-all-pages-but-last", 1..=u32::MAX - 1),
         ("range-near-full-from-zero", 0..=u32::MAX - 2),
         ("range-upper-half-to-max", 1 << 31..=u32::MAX),
@@ -81,7 +79,7 @@ fn check_range(name: &str, range: &RangeInclusive<u32>, optimize: bool) -> bool 
     let encoded = splinter.encode_to_splinter_ref().encode_to_bytes();
     let decoded = SplinterRef::from_bytes(encoded.clone()).expect("decode");
     let mid = start + (end - start) / 2;
-    let ok = decoded.cardinality() as u64 == len
+    let ok = decoded.cardinality() == len
         && decoded.select(0) == Some(start)
         && decoded.last() == Some(end)
         && decoded.contains(start)
@@ -89,8 +87,9 @@ fn check_range(name: &str, range: &RangeInclusive<u32>, optimize: bool) -> bool 
         && decoded.contains(end)
         && (start == 0 || !decoded.contains(start - 1))
         && (end == u32::MAX || !decoded.contains(end + 1))
-        && decoded.rank(mid) as u64 == u64::from(mid - start) + 1
-        && decoded.select((mid - start) as usize) == Some(mid)
+        && decoded.rank(mid) == u64::from(mid - start) + 1
+        && decoded.select(u64::from(mid - start)) == Some(mid)
+        && decoded.select(len).is_none()
         && decoded.iter().take(3).eq((start..=end).take(3));
     println!(
         "{name}{}: n={len} encoded_len={} blake3={} checks={}",
@@ -102,42 +101,121 @@ fn check_range(name: &str, range: &RangeInclusive<u32>, optimize: bool) -> bool 
     ok
 }
 
-/// What this target does with sets beyond the 32-bit limit. Informational.
-fn beyond_limit() {
-    for (name, range) in [
-        ("all-pages (2^32 - 1 values)", 1..=u32::MAX),
-        ("all-but-max (2^32 - 1 values)", 0..=u32::MAX - 1),
-        ("full (2^32 values)", 0..=u32::MAX),
-    ] {
-        println!("{name}:");
-        let mut splinter = Splinter::from(range);
-        println!("  before optimize: cardinality={}", splinter.cardinality());
-        splinter.optimize();
-        let encoded = splinter.encode_to_splinter_ref().encode_to_bytes();
-        println!(
-            "  optimized: encoded_len={} blake3={} contains(0)={} contains(MAX)={} last={:?}",
-            encoded.len(),
-            blake3::hash(&encoded).to_hex(),
-            splinter.contains(0),
-            splinter.contains(u32::MAX),
-            splinter.last(),
-        );
-        println!("  cardinality={}", splinter.cardinality());
+/// Random sets of several shapes: scattered over the whole range, clustered
+/// in a few blocks, and made of runs.
+fn random_set(seed: &mut u64) -> Vec<u32> {
+    let shape = xorshift(seed) % 3;
+    let count = xorshift(seed) % 4000 + 1;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        let value = xorshift(seed);
+        match shape {
+            0 => values.push(value as u32),
+            1 => values.push((value % 4) as u32 * 0x0101_0000 + (value >> 32) as u32 % 20_000),
+            _ => {
+                let start = (value >> 32) as u32;
+                let len = value as u32 % 100;
+                values.extend(start..=start.saturating_add(len));
+            }
+        }
     }
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Encodes random sets, optimized and not, and prints one digest of all the
+/// bytes. Returns whether every set was read back.
+fn check_random_sets() -> bool {
+    let mut seed = 0xD1B5_4A32_D192_ED03;
+    let mut hasher = blake3::Hasher::new();
+    let mut ok = true;
+    for round in 0..60 {
+        let values = random_set(&mut seed);
+        let mut splinter: Splinter = values.iter().copied().collect();
+        if round % 2 == 0 {
+            splinter.optimize();
+        }
+        let encoded = splinter.encode_to_bytes();
+        hasher.update(&encoded);
+        let decoded = SplinterRef::from_bytes(encoded).expect("decode");
+        ok &= decoded.iter().eq(values.iter().copied());
+        ok &= decoded.decode_to_splinter() == splinter;
+    }
+    println!(
+        "random sets: blake3={} roundtrip={}",
+        hasher.finalize().to_hex(),
+        if ok { "ok" } else { "MISMATCH" }
+    );
+    ok
+}
+
+/// Appends a valid footer, as `graft::remote::fuzzing::seal_pageset` does.
+fn seal(body: &[u8]) -> Vec<u8> {
+    let mut digest = crc64fast_nvme::Digest::new();
+    digest.write(body);
+    let mut out = body.to_vec();
+    out.extend_from_slice(&digest.sum64().to_le_bytes());
+    out.extend_from_slice(&[0x59, 0x11, 0xA7, 0xE2]);
+    out
+}
+
+/// Decodes corrupted encodings and prints how many were accepted and a digest
+/// of what they hold.
+fn check_corrupted_sets() {
+    const FOOTER: usize = 12;
+    let mut seed = 0x2545_F491_4F6C_DD1D;
+    let mut hasher = blake3::Hasher::new();
+    let mut accepted = 0;
+    let rounds = 20_000;
+    let mut encoded = Vec::new();
+    for round in 0..rounds {
+        if round % 100 == 0 {
+            let splinter: Splinter = random_set(&mut seed).into_iter().take(300).collect();
+            encoded = splinter.encode_to_bytes().to_vec();
+        }
+        let mut body = encoded[..encoded.len() - FOOTER].to_vec();
+        for _ in 0..=xorshift(&mut seed) % 3 {
+            // half the changes hit the end, where the root index is
+            let span = if xorshift(&mut seed).is_multiple_of(2) {
+                body.len().min(64)
+            } else {
+                body.len()
+            };
+            let at = body.len() - 1 - (xorshift(&mut seed) % span as u64) as usize;
+            body[at] = match xorshift(&mut seed) % 3 {
+                0 => xorshift(&mut seed) as u8,
+                1 => body[at].wrapping_add(1),
+                _ => body[at] ^ (1 << (xorshift(&mut seed) % 8)),
+            };
+        }
+        let sealed = seal(&body);
+        let Ok(decoded) = SplinterRef::from_bytes(sealed) else {
+            hasher.update(b"refused");
+            continue;
+        };
+        accepted += 1;
+        // a changed run can cover billions of values
+        for value in decoded.iter().take(10_000) {
+            hasher.update(&value.to_le_bytes());
+        }
+        hasher.update(&decoded.cardinality().to_le_bytes());
+        hasher.update(&decoded.last().unwrap_or(0).to_le_bytes());
+    }
+    println!(
+        "corrupted sets: {accepted} of {rounds} accepted, blake3={}",
+        hasher.finalize().to_hex()
+    );
 }
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("beyond-limit") {
-        beyond_limit();
-        return;
-    }
     let mut failures = 0;
     for (name, values) in sets() {
         let splinter: Splinter = values.iter().copied().collect();
         let encoded = splinter.encode_to_splinter_ref().encode_to_bytes();
         let decoded = SplinterRef::from_bytes(encoded.clone()).expect("decode");
         let round_trip: Vec<u32> = decoded.iter().collect();
-        let ok = round_trip == values && decoded.cardinality() == values.len();
+        let ok = round_trip == values && decoded.cardinality() == values.len() as u64;
         if !ok {
             failures += 1;
         }
@@ -150,16 +228,16 @@ fn main() {
         );
     }
     for (name, range) in ranges() {
-        let len = u64::from(range.end() - range.start()) + 1;
         for optimize in [false, true] {
-            if optimize && len >= 1 << 29 {
-                continue;
-            }
             if !check_range(name, &range, optimize) {
                 failures += 1;
             }
         }
     }
+    if !check_random_sets() {
+        failures += 1;
+    }
+    check_corrupted_sets();
     if failures > 0 {
         std::process::exit(1);
     }

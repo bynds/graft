@@ -77,25 +77,9 @@ pub trait Level: Sized + Clone + Copy {
         + Copy;
 
     const BITS: usize;
-    /// Number of values this level can hold. On targets where `usize` is
-    /// narrower than `BITS + 1` bits (wasm32: `High::BITS == 32`) the exact
-    /// value, 2^32, does not fit, so it saturates at `usize::MAX` (2^32 - 1).
-    ///
-    /// LIMIT on such targets: a top-level set is correct only while it holds
-    /// at most 2^32 - 2 values. With 2^32 - 1 values its cardinality equals
-    /// this saturated constant, so optimizing it turns it into `Full`, a
-    /// different set; a `Full` top-level partition iterates `0..u32::MAX`
-    /// and so omits `u32::MAX`; and the cardinality of all 2^32 values
-    /// overflows `usize`. Separately, optimizing a top-level set of about 2^30
-    /// or more values overflows the size estimates (`cardinality * 4 + 5`), which
-    /// panics where overflow is checked. Lower levels (16 and 8 bits) are
-    /// exact. 64-bit targets are unaffected: there this constant is 2^32
-    /// as upstream.
-    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
-        usize::MAX
-    } else {
-        1 << Self::BITS
-    };
+    /// Number of values this level can hold. A `u64` because the top level
+    /// holds 2^32 values, which a 32-bit `usize` cannot represent.
+    const MAX_LEN: u64 = 1 << Self::BITS;
     const ALLOW_TREE: bool = Self::BITS > 8;
 }
 

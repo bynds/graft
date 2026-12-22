@@ -18,50 +18,54 @@ spell-checked with the rest of the repository.
 | Licence | MIT OR Apache-2.0 (`splinter-rs/LICENSE-MIT`, `splinter-rs/LICENSE-APACHE`) |
 | Modified | Yes: [`splinter-rs.patch`](splinter-rs.patch) |
 
-**Why:** 0.12.1 does not compile on 32-bit targets. Its bitmap partition
-stores bits in `u64` words, which `bitvec` supports only on 64-bit targets,
-and `1 << 32` overflows a 32-bit `usize`.
+**Why:** 0.12.1 has two problems for Graft. It does not compile on 32-bit
+targets: its bitmap partition stores bits in `u64` words, which `bitvec`
+supports only on 64-bit targets, and `1 << 32` overflows a 32-bit `usize`. And
+its decoder checks only a checksum and the outermost partition, so a set from
+an untrusted source can make any later read panic. A wasm module cannot catch
+a panic.
 
 **What the patch changes:**
 
+- `SplinterRef::from_bytes` validates the whole encoding (`validate` in
+  `codec/partition_ref.rs`, `runs_ref.rs` and `tree_ref.rs`), in time linear in
+  its size: values and runs are sorted and unique, runs are not adjacent,
+  children lie one after the other and fill the space before their index,
+  segments match the number of children, stored cardinalities match the
+  contents, and no byte is unused. Everything the encoder produces is
+  accepted, in every representation, optimized or not. No read of an accepted
+  set panics because of its contents.
+- Lengths, cardinalities, ranks and size estimates are `u64` instead of
+  `usize`, also in the public traits (`cardinality`, `rank`, `position`,
+  `select`), because the top level holds up to 2^32 values.
 - The bitmap storage word is `u64` on 64-bit targets and `u32` otherwise.
   Bit order is `Lsb0` in both and the targets are little-endian, so the
   encoded bytes are the same.
-- `Level::MAX_LEN` saturates at `usize::MAX` where 2^32 does not fit.
+- `DecodeErr::Unsupported` is new; see the limit below.
 - A size assertion on `Splinter` applies to 64-bit targets only.
+- Tests for all of this, and the type changes `u64` lengths need in the
+  existing tests. One size table is compared on 64-bit targets only, because
+  its random generator draws `usize` indexes.
 - `Cargo.toml`: the example and bench targets are removed (their sources are
-  not vendored).
+  not vendored) with the `criterion` dev-dependency, and `proptest` is used
+  without its default features, which do not build for wasm.
 
-**On 64-bit targets** the patched crate behaves exactly as the release: every
-change is behind `target_pointer_width` or evaluates to the upstream value.
+**The encoding is unchanged.** The encoder chooses the same representation and
+writes the same bytes on 64-bit targets as the release, and on 32-bit targets
+the same bytes as on 64-bit ones, for the full `u32` range. The smoke test's
+`splinter_xcheck` compares the two.
 
-**Limit on 32-bit targets:** the top-level length is 2^32, which a 32-bit
-`usize` cannot hold, so `MAX_LEN` is 2^32 - 1 there. A set is correct only
-while it holds at most 2^32 - 2 values. Beyond that:
+**Limit on 32-bit targets:** there is no top-level bitmap, because `bitvec`
+cannot address its 2^32 bits. The encoder picks one (512 MiB) only for a set
+of more than about 134 million values that are scattered over the whole range.
+A 32-bit target stores such a set as a tree instead, which every target
+reads, and refuses to decode the bitmap with `DecodeErr::Unsupported`. A page
+set fetched from a remote is capped at about 7.4 million pages on every
+target, so no commit can hold one.
 
-- a set of exactly 2^32 - 1 values has a cardinality equal to the saturated
-  `MAX_LEN` and is turned into `Full` (all 2^32 values) when optimized;
-- a `Full` top-level partition iterates `0..u32::MAX`, omitting `u32::MAX`;
-- the cardinality of all 2^32 values overflows `usize`.
-
-These three are silent: the result is a different set, not an error.
-Separately, `optimize` on a top-level set of about 2^30 or more values
-overflows its size estimates (`cardinality * 4 + 5` as `usize`). With overflow checks (debug
-builds) that panics. Without them the estimate wraps; the set's contents are
-not affected by which representation is chosen, but that case has not been
-tested here. Building, encoding, decoding and querying such a set without
-`optimize` works and is covered by `splinter_xcheck`.
-
-Fixing this properly means making lengths, cardinalities and size estimates
-`u64` throughout the crate, including its public traits
-(`PartitionRead::cardinality` returns `usize`), which is an upstream change,
-not a patch. Graft instead keeps its page sets
-inside the limit on such targets: a page set never holds index 0, and on
-32-bit targets `graft::core::pageset` also refuses index `u32::MAX`, so a
-page set holds at most 2^32 - 2 values. A page set fetched from a remote is
-further capped at about 7.4 million pages on every target. Within the limit
-the 32-bit and 64-bit builds produce the same bytes; the smoke test's
-`splinter_xcheck` compares them.
+**Tests:** `vendor/test-vendored.sh splinter-rs --features testutil` runs the
+crate's own suite. For wasm, set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime
+run"` and add `--lib --release --target wasm32-wasip1`.
 
 **Removed from the vendored copy** (not needed to build, and not required by
 the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,

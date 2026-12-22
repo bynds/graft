@@ -94,12 +94,13 @@ impl<L: Level> LevelSetGen<L> {
     }
 
     pub fn linear(&mut self, count: usize) -> Vec<L::Value> {
-        assert!(count <= L::MAX_LEN, "count must be less than L::MAX_LEN");
+        assert!(count as u64 <= L::MAX_LEN, "count must be less than L::MAX_LEN");
         (0..count).map(|i| L::Value::truncate_from(i)).collect()
     }
 
     pub fn random(&mut self, len: usize) -> Vec<L::Value> {
-        index::sample(&mut self.rng(), L::MAX_LEN, len)
+        let max = usize::try_from(L::MAX_LEN).unwrap_or(usize::MAX);
+        index::sample(&mut self.rng(), max, len)
             .into_iter()
             .map(L::Value::truncate_from)
             .sorted()
@@ -125,7 +126,7 @@ impl<L: Level> LevelSetGen<L> {
         }
         // Allow worst-case growth of ~2 per step to avoid overflow.
         let max_start =
-            (L::MAX_LEN - 1).saturating_sub(2usize.saturating_mul(len.saturating_sub(1)));
+            (L::MAX_LEN as usize - 1).saturating_sub(2usize.saturating_mul(len.saturating_sub(1)));
         let mut cur = rng.random_range(0..=max_start);
         out.push(L::Value::truncate_from(cur));
 
@@ -155,7 +156,7 @@ where
     S: PartitionRead<L> + Debug,
 {
     assert_eq!(splinter.is_empty(), expected.is_empty(), "is_empty");
-    assert_eq!(splinter.cardinality(), expected.len(), "cardinality");
+    assert_eq!(splinter.cardinality(), expected.len() as u64, "cardinality");
     assert_eq!(splinter.last(), expected.last().copied(), "last");
 
     for &exp in expected {
@@ -171,7 +172,7 @@ where
     }
 
     let iter = splinter.iter();
-    assert_eq!(iter.size_hint().0, splinter.cardinality());
+    assert_eq!(iter.size_hint().0, splinter.cardinality() as usize);
     assert_equal(splinter.iter(), expected.iter().copied());
 
     if splinter.is_empty() {

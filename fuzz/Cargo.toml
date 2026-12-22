@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 graft = { path = "../crates/graft", features = ["fuzzing"] }
+splinter-rs = "0.12.1"
 
 # Not a member of the repository workspace: cargo-fuzz builds this crate on
 # its own with a nightly toolchain and sanitizer flags.
@@ -26,6 +27,13 @@ bench = false
 [[bin]]
 name = "decode_pageset"
 path = "fuzz_targets/decode_pageset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pageset_model"
+path = "fuzz_targets/pageset_model.rs"
 test = false
 doc = false
 bench = false

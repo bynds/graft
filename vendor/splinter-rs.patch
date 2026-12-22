@@ -32,6 +32,218 @@
  [dependencies.assert_matches]
  version = "1.5.0"
  
+@@ -82,9 +70,13 @@
+ [dependencies.num]
+ version = "0.4"
+ 
++# Without the default "fork" and "timeout" features, which do not build for
++# wasm32-wasip1.
+ [dependencies.proptest]
+ version = "1.7.0"
+ optional = true
++default-features = false
++features = ["std", "bit-set"]
+ 
+ [dependencies.rand]
+ version = "0.10"
+@@ -107,9 +99,6 @@
+ version = "0.8"
+ features = ["derive"]
+ 
+-[dev-dependencies.criterion]
+-version = "=0.8.2"
+-
+ [dev-dependencies.lz4]
+ version = "=1.28.1"
+ 
+--- a/splinter-rs/src/codec.rs
++++ b/splinter-rs/src/codec.rs
+@@ -83,6 +83,13 @@
+     #[error("invalid checksum")]
+     Checksum,
+ 
++    /// The data uses a representation that this target cannot address.
++    ///
++    /// Only a top-level bitmap (512 MiB) on a 32-bit target does. The encoder
++    /// chooses it for a set of more than about 134 million scattered values.
++    #[error("splinter is too large for this target")]
++    Unsupported,
++
+     /// The buffer contains data from the incompatible Splinter V1 format.
+     ///
+     /// This version of splinter-rs can only decode V2 format data. To decode
+@@ -163,7 +170,7 @@
+             setgen.runs(4096, 0.2),
+             setgen.runs(4096, 0.5),
+             setgen.runs(4096, 0.9),
+-            (0..Low::MAX_LEN)
++            (0..Low::MAX_LEN as usize)
+                 .map(|v| <Low as Level>::Value::truncate_from(v))
+                 .collect_vec(),
+         ];
+@@ -318,6 +325,162 @@
+         assert_error!(PartitionRef::<Block>::from_suffix(&buf), DecodeErr::Length);
+     }
+ 
++    /// Decodes a Low partition from a body and checks every read against the
++    /// iterator if it is accepted. Returns whether it was.
++    fn check_untrusted(data: &[u8]) -> bool {
++        let Ok(cardinality) = PartitionRef::<Low>::validate(data) else {
++            return false;
++        };
++        let partition = PartitionRef::<Low>::from_suffix(data).unwrap();
++        let values = partition.iter().collect_vec();
++        assert_eq!(values.len() as u64, cardinality);
++        assert!(values.is_sorted_by(|a, b| a < b), "not sorted and unique");
++        if !values.is_empty() {
++            test_partition_read(&partition, &values);
++        }
++        let owned = crate::partition::Partition::<Low>::from(&partition);
++        itertools::assert_equal(owned.iter(), values);
++        true
++    }
++
++    #[test]
++    fn test_validate_rejects_malformed_partitions() {
++        let valid_tree = [
++            0x01, 0x02, 0x01, 0x03, // Vec child {1, 2}
++            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x05,
++        ];
++        assert!(check_untrusted(&valid_tree));
++        let cases: &[(&str, &[u8])] = &[
++            ("no kind", &[]),
++            ("unknown kind", &[9]),
++            ("unused bytes before a full partition", &[0, 1]),
++            ("vec without length", &[0, 3]),
++            ("vec not sorted", &[0, 2, 0, 1, 0, 1, 3]),
++            ("vec with a duplicate", &[0, 2, 0, 2, 0, 1, 3]),
++            ("unused byte before a vec", &[7, 0, 2, 0, 0, 3]),
++            ("run ends before it starts", &[0, 2, 0, 1, 0, 0, 4]),
++            ("runs overlap", &[0, 1, 0, 5, 0, 5, 0, 9, 0, 1, 4]),
++            ("runs adjacent", &[0, 1, 0, 4, 0, 5, 0, 9, 0, 1, 4]),
++            ("runs not sorted", &[0, 8, 0, 9, 0, 1, 0, 2, 0, 1, 4]),
++            ("run at the maximum followed by another", &[0, 8, 255, 255, 0, 1, 0, 2, 0, 1, 4]),
++            ("offset past the children", &[1, 2, 1, 3, 0, 5, 0, 1, 0, 0, 5]),
++            ("last child does not end the children", &[1, 2, 1, 3, 0, 1, 0, 1, 0, 0, 5]),
++            ("wrong cardinality", &[1, 2, 1, 3, 0, 0, 0, 2, 0, 0, 5]),
++            ("empty child", &[0, 0, 0, 0, 0, 0, 0, 5]),
++            ("unused byte before the children", &[9, 1, 2, 1, 3, 0, 0, 0, 1, 0, 0, 5]),
++            (
++                "children share bytes",
++                &[1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 1, 5],
++            ),
++            (
++                "duplicate segment",
++                &[1, 0, 3, 1, 0, 3, 0, 3, 0, 0, 0, 0, 0, 1, 1, 1, 1, 5],
++            ),
++            ("tree below the lowest level", &[1, 0, 3, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 5]),
++        ];
++        for (name, data) in cases {
++            assert!(!check_untrusted(data), "{name}: accepted");
++        }
++        // a bitmap without a value, alone and as a child
++        let mut bitmap = vec![0; Low::MAX_LEN as usize / 8];
++        bitmap.push(PartitionKind::Bitmap as u8);
++        assert!(!check_untrusted(&bitmap));
++    }
++
++    /// A tree with 33 to 255 children stores its segments as a bitmap, which
++    /// must have one bit for each child.
++    #[test]
++    fn test_validate_checks_segment_bitmap() {
++        let set = (0..40u16).map(|segment| segment << 8).collect_vec();
++        let buf = mkpartition_buf::<Low>(PartitionKind::Tree, &set);
++        assert!(check_untrusted(&buf));
++        let bitmap = buf.len() - 2 - 32;
++        for (mask, name) in [(0x02, "bit removed"), (0x100 >> 1, "bit removed")] {
++            let mut corrupt = buf.to_vec();
++            corrupt[bitmap] ^= mask as u8;
++            assert!(!check_untrusted(&corrupt), "{name}");
++        }
++        let mut corrupt = buf.to_vec();
++        corrupt[bitmap + 31] ^= 0x80;
++        assert!(!check_untrusted(&corrupt), "bit added");
++    }
++
++    #[test]
++    fn test_from_bytes_validates_nested_partitions() {
++        // a High tree of one Mid run whose end is before its start
++        let body = [
++            0, 0, 9, 0, 0, 1, 0, 0, 0, 4, // child
++            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5,
++        ];
++        assert_error!(
++            SplinterRef::from_bytes(mksplinter_manual(&body)),
++            DecodeErr::Validity
++        );
++        // a length of 2^32 elements must not wrap on 32-bit targets
++        for kind in [PartitionKind::Vec, PartitionKind::Run] {
++            let body = [1, 2, 3, 4, 0xff, 0xff, 0xff, 0xff, kind as u8];
++            assert_error!(
++                SplinterRef::from_bytes(mksplinter_manual(&body)),
++                DecodeErr::Length
++            );
++        }
++    }
++
++    proptest! {
++        /// Every representation the encoder can produce passes validation.
++        #[test]
++        fn test_validate_accepts_encoded_proptest(
++            values in proptest::collection::btree_set(proptest::num::u16::ANY, 1..600),
++            runs in proptest::collection::vec((0u16..60000, 1u16..3000), 0..4),
++            optimize: bool,
++        ) {
++            let set = values
++                .into_iter()
++                .chain(runs.iter().flat_map(|&(start, len)| start..start + len))
++                .sorted()
++                .dedup()
++                .collect_vec();
++            for kind in [
++                PartitionKind::Bitmap,
++                PartitionKind::Vec,
++                PartitionKind::Run,
++                PartitionKind::Tree,
++            ] {
++                let mut partition = mkpartition::<Low>(kind, &set);
++                if optimize {
++                    partition.optimize();
++                }
++                let buf = partition.encode_to_bytes();
++                assert_eq!(PartitionRef::<Low>::validate(&buf).unwrap(), set.len() as u64);
++            }
++        }
++
++        /// Whatever is done to the bytes, a partition is refused or behaves
++        /// as the set its iterator yields.
++        #[test]
++        fn test_validate_mutated_proptest(
++            values in proptest::collection::btree_set(0u16..5000, 1..200),
++            kind in 0usize..3,
++            edits in proptest::collection::vec(
++                (proptest::num::usize::ANY, proptest::num::u8::ANY, 0u8..3), 1..4),
++        ) {
++            let kind = [PartitionKind::Vec, PartitionKind::Run, PartitionKind::Tree][kind];
++            let set = values.into_iter().collect_vec();
++            let mut buf = mkpartition_buf::<Low>(kind, &set).to_vec();
++            for (at, byte, action) in edits {
++                // favour the end, where the lengths and the index are
++                let at = buf.len() - 1 - (at % buf.len().min(64 + at % buf.len()).max(1));
++                match action {
++                    0 => buf[at] = byte,
++                    1 => buf[at] = buf[at].wrapping_add(1),
++                    _ if buf.len() > 1 => drop(buf.remove(at)),
++                    _ => {}
++                }
++            }
++            check_untrusted(&buf);
++        }
++    }
++
+     #[test]
+     fn test_vec_byteorder() {
+         let buf = mkpartition_buf::<Low>(PartitionKind::Vec, &[0x01_00, 0x02_00]);
 --- a/splinter-rs/src/codec/encoder.rs
 +++ b/splinter-rs/src/codec/encoder.rs
 @@ -62,7 +62,7 @@
@@ -42,6 +254,15 @@
 +    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
          self.put_bitmap_raw(bitmap);
      }
+ 
+@@ -90,7 +90,7 @@
+     pub(crate) fn put_tree_index<L: Level>(&mut self, tree_index_builder: TreeIndexBuilder<L>) {
+         let (num_children, segments, offsets, cardinalities) = tree_index_builder.build();
+         assert!(
+-            num_children > 0 && num_children <= Block::MAX_LEN,
++            num_children > 0 && num_children as u64 <= Block::MAX_LEN,
+             "num_children out of range"
+         );
  
 @@ -131,10 +131,13 @@
          self.put_slice(L::ValueUnaligned::from(v).as_bytes());
@@ -58,38 +279,753 @@
          self.put_slice(raw.as_bytes());
      }
  
+--- a/splinter-rs/src/codec/partition_ref.rs
++++ b/splinter-rs/src/codec/partition_ref.rs
+@@ -10,13 +10,30 @@
+     partition::{Partition, bitmap::BitmapPartition, vec::VecPartition},
+     partition_kind::PartitionKind,
+     traits::TruncateFrom,
+-    util::{RangeExt, RangeIter},
++    util::{RangeExt, RangeIter, from_u64, to_u64},
+ };
+ 
+-pub(super) fn decode_len_from_suffix<L: Level>(data: &[u8]) -> Result<(&[u8], usize), DecodeErr> {
++/// Reads a length. It is a `u64` because the top level stores lengths of up to
++/// 2^32, which a 32-bit `usize` cannot represent.
++pub(super) fn decode_len_from_suffix<L: Level>(data: &[u8]) -> Result<(&[u8], u64), DecodeErr> {
+     let (data, len) = L::ValueUnaligned::try_read_from_suffix(data)?;
+     // length is decremented when stored
+-    Ok((data, len.into().as_() + 1))
++    Ok((data, to_u64(len.into()) + 1))
++}
++
++/// Splits the last `count` elements of `element_size` bytes off `data`.
++/// Returns them with their number, which is known to fit in a `usize`.
++pub(super) fn split_elements(
++    data: &[u8],
++    count: u64,
++    element_size: usize,
++) -> Result<(&[u8], usize), DecodeErr> {
++    // at most 2^32 elements of 8 bytes, so this cannot overflow
++    let bytes = count * element_size as u64;
++    if (data.len() as u64) < bytes {
++        return Err(DecodeErr::Length);
++    }
++    Ok((&data[data.len() - bytes as usize..], count as usize))
+ }
+ 
+ #[derive(Debug, Clone, Eq)]
+@@ -35,6 +52,9 @@
+             PartitionKind::Empty => Ok(Self::Empty),
+             PartitionKind::Full => Ok(Self::Full),
+             PartitionKind::Bitmap => {
++                if !BitmapPartition::<L>::SUPPORTED {
++                    return Err(DecodeErr::Unsupported);
++                }
+                 let bytes = BitmapPartition::<L>::ENCODED_SIZE;
+                 DecodeErr::ensure_bytes_available(data, bytes)?;
+                 let range = (data.len() - bytes)..data.len();
+@@ -44,11 +64,9 @@
+             }
+             PartitionKind::Vec => {
+                 let (data, len) = decode_len_from_suffix::<L>(data)?;
+-                let bytes = len * size_of::<L::ValueUnaligned>();
+-                DecodeErr::ensure_bytes_available(data, bytes)?;
+-                let range = (data.len() - bytes)..data.len();
++                let (values, len) = split_elements(data, len, size_of::<L::ValueUnaligned>())?;
+                 Ok(Self::Vec {
+-                    values: <[L::ValueUnaligned]>::ref_from_bytes_with_elems(&data[range], len)?,
++                    values: <[L::ValueUnaligned]>::ref_from_bytes_with_elems(values, len)?,
+                 })
+             }
+             PartitionKind::Run => Ok(Self::Run { runs: RunsRef::from_suffix(data)? }),
+@@ -56,6 +74,27 @@
+         }
+     }
+ 
++    /// Checks that the values are sorted, unique and present, and that the
++    /// partition fills `data` (which ends before its kind byte) exactly.
++    /// Returns the cardinality.
++    fn validate(&self, data: &[u8]) -> Result<u64, DecodeErr> {
++        let len_size = size_of::<L::ValueUnaligned>();
++        let (consumed, valid) = match self {
++            Self::Empty | Self::Full => (0, true),
++            Self::Bitmap { bitmap } => (BitmapPartition::<L>::ENCODED_SIZE, bitmap.any()),
++            Self::Vec { values } => (
++                size_of_val(*values) + len_size,
++                values.is_sorted_by(|a, b| a < b),
++            ),
++            Self::Run { runs } => (runs.runs_size() + len_size, runs.is_valid()),
++        };
++        if valid && consumed == data.len() {
++            Ok(self.cardinality())
++        } else {
++            Err(DecodeErr::Validity)
++        }
++    }
++
+     #[cfg(test)]
+     pub fn kind(&self) -> PartitionKind {
+         match self {
+@@ -105,12 +144,12 @@
+ }
+ 
+ impl<'a, L: Level> PartitionRead<L> for NonRecursivePartitionRef<'a, L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         match self {
+             Self::Empty => 0,
+             Self::Full => L::MAX_LEN,
+-            Self::Bitmap { bitmap } => bitmap.count_ones(),
+-            Self::Vec { values } => values.len(),
++            Self::Bitmap { bitmap } => bitmap.count_ones() as u64,
++            Self::Vec { values } => values.len() as u64,
+             Self::Run { runs } => runs.cardinality(),
+         }
+     }
+@@ -135,44 +174,51 @@
+         }
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         match self {
+             Self::Empty => None,
+-            Self::Full => Some(value.as_()),
++            Self::Full => Some(to_u64(value)),
+             Self::Bitmap { bitmap } => {
+                 let contains = *bitmap.get(value.as_()).unwrap();
+                 contains.then(|| {
+                     let prefix = bitmap.get(0..value.as_());
+-                    prefix.unwrap().count_ones()
++                    prefix.unwrap().count_ones() as u64
+                 })
+             }
+-            Self::Vec { values } => values.binary_search(&value.into()).ok(),
++            Self::Vec { values } => {
++                values.binary_search(&value.into()).ok().map(|i| i as u64)
++            }
+             Self::Run { runs } => runs.position(value),
+         }
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         match self {
+             Self::Empty => 0,
+-            Self::Full => value.as_() + 1,
++            Self::Full => to_u64(value) + 1,
+             Self::Bitmap { bitmap } => {
+                 let prefix = bitmap.get(0..=value.as_());
+-                prefix.unwrap().count_ones()
++                prefix.unwrap().count_ones() as u64
+             }
+             Self::Vec { values } => match values.binary_search(&value.into()) {
+-                Ok(index) => index + 1,
+-                Err(index) => index,
++                Ok(index) => index as u64 + 1,
++                Err(index) => index as u64,
+             },
+             Self::Run { runs } => runs.rank(value),
+         }
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
++    fn select(&self, idx: u64) -> Option<L::Value> {
+         match self {
+             Self::Empty => None,
+-            Self::Full => (idx < L::MAX_LEN).then(|| L::Value::truncate_from(idx)),
+-            Self::Bitmap { bitmap } => bitmap.iter_ones().nth(idx).map(L::Value::truncate_from),
+-            Self::Vec { values } => values.get(idx).map(|&v| v.into()),
++            Self::Full => (idx < L::MAX_LEN).then(|| from_u64(idx)),
++            Self::Bitmap { bitmap } => {
++                let idx = usize::try_from(idx).ok()?;
++                bitmap.iter_ones().nth(idx).map(L::Value::truncate_from)
++            }
++            Self::Vec { values } => {
++                values.get(usize::try_from(idx).ok()?).map(|&v| v.into())
++            }
+             Self::Run { runs } => runs.select(idx),
+         }
+     }
+@@ -190,7 +236,7 @@
+     fn iter(&self) -> impl Iterator<Item = L::Value> {
+         match self {
+             Self::Empty => Iter::Empty(std::iter::empty()),
+-            Self::Full => Iter::Full((0..L::MAX_LEN).map(L::Value::truncate_from)),
++            Self::Full => Iter::Full((0..L::MAX_LEN).map(from_u64)),
+             Self::Bitmap { bitmap } => {
+                 Iter::Bitmap(bitmap.iter_ones().map(L::Value::truncate_from))
+             }
+@@ -328,6 +374,23 @@
+         }
+     }
+ 
++    /// Decodes the partition stored in all of `data` and validates it
++    /// recursively, in time linear in the size of `data`. No read of a
++    /// partition that passes panics, and every read of it agrees with its
++    /// iterator. Returns its cardinality.
++    ///
++    /// Accepts everything the encoder produces, including representations
++    /// that are not the smallest one.
++    pub(crate) fn validate(data: &'a [u8]) -> Result<u64, DecodeErr> {
++        let partition = Self::from_suffix(data)?;
++        let body = &data[..data.len() - size_of::<PartitionKind>()];
++        match partition {
++            Self::NonRecursive(p) => p.validate(body),
++            Self::Tree(p) if L::ALLOW_TREE => p.validate(),
++            Self::Tree(_) => Err(DecodeErr::Validity),
++        }
++    }
++
+     #[cfg(test)]
+     pub fn kind(&self) -> PartitionKind {
+         match self {
+@@ -338,7 +401,7 @@
+ }
+ 
+ impl<'a, L: Level> PartitionRead<L> for PartitionRef<'a, L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         match self {
+             Self::NonRecursive(p) => p.cardinality(),
+             Self::Tree(p) => p.cardinality(),
+@@ -359,21 +422,21 @@
+         }
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         match self {
+             Self::NonRecursive(p) => p.position(value),
+             Self::Tree(p) => p.position(value),
+         }
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         match self {
+             Self::NonRecursive(p) => p.rank(value),
+             Self::Tree(p) => p.rank(value),
+         }
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
++    fn select(&self, idx: u64) -> Option<L::Value> {
+         match self {
+             Self::NonRecursive(p) => p.select(idx),
+             Self::Tree(p) => p.select(idx),
+@@ -432,7 +495,7 @@
+     fn into_iter(self) -> Self::IntoIter {
+         match self {
+             Self::Empty => Box::new(std::iter::empty()),
+-            Self::Full => Box::new((0..L::MAX_LEN).map(L::Value::truncate_from)),
++            Self::Full => Box::new((0..L::MAX_LEN).map(from_u64)),
+             Self::Bitmap { bitmap } => Box::new(bitmap.iter_ones().map(L::Value::truncate_from)),
+             Self::Vec { values } => Box::new(values.iter().map(|&v| v.into())),
+             Self::Run { runs } => Box::new(runs.into_iter()),
+--- a/splinter-rs/src/codec/runs_ref.rs
++++ b/splinter-rs/src/codec/runs_ref.rs
+@@ -5,10 +5,10 @@
+ 
+ use crate::{
+     PartitionRead,
+-    codec::{DecodeErr, partition_ref::decode_len_from_suffix},
++    codec::{DecodeErr, partition_ref::{decode_len_from_suffix, split_elements}},
+     level::Level,
+     partition::run::{Run, run_position, run_rank, run_select},
+-    util::IteratorExt,
++    util::{IteratorExt, to_u64},
+ };
+ 
+ #[derive(Debug, Clone, Eq)]
+@@ -19,14 +19,28 @@
+ impl<'a, L: Level> RunsRef<'a, L> {
+     pub(super) fn from_suffix(data: &'a [u8]) -> Result<Self, DecodeErr> {
+         let (data, runs) = decode_len_from_suffix::<L>(data)?;
+-        let bytes = runs * size_of::<L::ValueUnaligned>() * 2;
+-        DecodeErr::ensure_bytes_available(data, bytes)?;
+-        let range = (data.len() - bytes)..data.len();
++        let (runs, _) = split_elements(data, runs, size_of::<EncodedRun<L>>())?;
+         Ok(Self {
+-            runs: <[EncodedRun<L>]>::ref_from_bytes(&data[range])?,
++            runs: <[EncodedRun<L>]>::ref_from_bytes(runs)?,
+         })
+     }
+ 
++    /// The encoded size of the runs, without their length
++    pub(super) fn runs_size(&self) -> usize {
++        size_of_val(self.runs)
++    }
++
++    /// Whether every run is ordered, and the runs are sorted with a gap
++    /// between each two. The encoder merges adjacent runs, and
++    /// `contains_all` relies on it.
++    pub(super) fn is_valid(&self) -> bool {
++        self.ranges().all(|run| run.start() <= run.end())
++            && self
++                .runs
++                .windows(2)
++                .all(|w| to_u64(w[0].end.into()) + 1 < to_u64(w[1].start.into()))
++    }
++
+     pub fn ranges(&self) -> RangesIter<'_, L> {
+         RangesIter { inner: self.runs.iter() }
+     }
+@@ -40,7 +54,7 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for RunsRef<'_, L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         self.ranges().map(|run| run.len()).sum()
+     }
+ 
+@@ -53,15 +67,15 @@
+         self.ranges().any(|run| run.contains(&value))
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         run_position(self.ranges(), value)
+     }
+ 
+-    fn rank(&self, value: <L as Level>::Value) -> usize {
++    fn rank(&self, value: <L as Level>::Value) -> u64 {
+         run_rank(self.ranges(), value)
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<<L as Level>::Value> {
++    fn select(&self, idx: u64) -> Option<<L as Level>::Value> {
+         run_select(self.ranges(), idx)
+     }
+ 
+--- a/splinter-rs/src/codec/tree_ref.rs
++++ b/splinter-rs/src/codec/tree_ref.rs
+@@ -13,7 +13,7 @@
+     partition_kind::PartitionKind,
+     segment::{Segment, SplitSegment},
+     traits::TruncateFrom,
+-    util::{IteratorExt, RangeExt},
++    util::{IteratorExt, RangeExt, from_u64, to_u64},
+ };
+ 
+ #[derive(Debug, Clone, Eq)]
+@@ -27,11 +27,9 @@
+ 
+ impl<'a, L: Level> TreeRef<'a, L> {
+     pub(super) fn from_suffix(data: &'a [u8]) -> Result<Self, DecodeErr> {
++        // in 1..=256: lengths are stored decremented in one byte
+         let (data, num_children) = decode_len_from_suffix::<Block>(data)?;
+-        assert_ne!(
+-            num_children, 0,
+-            "BUG: encoded tree partition with 0 children"
+-        );
++        let num_children = num_children as usize;
+ 
+         let (segments_size, segments_kind) =
+             TreeIndexBuilder::<L>::pick_segments_store(num_children);
+@@ -69,6 +67,45 @@
+         })
+     }
+ 
++    /// Validates a tree that was decoded from exactly the bytes that hold it:
++    /// the segments are sorted and match the number of children, the children
++    /// fill the space before the index in order and without gaps or overlap,
++    /// each is valid and not empty, and the cumulative cardinalities agree
++    /// with them. Returns the cardinality.
++    pub(super) fn validate(&self) -> Result<u64, DecodeErr> {
++        let segments_valid = match &self.segments {
++            NonRecursivePartitionRef::Vec { values } => values.is_sorted_by(|a, b| a < b),
++            segments => segments.cardinality() == self.num_children as u64,
++        };
++        if !segments_valid {
++            return Err(DecodeErr::Validity);
++        }
++
++        let mut start = 0;
++        let mut cardinality = 0u64;
++        for (offset, cumulative) in self.offsets.iter().zip(self.cumulative_cardinalities) {
++            // offsets are relative to the end of the children
++            let relative: usize = (*offset).into().as_();
++            let child = self
++                .children
++                .len()
++                .checked_sub(relative)
++                .and_then(|end| self.children.get(start..end))
++                .ok_or(DecodeErr::Validity)?;
++            let child_cardinality = PartitionRef::<L::LevelDown>::validate(child)?;
++            cardinality += child_cardinality;
++            // stored decremented, like lengths
++            if child_cardinality == 0 || to_u64((*cumulative).into()) + 1 != cardinality {
++                return Err(DecodeErr::Validity);
++            }
++            start += child.len();
++        }
++        if start != self.children.len() {
++            return Err(DecodeErr::Validity);
++        }
++        Ok(cardinality)
++    }
++
+     fn load_child(&self, idx: usize) -> PartitionRef<'a, L::LevelDown> {
+         let relative_offset: usize = self.offsets[idx].into().as_();
+         let offset = self.children.len() - relative_offset;
+@@ -77,13 +114,12 @@
+ 
+     /// Returns the cumulative cardinality before the given index (sum of all children < idx)
+     #[inline]
+-    fn prefix_cardinality(&self, idx: usize) -> usize {
++    fn prefix_cardinality(&self, idx: usize) -> u64 {
+         if idx == 0 {
+             0
+         } else {
+             // Add 1 since we store cumulative - 1 to avoid overflow
+-            let encoded: usize = self.cumulative_cardinalities[idx - 1].into().as_();
+-            encoded + 1
++            to_u64(self.cumulative_cardinalities[idx - 1].into()) + 1
+         }
+     }
+ 
+@@ -91,7 +127,7 @@
+         &self,
+         segment: Segment,
+     ) -> Option<PartitionRef<'a, L::LevelDown>> {
+-        self.segments.position(segment).map(|p| self.load_child(p))
++        self.segments.position(segment).map(|p| self.load_child(p as usize))
+     }
+ 
+     pub(crate) fn segments(&self) -> impl Iterator<Item = Segment> {
+@@ -104,15 +140,12 @@
+ }
+ 
+ impl<'a, L: Level> PartitionRead<L> for TreeRef<'a, L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         if self.num_children == 0 {
+             0
+         } else {
+             // Add 1 since we store cumulative - 1 to avoid overflow
+-            let encoded: usize = self.cumulative_cardinalities[self.num_children - 1]
+-                .into()
+-                .as_();
+-            encoded + 1
++            to_u64(self.cumulative_cardinalities[self.num_children - 1].into()) + 1
+         }
+     }
+ 
+@@ -129,11 +162,11 @@
+         }
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         let (segment, value) = value.split();
+ 
+         // First find the index of the segment and check if value is in the child
+-        let idx = self.segments.position(segment)?;
++        let idx = self.segments.position(segment)? as usize;
+         let child = self.load_child(idx);
+         let child_pos = child.position(value)?;
+ 
+@@ -141,23 +174,24 @@
+         Some(self.prefix_cardinality(idx) + child_pos)
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         let (segment, value) = value.split();
+         match self.segments.position(segment) {
+             Some(idx) => {
++                let idx = idx as usize;
+                 // Segment exists: O(1) prefix cardinality + rank within child
+                 let child = self.load_child(idx);
+                 self.prefix_cardinality(idx) + child.rank(value)
+             }
+             None => {
+                 // Segment doesn't exist: return cardinality of all segments < target
+-                let count_less = self.segments.rank(segment);
++                let count_less = self.segments.rank(segment) as usize;
+                 self.prefix_cardinality(count_less)
+             }
+         }
+     }
+ 
+-    fn select(&self, n: usize) -> Option<L::Value> {
++    fn select(&self, n: u64) -> Option<L::Value> {
+         if n >= self.cardinality() {
+             return None;
+         }
+@@ -165,13 +199,10 @@
+         // Binary search to find the child containing position n
+         // We're looking for the first index where cumulative_cardinalities[idx] > n
+         // Since we store cumulative - 1, we compare encoded < n (equivalent to cumulative - 1 < n, i.e., cumulative <= n)
+-        let idx = self.cumulative_cardinalities.partition_point(|c| {
+-            let c: usize = (*c).into().as_();
+-            c < n
+-        });
++        let idx = self.cumulative_cardinalities.partition_point(|c| to_u64((*c).into()) < n);
+ 
+         let prefix = self.prefix_cardinality(idx);
+-        let segment = self.segments.select(idx)?;
++        let segment = self.segments.select(idx as u64)?;
+         let child = self.load_child(idx);
+         child
+             .select(n - prefix)
+@@ -300,7 +331,7 @@
+ pub struct TreeIndexBuilder<L: Level> {
+     segments: Partition<Block>,
+     offsets: Vec<usize>,
+-    cumulative_cardinalities: Vec<usize>,
++    cumulative_cardinalities: Vec<u64>,
+     _marker: PhantomData<L>,
+ }
+ 
+@@ -333,7 +364,7 @@
+ 
+     /// Calculate the encoded size and partition kind for the segments store
+     const fn pick_segments_store(num_children: usize) -> (usize, PartitionKind) {
+-        if num_children == Block::MAX_LEN {
++        if num_children as u64 == Block::MAX_LEN {
+             (0, PartitionKind::Full)
+         } else {
+             let as_bmp = BitmapPartition::<Block>::ENCODED_SIZE;
+@@ -345,7 +376,7 @@
+         }
+     }
+ 
+-    pub fn push(&mut self, segment: Segment, offset: usize, cardinality: usize) {
++    pub fn push(&mut self, segment: Segment, offset: usize, cardinality: u64) {
+         debug_assert_ne!(
+             cardinality, 0,
+             "BUG: tree children must have cardinality > 0"
+@@ -383,7 +414,7 @@
+         let offsets = self.offsets.into_iter().map(move |offset| {
+             let relative = last_offset - offset;
+             assert!(
+-                relative < L::MAX_LEN,
++                (relative as u64) < L::MAX_LEN,
+                 "tree child data too large to encode offsets at this level"
+             );
+             L::Value::truncate_from(relative)
+@@ -393,7 +424,7 @@
+         let cardinalities = self
+             .cumulative_cardinalities
+             .into_iter()
+-            .map(|c| L::Value::truncate_from(c - 1));
++            .map(|c| from_u64::<L::Value>(c - 1));
+         (num_children, self.segments, offsets, cardinalities)
+     }
+ }
+--- a/splinter-rs/src/cow.rs
++++ b/splinter-rs/src/cow.rs
+@@ -295,7 +295,7 @@
+ }
+ 
+ impl<B: Deref<Target = [u8]>> PartitionRead<High> for CowSplinter<B> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         match self {
+             CowSplinter::Ref(splinter_ref) => splinter_ref.cardinality(),
+             CowSplinter::Owned(splinter) => splinter.cardinality(),
+@@ -316,21 +316,21 @@
+         }
+     }
+ 
+-    fn position(&self, value: u32) -> Option<usize> {
++    fn position(&self, value: u32) -> Option<u64> {
+         match self {
+             CowSplinter::Ref(splinter_ref) => splinter_ref.position(value),
+             CowSplinter::Owned(splinter) => splinter.position(value),
+         }
+     }
+ 
+-    fn rank(&self, value: u32) -> usize {
++    fn rank(&self, value: u32) -> u64 {
+         match self {
+             CowSplinter::Ref(splinter_ref) => splinter_ref.rank(value),
+             CowSplinter::Owned(splinter) => splinter.rank(value),
+         }
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<u32> {
++    fn select(&self, idx: u64) -> Option<u32> {
+         match self {
+             CowSplinter::Ref(splinter_ref) => splinter_ref.select(idx),
+             CowSplinter::Owned(splinter) => splinter.select(idx),
 --- a/splinter-rs/src/level.rs
 +++ b/splinter-rs/src/level.rs
-@@ -77,7 +77,25 @@
+@@ -77,7 +77,9 @@
          + Copy;
  
      const BITS: usize;
 -    const MAX_LEN: usize = 1 << Self::BITS;
-+    /// Number of values this level can hold. On targets where `usize` is
-+    /// narrower than `BITS + 1` bits (wasm32: `High::BITS == 32`) the exact
-+    /// value, 2^32, does not fit, so it saturates at `usize::MAX` (2^32 - 1).
-+    ///
-+    /// LIMIT on such targets: a top-level set is correct only while it holds
-+    /// at most 2^32 - 2 values. With 2^32 - 1 values its cardinality equals
-+    /// this saturated constant, so optimizing it turns it into `Full`, a
-+    /// different set; a `Full` top-level partition iterates `0..u32::MAX`
-+    /// and so omits `u32::MAX`; and the cardinality of all 2^32 values
-+    /// overflows `usize`. Separately, optimizing a top-level set of about 2^30
-+    /// or more values overflows the size estimates (`cardinality * 4 + 5`), which
-+    /// panics where overflow is checked. Lower levels (16 and 8 bits) are
-+    /// exact. 64-bit targets are unaffected: there this constant is 2^32
-+    /// as upstream.
-+    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
-+        usize::MAX
-+    } else {
-+        1 << Self::BITS
-+    };
++    /// Number of values this level can hold. A `u64` because the top level
++    /// holds 2^32 values, which a 32-bit `usize` cannot represent.
++    const MAX_LEN: u64 = 1 << Self::BITS;
      const ALLOW_TREE: bool = Self::BITS > 8;
  }
  
+--- a/splinter-rs/src/never.rs
++++ b/splinter-rs/src/never.rs
+@@ -53,7 +53,7 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for Never {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         unreachable!("Never::cardinality")
+     }
+ 
+@@ -65,15 +65,15 @@
+         unreachable!("Never::contains")
+     }
+ 
+-    fn position(&self, _value: L::Value) -> Option<usize> {
++    fn position(&self, _value: L::Value) -> Option<u64> {
+         unreachable!("Never::position")
+     }
+ 
+-    fn rank(&self, _value: L::Value) -> usize {
++    fn rank(&self, _value: L::Value) -> u64 {
+         unreachable!("Never::rank")
+     }
+ 
+-    fn select(&self, _idx: usize) -> Option<L::Value> {
++    fn select(&self, _idx: u64) -> Option<L::Value> {
+         unreachable!("Never::select")
+     }
+ 
+--- a/splinter-rs/src/partition.rs
++++ b/splinter-rs/src/partition.rs
+@@ -5,7 +5,7 @@
+ 
+ use bytes::BufMut;
+ use itertools::Itertools;
+-use num::traits::{AsPrimitive, Bounded};
++use num::traits::Bounded;
+ 
+ use crate::{
+     MultiIter,
+@@ -15,8 +15,8 @@
+         bitmap::BitmapPartition, run::RunPartition, tree::TreePartition, vec::VecPartition,
+     },
+     partition_kind::PartitionKind,
+-    traits::{DefaultFull, Optimizable, PartitionRead, PartitionWrite, TruncateFrom},
+-    util::{IteratorExt, RangeExt},
++    traits::{DefaultFull, Optimizable, PartitionRead, PartitionWrite},
++    util::{IteratorExt, RangeExt, from_u64, to_u64},
+ };
+ 
+ pub mod bitmap;
+@@ -133,14 +133,14 @@
+                 if !fast && let Partition::Tree(tree) = self {
+                     // if we are already a tree, then we should only stay a tree
+                     // if we are the smallest option
+-                    tree.encoded_size() + 1
++                    tree.encoded_size() as u64 + 1
+                 } else if L::ALLOW_TREE {
+                     // switch to tree if this level prefers it and the
+                     // estimated size is the smallest option
+                     TreePartition::<L>::estimate_encoded_size(self.segments(), cardinality) + 1
+                 } else {
+                     // otherwise we don't want to be a tree
+-                    usize::MAX
++                    u64::MAX
+                 }
+             }),
+             (
+@@ -149,20 +149,20 @@
+             ),
+             (
+                 PartitionKind::Bitmap,
+-                BitmapPartition::<L>::ENCODED_SIZE + 1,
++                BitmapPartition::<L>::SIZE_ESTIMATE + 1,
+             ),
+             (
+                 PartitionKind::Run,
+                 if let Partition::Run(run) = self {
+                     // if we are already a run partition, make sure we stay there
+                     // until a more optimal choice presents itself
+-                    run.encoded_size() + 1
++                    run.encoded_size() as u64 + 1
+                 } else if fast {
+                     // if we are optimizing fast, avoid switching to run
+                     // partitions as counting runs can be slow
+-                    usize::MAX
++                    u64::MAX
+                 } else {
+-                    RunPartition::<L>::encoded_size(self.count_runs()) + 1
++                    RunPartition::<L>::encoded_size(self.count_runs()) as u64 + 1
+                 },
+             ),
+         ];
+@@ -298,7 +298,7 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for Partition<L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         match self {
+             Partition::Full => L::MAX_LEN,
+             Partition::Bitmap(partition) => partition.cardinality(),
+@@ -328,9 +328,9 @@
+         }
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         match self {
+-            Partition::Full => Some(value.as_()),
++            Partition::Full => Some(to_u64(value)),
+             Partition::Bitmap(partition) => partition.position(value),
+             Partition::Vec(partition) => partition.position(value),
+             Partition::Run(partition) => partition.position(value),
+@@ -338,9 +338,9 @@
+         }
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         match self {
+-            Partition::Full => value.as_() + 1,
++            Partition::Full => to_u64(value) + 1,
+             Partition::Bitmap(p) => p.rank(value),
+             Partition::Vec(p) => p.rank(value),
+             Partition::Run(p) => p.rank(value),
+@@ -348,9 +348,9 @@
+         }
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
++    fn select(&self, idx: u64) -> Option<L::Value> {
+         match self {
+-            Partition::Full => (idx < L::MAX_LEN).then(|| L::Value::truncate_from(idx)),
++            Partition::Full => (idx < L::MAX_LEN).then(|| from_u64(idx)),
+             Partition::Bitmap(p) => p.select(idx),
+             Partition::Vec(p) => p.select(idx),
+             Partition::Run(p) => p.select(idx),
+@@ -372,7 +372,7 @@
+         match self {
+             Partition::Full => Iter::Full(
+                 (0..L::MAX_LEN)
+-                    .map(L::Value::truncate_from)
++                    .map(from_u64)
+                     .with_size_hint(L::MAX_LEN),
+             ),
+             Partition::Bitmap(p) => Iter::Bitmap(p.iter()),
+@@ -521,7 +521,7 @@
+             setgen.runs(4096, 0.2),
+             setgen.runs(4096, 0.5),
+             setgen.runs(4096, 0.9),
+-            (0..Block::MAX_LEN)
++            (0..Block::MAX_LEN as usize)
+                 .map(|v| <Low as Level>::Value::truncate_from(v))
+                 .collect_vec(),
+         ];
 --- a/splinter-rs/src/partition/bitmap.rs
 +++ b/splinter-rs/src/partition/bitmap.rs
-@@ -25,9 +25,18 @@
+@@ -25,20 +25,49 @@
      util::RangeExt,
  };
  
@@ -105,11 +1041,45 @@
  #[derive(Clone, Eq)]
  pub struct BitmapPartition<L: Level> {
 -    bitmap: BitBox<u64, Lsb0>,
+-    cardinality: usize,
 +    bitmap: BitBox<BitmapWord, Lsb0>,
-     cardinality: usize,
++    cardinality: u64,
      _marker: std::marker::PhantomData<L>,
  }
-@@ -46,7 +55,7 @@
+ 
+ impl<L: Level> BitmapPartition<L> {
+     /// The encoded size of a `BitmapPartition`
+-    pub const ENCODED_SIZE: usize = L::MAX_LEN / 8;
++    pub const ENCODED_SIZE: usize = (L::MAX_LEN / 8) as usize;
++
++    /// Whether a bitmap of this level fits in a `BitSlice` on this target.
++    /// `bitvec` addresses at most `usize::MAX / 8` bits, so a 32-bit target
++    /// has no bitmap for the top level (2^32 bits, 512 MiB encoded).
++    pub const SUPPORTED: bool = L::MAX_LEN <= (usize::MAX >> 3) as u64;
++
++    /// The size to compare with the other representations when choosing one:
++    /// the encoded size, or a size that is never chosen where the bitmap is
++    /// not supported.
++    pub(crate) const SIZE_ESTIMATE: u64 = if Self::SUPPORTED {
++        Self::ENCODED_SIZE as u64
++    } else {
++        u64::MAX - 1
++    };
++
++    /// The number of bits in the bitmap
++    fn bit_len() -> usize {
++        assert!(Self::SUPPORTED, "bitmap is too large for this target");
++        L::MAX_LEN as usize
++    }
+ 
+     /// The number of bits associated with each `Segment` contained by this
+     /// `BitmapPartition`
+-    pub const SEGMENT_SIZE: usize = L::MAX_LEN / 256;
++    pub const SEGMENT_SIZE: usize = (L::MAX_LEN / 256) as usize;
+ 
+     #[inline]
+     pub fn count_runs(&self) -> usize {
+@@ -46,7 +75,7 @@
      }
  
      #[inline]
@@ -118,7 +1088,7 @@
          &self.bitmap
      }
  
-@@ -63,7 +72,7 @@
+@@ -63,7 +92,7 @@
  
      /// iterate over the unique segments in the bitmap along with their
      /// corresponding bitslice
@@ -127,24 +1097,441 @@
          let chunks = self.bitmap.chunks_exact(Self::SEGMENT_SIZE);
          assert!(
              chunks.remainder().is_empty(),
-@@ -77,7 +86,7 @@
+@@ -77,7 +106,7 @@
  impl<L: Level> Default for BitmapPartition<L> {
      fn default() -> Self {
          Self {
 -            bitmap: bitbox![u64, Lsb0; 0; L::MAX_LEN],
-+            bitmap: bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN],
++            bitmap: bitbox![BitmapWord, Lsb0; 0; Self::bit_len()],
              cardinality: 0,
              _marker: std::marker::PhantomData,
          }
-@@ -108,7 +117,7 @@
+@@ -108,11 +137,11 @@
  
  impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
      fn from_iter<I: IntoIterator<Item = L::Value>>(iter: I) -> Self {
 -        let mut bitmap = bitbox![u64, Lsb0; 0; L::MAX_LEN];
-+        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN];
++        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; Self::bit_len()];
          for v in iter {
              bitmap.set(v.as_(), true);
          }
+-        let cardinality = bitmap.count_ones();
++        let cardinality = bitmap.count_ones() as u64;
+         BitmapPartition {
+             bitmap,
+             cardinality,
+@@ -122,10 +151,10 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for BitmapPartition<L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         debug_assert_eq!(
+             self.bitmap.count_ones(),
+-            self.cardinality,
++            self.cardinality as usize,
+             "BUG: BitmapPartition cardinality not in sync"
+         );
+         self.cardinality
+@@ -141,22 +170,22 @@
+         *unsafe { self.bitmap.get_unchecked(value.as_()) }
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         self.contains(value).then(|| {
+             let prefix = self.bitmap.get(0..value.as_());
+-            prefix.unwrap().count_ones()
++            prefix.unwrap().count_ones() as u64
+         })
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         let prefix = self.bitmap.get(0..=value.as_());
+-        prefix.unwrap().count_ones()
++        prefix.unwrap().count_ones() as u64
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
++    fn select(&self, idx: u64) -> Option<L::Value> {
+         self.bitmap
+             .iter_ones()
+-            .nth(idx)
++            .nth(usize::try_from(idx).ok()?)
+             .map(L::Value::truncate_from)
+     }
+ 
+@@ -221,7 +250,7 @@
+             let range = (*range.start()).as_()..=(*range.end()).as_();
+             let slice = self.bitmap.get_mut(range).unwrap();
+             slice.fill(false);
+-            self.cardinality = self.bitmap.count_ones();
++            self.cardinality = self.bitmap.count_ones() as u64;
+         }
+     }
+ }
+@@ -248,7 +277,7 @@
+     #[inline]
+     fn bitor_assign(&mut self, rhs: &BitmapPartition<L>) {
+         self.bitmap |= &rhs.bitmap;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -261,7 +290,7 @@
+     #[inline]
+     fn bitor_assign(&mut self, rhs: &BitSlice<T, O>) {
+         self.bitmap |= rhs;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -269,7 +298,7 @@
+     #[inline]
+     fn bitand_assign(&mut self, rhs: &BitmapPartition<L>) {
+         self.bitmap &= &rhs.bitmap;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -282,7 +311,7 @@
+     #[inline]
+     fn bitand_assign(&mut self, rhs: &BitSlice<T, O>) {
+         self.bitmap &= rhs;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -290,7 +319,7 @@
+     #[inline]
+     fn bitxor_assign(&mut self, rhs: &BitmapPartition<L>) {
+         self.bitmap ^= &rhs.bitmap;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -303,7 +332,7 @@
+     #[inline]
+     fn bitxor_assign(&mut self, rhs: &BitSlice<T, O>) {
+         self.bitmap ^= rhs;
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -311,7 +340,7 @@
+     #[inline]
+     fn sub_assign(&mut self, rhs: &BitmapPartition<L>) {
+         self.bitmap &= !rhs.bitmap.clone();
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -324,7 +353,7 @@
+     #[inline]
+     fn sub_assign(&mut self, rhs: &BitSlice<T, O>) {
+         self.bitmap &= (!BitBox::from_bitslice(rhs)).as_bitslice();
+-        self.cardinality = self.bitmap.count_ones();
++        self.cardinality = self.bitmap.count_ones() as u64;
+     }
+ }
+ 
+@@ -348,8 +377,8 @@
+     fn cut(&mut self, rhs: &&BitSlice<T, O>) -> Self::Out {
+         let intersection = self.bitmap.clone() & *rhs;
+         self.bitmap &= !intersection.clone();
+-        let intersection_cardinality = intersection.count_ones();
+-        self.cardinality = self.bitmap.count_ones();
++        let intersection_cardinality = intersection.count_ones() as u64;
++        self.cardinality = self.bitmap.count_ones() as u64;
+         Partition::Bitmap(BitmapPartition {
+             bitmap: intersection,
+             cardinality: intersection_cardinality,
+@@ -377,7 +406,7 @@
+         let mut bitvec = BitVec::new();
+         bitvec.extend_from_bitslice(value);
+         let bitmap = bitvec.into_boxed_bitslice();
+-        let cardinality = bitmap.count_ones();
++        let cardinality = bitmap.count_ones() as u64;
+         Self {
+             bitmap,
+             cardinality,
+@@ -392,7 +421,7 @@
+         for value in iter {
+             self.bitmap.set(value.as_(), true);
+         }
+-        self.cardinality = self.bitmap.count_ones()
++        self.cardinality = self.bitmap.count_ones() as u64
+     }
+ }
+ 
+--- a/splinter-rs/src/partition/run.rs
++++ b/splinter-rs/src/partition/run.rs
+@@ -22,14 +22,14 @@
+     partition::Partition,
+     segment::{Segment, SplitSegment},
+     traits::{Complement, Cut, PartitionRead, TruncateFrom},
+-    util::{IteratorExt, RangeExt},
++    util::{IteratorExt, RangeExt, from_u64, to_u64},
+ };
+ 
+ pub(crate) trait Run<T> {
+-    fn len(&self) -> usize;
+-    fn position(&self, v: T) -> usize;
+-    fn rank(&self, v: T) -> usize;
+-    fn select(&self, idx: usize) -> Option<T>;
++    fn len(&self) -> u64;
++    fn position(&self, v: T) -> u64;
++    fn rank(&self, v: T) -> u64;
++    fn select(&self, idx: u64) -> Option<T>;
+     fn first(&self) -> T;
+     fn last(&self) -> T;
+     fn segmentize(self) -> impl Iterator<Item = (Segment, RangeInclusive<T::Rest>)>
+@@ -42,23 +42,23 @@
+     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
+ {
+     #[inline]
+-    fn len(&self) -> usize {
+-        self.end().as_() - self.start().as_() + 1
++    fn len(&self) -> u64 {
++        to_u64(*self.end()) - to_u64(*self.start()) + 1
+     }
+ 
+     #[inline]
+-    fn position(&self, v: T) -> usize {
+-        v.min(*self.end()).as_() - self.start().as_()
++    fn position(&self, v: T) -> u64 {
++        to_u64(v.min(*self.end())) - to_u64(*self.start())
+     }
+ 
+     #[inline]
+-    fn rank(&self, v: T) -> usize {
+-        v.min(*self.end()).as_() - self.start().as_() + 1
++    fn rank(&self, v: T) -> u64 {
++        to_u64(v.min(*self.end())) - to_u64(*self.start()) + 1
+     }
+ 
+     #[inline]
+-    fn select(&self, idx: usize) -> Option<T> {
+-        let n = *self.start() + T::truncate_from(idx);
++    fn select(&self, idx: u64) -> Option<T> {
++        let n = *self.start() + from_u64(idx);
+         (n <= *self.end()).then_some(n)
+     }
+ 
+@@ -96,7 +96,7 @@
+     }
+ }
+ 
+-pub(crate) fn run_position<T, I>(iter: I, value: T) -> Option<usize>
++pub(crate) fn run_position<T, I>(iter: I, value: T) -> Option<u64>
+ where
+     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
+     I: IntoIterator<Item = RangeInclusive<T>>,
+@@ -120,7 +120,7 @@
+     found.then_some(pos)
+ }
+ 
+-pub(crate) fn run_rank<T, I>(iter: I, value: T) -> usize
++pub(crate) fn run_rank<T, I>(iter: I, value: T) -> u64
+ where
+     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
+     I: IntoIterator<Item = RangeInclusive<T>>,
+@@ -138,7 +138,7 @@
+         .into_inner()
+ }
+ 
+-pub(crate) fn run_select<T, I>(iter: I, mut n: usize) -> Option<T>
++pub(crate) fn run_select<T, I>(iter: I, mut n: u64) -> Option<T>
+ where
+     T: PrimInt + AsPrimitive<usize> + TruncateFrom<usize> + ConstOne,
+     I: IntoIterator<Item = RangeInclusive<T>>,
+@@ -160,7 +160,7 @@
+ 
+ impl<L: Level> RunPartition<L> {
+     pub fn full() -> Self {
+-        (L::Value::ZERO..=L::Value::truncate_from(L::MAX_LEN - 1)).into()
++        (L::Value::ZERO..=from_u64(L::MAX_LEN - 1)).into()
+     }
+ 
+     #[inline]
+@@ -246,9 +246,9 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for RunPartition<L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         // SAFETY: this is safe so long as L::Value is smaller than 2^53
+-        <L::Value as Integer>::safe_len_to_f64_lossy(self.runs.len()) as usize
++        <L::Value as Integer>::safe_len_to_f64_lossy(self.runs.len()) as u64
+     }
+ 
+     fn is_empty(&self) -> bool {
+@@ -259,15 +259,15 @@
+         self.runs.contains(value)
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         run_position(self.runs.ranges(), value)
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         run_rank(self.runs.ranges(), value)
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
++    fn select(&self, idx: u64) -> Option<L::Value> {
+         run_select(self.runs.ranges(), idx)
+     }
+ 
+--- a/splinter-rs/src/partition/tree.rs
++++ b/splinter-rs/src/partition/tree.rs
+@@ -31,7 +31,7 @@
+ #[derive(Clone, Eq)]
+ pub struct TreePartition<L: Level> {
+     children: BTreeMap<Segment, L::Down>,
+-    cardinality: usize,
++    cardinality: u64,
+     _marker: std::marker::PhantomData<L>,
+ }
+ 
+@@ -57,16 +57,16 @@
+ 
+     /// estimate the encoded size of a `TreePartition` based on the number of
+     /// segments
+-    pub fn estimate_encoded_size(segments: usize, cardinality: usize) -> usize {
+-        let index_size = TreeIndexBuilder::<L>::encoded_size(segments);
++    pub fn estimate_encoded_size(segments: usize, cardinality: u64) -> u64 {
++        let index_size = TreeIndexBuilder::<L>::encoded_size(segments) as u64;
+ 
+         let avg_cardinality_per_segment = cardinality as f64 / segments as f64;
+         let per_segment_est =
+-            VecPartition::<L::LevelDown>::encoded_size(avg_cardinality_per_segment as usize)
+-                .min(BitmapPartition::<L::LevelDown>::ENCODED_SIZE);
++            VecPartition::<L::LevelDown>::encoded_size(avg_cardinality_per_segment as u64)
++                .min(BitmapPartition::<L::LevelDown>::ENCODED_SIZE as u64);
+ 
+         // we add segments to account for the extra PartitionKind byte for each child
+-        index_size + segments + (per_segment_est * segments)
++        index_size + segments as u64 + (per_segment_est * segments as u64)
+     }
+ }
+ 
+@@ -106,7 +106,7 @@
+ }
+ 
+ impl<L: Level> PartitionRead<L> for TreePartition<L> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         self.cardinality
+     }
+ 
+@@ -121,7 +121,7 @@
+             .is_some_and(|child| child.contains(value))
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
++    fn position(&self, value: L::Value) -> Option<u64> {
+         let (segment, value) = value.split();
+ 
+         // First check if value is in the child for this segment
+@@ -129,7 +129,7 @@
+         let child_pos = child.position(value)?;
+ 
+         // Then calculate the prefix cardinality
+-        let prefix_cardinality: usize = self
++        let prefix_cardinality: u64 = self
+             .children
+             .range(..segment)
+             .map(|(_, child)| child.cardinality())
+@@ -138,7 +138,7 @@
+         Some(prefix_cardinality + child_pos)
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         let (segment, value) = value.split();
+         self.children
+             .iter()
+@@ -154,7 +154,7 @@
+             .into_inner()
+     }
+ 
+-    fn select(&self, mut n: usize) -> Option<L::Value> {
++    fn select(&self, mut n: u64) -> Option<L::Value> {
+         for (&segment, child) in self.children.iter() {
+             let len = child.cardinality();
+             if n < len {
+--- a/splinter-rs/src/partition/vec.rs
++++ b/splinter-rs/src/partition/vec.rs
+@@ -39,9 +39,9 @@
+     pub const EMPTY: Self = VecPartition { values: vec![] };
+ 
+     #[inline(always)]
+-    pub const fn encoded_size(cardinality: usize) -> usize {
++    pub const fn encoded_size(cardinality: u64) -> u64 {
+         // values + length
+-        let vsize = size_of::<L::ValueUnaligned>();
++        let vsize = size_of::<L::ValueUnaligned>() as u64;
+         (cardinality * vsize) + vsize
+     }
+ 
+@@ -73,7 +73,7 @@
+ impl<L: Level> Encodable for VecPartition<L> {
+     #[inline]
+     fn encoded_size(&self) -> usize {
+-        Self::encoded_size(self.values.len())
++        Self::encoded_size(self.values.len() as u64) as usize
+     }
+ 
+     fn encode<B: BufMut>(&self, encoder: &mut Encoder<B>) {
+@@ -83,8 +83,8 @@
+ 
+ impl<L: Level> PartitionRead<L> for VecPartition<L> {
+     #[inline]
+-    fn cardinality(&self) -> usize {
+-        self.values.len()
++    fn cardinality(&self) -> u64 {
++        self.values.len() as u64
+     }
+ 
+     #[inline]
+@@ -96,19 +96,19 @@
+         self.values.binary_search(&value).is_ok()
+     }
+ 
+-    fn position(&self, value: L::Value) -> Option<usize> {
+-        self.values.binary_search(&value).ok()
++    fn position(&self, value: L::Value) -> Option<u64> {
++        self.values.binary_search(&value).ok().map(|i| i as u64)
+     }
+ 
+-    fn rank(&self, value: L::Value) -> usize {
++    fn rank(&self, value: L::Value) -> u64 {
+         match self.values.binary_search(&value) {
+-            Ok(index) => index + 1,
+-            Err(index) => index,
++            Ok(index) => index as u64 + 1,
++            Err(index) => index as u64,
+         }
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<L::Value> {
+-        self.values.get(idx).copied()
++    fn select(&self, idx: u64) -> Option<L::Value> {
++        self.values.get(usize::try_from(idx).ok()?).copied()
+     }
+ 
+     fn last(&self) -> Option<L::Value> {
 --- a/splinter-rs/src/splinter.rs
 +++ b/splinter-rs/src/splinter.rs
 @@ -55,6 +55,7 @@
@@ -155,3 +1542,377 @@
  static_assertions::const_assert_eq!(std::mem::size_of::<Splinter>(), 40);
  
  impl Splinter {
+@@ -137,7 +138,7 @@
+     /// assert_eq!(splinter.cardinality(), 3);
+     /// ```
+     #[inline]
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         self.0.cardinality()
+     }
+ 
+@@ -195,7 +196,7 @@
+     /// assert_eq!(splinter.position(25), None); // doesn't exist
+     /// ```
+     #[inline]
+-    fn position(&self, value: u32) -> Option<usize> {
++    fn position(&self, value: u32) -> Option<u64> {
+         self.0.position(value)
+     }
+ 
+@@ -217,7 +218,7 @@
+     /// assert_eq!(splinter.rank(50), 3);  // Three elements <= 50
+     /// ```
+     #[inline]
+-    fn rank(&self, value: u32) -> usize {
++    fn rank(&self, value: u32) -> u64 {
+         self.0.rank(value)
+     }
+ 
+@@ -238,7 +239,7 @@
+     /// assert_eq!(splinter.select(3), None);       // Out of bounds
+     /// ```
+     #[inline]
+-    fn select(&self, idx: usize) -> Option<u32> {
++    fn select(&self, idx: u64) -> Option<u32> {
+         self.0.select(idx)
+     }
+ 
+@@ -517,7 +518,7 @@
+     fn test_splinter_optimize_growth() {
+         let mut splinter = Splinter::EMPTY;
+         let mut rng = rand::rngs::StdRng::seed_from_u64(0xdeadbeef);
+-        let set = index::sample(&mut rng, Low::MAX_LEN, 8);
++        let set = index::sample(&mut rng, Low::MAX_LEN as usize, 8);
+         dbg!(&splinter);
+         for i in set {
+             splinter.insert(i as u32);
+@@ -528,20 +529,76 @@
+     #[test]
+     fn test_splinter_from_range() {
+         let splinter = Splinter::from(..);
+-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) + 1);
++        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) + 1);
+ 
+         let mut splinter = Splinter::from(1..);
+-        assert_eq!(splinter.cardinality(), u32::MAX as usize);
++        assert_eq!(splinter.cardinality(), u64::from(u32::MAX));
+ 
+         splinter.remove(1024);
+-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) - 1);
++        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) - 1);
+ 
+         let mut count = 1;
+         for i in (2048..=256000).step_by(1024) {
+             splinter.remove(i);
+             count += 1
+         }
+-        assert_eq!(splinter.cardinality(), (u32::MAX as usize) - count);
++        assert_eq!(splinter.cardinality(), u64::from(u32::MAX) - count);
++    }
++
++    /// Sets at and near 2^32 values, which need 64-bit lengths on every target.
++    #[test]
++    fn test_largest_sets() {
++        const ALL: u64 = 1 << 32;
++        for (range, len) in [
++            (0..=u32::MAX, ALL),
++            (1..=u32::MAX, ALL - 1),
++            (0..=u32::MAX - 1, ALL - 1),
++            (1..=u32::MAX - 1, ALL - 2),
++            (0..=1 << 30, (1 << 30) + 1),
++        ] {
++            let (start, end) = (*range.start(), *range.end());
++            let mut splinter = Splinter::from(range);
++            splinter.optimize();
++            let decoded = splinter.encode_to_splinter_ref();
++            let decoded = SplinterRef::from_bytes(decoded.into_inner()).unwrap();
++            for (cardinality, last, first) in [
++                (splinter.cardinality(), splinter.last(), splinter.select(0)),
++                (decoded.cardinality(), decoded.last(), decoded.select(0)),
++            ] {
++                assert_eq!(cardinality, len);
++                assert_eq!(last, Some(end));
++                assert_eq!(first, Some(start));
++            }
++            assert_eq!(splinter.contains(0), start == 0);
++            assert_eq!(splinter.contains(u32::MAX), end == u32::MAX);
++            assert_eq!(splinter.rank(u32::MAX), len);
++            assert_eq!(decoded.rank(u32::MAX), len);
++            assert_eq!(splinter.position(end), Some(len - 1));
++            assert_eq!(decoded.position(end), Some(len - 1));
++            assert_eq!(splinter.select(len - 1), Some(end));
++            assert_eq!(decoded.select(len - 1), Some(end));
++            assert_eq!(splinter.select(len), None);
++            assert_eq!(decoded.select(len), None);
++            assert_eq!(decoded.decode_to_splinter(), splinter);
++            assert_eq!(splinter.iter().take(2).last(), Some(start + 1));
++        }
++    }
++
++    /// Removing the first and last value of the full set and adding them back
++    /// passes through every length near the top of the range.
++    #[test]
++    fn test_full_set_edges() {
++        let mut splinter = Splinter::FULL;
++        assert!(splinter.remove(0));
++        assert_eq!(splinter.cardinality(), (1 << 32) - 1);
++        assert_ne!(splinter, Splinter::FULL);
++        assert!(splinter.remove(u32::MAX));
++        assert_eq!(splinter.cardinality(), (1 << 32) - 2);
++        assert!(splinter.insert(0));
++        assert!(!splinter.contains(u32::MAX));
++        assert!(splinter.insert(u32::MAX));
++        assert_eq!(splinter.cardinality(), 1 << 32);
++        assert_eq!(splinter, Splinter::FULL);
+     }
+ 
+     proptest! {
+@@ -600,6 +657,8 @@
+         }
+     }
+ 
++    // The table holds the sizes of the sets a 64-bit generator draws.
++    #[cfg(target_pointer_width = "64")]
+     #[test]
+     fn test_expected_compression() {
+         fn to_roaring(set: impl Iterator<Item = u32>) -> Vec<u8> {
+@@ -777,12 +836,12 @@
+ 
+         let random_cases = [
+             // random sets drawing from the enire u32 range
+-            (32, High::MAX_LEN, 145, 328),
+-            (256, High::MAX_LEN, 1041, 2544),
+-            (1024, High::MAX_LEN, 4113, 10168),
+-            (4096, High::MAX_LEN, 15374, 40056),
+-            (16384, High::MAX_LEN, 52238, 148656),
+-            (65536, High::MAX_LEN, 199694, 461288),
++            (32, High::MAX_LEN as usize, 145, 328),
++            (256, High::MAX_LEN as usize, 1041, 2544),
++            (1024, High::MAX_LEN as usize, 4113, 10168),
++            (4096, High::MAX_LEN as usize, 15374, 40056),
++            (16384, High::MAX_LEN as usize, 52238, 148656),
++            (65536, High::MAX_LEN as usize, 199694, 461288),
+             // random sets with values < 65536
+             (32, 65536, 99, 80),
+             (256, 65536, 547, 528),
+@@ -798,7 +857,7 @@
+         ];
+ 
+         for (count, max, expected_splinter, expected_roaring) in random_cases {
+-            let name = if max == High::MAX_LEN {
++            let name = if max as u64 == High::MAX_LEN {
+                 format!("random/{count}")
+             } else {
+                 format!("random/{count}/{max}")
+--- a/splinter-rs/src/splinter_ref.rs
++++ b/splinter-rs/src/splinter_ref.rs
+@@ -202,11 +202,13 @@
+     /// - Sufficient data length
+     /// - Valid magic bytes
+     /// - Correct checksum
++    /// - The structure of every nested partition: sorted unique values,
++    ///   consistent offsets and cardinalities, no unused bytes
+     ///
+-    /// IMPORTANT: This method *does not* recursively verify the entire
+-    /// splinter, opting instead to rely on the checksum to detect any
+-    /// corruption. Do not use Splinter with untrusted data as it's trivial to
+-    /// construct a Splinter which will cause your program to panic at runtime.
++    /// The checksum does not authenticate the data, so the structural checks
++    /// are what makes it safe to read a splinter from an untrusted source: no
++    /// operation on a `SplinterRef` that was accepted here panics because of
++    /// its contents. They take time linear in the size of the data.
+     ///
+     /// Returns an error if the data is corrupted or in an invalid format.
+     ///
+@@ -216,6 +218,7 @@
+     /// - [`DecodeErr::Magic`]: Invalid magic bytes
+     /// - [`DecodeErr::Checksum`]: Data corruption detected
+     /// - [`DecodeErr::Validity`]: Invalid internal structure
++    /// - [`DecodeErr::Unsupported`]: Data is too large for a 32-bit target
+     /// - [`DecodeErr::SplinterV1`]: Data is from incompatible v1 format
+     ///
+     /// # Examples
+@@ -254,7 +257,7 @@
+         }
+         let (partitions, footer) = data.split_at(data.len() - Footer::SIZE);
+         Footer::ref_from_bytes(footer)?.validate(partitions)?;
+-        PartitionRef::<High>::from_suffix(partitions)?;
++        PartitionRef::<High>::validate(partitions)?;
+         Ok(Self { data })
+     }
+ 
+@@ -265,7 +268,7 @@
+ }
+ 
+ impl<B: Deref<Target = [u8]>> PartitionRead<High> for SplinterRef<B> {
+-    fn cardinality(&self) -> usize {
++    fn cardinality(&self) -> u64 {
+         self.load_unchecked().cardinality()
+     }
+ 
+@@ -277,15 +280,15 @@
+         self.load_unchecked().contains(value)
+     }
+ 
+-    fn position(&self, value: u32) -> Option<usize> {
++    fn position(&self, value: u32) -> Option<u64> {
+         self.load_unchecked().position(value)
+     }
+ 
+-    fn rank(&self, value: u32) -> usize {
++    fn rank(&self, value: u32) -> u64 {
+         self.load_unchecked().rank(value)
+     }
+ 
+-    fn select(&self, idx: usize) -> Option<u32> {
++    fn select(&self, idx: u64) -> Option<u32> {
+         self.load_unchecked().select(idx)
+     }
+ 
+--- a/splinter-rs/src/testutil.rs
++++ b/splinter-rs/src/testutil.rs
+@@ -94,12 +94,13 @@
+     }
+ 
+     pub fn linear(&mut self, count: usize) -> Vec<L::Value> {
+-        assert!(count <= L::MAX_LEN, "count must be less than L::MAX_LEN");
++        assert!(count as u64 <= L::MAX_LEN, "count must be less than L::MAX_LEN");
+         (0..count).map(|i| L::Value::truncate_from(i)).collect()
+     }
+ 
+     pub fn random(&mut self, len: usize) -> Vec<L::Value> {
+-        index::sample(&mut self.rng(), L::MAX_LEN, len)
++        let max = usize::try_from(L::MAX_LEN).unwrap_or(usize::MAX);
++        index::sample(&mut self.rng(), max, len)
+             .into_iter()
+             .map(L::Value::truncate_from)
+             .sorted()
+@@ -125,7 +126,7 @@
+         }
+         // Allow worst-case growth of ~2 per step to avoid overflow.
+         let max_start =
+-            (L::MAX_LEN - 1).saturating_sub(2usize.saturating_mul(len.saturating_sub(1)));
++            (L::MAX_LEN as usize - 1).saturating_sub(2usize.saturating_mul(len.saturating_sub(1)));
+         let mut cur = rng.random_range(0..=max_start);
+         out.push(L::Value::truncate_from(cur));
+ 
+@@ -155,7 +156,7 @@
+     S: PartitionRead<L> + Debug,
+ {
+     assert_eq!(splinter.is_empty(), expected.is_empty(), "is_empty");
+-    assert_eq!(splinter.cardinality(), expected.len(), "cardinality");
++    assert_eq!(splinter.cardinality(), expected.len() as u64, "cardinality");
+     assert_eq!(splinter.last(), expected.last().copied(), "last");
+ 
+     for &exp in expected {
+@@ -171,7 +172,7 @@
+     }
+ 
+     let iter = splinter.iter();
+-    assert_eq!(iter.size_hint().0, splinter.cardinality());
++    assert_eq!(iter.size_hint().0, splinter.cardinality() as usize);
+     assert_equal(splinter.iter(), expected.iter().copied());
+ 
+     if splinter.is_empty() {
+--- a/splinter-rs/src/traits.rs
++++ b/splinter-rs/src/traits.rs
+@@ -6,7 +6,7 @@
+ 
+ pub trait PartitionRead<L: Level> {
+     /// the total number of values accessible via this partition.
+-    fn cardinality(&self) -> usize;
++    fn cardinality(&self) -> u64;
+ 
+     /// returns true if this partition is empty
+     fn is_empty(&self) -> bool;
+@@ -16,14 +16,14 @@
+ 
+     /// returns the 0-based position of the value in the partition if it exists,
+     /// otherwise returns None.
+-    fn position(&self, value: L::Value) -> Option<usize>;
++    fn position(&self, value: L::Value) -> Option<u64>;
+ 
+     /// returns the number of values contained in this partition up to and
+     /// including the value.
+-    fn rank(&self, value: L::Value) -> usize;
++    fn rank(&self, value: L::Value) -> u64;
+ 
+     /// returns the value at position `idx`.
+-    fn select(&self, idx: usize) -> Option<L::Value>;
++    fn select(&self, idx: u64) -> Option<L::Value>;
+ 
+     /// returns the last value in the partition
+     fn last(&self) -> Option<L::Value>;
+--- a/splinter-rs/src/util.rs
++++ b/splinter-rs/src/util.rs
+@@ -5,10 +5,13 @@
+ 
+ use num::{
+     PrimInt,
++    cast::AsPrimitive,
+     traits::{ConstOne, ConstZero},
+ };
+ use range_set_blaze::Integer;
+ 
++use crate::traits::TruncateFrom;
++
+ #[doc(hidden)]
+ #[macro_export]
+ macro_rules! MultiIter {
+@@ -44,6 +47,19 @@
+     };
+ }
+ 
++/// Widens a value of at most 32 bits.
++#[inline]
++pub(crate) fn to_u64<T: AsPrimitive<usize>>(value: T) -> u64 {
++    value.as_() as u64
++}
++
++/// The value at position `n` of a full partition, or the value encoded for a
++/// length. Every value fits in 32 bits, and so in a `usize`.
++#[inline]
++pub(crate) fn from_u64<T: TruncateFrom<usize>>(n: u64) -> T {
++    T::truncate_from(n as usize)
++}
++
+ pub fn find_next_sorted<I, T>(iter: &mut Peekable<I>, needle: &T) -> Option<T>
+ where
+     I: Iterator<Item = T>,
+@@ -107,7 +123,7 @@
+ 
+ pub trait IteratorExt: Iterator + Sized {
+     #[inline]
+-    fn with_size_hint(self, hint: usize) -> SizeHintIter<Self> {
++    fn with_size_hint(self, hint: u64) -> SizeHintIter<Self> {
+         SizeHintIter::new(hint, self)
+     }
+ }
+@@ -122,8 +138,10 @@
+ }
+ 
+ impl<T, I: Iterator<Item = T>> SizeHintIter<I> {
+-    pub fn new(size: usize, iter: I) -> Self {
+-        Self { remaining: size, iter }
++    pub fn new(size: u64, iter: I) -> Self {
++        // the hint is a lower bound, so saturating is correct
++        let remaining = usize::try_from(size).unwrap_or(usize::MAX);
++        Self { remaining, iter }
+     }
+ }
+ 
+@@ -167,8 +185,11 @@
+     fn size_hint(&self) -> (usize, Option<usize>) {
+         if let Some(ref range) = self.range {
+             let len = T::safe_len(range);
+-            let len = T::safe_len_to_f64_lossy(len) as usize;
+-            (len, Some(len))
++            let len = T::safe_len_to_f64_lossy(len) as u64;
++            match usize::try_from(len) {
++                Ok(len) => (len, Some(len)),
++                Err(_) => (usize::MAX, None),
++            }
+         } else {
+             (0, Some(0))
+         }

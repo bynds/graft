@@ -5,9 +5,12 @@ use std::{
 
 use num::{
     PrimInt,
+    cast::AsPrimitive,
     traits::{ConstOne, ConstZero},
 };
 use range_set_blaze::Integer;
+
+use crate::traits::TruncateFrom;
 
 #[doc(hidden)]
 #[macro_export]
@@ -42,6 +45,19 @@ macro_rules! MultiIter {
         impl<T, $($name: Iterator<Item=T> + std::iter::FusedIterator),+> std::iter::FusedIterator
         for $type<$($name),+> { }
     };
+}
+
+/// Widens a value of at most 32 bits.
+#[inline]
+pub(crate) fn to_u64<T: AsPrimitive<usize>>(value: T) -> u64 {
+    value.as_() as u64
+}
+
+/// The value at position `n` of a full partition, or the value encoded for a
+/// length. Every value fits in 32 bits, and so in a `usize`.
+#[inline]
+pub(crate) fn from_u64<T: TruncateFrom<usize>>(n: u64) -> T {
+    T::truncate_from(n as usize)
 }
 
 pub fn find_next_sorted<I, T>(iter: &mut Peekable<I>, needle: &T) -> Option<T>
@@ -107,7 +123,7 @@ impl<R: RangeBounds<T>, T: PrimInt + ConstOne + ConstZero> RangeExt<T> for R {
 
 pub trait IteratorExt: Iterator + Sized {
     #[inline]
-    fn with_size_hint(self, hint: usize) -> SizeHintIter<Self> {
+    fn with_size_hint(self, hint: u64) -> SizeHintIter<Self> {
         SizeHintIter::new(hint, self)
     }
 }
@@ -122,8 +138,10 @@ pub struct SizeHintIter<I> {
 }
 
 impl<T, I: Iterator<Item = T>> SizeHintIter<I> {
-    pub fn new(size: usize, iter: I) -> Self {
-        Self { remaining: size, iter }
+    pub fn new(size: u64, iter: I) -> Self {
+        // the hint is a lower bound, so saturating is correct
+        let remaining = usize::try_from(size).unwrap_or(usize::MAX);
+        Self { remaining, iter }
     }
 }
 
@@ -167,8 +185,11 @@ impl<T: Integer> Iterator for RangeIter<T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         if let Some(ref range) = self.range {
             let len = T::safe_len(range);
-            let len = T::safe_len_to_f64_lossy(len) as usize;
-            (len, Some(len))
+            let len = T::safe_len_to_f64_lossy(len) as u64;
+            match usize::try_from(len) {
+                Ok(len) => (len, Some(len)),
+                Err(_) => (usize::MAX, None),
+            }
         } else {
             (0, Some(0))
         }

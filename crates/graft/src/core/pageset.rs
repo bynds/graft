@@ -11,26 +11,6 @@ pub struct PageSet {
     splinter: CowSplinter<Bytes>,
 }
 
-/// Whether a page set may hold `PageIdx::LAST` (`u32::MAX`) on this target.
-///
-/// On targets where `usize` is 32 bits (wasm32) the vendored splinter-rs is
-/// correct only for sets of at most 2^32 - 2 values (see
-/// `vendor/README.md`): a set of all 2^32 - 1 valid pages would silently
-/// become a different set. A page set never holds index zero, so one that
-/// also lacks the last index stays within that limit. Such targets
-/// therefore refuse the last page index instead of risking a wrong set:
-/// decoding reports an invalid value, and the constructors and `insert`
-/// panic, as they do for index zero. This bounds volumes there to
-/// `u32::MAX - 1` pages (16 TiB), far beyond a 32-bit address space.
-///
-/// (Optimizing a set of about 2^30 or more pages additionally overflows a
-/// size estimate in splinter-rs on such targets, which panics where overflow
-/// is checked. That is a loud failure, so it is not guarded here.)
-pub(crate) const SUPPORTS_LAST_PAGEIDX: bool = usize::BITS > 32;
-
-const LAST_PAGEIDX_UNSUPPORTED: &str =
-    "Invalid PageSet: page index u32::MAX is not supported on 32-bit targets";
-
 impl PageSet {
     pub const EMPTY: Self = Self {
         splinter: CowSplinter::Owned(Splinter::EMPTY),
@@ -42,10 +22,6 @@ impl PageSet {
             !splinter.contains(0),
             "Invalid PageSet: Splinter contains PageIdx 0"
         );
-        assert!(
-            SUPPORTS_LAST_PAGEIDX || !splinter.contains(u32::MAX),
-            "{LAST_PAGEIDX_UNSUPPORTED}"
-        );
         Self { splinter }
     }
 
@@ -54,10 +30,6 @@ impl PageSet {
         if range.is_empty() {
             return Self::EMPTY;
         }
-        assert!(
-            SUPPORTS_LAST_PAGEIDX || *range.end() != PageIdx::LAST,
-            "{LAST_PAGEIDX_UNSUPPORTED}"
-        );
         Self {
             splinter: Splinter::from(range.start().to_u32()..=range.end().to_u32()).into(),
         }
@@ -65,6 +37,7 @@ impl PageSet {
 
     #[inline]
     pub fn cardinality(&self) -> PageCount {
+        // At most 2^32 - 1: a page set never holds index zero.
         PageCount::from(self.splinter.cardinality() as u32)
     }
 
@@ -93,10 +66,6 @@ impl PageSet {
 
     #[inline]
     pub fn insert(&mut self, pageidx: PageIdx) -> bool {
-        assert!(
-            SUPPORTS_LAST_PAGEIDX || pageidx != PageIdx::LAST,
-            "{LAST_PAGEIDX_UNSUPPORTED}"
-        );
         self.splinter.insert(pageidx.to_u32())
     }
 
@@ -194,12 +163,10 @@ derive_newtype_proxy!(
     from_proxy(&mut self, proxy) {
         let splinter = CowSplinter::from_bytes(proxy)
             .map_err(|_| bilrost::DecodeErrorKind::InvalidValue)?;
-        // Decoded bytes can come from a remote. Reject index zero here
+        // Decoded bytes can come from a remote. `from_bytes` checked the
+        // whole encoding, so reading it cannot panic. Reject index zero here
         // instead of asserting.
         if splinter.contains(0) {
-            return Err(bilrost::DecodeErrorKind::InvalidValue);
-        }
-        if !SUPPORTS_LAST_PAGEIDX && splinter.contains(u32::MAX) {
             return Err(bilrost::DecodeErrorKind::InvalidValue);
         }
         *self = PageSet { splinter };
@@ -210,5 +177,56 @@ derive_newtype_proxy!(
 impl BitOrAssign<Self> for PageSet {
     fn bitor_assign(&mut self, rhs: Self) {
         self.splinter.to_mut().bitor_assign(rhs.splinter);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bilrost::{Message, OwnedMessage};
+    use splinter_rs::Optimizable;
+
+    #[derive(Debug, Default, PartialEq, Eq, Message)]
+    struct Holder {
+        #[bilrost(1)]
+        pageset: PageSet,
+    }
+
+    /// Every valid page index, including `u32::MAX`, is usable on every
+    /// target: a volume of all 2^32 - 1 pages used to be refused on 32-bit
+    /// ones.
+    #[test]
+    fn all_pages_round_trip() {
+        let mut splinter = Splinter::from(1..=u32::MAX);
+        splinter.optimize();
+        let mut all = PageSet::from(splinter);
+        assert_eq!(all.cardinality(), PageCount::MAX);
+        assert_eq!(all, PageSet::from_range(PageIdx::FIRST..=PageIdx::LAST));
+
+        let holder = Holder { pageset: all.clone() };
+        let decoded = Holder::decode(holder.encode_to_bytes()).unwrap().pageset;
+        assert_eq!(decoded, all);
+        assert_eq!(decoded.cardinality(), PageCount::MAX);
+        assert_eq!(decoded.first(), Some(PageIdx::FIRST));
+        assert_eq!(decoded.last(), Some(PageIdx::LAST));
+
+        all.truncate(PageCount::new(u32::MAX - 1));
+        assert!(!all.contains(PageIdx::LAST));
+        assert!(all.insert(PageIdx::LAST));
+        assert_eq!(all, decoded);
+    }
+
+    #[test]
+    fn index_zero_is_refused() {
+        #[derive(Message)]
+        struct Raw {
+            #[bilrost(1)]
+            pageset: Bytes,
+        }
+        let pageset = Splinter::from(0..=5)
+            .encode_to_splinter_ref()
+            .encode_to_bytes();
+        assert!(Holder::decode(Raw { pageset }.encode_to_bytes()).is_err());
+        assert!(std::panic::catch_unwind(|| PageSet::from(Splinter::from(0..=5))).is_err());
     }
 }

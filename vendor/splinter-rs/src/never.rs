@@ -53,7 +53,7 @@ impl<L: Level> PartitionWrite<L> for Never {
 }
 
 impl<L: Level> PartitionRead<L> for Never {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         unreachable!("Never::cardinality")
     }
 
@@ -65,15 +65,15 @@ impl<L: Level> PartitionRead<L> for Never {
         unreachable!("Never::contains")
     }
 
-    fn position(&self, _value: L::Value) -> Option<usize> {
+    fn position(&self, _value: L::Value) -> Option<u64> {
         unreachable!("Never::position")
     }
 
-    fn rank(&self, _value: L::Value) -> usize {
+    fn rank(&self, _value: L::Value) -> u64 {
         unreachable!("Never::rank")
     }
 
-    fn select(&self, _idx: usize) -> Option<L::Value> {
+    fn select(&self, _idx: u64) -> Option<L::Value> {
         unreachable!("Never::select")
     }
 

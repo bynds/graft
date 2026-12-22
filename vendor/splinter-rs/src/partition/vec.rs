@@ -39,9 +39,9 @@ impl<L: Level> VecPartition<L> {
     pub const EMPTY: Self = VecPartition { values: vec![] };
 
     #[inline(always)]
-    pub const fn encoded_size(cardinality: usize) -> usize {
+    pub const fn encoded_size(cardinality: u64) -> u64 {
         // values + length
-        let vsize = size_of::<L::ValueUnaligned>();
+        let vsize = size_of::<L::ValueUnaligned>() as u64;
         (cardinality * vsize) + vsize
     }
 
@@ -73,7 +73,7 @@ impl<L: Level> FromIterator<L::Value> for VecPartition<L> {
 impl<L: Level> Encodable for VecPartition<L> {
     #[inline]
     fn encoded_size(&self) -> usize {
-        Self::encoded_size(self.values.len())
+        Self::encoded_size(self.values.len() as u64) as usize
     }
 
     fn encode<B: BufMut>(&self, encoder: &mut Encoder<B>) {
@@ -83,8 +83,8 @@ impl<L: Level> Encodable for VecPartition<L> {
 
 impl<L: Level> PartitionRead<L> for VecPartition<L> {
     #[inline]
-    fn cardinality(&self) -> usize {
-        self.values.len()
+    fn cardinality(&self) -> u64 {
+        self.values.len() as u64
     }
 
     #[inline]
@@ -96,19 +96,19 @@ impl<L: Level> PartitionRead<L> for VecPartition<L> {
         self.values.binary_search(&value).is_ok()
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
-        self.values.binary_search(&value).ok()
+    fn position(&self, value: L::Value) -> Option<u64> {
+        self.values.binary_search(&value).ok().map(|i| i as u64)
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         match self.values.binary_search(&value) {
-            Ok(index) => index + 1,
-            Err(index) => index,
+            Ok(index) => index as u64 + 1,
+            Err(index) => index as u64,
         }
     }
 
-    fn select(&self, idx: usize) -> Option<L::Value> {
-        self.values.get(idx).copied()
+    fn select(&self, idx: u64) -> Option<L::Value> {
+        self.values.get(usize::try_from(idx).ok()?).copied()
     }
 
     fn last(&self) -> Option<L::Value> {

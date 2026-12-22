@@ -5,10 +5,10 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::{
     PartitionRead,
-    codec::{DecodeErr, partition_ref::decode_len_from_suffix},
+    codec::{DecodeErr, partition_ref::{decode_len_from_suffix, split_elements}},
     level::Level,
     partition::run::{Run, run_position, run_rank, run_select},
-    util::IteratorExt,
+    util::{IteratorExt, to_u64},
 };
 
 #[derive(Debug, Clone, Eq)]
@@ -19,12 +19,26 @@ pub struct RunsRef<'a, L: Level> {
 impl<'a, L: Level> RunsRef<'a, L> {
     pub(super) fn from_suffix(data: &'a [u8]) -> Result<Self, DecodeErr> {
         let (data, runs) = decode_len_from_suffix::<L>(data)?;
-        let bytes = runs * size_of::<L::ValueUnaligned>() * 2;
-        DecodeErr::ensure_bytes_available(data, bytes)?;
-        let range = (data.len() - bytes)..data.len();
+        let (runs, _) = split_elements(data, runs, size_of::<EncodedRun<L>>())?;
         Ok(Self {
-            runs: <[EncodedRun<L>]>::ref_from_bytes(&data[range])?,
+            runs: <[EncodedRun<L>]>::ref_from_bytes(runs)?,
         })
+    }
+
+    /// The encoded size of the runs, without their length
+    pub(super) fn runs_size(&self) -> usize {
+        size_of_val(self.runs)
+    }
+
+    /// Whether every run is ordered, and the runs are sorted with a gap
+    /// between each two. The encoder merges adjacent runs, and
+    /// `contains_all` relies on it.
+    pub(super) fn is_valid(&self) -> bool {
+        self.ranges().all(|run| run.start() <= run.end())
+            && self
+                .runs
+                .windows(2)
+                .all(|w| to_u64(w[0].end.into()) + 1 < to_u64(w[1].start.into()))
     }
 
     pub fn ranges(&self) -> RangesIter<'_, L> {
@@ -40,7 +54,7 @@ impl<'a, L: Level> RunsRef<'a, L> {
 }
 
 impl<L: Level> PartitionRead<L> for RunsRef<'_, L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         self.ranges().map(|run| run.len()).sum()
     }
 
@@ -53,15 +67,15 @@ impl<L: Level> PartitionRead<L> for RunsRef<'_, L> {
         self.ranges().any(|run| run.contains(&value))
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         run_position(self.ranges(), value)
     }
 
-    fn rank(&self, value: <L as Level>::Value) -> usize {
+    fn rank(&self, value: <L as Level>::Value) -> u64 {
         run_rank(self.ranges(), value)
     }
 
-    fn select(&self, idx: usize) -> Option<<L as Level>::Value> {
+    fn select(&self, idx: u64) -> Option<<L as Level>::Value> {
         run_select(self.ranges(), idx)
     }
 

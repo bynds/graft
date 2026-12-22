@@ -202,11 +202,13 @@ impl<B: Deref<Target = [u8]>> SplinterRef<B> {
     /// - Sufficient data length
     /// - Valid magic bytes
     /// - Correct checksum
+    /// - The structure of every nested partition: sorted unique values,
+    ///   consistent offsets and cardinalities, no unused bytes
     ///
-    /// IMPORTANT: This method *does not* recursively verify the entire
-    /// splinter, opting instead to rely on the checksum to detect any
-    /// corruption. Do not use Splinter with untrusted data as it's trivial to
-    /// construct a Splinter which will cause your program to panic at runtime.
+    /// The checksum does not authenticate the data, so the structural checks
+    /// are what makes it safe to read a splinter from an untrusted source: no
+    /// operation on a `SplinterRef` that was accepted here panics because of
+    /// its contents. They take time linear in the size of the data.
     ///
     /// Returns an error if the data is corrupted or in an invalid format.
     ///
@@ -216,6 +218,7 @@ impl<B: Deref<Target = [u8]>> SplinterRef<B> {
     /// - [`DecodeErr::Magic`]: Invalid magic bytes
     /// - [`DecodeErr::Checksum`]: Data corruption detected
     /// - [`DecodeErr::Validity`]: Invalid internal structure
+    /// - [`DecodeErr::Unsupported`]: Data is too large for a 32-bit target
     /// - [`DecodeErr::SplinterV1`]: Data is from incompatible v1 format
     ///
     /// # Examples
@@ -254,7 +257,7 @@ impl<B: Deref<Target = [u8]>> SplinterRef<B> {
         }
         let (partitions, footer) = data.split_at(data.len() - Footer::SIZE);
         Footer::ref_from_bytes(footer)?.validate(partitions)?;
-        PartitionRef::<High>::from_suffix(partitions)?;
+        PartitionRef::<High>::validate(partitions)?;
         Ok(Self { data })
     }
 
@@ -265,7 +268,7 @@ impl<B: Deref<Target = [u8]>> SplinterRef<B> {
 }
 
 impl<B: Deref<Target = [u8]>> PartitionRead<High> for SplinterRef<B> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         self.load_unchecked().cardinality()
     }
 
@@ -277,15 +280,15 @@ impl<B: Deref<Target = [u8]>> PartitionRead<High> for SplinterRef<B> {
         self.load_unchecked().contains(value)
     }
 
-    fn position(&self, value: u32) -> Option<usize> {
+    fn position(&self, value: u32) -> Option<u64> {
         self.load_unchecked().position(value)
     }
 
-    fn rank(&self, value: u32) -> usize {
+    fn rank(&self, value: u32) -> u64 {
         self.load_unchecked().rank(value)
     }
 
-    fn select(&self, idx: usize) -> Option<u32> {
+    fn select(&self, idx: u64) -> Option<u32> {
         self.load_unchecked().select(idx)
     }
 

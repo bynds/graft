@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Tested on their own; see vendor/README.md.
+exclude = ["vendor"]
 
 [workspace.package]
 authors = ["orbitinghail <hello@orbitinghail.dev>"]
@@ -88,12 +90,9 @@ unused_lifetimes = "warn"
 # apply to every target. See vendor/README.md and docs/wasm.md. A workspace
 # that depends on `graft` and builds it for wasm must repeat both entries.
 
-# splinter-rs 0.12.1 only builds on 64-bit targets. This vendored copy adds
-# 32-bit support (vendor/splinter-rs.patch). On 64-bit targets its behavior
-# and encoding are identical to the crates.io release. On 32-bit targets the
-# encoding is identical too, but a set is correct only up to 2^32 - 2 values
-# (and can be optimized only below about 2^30 values); Graft refuses page
-# sets beyond the former there (`core::pageset`). See vendor/README.md.
+# splinter-rs 0.12.1 only builds on 64-bit targets, and panics on malformed
+# input. This vendored copy (vendor/splinter-rs.patch) supports 32-bit targets
+# and validates a set when it is decoded. The encoding is identical.
 [patch.crates-io]
 splinter-rs = { path = "vendor/splinter-rs" }
 

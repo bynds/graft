@@ -295,7 +295,7 @@ impl<B: Deref<Target = [u8]>> Encodable for CowSplinter<B> {
 }
 
 impl<B: Deref<Target = [u8]>> PartitionRead<High> for CowSplinter<B> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         match self {
             CowSplinter::Ref(splinter_ref) => splinter_ref.cardinality(),
             CowSplinter::Owned(splinter) => splinter.cardinality(),
@@ -316,21 +316,21 @@ impl<B: Deref<Target = [u8]>> PartitionRead<High> for CowSplinter<B> {
         }
     }
 
-    fn position(&self, value: u32) -> Option<usize> {
+    fn position(&self, value: u32) -> Option<u64> {
         match self {
             CowSplinter::Ref(splinter_ref) => splinter_ref.position(value),
             CowSplinter::Owned(splinter) => splinter.position(value),
         }
     }
 
-    fn rank(&self, value: u32) -> usize {
+    fn rank(&self, value: u32) -> u64 {
         match self {
             CowSplinter::Ref(splinter_ref) => splinter_ref.rank(value),
             CowSplinter::Owned(splinter) => splinter.rank(value),
         }
     }
 
-    fn select(&self, idx: usize) -> Option<u32> {
+    fn select(&self, idx: u64) -> Option<u32> {
         match self {
             CowSplinter::Ref(splinter_ref) => splinter_ref.select(idx),
             CowSplinter::Owned(splinter) => splinter.select(idx),

@@ -13,7 +13,7 @@ use crate::{
     partition_kind::PartitionKind,
     segment::{Segment, SplitSegment},
     traits::TruncateFrom,
-    util::{IteratorExt, RangeExt},
+    util::{IteratorExt, RangeExt, from_u64, to_u64},
 };
 
 #[derive(Debug, Clone, Eq)]
@@ -27,11 +27,9 @@ pub struct TreeRef<'a, L: Level> {
 
 impl<'a, L: Level> TreeRef<'a, L> {
     pub(super) fn from_suffix(data: &'a [u8]) -> Result<Self, DecodeErr> {
+        // in 1..=256: lengths are stored decremented in one byte
         let (data, num_children) = decode_len_from_suffix::<Block>(data)?;
-        assert_ne!(
-            num_children, 0,
-            "BUG: encoded tree partition with 0 children"
-        );
+        let num_children = num_children as usize;
 
         let (segments_size, segments_kind) =
             TreeIndexBuilder::<L>::pick_segments_store(num_children);
@@ -69,6 +67,45 @@ impl<'a, L: Level> TreeRef<'a, L> {
         })
     }
 
+    /// Validates a tree that was decoded from exactly the bytes that hold it:
+    /// the segments are sorted and match the number of children, the children
+    /// fill the space before the index in order and without gaps or overlap,
+    /// each is valid and not empty, and the cumulative cardinalities agree
+    /// with them. Returns the cardinality.
+    pub(super) fn validate(&self) -> Result<u64, DecodeErr> {
+        let segments_valid = match &self.segments {
+            NonRecursivePartitionRef::Vec { values } => values.is_sorted_by(|a, b| a < b),
+            segments => segments.cardinality() == self.num_children as u64,
+        };
+        if !segments_valid {
+            return Err(DecodeErr::Validity);
+        }
+
+        let mut start = 0;
+        let mut cardinality = 0u64;
+        for (offset, cumulative) in self.offsets.iter().zip(self.cumulative_cardinalities) {
+            // offsets are relative to the end of the children
+            let relative: usize = (*offset).into().as_();
+            let child = self
+                .children
+                .len()
+                .checked_sub(relative)
+                .and_then(|end| self.children.get(start..end))
+                .ok_or(DecodeErr::Validity)?;
+            let child_cardinality = PartitionRef::<L::LevelDown>::validate(child)?;
+            cardinality += child_cardinality;
+            // stored decremented, like lengths
+            if child_cardinality == 0 || to_u64((*cumulative).into()) + 1 != cardinality {
+                return Err(DecodeErr::Validity);
+            }
+            start += child.len();
+        }
+        if start != self.children.len() {
+            return Err(DecodeErr::Validity);
+        }
+        Ok(cardinality)
+    }
+
     fn load_child(&self, idx: usize) -> PartitionRef<'a, L::LevelDown> {
         let relative_offset: usize = self.offsets[idx].into().as_();
         let offset = self.children.len() - relative_offset;
@@ -77,13 +114,12 @@ impl<'a, L: Level> TreeRef<'a, L> {
 
     /// Returns the cumulative cardinality before the given index (sum of all children < idx)
     #[inline]
-    fn prefix_cardinality(&self, idx: usize) -> usize {
+    fn prefix_cardinality(&self, idx: usize) -> u64 {
         if idx == 0 {
             0
         } else {
             // Add 1 since we store cumulative - 1 to avoid overflow
-            let encoded: usize = self.cumulative_cardinalities[idx - 1].into().as_();
-            encoded + 1
+            to_u64(self.cumulative_cardinalities[idx - 1].into()) + 1
         }
     }
 
@@ -91,7 +127,7 @@ impl<'a, L: Level> TreeRef<'a, L> {
         &self,
         segment: Segment,
     ) -> Option<PartitionRef<'a, L::LevelDown>> {
-        self.segments.position(segment).map(|p| self.load_child(p))
+        self.segments.position(segment).map(|p| self.load_child(p as usize))
     }
 
     pub(crate) fn segments(&self) -> impl Iterator<Item = Segment> {
@@ -104,15 +140,12 @@ impl<'a, L: Level> TreeRef<'a, L> {
 }
 
 impl<'a, L: Level> PartitionRead<L> for TreeRef<'a, L> {
-    fn cardinality(&self) -> usize {
+    fn cardinality(&self) -> u64 {
         if self.num_children == 0 {
             0
         } else {
             // Add 1 since we store cumulative - 1 to avoid overflow
-            let encoded: usize = self.cumulative_cardinalities[self.num_children - 1]
-                .into()
-                .as_();
-            encoded + 1
+            to_u64(self.cumulative_cardinalities[self.num_children - 1].into()) + 1
         }
     }
 
@@ -129,11 +162,11 @@ impl<'a, L: Level> PartitionRead<L> for TreeRef<'a, L> {
         }
     }
 
-    fn position(&self, value: L::Value) -> Option<usize> {
+    fn position(&self, value: L::Value) -> Option<u64> {
         let (segment, value) = value.split();
 
         // First find the index of the segment and check if value is in the child
-        let idx = self.segments.position(segment)?;
+        let idx = self.segments.position(segment)? as usize;
         let child = self.load_child(idx);
         let child_pos = child.position(value)?;
 
@@ -141,23 +174,24 @@ impl<'a, L: Level> PartitionRead<L> for TreeRef<'a, L> {
         Some(self.prefix_cardinality(idx) + child_pos)
     }
 
-    fn rank(&self, value: L::Value) -> usize {
+    fn rank(&self, value: L::Value) -> u64 {
         let (segment, value) = value.split();
         match self.segments.position(segment) {
             Some(idx) => {
+                let idx = idx as usize;
                 // Segment exists: O(1) prefix cardinality + rank within child
                 let child = self.load_child(idx);
                 self.prefix_cardinality(idx) + child.rank(value)
             }
             None => {
                 // Segment doesn't exist: return cardinality of all segments < target
-                let count_less = self.segments.rank(segment);
+                let count_less = self.segments.rank(segment) as usize;
                 self.prefix_cardinality(count_less)
             }
         }
     }
 
-    fn select(&self, n: usize) -> Option<L::Value> {
+    fn select(&self, n: u64) -> Option<L::Value> {
         if n >= self.cardinality() {
             return None;
         }
@@ -165,13 +199,10 @@ impl<'a, L: Level> PartitionRead<L> for TreeRef<'a, L> {
         // Binary search to find the child containing position n
         // We're looking for the first index where cumulative_cardinalities[idx] > n
         // Since we store cumulative - 1, we compare encoded < n (equivalent to cumulative - 1 < n, i.e., cumulative <= n)
-        let idx = self.cumulative_cardinalities.partition_point(|c| {
-            let c: usize = (*c).into().as_();
-            c < n
-        });
+        let idx = self.cumulative_cardinalities.partition_point(|c| to_u64((*c).into()) < n);
 
         let prefix = self.prefix_cardinality(idx);
-        let segment = self.segments.select(idx)?;
+        let segment = self.segments.select(idx as u64)?;
         let child = self.load_child(idx);
         child
             .select(n - prefix)
@@ -300,7 +331,7 @@ impl<'a, L: Level> PartialEq for TreeRef<'a, L> {
 pub struct TreeIndexBuilder<L: Level> {
     segments: Partition<Block>,
     offsets: Vec<usize>,
-    cumulative_cardinalities: Vec<usize>,
+    cumulative_cardinalities: Vec<u64>,
     _marker: PhantomData<L>,
 }
 
@@ -333,7 +364,7 @@ impl<L: Level> TreeIndexBuilder<L> {
 
     /// Calculate the encoded size and partition kind for the segments store
     const fn pick_segments_store(num_children: usize) -> (usize, PartitionKind) {
-        if num_children == Block::MAX_LEN {
+        if num_children as u64 == Block::MAX_LEN {
             (0, PartitionKind::Full)
         } else {
             let as_bmp = BitmapPartition::<Block>::ENCODED_SIZE;
@@ -345,7 +376,7 @@ impl<L: Level> TreeIndexBuilder<L> {
         }
     }
 
-    pub fn push(&mut self, segment: Segment, offset: usize, cardinality: usize) {
+    pub fn push(&mut self, segment: Segment, offset: usize, cardinality: u64) {
         debug_assert_ne!(
             cardinality, 0,
             "BUG: tree children must have cardinality > 0"
@@ -383,7 +414,7 @@ impl<L: Level> TreeIndexBuilder<L> {
         let offsets = self.offsets.into_iter().map(move |offset| {
             let relative = last_offset - offset;
             assert!(
-                relative < L::MAX_LEN,
+                (relative as u64) < L::MAX_LEN,
                 "tree child data too large to encode offsets at this level"
             );
             L::Value::truncate_from(relative)
@@ -393,7 +424,7 @@ impl<L: Level> TreeIndexBuilder<L> {
         let cardinalities = self
             .cumulative_cardinalities
             .into_iter()
-            .map(|c| L::Value::truncate_from(c - 1));
+            .map(|c| from_u64::<L::Value>(c - 1));
         (num_children, self.segments, offsets, cardinalities)
     }
 }
