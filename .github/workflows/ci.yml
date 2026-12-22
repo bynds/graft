@@ -391,6 +391,11 @@ jobs:
       contents: read
     if: needs.skip-check.outputs.should_skip != 'true'
     steps:
+      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        with:
+          packages: clang libclang-dev llvm build-essential
+          version: 1.0
+
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: nightly
