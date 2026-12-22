@@ -196,7 +196,8 @@ jobs:
       - name: system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc \
+            libncurses-dev libreadline-dev
 
       - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
         with:
