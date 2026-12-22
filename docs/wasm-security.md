@@ -78,6 +78,14 @@ matters.
 
 ## Found by this review, and fixed
 
+- `sqlite-plugin` 0.9.0 passes messages and log lines to SQLite as the *format* of
+  its `printf`. Graft's messages contain names of databases and what a remote
+  answered to a push, so a `%s` in an error message of a hostile bucket made the
+  process read memory that is not there. This crashed native processes that use
+  the SQLite extension as well. Everything that Graft passes on is escaped now
+  (`escape_format` in `crates/graft-sqlite/src/vfs.rs`).
+- A store that answered a read as if it were a repeated write made the S3 client
+  send reads recursively, without end. Found by fuzzing.
 - SQL could edit the schema of a database as text, which lets a crafted schema
   crash SQLite, and schemas could call functions with side effects.
 - An empty store name, one that is too long, or one that is not valid Unicode

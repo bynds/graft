@@ -13,7 +13,7 @@ use graft::{
     remote::RemoteConfig,
     setup::{GraftConfig, setup_graft},
 };
-use graft_sqlite::vfs::GraftVfs;
+use graft_sqlite::vfs::{GraftVfs, escape_format};
 use graft_tracing::{SubscriberInitExt, TracingConsumer, setup_tracing_with_writer};
 use serde::Deserialize;
 use sqlite_plugin::{
@@ -94,7 +94,7 @@ fn write_err_msg(
         unsafe {
             let p_api = p_api.as_ref().ok_or(vars::SQLITE_INTERNAL)?;
             let api = sqlite_plugin::vfs::SqliteApi::new_dynamic(p_api)?;
-            api.mprintf(msg, out)?;
+            api.mprintf(&escape_format(msg), out)?;
         }
     }
     Ok(())
@@ -143,7 +143,7 @@ fn setup_logger(logger: SqliteLogger) {
             let msg = str::from_utf8(data).map_err(std::io::Error::other)?;
             let logger = self.0.lock().expect("logger mutex poisoned");
             for line in msg.lines() {
-                logger.log(SqliteLogLevel::Notice, line);
+                logger.log(SqliteLogLevel::Notice, &escape_format(line));
             }
             Ok(data.len())
         }

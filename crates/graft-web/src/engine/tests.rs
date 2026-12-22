@@ -13,7 +13,8 @@ struct Offline;
 
 impl S3Host for Offline {
     fn send(&self, _: &HttpRequest) -> std::result::Result<HttpResponse, String> {
-        Err("offline".into())
+        // What a remote says must not be taken for a format by SQLite.
+        Err("offline %s%s%s".into())
     }
     fn pause(&self, _: std::time::Duration) {}
 }
@@ -300,6 +301,7 @@ fn failing_statements_say_why() {
     // Not a disk I/O error.
     let (code, _, message) = failure("PRAGMA graft_push");
     assert_eq!(code, "network", "{message}");
+    assert!(message.contains("offline %s%s%s"), "{message}");
     let large = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
                  SELECT zeroblob(50000000) FROM n";
     assert_eq!(failure(large).0, "invalid");
