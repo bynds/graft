@@ -377,6 +377,36 @@ async fn transient_failures_are_retried_with_growing_pauses() {
     }
 }
 
+/// The response to a create-only write is lost, so the next attempt finds that
+/// the object exists. That is a success only if it is the same object.
+#[tokio::test]
+async fn a_repeated_create_recognizes_its_own_object() {
+    let store = FakeS3::new();
+    let (op, _) = operator(&store);
+    let chunk = READ_CHUNK_BYTES as usize;
+    let create = async |name: &str, size: usize| {
+        op.write_with(name, vec![7; size]).if_not_exists(true).await
+    };
+    for (name, size) in [
+        ("empty", 0),
+        ("small", 5),
+        ("exact", chunk),
+        ("large", chunk + 5),
+    ] {
+        store.fail_next([Some(Fault::ResponseLost)]);
+        create(name, size).await.unwrap();
+        let err = create(name, size).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch, "not repeated");
+        assert_eq!(op.stat(name).await.unwrap().content_length(), size as u64);
+    }
+    for size in [4, 6, chunk + 4, chunk + 6] {
+        let name = if size > chunk { "large" } else { "small" };
+        store.fail_next([Some(Fault::Lost)]);
+        let err = create(name, size).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConditionNotMatch, "{size}");
+    }
+}
+
 #[tokio::test]
 async fn permanent_failures_are_not_retried() {
     let store = FakeS3::new();

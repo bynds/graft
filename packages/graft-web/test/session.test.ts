@@ -307,6 +307,30 @@ test("a push that fails at any request is completed later", async () => {
   }
 });
 
+test("a push survives losing any one response", async () => {
+  for (let at = 0; ; at++) {
+    const s3 = new FakeS3();
+    const client = await Client.open({ s3 });
+    const { vid, log } = await client.volume();
+    await client.write(vid, [1], 1);
+    // The object is created, so the second attempt finds that it exists.
+    s3.intercept = (request, index) => {
+      if (index !== at) return null;
+      s3.answer(request, new URL(request.url), s3.requests[index]!.replace(/^\w+ /, ""));
+      throw new Error("no response");
+    };
+    await client.do("push", vid);
+    assert.equal((await client.status(vid)).localChanges, false);
+    await client.write(vid, [2], 2);
+    await client.do("push", vid);
+    const other = await Client.open({ s3 });
+    const copy = await other.volume({ log });
+    await other.do("pull", copy.vid);
+    assert.deepEqual(await other.read(copy.vid, [1, 2]), [1, 2]);
+    if (at >= s3.requests.length) break;
+  }
+});
+
 test("a full quota is reported, and the store works again when there is space", async () => {
   const reserve = 8 * 1024 * 1024;
   const s3 = new FakeS3();

@@ -6,7 +6,9 @@ import { Wasi } from "./wasi.ts";
 
 interface Exports {
   memory: WebAssembly.Memory;
-  _initialize(): void;
+  /** One of these prepares the instance; `_initialize` if there is one. */
+  _initialize?(): void;
+  graft_initialize(): void;
   graft_alloc(length: number): number;
   graft_call(request: number, length: number): number;
   graft_free(response: number): void;
@@ -49,7 +51,7 @@ export class Instance {
     });
     instance.#exports = exports as unknown as Exports;
     instance.#wasi.setMemory(instance.#exports.memory);
-    instance.#exports._initialize();
+    (instance.#exports._initialize ?? instance.#exports.graft_initialize)();
     return instance;
   }
 

@@ -2,7 +2,7 @@
  * An open store: keeps an instance of the module running, replaces it when it
  * failed, and gets credentials between calls, when there is time to wait.
  */
-import { FsError } from "./errno.ts";
+import { Errno, FsError } from "./errno.ts";
 import type { Http } from "./http.ts";
 import { Instance } from "./instance.ts";
 import type { PoolFs } from "./pool-fs.ts";
@@ -80,8 +80,10 @@ export class Session {
     }
     this.#wanted = null;
     let outcome = await this.#attempt(head, payload);
-    // The module could not wait for credentials, so it failed instead. Nothing
-    // was committed, and what was pushed is found again.
+    // Requests can be repeated. What a push has uploaded is found again, and a
+    // write that got to the store before it failed is the same once more.
+    //
+    // The module could not wait for credentials, so it failed instead.
     if (this.#wanted && outcome.failed && (await this.#refresh(this.#wanted))) {
       outcome = await this.#attempt(head, payload);
     }
@@ -148,7 +150,9 @@ export class Session {
     try {
       fs.unlink(`${STORE}/lock.owner`);
     } catch (error) {
-      if (!(error instanceof FsError)) throw error;
+      if (!(error instanceof FsError) || error.errno !== Errno.NOENT) {
+        throw new GraftError("storage", `the last owner stays: ${(error as Error).message}`);
+      }
     }
     const instance = await Instance.create(module, {
       fs,
@@ -158,7 +162,6 @@ export class Session {
     });
     this.#instance = instance;
     this.#call(instance, { op: "open", path: STORE, remote, requireLeafHashes });
-
   }
 
   #call(instance: Instance, head: RequestHead, payload?: Uint8Array): Reply {

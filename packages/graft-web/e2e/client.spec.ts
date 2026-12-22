@@ -187,6 +187,17 @@ test("credentials are refreshed before they expire and when they are refused", a
   expect(await call(page, "push", vid)).toBeNull();
   expect(remote.reasons.slice(4)).toEqual(["initial", "rejected"]);
 
+  // The page returns something else, which is not quoted.
+  remote.provide = async () => ({ secret: "hush" }) as never;
+  await profile.load(page);
+  await open(page, remote);
+  const failure = await call(page, "pull", vid);
+  expect(failure).toMatchObject({
+    code: "denied",
+    message: expect.stringContaining("something else than credentials"),
+  });
+  expect(failure!.message).not.toContain("hush");
+
   // There are none.
   remote.provide = async () => {
     throw new Error("device not attested");
@@ -295,7 +306,7 @@ test("a full quota is reported and nothing is lost", async ({
   await page.evaluate(
     async ({ remote, limit }) => {
       const worker = limit
-        ? () => new Worker(`/e2e/limited-worker.js?limit=${limit}`, { type: "module" })
+        ? () => new Worker(`/e2e/odd-worker.js?limit=${limit}`, { type: "module" })
         : undefined;
       await window.openStore({ name: "store", remote, worker });
     },
@@ -504,8 +515,69 @@ test("wrong use fails clearly", async ({ profile, remote }) => {
   }, vid);
   expect(failures).toEqual(["invalid", "invalid", "invalid", "invalid", "closed"]);
   await page.evaluate(() => window.graftWeb.Graft.delete("store"));
+  await page.evaluate(() => window.graftWeb.Graft.delete("store"));
   await open(page, remote);
   expect(await page.evaluate(() => window.clients.store!.volumes())).toEqual([]);
+});
+
+test("a browser that lacks something, or a worker that does not load, is an error", async ({
+  profile,
+}) => {
+  const page = await profile.tab();
+  const attempt = (url: string) =>
+    page.evaluate(
+      (url) =>
+        window.failure(() =>
+          window.openStore({
+            name: "store",
+            remote: { type: "memory" },
+            worker: () => new Worker(url, { type: "module" }),
+          }),
+        ),
+      url,
+    );
+  expect(await attempt("/e2e/odd-worker.js?without=locks")).toMatchObject({
+    code: "unsupported",
+    message: expect.stringContaining("Web Locks"),
+  });
+  expect(await attempt("/e2e/odd-worker.js?without=files")).toMatchObject({
+    code: "unsupported",
+    message: expect.stringContaining("synchronous access"),
+  });
+  expect(await attempt("/none.js")).toMatchObject({ code: "closed" });
+  expect(await attempt("/e2e/odd-worker.js")).toBeNull();
+});
+
+test("files that are in use without the lock are an error", async ({ profile, remote }) => {
+  const page = await profile.tab();
+  await open(page, remote);
+  const { vid } = await volume(page);
+  await write(page, vid, [1], 1);
+  await page.evaluate(() => window.clients.store!.close());
+  await page.evaluate(async () => {
+    const source = `onmessage = async () => {
+      const root = await navigator.storage.getDirectory();
+      const stores = await root.getDirectoryHandle("graft-web");
+      const store = await stores.getDirectoryHandle("store");
+      self.handle = await (await store.getFileHandle("0")).createSyncAccessHandle();
+      postMessage(null);
+    }`;
+    const worker = new Worker(URL.createObjectURL(new Blob([source])));
+    const opened = new Promise((resolve) => {
+      worker.onmessage = resolve;
+    });
+    worker.postMessage(null);
+    await opened;
+    Object.assign(window, { worker });
+  });
+  expect(await openFailure(page, remote, "store", { lockTimeout: 300 })).toMatchObject({
+    code: "locked",
+  });
+  await page.evaluate(() => (window as unknown as { worker: Worker }).worker.terminate());
+  await open(page, remote);
+  expect(await read(page, vid, [1])).toEqual([1]);
+  expect(await call(page, "hydrate", vid)).toBeNull();
+  expect(await call(page, "verify", vid)).toBeNull();
 });
 
 test("a private window works or fails clearly", async ({ browser, browserName, origin }) => {

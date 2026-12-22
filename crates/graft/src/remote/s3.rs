@@ -312,7 +312,12 @@ impl Client {
                 result => classify(result),
             };
             match outcome {
-                Outcome::Done(response) => return Ok(response),
+                Outcome::Done(response) => {
+                    if response.status == 412 && attempt > 1 && self.holds(operation)? {
+                        return Ok(HttpResponse { status: 200, ..response });
+                    }
+                    return Ok(response);
+                }
                 Outcome::Failed(err) => return Err(err),
                 Outcome::Expired(err) => {
                     if !std::mem::take(&mut may_refresh) {
@@ -337,6 +342,25 @@ impl Client {
                     attempt += 1;
                     credentials = self.credentials.get(self.now()).map_err(no_credentials)?;
                 }
+            }
+        }
+    }
+
+    /// Whether the object is what `operation` writes. When the response to a
+    /// create-only write is lost, the next attempt finds the object that the
+    /// first one created.
+    fn holds(&self, operation: &Operation) -> Result<bool> {
+        let mut offset = 0;
+        loop {
+            // Always asks for more than is left, to notice a longer object.
+            let part = self.get_range(&operation.path, offset, READ_CHUNK_BYTES)?;
+            let rest = &operation.body[offset as usize..];
+            if !rest.starts_with(&part) {
+                return Ok(false);
+            }
+            offset += part.len() as u64;
+            if (part.len() as u64) < READ_CHUNK_BYTES {
+                return Ok(offset == operation.body.len() as u64);
             }
         }
     }

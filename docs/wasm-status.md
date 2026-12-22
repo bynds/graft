@@ -75,9 +75,10 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 4 (push on wasm) on `wasm/04-push`. Next step: build segments inline
-where there are no threads, give the WASI filesystem remote write support, and
-delete `tasks/wasm/needs-push`.
+Milestone 5 (browser host) on `wasm/05-browser-host` is done. Next step:
+milestone 6 on `wasm/06-sqlite`: build SQLite and `graft-sqlite` into the web
+module, expose exec and query through the worker, and run `tests/sql` under a
+WASI runtime and in the browsers.
 
 ## Done
 
@@ -124,8 +125,10 @@ which corrupted encodings each target refuses, and runs in debug and release.
   doctests 1.
 - `KNOWN_PANICS` and `OVERFLOW_CHECK_PANICS` became `PAGESET_REGRESSIONS`:
   every input is refused with an error on both targets.
-- Coverage of changed lines: 94% (measured with cargo-llvm-cov over the
-  splinter-rs, graft and graft-test suites). Not covered: some bitwise
+- Coverage of changed lines: 95.1%, 501 of 527 (cargo-llvm-cov over the
+  splinter-rs, graft and graft-test suites, each built on its own; measured
+  again in milestone 5, because the first number, 94%, came from a build in
+  which many tests ended early). Not covered: some bitwise
   operators between bitmaps of different word types, trait stubs of the
   uninhabited level type, and assertion messages.
 
@@ -165,6 +168,70 @@ refuses a store that is open. `Runtime::new` works on wasm.
   code compiled only for wasm, which cargo-llvm-cov cannot measure; the wasm
   suites run it.
 
+### Milestone 4: `wasm/04-push`
+
+Push and sync work on wasm32-wasip1. Segments are built inline there, the
+filesystem remote can write, and `PushUnsupported` is gone.
+
+- Ran and passed: `just test-rust` (graft and the rest 230, graft-test 25);
+  `tasks/wasm/test` under wasmtime (200 of Graft's tests and 15 of
+  `graft-test`, which use fault injection and SQLite); every crash point of a
+  push, 835 calls stopped before, after and half way (2505 runs, CI samples
+  600); the smoke test with release modules, which now also reads natively and
+  on wasm what a wasm writer pushed, and the corruption harness.
+- In CI only: the same tests under Node.js, and on macOS and iOS with the
+  setup fixed in milestone 5.
+- `remote_commit_faults.rs` stays native: it injects faults with a
+  multi-thread runtime.
+- Coverage of changed lines: 96.1%.
+
+### Milestone 5: `wasm/05-browser-host`
+
+- `crates/graft/src/remote/s3.rs`: an S3 client with SigV4 and session tokens
+  for hosts that bring their own HTTP.
+- `crates/graft-web`: the module that the browser runs, with JSON requests.
+- `packages/graft-web`: the WASI shim, a file system over OPFS, the worker, the
+  client for pages, an example.
+
+Ran and passed, locally:
+
+- the S3 client: 30 tests natively, the same on wasm, with the vectors of the
+  AWS documentation and of the SigV4 test suite;
+- the shim against `node:wasi`: 20,000 rounds of 120 random calls, same error
+  numbers, results and content (CI runs 2,000);
+- the file system: 60,000 rounds of simulated power loss (CI runs 10,000);
+- the whole client in Node.js with the real module, against a fake S3 that
+  checks signatures: credentials, a connection lost at every request, a full
+  quota, a failing disk, a trap, 170 damaged remotes, power loss at any time;
+- Playwright against MinIO in Chromium 159, Firefox 155 and WebKit 26.6:
+  everything the task lists. The quota is a real one in Chromium and Firefox
+  and a full disk in WebKit;
+- the check list.
+
+Coverage: Rust, 97.6% of changed lines (1887 of 1933; the least covered file is
+`graft-web/src/error.rs`, whose mapping of storage errors runs only on wasm).
+TypeScript in Node.js: `pool-fs.ts` 98.7%, `wasi.ts` 99.7%, `session.ts` 97.9%,
+`instance.ts` 100%. The parts that need a browser, with instrumented scripts in
+Chromium and WebKit: `http.ts` 100%, `index.ts` 95%, `worker.ts` 86%, `opfs.ts`
+85%. Most of what the last two lack are errors that tests check, but whose
+worker ends before it reports its counters. Really not covered: unexpected
+errors of the browser's own functions, and a server that sends the module with
+a wrong content type.
+
+Found by testing with real browsers:
+
+- Firefox closes the files of a tab that was closed after it gives up its
+  lock, so opening waits for both.
+- Beyond the quota, Firefox writes nothing and returns 0 or a number that has
+  nothing to do with the write; WebKit writes a part or throws
+  `InvalidStateError`. Only a complete write counts.
+- A store that had filled the quota could not be opened again. 8 MiB are now
+  kept for that.
+- Chromium sets aside at least 1 MiB of the quota for every open file that was
+  written to.
+- A `HEAD` response has no body, so an expired token looked like a refusal.
+- An upload whose response was lost failed the push when it was repeated.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -201,13 +268,37 @@ refuses a store that is open. `Runtime::new` works on wasm.
   byte for byte the release natively. The alternative was to leave a known way
   to lose a store on native targets.
 
+- **One file system for all of OPFS's files, with its own names.** WASI calls
+  are synchronous, and OPFS creates, renames and deletes files only
+  asynchronously. The alternatives were a second worker that does it while the
+  first one waits, which needs `SharedArrayBuffer` and so headers that isolate
+  the page from other origins, or WebAssembly stack switching, which the
+  tested browsers have but many in use do not yet. The cost is that the files in OPFS have
+  numbers for names, and a pool of open ones.
+- **`write` flushes.** Natively, a local commit survives the process but not
+  necessarily a power loss, as SQLite's `synchronous=NORMAL`. The browser
+  client flushes before it answers, so its promise is simple. It costs one or
+  two flushes per commit.
+- **Synchronous `XMLHttpRequest`** works in dedicated workers of all three
+  engines, also with binary responses and across origins, so the second worker
+  is not needed.
+- **A second tab gets an error**, `locked`, after a timeout. A read-only mode
+  would need a second reader of files that are open exclusively.
+- **Requests are repeated by the worker** when the module needed credentials
+  or files that can only be got asynchronously. A write that is repeated after
+  it got to the store makes the same commit again.
+- **No MinIO binary**: its download site no longer has them, so CI builds a
+  fixed version from source through the Go module proxy.
+
 ## Blocked or needs the owner
 
-- **macOS and iOS evidence.** GitHub cancelled the two macOS-runner jobs of the
-  first three runs after 15 minutes: "The job was not acquired by Runner of
-  type hosted even after multiple attempts [...] capacity constraints". Every
-  push queues them again. Recommendation: re-run them from the Actions page
-  when capacity is back; nothing else depends on them.
+Nothing is blocked.
+
+- **macOS and iOS evidence** exists since milestone 5 (run 50936646071): macOS
+  build and tests on Intel, and the iOS build with simulator tests on Apple
+  silicon and Intel. The macOS job for Apple silicon has not got a runner so
+  far. The branches of milestones 1 to 4 show these jobs as cancelled or, for
+  a setup that is fixed on milestone 5, failed.
 
 ## Known limits
 
@@ -215,3 +306,11 @@ refuses a store that is open. `Runtime::new` works on wasm.
 - A 32-bit target refuses a page set encoded as one bitmap over the whole
   range (512 MiB), which only a set of more than about 134 million scattered
   pages uses. The commit size limits refuse it anyway.
+- In WebKit, private windows have no origin private file system. The client
+  fails with `unsupported` there.
+- `XMLHttpRequest` cannot be told not to follow redirects. A response that came
+  from one is refused, after the request was made.
+- A browser holds a whole response before the client sees it, so a hostile
+  bucket can use up memory.
+- With a full quota, the store can be read, but a push may need more space than
+  there is.

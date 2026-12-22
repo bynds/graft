@@ -255,7 +255,9 @@ class PoolFile {
 
   read(buffer: Uint8Array, at: number): number {
     if (at >= this.size) return 0;
-    return attempt(() => this.handle.read(buffer, { at: DATA_START + at }));
+    const count = attempt(() => this.handle.read(buffer, { at: DATA_START + at }));
+    if (count > buffer.length) throw new FsError(Errno.IO, "the browser read more than asked for");
+    return count;
   }
 
   write(buffer: Uint8Array, at: number): void {

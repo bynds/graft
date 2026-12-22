@@ -27,13 +27,15 @@ unsafe extern "C" {
     fn __wasm_call_ctors();
 }
 
-/// Prepares the instance. The host calls it once, before anything else, as
-/// for every WASI reactor.
+/// Prepares the instance, where Rust does not do it. Newer versions link a
+/// start file into the module that exports `_initialize`, as for every WASI
+/// reactor. The host calls that one, or else this one, once and before
+/// anything else.
 ///
 /// It also keeps the linker from treating the module as a command, whose
 /// every export would run the C library's constructors and destructors again.
 #[unsafe(no_mangle)]
-pub extern "C" fn _initialize() {
+pub extern "C" fn graft_initialize() {
     // SAFETY: the linker defines this function, and it is called once.
     unsafe { __wasm_call_ctors() }
 }
