@@ -75,8 +75,9 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 7 (hardening) on `wasm/07-hardening` is done. Next step: milestone 8 on
-`wasm/08-docs`, the documentation of the finished state.
+All eight milestones are done. What is left is for the owner: review and merge the
+stacked pull requests 9 to 16, in order, and the points under "Blocked or needs the
+owner".
 
 ## Done
 
@@ -142,11 +143,11 @@ refuses a store that is open. `Runtime::new` works on wasm.
   - `tasks/wasm/test`: 151 of Graft's unit and integration tests on
     wasm32-wasip1 under wasmtime 51.0.0 and Node.js 22.24.0, one instance per
     test, on real files. 43 tests that push are listed in
-    `tasks/wasm/needs-push` and wait for milestone 4; 2 are ignored natively
+    a file that milestone 4 removed, and waited for it; 2 are ignored natively
     too;
   - `tasks/wasm/store-diff`: 4 seeds, 1200 steps each, equal digests, each
     build continuing the store of the other;
-  - `tasks/wasm/store-crash.mjs` with every crash point of its workload: each of
+  - `tasks/wasm/crash.mjs store` with every crash point of its workload: each of
     2770 calls that change files, stopped before, after and half way (8310
     runs), a third of them crashed again once and a third twice while they
     recovered, a quarter verified by the native build. No acknowledged write was
@@ -301,6 +302,21 @@ Found and fixed. The first two were on native targets too:
 - A store that answered reads with status 412 made the S3 client recurse without
   end.
 - A crafted database could rely on SQLite's lenient defaults.
+
+### Milestone 8: `wasm/08-docs`
+
+[wasm.md](wasm.md) is rewritten for the finished state: how the browser client
+works, the browsers with the versions that were tested, the contract of the
+credential provider, the CORS policy, storage, SQLite, budgets, WASI hosts, builds
+and tests. The threat model and limits in
+[design-merkle-verification.md](design-merkle-verification.md) cover the browser,
+[vendor/README.md](../vendor/README.md) says how to update each crate, and the
+package has a README to start from.
+
+- Only documentation changed. Checked: `typos`, and that every relative link and
+  path in these files exists. The CORS policy is the file that the browser tests
+  use, and the example page is one of those tests.
+- The command that sets the CORS policy was not run: there was no AWS account.
 
 ## Decisions
 

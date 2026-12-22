@@ -1,130 +1,172 @@
-# Graft on WebAssembly (`wasm32-wasip1`)
+# Graft on WebAssembly
 
-The `graft` crate builds for `wasm32-wasip1`. The result is a full client: it
-pulls and verifies logs, reads and writes pages, and pushes, with the same
-local store and the same formats as a native build. This page says what that
-build can and cannot do, how to build and run it, and what a downstream
-workspace has to copy.
+Graft builds for one WebAssembly target, `wasm32-wasip1`, with the same storage
+engine and formats as natively. A native and a wasm client can share a bucket,
+and either can open the local files of the other.
 
-## What it is
+It runs in two places:
 
-- **Pull, verify, read.** `Runtime::volume_pull`, `Runtime::fetch_log`,
-  `Runtime::snapshot_hydrate`, `Runtime::verify_snapshot_commit_hashes` and
-  page reads (cached, or fetched and verified on demand) work as they do
-  natively. Commit hashes, leaf indexes and page hashes are checked by the
-  same code; see [design-merkle-verification.md](design-merkle-verification.md).
-- **Commit and push.** Local commits, `Runtime::volume_push` and the recovery of
-  an interrupted push work as natively. A segment is built on the calling
-  thread, which is blocked for that time.
-- **Explicit syncs.** `Runtime::sync_volumes` does once what autosync does at each
-  tick: it fetches the logs, pushes volumes with local changes, pulls the
-  others, and returns what it could not do. The host calls it when it suits.
-- **A filesystem remote over a preopened directory.** `RemoteConfig::Fs`
-  uses blocking `std::fs` calls through the WASI filesystem
-  (`crates/graft/src/remote/wasi_fs.rs`). The root must be a directory the
-  host preopened; anything else is a configuration error. Publishing needs
-  hard links (`path_link`), as natively. The in-memory remote
-  (`RemoteConfig::Memory`) also works.
-- **The same local store as natively.** `FjallStorage::open(path)` opens a
-  fjall database in a directory the host preopened. The files are the ones a
-  native build writes, and either build can open them. See
-  [The local store](#the-local-store).
-- **Single-threaded.** `Runtime::new` works, with `autosync` set to `None`: the
-  calling thread drives Graft's Tokio runtime during each call. Call Graft
-  from outside any other Tokio runtime.
+- **In browsers**, through the TypeScript package
+  [`packages/graft-web`](../packages/graft-web/README.md). The module runs in a
+  dedicated worker, keeps its files in the origin private file system, and talks
+  to S3-compatible storage itself. SQLite is included.
+- **On a WASI host** such as wasmtime or Node.js, as a Rust library.
 
-## What it is not
+Its status and history are in [wasm-status.md](wasm-status.md), what an attacker
+can do to a page that uses it in [wasm-security.md](wasm-security.md).
 
-- **No S3, no HTTP.** `RemoteConfig::S3Compatible` fails at configuration
-  time. There is no HTTP client in this build.
+## In a browser
+
+[The package's README](../packages/graft-web/README.md) has examples, and
+`packages/graft-web/example` is a page to try. This section has what an
+application needs to know beyond them.
+
+### How it works
+
+```text
+page                      dedicated worker
+Graft, Database  ──────►  session ──► module (Rust, SQLite)
+                          │             │ files: WASI preview 1
+credential provider ◄──── │             ▼
+                          │           pool of files in OPFS, opened in advance
+                          └─ synchronous XMLHttpRequest ──► bucket
+```
+
+Graft's API blocks, and a worker may block. Requests run one after the other.
+Reading and writing open files is synchronous in the origin private file system,
+but creating, renaming and deleting them is not, so the worker keeps a pool of
+open files and does names itself (`src/pool-fs.ts`). The files in OPFS therefore
+have numbers for names.
+
+### Browsers
+
+Tested with Playwright 1.63.0, on Linux, on every push:
+
+| | Chromium 159 | Firefox 155 | WebKit 26.6 |
+|---|---|---|---|
+| Everything not listed here | yes | yes | yes |
+| Private windows | yes | yes | no: `unsupported` |
+| `terminate()` stops a running query | yes | yes | no: the store stays `locked` until the browser is closed. Use `timeout`. |
+| Full quota | real quota | real quota | full disk |
+
+Needed are the origin private file system with synchronous access handles, the
+Web Locks API, module workers and a secure context (`https` or `localhost`).
+Without one of them, `Graft.open` fails with `unsupported`. No special headers
+are needed: the client does not use `SharedArrayBuffer`. Browsers on phones are
+not tested.
+
+### Credentials
+
+The page gives `Graft.open` a function that returns temporary credentials:
+
+```ts
+credentials: async ({ reason }) => ({
+  accessKeyId, secretAccessKey, sessionToken,
+  expiration, // a Date, or milliseconds since 1970
+})
+```
+
+- It is called when the first request to the bucket needs them, not when the
+  store is opened. Without a network, a store works without credentials.
+- `reason` is `initial`, `expiring` when the last ones expire within two minutes,
+  or `rejected` when the bucket refused them as expired or unknown. After
+  `rejected` it must return others.
+- One call runs at a time, and requests wait for it. There is no timeout.
+- If it throws, the request fails with `denied` and the message.
+- They are kept in memory only. Without an `expiration`, they are used until the
+  bucket refuses them.
+
+A request that failed for lack of credentials is repeated with new ones, except
+for a statement inside of an SQL transaction: the transaction has to be started
+again.
+
+The credentials need `s3:GetObject` and `s3:PutObject` for the prefix, and
+`s3:ListBucket` for the bucket. Without the last one, S3 answers `403` instead of
+`404` for a commit that does not exist yet, and every pull fails.
+
+### CORS
+
+The bucket has to allow the requests of the page.
+[`packages/graft-web/cors.json`](../packages/graft-web/cors.json) is the policy in
+the format of S3; put your origins into `AllowedOrigins`:
+
+```sh
+aws s3api put-bucket-cors --bucket my-bucket \
+  --cors-configuration "{\"CORSRules\": $(cat packages/graft-web/cors.json)}"
+```
+
+It allows the methods `GET`, `HEAD` and `PUT`, and the request headers that the
+client sends. Response headers need not be exposed. The tests in the browsers run
+with exactly this policy.
+
+If it is missing, requests fail with `network`: browsers do not tell pages that
+CORS was the reason. Their console does.
+
+### Storage
+
+- **One client at a time** can open a store, in any tab or worker. Others get
+  `locked` after `lockTimeout`. There is no read-only mode. Use one tab as the
+  owner, or give each tab a store of its own.
+- **Durability**: `write` and SQL commits are flushed before they are
+  acknowledged. A push syncs what it needs for its recovery first.
+- **Quota**: when the browser refuses to store more, requests fail with `quota`.
+  What is stored can still be read, for which the store keeps 8 MiB in reserve. A
+  small change can still be pushed. Open databases are closed.
+- **Chromium counts at least 1 MiB for each open file** that was written to, so a
+  small store takes about 50 MB of its quota while it is open.
+- **Browsers delete data** of origins that are not used, unless the page has
+  asked for persistence with `navigator.storage.persist()`. Safari deletes it
+  after seven days without a visit. Push what must not be lost.
+- `Graft.delete(name)` deletes a store.
+
+### SQLite
+
+`openDatabase(name)` opens the database in the volume with the tag `name`. The
+settings that Graft does not support are errors, see
+[SQLite compatibility](src/content/docs/docs/sqlite/compatibility.md). Beyond
+that, in the browser:
+
+- SQLite runs in defensive mode and does not trust the schema of a database,
+  which may come from someone else.
+- Two connections can be open, but there are no threads: a connection that finds
+  the database locked fails with `busy` at once.
+- One result can have up to 256 MiB.
+- Files of the page cannot be attached or imported. Use `query` with parameters.
+
+### Size and speed
+
+`packages/graft-web/bench/budgets.json` has the budgets, which CI checks in each
+browser and prints with what it measured. On a virtual machine with four cores,
+with a server on the same machine:
+
+| | Chromium | Firefox | WebKit |
+|---|---:|---:|---:|
+| Open a new store | 250 ms | 800 ms | 250 ms |
+| Commit one page | 0.6 ms | 1.4 ms | 0.6 ms |
+| Write 16 MiB in one commit | 320 ms | 1360 ms | 190 ms |
+| Push 16 MiB | 2.0 s | 1.8 s | 0.6 s |
+| Fetch and verify 16 MiB | 0.6 s | 1.3 s | 0.6 s |
+| 100 SQL transactions | 110 ms | 180 ms | 60 ms |
+
+The module has 5.8 MB, 1.9 MB compressed. Serve it compressed. A push takes two
+requests for each volume, and a pull one for each new commit and one more, one
+after the other, so latency counts.
+
+## On a WASI host
+
+The `graft` crate is a full client: it pulls and verifies logs, reads and writes
+pages, pushes, and recovers interrupted pushes, with the same code as natively.
+What differs:
+
+- **Remotes.** `RemoteConfig::Fs` works over a directory that the host preopened,
+  and `RemoteConfig::Memory` too. `RemoteConfig::S3Compatible` fails, as there is
+  no HTTP client. A host that can send requests implements `S3Host` and uses
+  `Remote::with_s3`, as `crates/graft-web` does.
 - **No background work.** `Runtime::new` refuses `autosync`, which needs a
-  thread; see `Runtime::sync_volumes` above. While one call runs, nothing else
-  does.
-- **A panic traps the module.** `wasm32-wasip1` is a `panic = "abort"` target,
-  so the `catch_unwind` that natively contains a panic while a commit is
-  decoded does nothing there. No input is known to cause one: the page set
-  decoder checks the whole encoding and refuses a malformed one with an error,
-  as natively. The smoke test serves every input that ever panicked, and
-  thousands of corrupted ones, to the wasm reader and fails if one traps.
-
-## The local store
-
-The store is fjall, patched to run without threads
-([vendor/README.md](../vendor/README.md) lists the changes). What a host has to
-know:
-
-- **One owner.** WASI has no file locks. An open store has a file
-  `lock.owner`; a second `FjallStorage::open` fails with "locked" while it
-  exists. An instance that ends without dropping its store, because it trapped
-  or its host was killed, leaves the file behind. Only the host can know that
-  the owner is dead, so it has to call `FjallStorage::remove_stale_owner(path)`
-  (or delete the file) before the next open. Doing that while another instance
-  is alive corrupts the store.
-- **Durability** is what it is natively. A local commit is handed to the host
-  before `commit` returns, so it survives the end of the instance; a push
-  syncs its record of the pending commit first. Whether data survives the
-  crash of the machine depends on what the host does for `fd_sync`.
-- **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs
-  the flush and compactions before it returns.
-- **Space.** Journals are kept until everything in them is flushed, up to
-  128 MiB. Memory given back to a wasm module's allocator is never returned
-  to the host.
-
-## Toolchain
-
-- Rust with the target: `rustup target add wasm32-wasip1`.
-- A C compiler and archiver that target `wasm32-wasi`, for `zstd-sys`. Either
-  an extracted [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
-  (tested with 33.0), or distribution packages for clang, LLVM and wasi-libc.
-  Only compiling is needed; Rust links the module with its own linker and
-  libc.
-- To run it: any WASI preview 1 host. The smoke test uses Node.js
-  (`node:wasi`), version 24: version 22.24 segfaults in about half of
-  the runs of one test that moves large buffers, 24.24 did not in 16.
-
-## Build
-
-With wasi-sdk:
-
-```sh
-export WASI_SDK=/path/to/wasi-sdk
-export CC_wasm32_wasip1="$WASI_SDK/bin/clang"
-export AR_wasm32_wasip1="$WASI_SDK/bin/llvm-ar"
-export CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot"
-
-cargo build --target wasm32-wasip1 -p graft
-```
-
-With distribution packages (Debian and Ubuntu: `clang llvm wasi-libc`, which
-puts the headers in `/usr/include/wasm32-wasi`), as CI does:
-
-```sh
-export CC_wasm32_wasip1=clang
-export AR_wasm32_wasip1=llvm-ar
-export CFLAGS_wasm32_wasip1="--target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi"
-
-cargo check --target wasm32-wasip1 -p graft -p graft-wasm-smoke --bins
-```
-
-## Using it from another workspace
-
-The build depends on four patched crates in [`vendor/`](../vendor/README.md).
-Cargo applies `[patch]` only from the workspace root, so a workspace that
-depends on `graft` and builds it for wasm must repeat the entries from this
-repository's `Cargo.toml`, pointing at wherever it keeps the directories:
-
-```toml
-[patch.crates-io]
-splinter-rs = { path = "path/to/graft/vendor/splinter-rs" }
-fjall = { path = "path/to/graft/vendor/fjall" }
-lsm-tree = { path = "path/to/graft/vendor/lsm-tree" }
-
-[patch."https://github.com/apache/opendal"]
-opendal-core = { path = "path/to/graft/vendor/opendal-core" }
-```
-
-Without them the build fails: splinter-rs 0.12.1 does not compile on 32-bit
-targets, fjall and lsm-tree do not compile for WASI, and opendal-core takes its browser code paths on WASI.
+  thread. `Runtime::sync_volumes` does once what autosync does at each tick.
+  Segments are built on the calling thread.
+- **A panic traps the module.** `catch_unwind` does nothing on this target. No
+  input is known to cause a panic.
 
 A minimal client:
 
@@ -136,8 +178,7 @@ let runtime = Runtime::new(remote, storage, None, /* require_leaf_hashes */ true
 
 let volume = runtime.volume_open(None, None, Some(log_id))?;
 runtime.volume_pull(volume.vid.clone())?;
-let reader = runtime.volume_reader(volume.vid.clone())?;
-let page = reader.read_page(pageidx)?;
+let page = runtime.volume_reader(volume.vid.clone())?.read_page(pageidx)?;
 
 let mut writer = runtime.volume_writer(volume.vid.clone())?;
 writer.write_page(pageidx, page)?;
@@ -145,88 +186,95 @@ writer.commit()?;
 runtime.volume_push(volume.vid)?;
 ```
 
-`crates/graft-wasm-smoke/src/bin/reader.rs` is a complete example.
+### The local store
 
-## Smoke test
+The store is fjall, patched to run without threads. What a host has to know (the
+browser package takes care of all of it):
 
-`crates/graft-wasm-smoke` holds a writer and a reader that build for both
-targets, and the scripts that run them:
+- **One owner.** WASI has no file locks. An open store has a file `lock.owner`; a
+  second `FjallStorage::open` fails with "locked" while it exists. An instance
+  that ends without dropping its store leaves the file behind. Only the host can
+  know that the owner is dead, so it has to call
+  `FjallStorage::remove_stale_owner(path)` before the next open. Doing that while
+  another instance is alive corrupts the store.
+- **Durability** is what it is natively. A local commit is handed to the host
+  before `commit` returns, so it survives the end of the instance; a push syncs
+  its record of the pending commit first. Whether data survives the crash of the
+  machine depends on what the host does for `fd_sync`.
+- **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
+  flush and compactions before it returns.
+- **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.
+
+## Building
+
+- Rust with the target: `rustup target add wasm32-wasip1`.
+- A C compiler and archiver that target `wasm32-wasi`, for zstd and SQLite:
+  either an extracted [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
+  (tested with 33.0), or distribution packages for clang, LLVM and wasi-libc.
+
+With wasi-sdk:
 
 ```sh
-export WASI_SDK=/path/to/wasi-sdk   # or the three *_wasm32_wasip1 variables
-crates/graft-wasm-smoke/run-smoke.sh [workdir]
+export WASI_SDK=/path/to/wasi-sdk
+export CC_wasm32_wasip1="$WASI_SDK/bin/clang"
+export AR_wasm32_wasip1="$WASI_SDK/bin/llvm-ar"
+export CFLAGS_wasm32_wasip1="--sysroot=$WASI_SDK/share/wasi-sysroot"
 ```
 
-It needs Node.js and Python 3, and whatever the native build needs
-(libclang). It takes a few minutes and:
+With the packages of Debian and Ubuntu, `clang llvm wasi-libc`, as CI does:
 
-1. writes a three-commit volume to a filesystem remote with the native
-   writer;
-2. runs the wasm reader under `node:wasi` against it, hydrating everything
-   and reading lazily, and compares every page with what was written;
-3. runs it twice on one local store, the second time against a remote without
-   segments; checks that push and sync work and autosync is refused, that a
-   remote directory that is not preopened is refused, and that a volume
-   written by the wasm writer reads the same natively and on wasm;
-4. compares the page set encoding of the 64-bit and 32-bit builds
-   (`splinter_xcheck`), which must be byte-identical, and which corrupted
-   encodings each refuses;
-5. runs the corruption harness (`corrupt.py`): forged, truncated, missing
-   and swapped segments and commits, single-bit flips across every commit
-   and segment, and the commits that once made decoding panic served as
-   commit objects. It fails if anything traps the module, if a bit flip makes
-   the reader return wrong data, or if a served commit is not refused.
+```sh
+export CC_wasm32_wasip1=clang
+export AR_wasm32_wasip1=llvm-ar
+export CFLAGS_wasm32_wasip1="--target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi"
+```
 
-The harness prints a table of outcomes. A few single-bit flips are accepted
-with correct data: they clear the `leaf_hashes_required` flag of a commit
-that has a leaf index, which changes nothing that is verified (see the tests
-next to `decode_and_validate_commit` in `crates/graft/src/remote.rs`).
-Deleting the newest commit is reported but not counted as a failure: the
-reader verifies and returns the older state, because a fresh client has no
-way to know that a newer commit existed.
+Then:
 
-CI type-checks the wasm build and runs this script (job `wasm` in
-`.github/workflows/ci.yml`).
+```sh
+cargo build --target wasm32-wasip1 -p graft      # the library
+(cd packages/graft-web && npm ci && npm run build)    # the package for browsers
+```
 
-## Other tests
+To run modules under Node.js, use version 24: version 22.24 crashes in about half
+of the runs of one test that moves large buffers. This does not concern browsers.
+
+### From another workspace
+
+The build depends on patched crates in [`vendor/`](../vendor/README.md). Cargo
+applies `[patch]` only from the workspace root, so a workspace that builds `graft`
+for wasm must repeat the entries from this repository's `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+splinter-rs = { path = "path/to/graft/vendor/splinter-rs" }
+fjall = { path = "path/to/graft/vendor/fjall" }
+lsm-tree = { path = "path/to/graft/vendor/lsm-tree" }
+
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "path/to/graft/vendor/opendal-core" }
+```
+
+Without them the build fails. One that uses `graft-sqlite` also needs the `[env]`
+entry of `.cargo/config.toml`.
+
+## Tests
+
+CI runs all of these. Everything needs the C toolchain above.
 
 | Command | What it does |
 |---|---|
-| `tasks/wasm/test` | Graft's unit and integration tests on wasm, and those of `graft-test`, which use SQLite, one instance per test, on real files. Runs wasmtime, or Node.js with `WASI_RUNTIME=node`. Needs cargo-nextest. |
-| `tasks/wasm/store-diff` | The same random operations on the store natively and on wasm: equal contents at every checkpoint, and each build continues the store of the other. |
-| `tasks/wasm/crash.mjs store` | Stops a wasm writer at chosen file system calls, before, after or half way through, some again while they recover, and checks that the reopened store holds every acknowledged write and nothing else. |
-| `tasks/wasm/crash.mjs push` | The same for a program that commits and pushes: nothing acknowledged is lost, the volume syncs, and a new client reads what the store holds. |
+| `tasks/wasm/test` | The unit and integration tests of `graft`, `graft-sqlite` and `graft-test` on wasm, one instance per test, on real files, under wasmtime or, with `WASI_RUNTIME=node`, Node.js. |
+| `just run sqlite test` with `GRAFT_SHELL` | The SQL tests in SQLite's shell on wasm. `just run sqlite build-wasm` builds the shell, see `tasks/sqlite/run-wasm`. |
+| `tasks/wasm/store-diff` | Random operations on the store natively and on wasm, with equal contents at every checkpoint; each build continues the store of the other. |
+| `tasks/wasm/crash.mjs` | Stops a wasm program at chosen file system calls, before, after or half way through, and checks that nothing that was acknowledged is lost: `store` for the store, `push` for commits and pushes. |
+| `crates/graft-wasm-smoke/run-smoke.sh` | Native and wasm writers and readers on one filesystem remote, the page set encodings of both, and the corruption harness: forged, cut, missing and swapped objects, single bit flips, and what once made decoding panic. |
+| `npm test` in `packages/graft-web` | The parts of the package in Node.js: the shim against `node:wasi`, the file system with simulated power loss, the client against a fake S3, a native and a wasm client on one remote, the SQL tests over the shim. |
+| `npm run e2e` there | The package in Chromium, Firefox and WebKit against MinIO. |
+| `npm run bench` there | Size and speed against the budgets. |
+| [`fuzz/`](../fuzz/README.md) | Fuzz targets for the decoders, the S3 client, SigV4 and the requests of the web module. CI builds them and runs each for a minute. |
 
-CI runs all of them.
-
-## Vendored crates
-
-| Crate | Why it is vendored |
-|---|---|
-| `vendor/splinter-rs` (0.12.1) | Upstream does not compile on 32-bit targets, and panics on malformed input. |
-| `vendor/opendal-core` (0.55.0, git `06f088d`) | Upstream treats every `wasm32` target as a browser. |
-| `vendor/fjall` (3.1.13), `vendor/lsm-tree` (3.1.10) | Upstream needs threads and file locks. |
-
-They replace the upstream crates on all targets. Versions, licences, the
-exact changes and the 32-bit limit are in
-[vendor/README.md](../vendor/README.md).
-
-## What a browser build would still need
-
-`wasm32-unknown-unknown` is not supported. Beyond what the WASI build has, it
-would need:
-
-- **A remote that uses `fetch`.** There is no filesystem. opendal-core has
-  browser code paths (they are what the vendored patch turns off for WASI),
-  but Graft's S3 setup configures a reqwest client with options that do not
-  exist in a browser (connection timeouts, the hickory DNS resolver), and it
-  is compiled out on wasm. A read-only HTTP or S3 service for the browser has
-  to be written and wired into `RemoteConfig`.
-- **An async API, or a worker.** Graft's public API blocks. On WASI that is
-  fine because file I/O is synchronous. In a browser, I/O completes only when
-  the event loop runs, so a blocking call can never finish on the thread that
-  made it. Either the fetch and hydrate paths are exposed as futures, or the
-  client runs in a worker with a synchronous bridge.
-- **Dependencies that build there.** `zstd-sys` needs a C toolchain and a
-  libc shim for `wasm32-unknown-unknown`, and random numbers and time need
-  JavaScript backends there. None of this has been tried.
+In the corruption harness, a few single bit flips are accepted with correct data:
+they clear the `leaf_hashes_required` flag of a commit that has a leaf index, which
+changes nothing that is verified. Deleting the newest commit is reported but is not
+a failure: a fresh client cannot know that a newer one existed.

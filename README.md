@@ -52,7 +52,9 @@ The easiest way to use Graft is via the Graft SQLite extension. [Please see the 
 
 Graft can be embedded in your Rust application directly, although for now that is left as an exercise for the reader. You can find the Rust docs here: https://docs.rs/graft
 
-The `graft` crate also builds for `wasm32-wasip1` as a read-only client (pull, verify, read). See [docs/wasm.md](docs/wasm.md) for what that build supports and how to build it.
+### Browsers
+
+[`packages/graft-web`](packages/graft-web/README.md) runs Graft and SQLite in the browser: a local store that works offline and syncs with S3-compatible object storage. See [docs/wasm.md](docs/wasm.md) for what it needs, which browsers are tested, and how to run Graft on other WebAssembly hosts.
 
 ### Other languages?
 

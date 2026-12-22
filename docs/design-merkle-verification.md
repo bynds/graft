@@ -57,6 +57,13 @@ the client checks them. The checks establish three properties:
   view.
 - **Side channels** -- page sizes, access patterns, and timing are not
   protected.
+- **The device of the user** -- local files are not encrypted or signed. In a
+  browser they are open to everything in the same origin. What an attacker can do
+  there is in [wasm-security.md](wasm-security.md).
+
+All of this applies to every target. The WebAssembly builds, in browsers too, run
+the same verification with the same limits, and no check is left out on any
+target. The remotes and the storage below it differ: see [wasm.md](wasm.md).
 
 ## Architecture
 
@@ -754,7 +761,9 @@ Signed commits and independently pinned log heads are future work.
   set is rebuilt, and the repeated fields are capped before decoding. The
   in-memory frame index (16 bytes a frame, plus vector growth) can still
   take up to about four times its encoded size. While one object is
-  decoded, the whole object (up to 256 MiB) is held.
+  decoded, the whole object (up to 256 MiB) is held. A module on a 32-bit target
+  has 4 GiB of address space, so the worst case does not fit there and traps; in a
+  browser the worker then starts a new module. Real chunks are far smaller.
 - **Malformed page sets** -- the page set library (splinter-rs 0.12.1)
   panicked on some malformed encodings that pass its checksum, and a commit
   writer can compute that checksum. The vendored copy validates the whole
@@ -762,7 +771,7 @@ Signed commits and independently pinned log heads are future work.
   every target and whether panics unwind or abort. The inputs that found the
   panics are in `PAGESET_REGRESSIONS` in `graft::remote::fuzzing`. Production
   still decodes under `catch_unwind` as defence in depth; that contains
-  nothing where panics abort, as on wasm. Fuzzing the decoder (see
+  nothing where panics abort, as on wasm, where a panic ends the module. Fuzzing the decoder (see
   `fuzz/README.md`) found no other panic, which is evidence, not proof.
 - **Validation cost** -- validating a commit reads and rebuilds its whole
   page set. A valid commit naming `MAX_COMMIT_PAGES` pages without leaf
@@ -776,7 +785,8 @@ Signed commits and independently pinned log heads are future work.
   every frame of a commit reads the set once.
 - **Local commit durability** -- only the pending-commit record is synced.
   Local commits and fetched commits use fjall's buffered durability, so a
-  power loss can drop the most recent of them.
+  power loss can drop the most recent of them. The browser client flushes local
+  commits before it acknowledges them, but not fetched ones.
 - **Filesystem remote on non-Unix platforms** -- the directory syncs after
   a segment is written and a commit is published run only on Unix, where a
   directory can be opened and synced. Elsewhere the publish is still
@@ -786,9 +796,11 @@ Signed commits and independently pinned log heads are future work.
   synced, including when Graft creates the root. Which directories a remote
   has synced is remembered per process; a directory removed and recreated
   by another process while this one runs is not synced again.
-- **Untested failure cases** -- power loss is not simulated by any test;
-  the durability claims above rest on what is synced, not on a fault
-  test. Dropping the `Runtime` while an autosync push is publishing on
+- **Untested failure cases** -- power loss is simulated only for the browser
+  client, whose files are under the control of its tests
+  (`packages/graft-web/test/session.test.ts`): what was not flushed is lost in
+  part, and acknowledged commits are still there. Natively, the durability claims
+  above rest on what is synced, not on a fault test. Dropping the `Runtime` while an autosync push is publishing on
   the filesystem remote is tested: the volume stays locked until the
   publication ends, and a new runtime on the same store recovers the
   pending commit. Dropping it at other points of a push (during segment
