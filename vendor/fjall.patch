@@ -1,0 +1,724 @@
+--- a/fjall/Cargo.toml
++++ b/fjall/Cargo.toml
+@@ -7,7 +7,9 @@
+ #
+ # If you are reading this file be aware that the original Cargo.toml
+ # will likely look very different (and much more reasonable).
+-# See Cargo.toml.orig for the original contents.
++#
++# Vendored copy (see ../README.md): the integration tests, which the release
++# leaves out, are included.
+ 
+ [package]
+ edition = "2021"
+@@ -24,7 +26,7 @@
+ autolib = false
+ autobins = false
+ autoexamples = false
+-autotests = false
++autotests = true
+ autobenches = false
+ description = "Log-structured, embeddable key-value storage engine"
+ homepage = "https://github.com/fjall-rs/fjall"
+@@ -102,3 +104,9 @@
+ 
+ [dev-dependencies.test-log]
+ version = "0.2.18"
++
++# Third-party code: cargo caps the lints of registry crates, but not of path
++# dependencies.
++[lints.rust.warnings]
++level = "allow"
++priority = -1
+--- a/fjall/src/batch/mod.rs
++++ b/fjall/src/batch/mod.rs
+@@ -178,6 +178,7 @@
+             let memtable_size = keyspace.tree.active_memtable().size();
+             keyspace.check_memtable_rotate(memtable_size);
+             keyspace.local_backpressure();
++            keyspace.maintenance_inline_or_poison();
+         }
+ 
+         Ok(())
+--- a/fjall/src/builder.rs
++++ b/fjall/src/builder.rs
+@@ -90,6 +90,20 @@
+         self
+     }
+ 
++    /// Enables or disables inline maintenance.
++    ///
++    /// When enabled, pending flushes, compactions and journal maintenance are run
++    /// on the calling thread (after writes, and on open) instead of waiting for
++    /// background worker threads. Combine with `worker_threads_unchecked(0)`
++    /// to run without any threads.
++    ///
++    /// Default = false (true on WASI)
++    #[must_use]
++    pub fn inline_maintenance(mut self, flag: bool) -> Self {
++        self.inner.inline_maintenance = flag;
++        self
++    }
++
+     /// Sets the upper limit for cached file descriptors.
+     ///
+     /// # Note
+--- a/fjall/src/compaction/worker.rs
++++ b/fjall/src/compaction/worker.rs
+@@ -46,6 +46,7 @@
+ 
+     // NOTE: Throttle a bit to avoid a storm of compaction choice attempts
+     // (in case of write throttling)
++    #[cfg(not(target_os = "wasi"))]
+     std::thread::sleep(std::time::Duration::from_millis(1));
+ 
+     #[expect(clippy::cast_possible_truncation)]
+--- a/fjall/src/db.rs
++++ b/fjall/src/db.rs
+@@ -60,6 +60,33 @@
+     pub(crate) lock_file: LockedFileGuard,
+ }
+ 
++/// Removes the journal that an interrupted creation of a database left behind,
++/// if there is one. Without it, creating the database again would fail.
++///
++/// A database without a version marker was never opened, so its journal cannot
++/// hold anything. This checks that instead of relying on it, and leaves the
++/// journal alone if it does, in which case creating the database fails.
++fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
++    use std::io::Read;
++
++    let file = match std::fs::File::open(path) {
++        Ok(file) => file,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
++        Err(e) => return Err(e),
++    };
++
++    // A journal may be preallocated: zeroes up to its size. Entries start
++    // with a non-zero tag.
++    let mut start = Vec::new();
++    file.take(4_096).read_to_end(&mut start)?;
++    if start.iter().any(|&byte| byte != 0) {
++        return Ok(());
++    }
++
++    log::warn!("Replacing the empty journal of a database whose creation was interrupted");
++    std::fs::remove_file(path)
++}
++
+ impl Drop for DatabaseInner {
+     fn drop(&mut self) {
+         log::debug!("Dropping database");
+@@ -843,6 +870,16 @@
+             &db.active_thread_counter,
+         )?;
+ 
++        if db.config.inline_maintenance {
++            // No workers: run work queued by recovery (flushes, compactions) now
++            crate::worker_pool::run_pending_inline(
++                &db.worker_pool.rx,
++                &db.worker_pool.sender,
++                &db.supervisor,
++                &db.stats,
++            )?;
++        }
++
+         log::trace!("Database recovery successful");
+ 
+         Ok(db)
+@@ -862,6 +899,7 @@
+         std::fs::create_dir_all(&keyspaces_folder_path)?;
+ 
+         let active_journal_path = journal_folder_path.join("0.jnl");
++        remove_unused_journal(&active_journal_path)?;
+         let journal = Journal::create_new(&active_journal_path)?.with_compression(
+             config.journal_compression_type,
+             config.journal_compression_threshold,
+@@ -869,9 +907,16 @@
+         let journal = Arc::new(journal);
+ 
+         // NOTE: Lastly, fsync version marker, which contains the version
+-        let mut marker = std::fs::File::create_new(config.path.join(VERSION_MARKER))?;
++        //
++        // A database is recovered if the marker exists and created otherwise, so
++        // it must appear complete or not at all: write it under another name.
++        let marker_path = config.path.join(VERSION_MARKER);
++        let temp_marker_path = marker_path.with_extension("tmp");
++        let mut marker = std::fs::File::create(&temp_marker_path)?;
+         FormatVersion::V3.write_file_header(&mut marker)?;
+         marker.sync_all()?;
++        drop(marker);
++        std::fs::rename(&temp_marker_path, &marker_path)?;
+ 
+         // IMPORTANT: fsync folders on Unix
+         fsync_directory(&keyspaces_folder_path)?;
+--- a/fjall/src/db_config.rs
++++ b/fjall/src/db_config.rs
+@@ -41,6 +41,10 @@
+     /// Number of concurrent worker threads
+     pub(crate) worker_threads: usize,
+ 
++    /// Run flush/compaction/journal maintenance on the calling thread
++    /// instead of in background workers (default on WASI)
++    pub(crate) inline_maintenance: bool,
++
+     pub(crate) journal_compression_type: CompressionType,
+ 
+     pub(crate) journal_compression_threshold: usize,
+@@ -53,9 +57,12 @@
+ const DEFAULT_CPU_CORES: usize = 4;
+ 
+ fn get_open_file_limit() -> usize {
+-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
++    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "wasi")))]
+     return 900;
+ 
++    #[cfg(target_os = "wasi")]
++    return 150;
++
+     #[cfg(target_os = "windows")]
+     return 400;
+ 
+@@ -66,8 +73,15 @@
+ impl Config {
+     /// Creates a new configuration
+     pub fn new(path: &Path) -> Self {
+-        let queried_cores = std::thread::available_parallelism().map(usize::from);
+-        let worker_threads = queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES);
++        // WASI (preview1) has no threads: no workers, maintenance runs inline
++        #[cfg(target_os = "wasi")]
++        let (worker_threads, inline_maintenance) = (0, true);
++
++        #[cfg(not(target_os = "wasi"))]
++        let (worker_threads, inline_maintenance) = {
++            let queried_cores = std::thread::available_parallelism().map(usize::from);
++            (queried_cores.unwrap_or(1).min(DEFAULT_CPU_CORES), false)
++        };
+ 
+         Self {
+             path: absolute_path(path),
+@@ -76,6 +90,7 @@
+             max_write_buffer_size_in_bytes: None,
+             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
+             worker_threads,
++            inline_maintenance,
+             // journal_recovery_mode: RecoveryMode::default(),
+             manual_journal_persist: false,
+ 
+--- a/fjall/src/file.rs
++++ b/fjall/src/file.rs
+@@ -23,7 +23,26 @@
+ 
+     debug_assert!(file.metadata()?.is_dir());
+ 
+-    file.sync_all().inspect_err(|e| {
++    // std opens directories without the FD_SYNC right, so WASI runtimes that
++    // enforce rights (wasmtime) refuse to sync one with EBADF, and others do
++    // not support it at all. Any other error is a real one.
++    #[cfg(target_os = "wasi")]
++    let synced = file.sync_all().or_else(|e| {
++        const EBADF: i32 = 8;
++        const EINVAL: i32 = 28;
++        const EISDIR: i32 = 31;
++        const ENOSYS: i32 = 52;
++        const ENOTSUP: i32 = 58;
++        const ENOTCAPABLE: i32 = 76;
++        match e.raw_os_error() {
++            Some(EBADF | EINVAL | EISDIR | ENOSYS | ENOTSUP | ENOTCAPABLE) => Ok(()),
++            _ => Err(e),
++        }
++    });
++    #[cfg(not(target_os = "wasi"))]
++    let synced = file.sync_all();
++
++    synced.inspect_err(|e| {
+         log::error!("Failed to fsync directory at {}: {e:?}", path.display());
+     })
+ }
+--- a/fjall/src/journal/writer.rs
++++ b/fjall/src/journal/writer.rs
+@@ -16,8 +16,14 @@
+ };
+ 
+ // TODO: this should be a database configuration
++#[cfg(not(target_os = "wasi"))]
+ pub const PRE_ALLOCATED_BYTES: u64 = 64 * 1_024 * 1_024;
+ 
++/// Browsers count the full length of a file against the storage quota of its
++/// origin, so journals start empty and grow there.
++#[cfg(target_os = "wasi")]
++pub const PRE_ALLOCATED_BYTES: u64 = 0;
++
+ pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
+ 
+ pub struct Writer {
+--- a/fjall/src/keyspace/mod.rs
++++ b/fjall/src/keyspace/mod.rs
+@@ -88,6 +88,9 @@
+ 
+     pub(crate) worker_messager: flume::Sender<WorkerMessage>,
+ 
++    /// Set in inline maintenance mode: queue that is drained on the calling thread
++    pub(crate) inline_rx: Option<flume::Receiver<WorkerMessage>>,
++
+     #[expect(unused)]
+     lock_file: LockedFileGuard,
+ }
+@@ -315,6 +318,7 @@
+             config,
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
++            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+             is_deleted: AtomicBool::default(),
+             is_poisoned: db.is_poisoned.clone(),
+             lock_file: db.lock_file.clone(),
+@@ -353,6 +357,7 @@
+         Ok(Self(Arc::new(KeyspaceInner {
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
++            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+             id: keyspace_id,
+             name,
+             config,
+@@ -712,6 +717,12 @@
+     #[doc(hidden)]
+     pub fn rotate_memtable_and_wait(&self) -> crate::Result<()> {
+         if self.rotate_memtable()? {
++            if self.inline_rx.is_some() {
++                // No workers to wait for: do the work here
++                self.run_inline_maintenance()?;
++                return Ok(());
++            }
++
+             self.supervisor.flush_manager.wait_for_empty();
+ 
+             while self.tree.sealed_memtable_count() > 0 {
+@@ -721,6 +732,21 @@
+         Ok(())
+     }
+ 
++    /// Runs queued flush/compaction/rotation work on the calling thread
++    /// (inline maintenance mode only; otherwise a no-op).
++    #[doc(hidden)]
++    pub fn run_inline_maintenance(&self) -> crate::Result<()> {
++        if let Some(rx) = &self.inline_rx {
++            crate::worker_pool::run_pending_inline(
++                rx,
++                &self.worker_messager,
++                &self.supervisor,
++                &self.stats,
++            )?;
++        }
++        Ok(())
++    }
++
+     #[doc(hidden)]
+     pub fn rotate_memtable(&self) -> crate::Result<bool> {
+         log::trace!("acquiring journal lock");
+@@ -798,6 +824,12 @@
+     }
+ 
+     pub(crate) fn local_backpressure(&self) -> bool {
++        if self.inline_rx.is_some() {
++            // Waiting would never end: this thread is the only one that can
++            // make progress. The caller runs the queued work instead.
++            return false;
++        }
++
+         let mut throttled = false;
+ 
+         let l0_run_count = self.tree.l0_run_count();
+@@ -839,9 +871,17 @@
+         }
+     }
+ 
++    pub(crate) fn maintenance_inline_or_poison(&self) {
++        if let Err(e) = self.run_inline_maintenance() {
++            log::error!("Inline maintenance failed: {e:?}");
++            self.is_poisoned.poison();
++        }
++    }
++
+     fn maintenance(&self, memtable_size: u64) {
+         self.check_memtable_rotate(memtable_size);
+         self.local_backpressure();
++        self.maintenance_inline_or_poison();
+     }
+ 
+     #[doc(hidden)]
+--- a/fjall/src/lib.rs
++++ b/fjall/src/lib.rs
+@@ -169,6 +169,9 @@
+ };
+ 
+ #[doc(hidden)]
++#[cfg(target_os = "wasi")]
++pub use locked_file::remove_stale_owner;
++
+ pub use lsm_tree::{AbstractTree, AnyTree, Error as LsmError, TreeType};
+ 
+ pub use lsm_tree::{
+--- a/fjall/src/locked_file.rs
++++ b/fjall/src/locked_file.rs
+@@ -8,8 +8,10 @@
+     sync::Arc,
+ };
+ 
++#[cfg(not(target_os = "wasi"))]
+ struct LockedFileGuardInner(File);
+ 
++#[cfg(not(target_os = "wasi"))]
+ impl Drop for LockedFileGuardInner {
+     fn drop(&mut self) {
+         log::debug!("Unlocking database lock");
+@@ -27,6 +29,7 @@
+ #[expect(unused)]
+ pub struct LockedFileGuard(Arc<LockedFileGuardInner>);
+ 
++#[cfg(not(target_os = "wasi"))]
+ impl LockedFileGuard {
+     pub fn create_new(path: &Path) -> crate::Result<Self> {
+         log::debug!("Acquiring database lock at {}", path.display());
+@@ -81,12 +84,148 @@
+     }
+ }
+ 
++/// WASI preview 1 has no file locks, so a database is owned by whoever
++/// created its owner file, which exists exactly while the database is open.
++/// Creating it is atomic: it fails if the file exists. An owner that dies
++/// without closing the database leaves the file behind, and only the host can
++/// know that it is dead; see [`remove_stale_owner`].
++///
++/// The lock file itself is opened for writing and kept open as well. A host
++/// that gives out exclusive file handles (a browser's origin private file
++/// system) refuses that while another instance has the database open.
++#[cfg(target_os = "wasi")]
++struct LockedFileGuardInner {
++    _lock_file: File,
++    owner_path: std::path::PathBuf,
++}
++
++#[cfg(target_os = "wasi")]
++impl Drop for LockedFileGuardInner {
++    fn drop(&mut self) {
++        log::debug!("Releasing database ownership");
++
++        // A temporary database has already deleted its folder.
++        if let Err(e) = std::fs::remove_file(&self.owner_path) {
++            log::debug!("Failed to remove database owner file: {e:?}");
++        }
++    }
++}
++
++#[cfg(target_os = "wasi")]
++fn owner_path(lock_path: &Path) -> std::path::PathBuf {
++    lock_path.with_extension("owner")
++}
++
++/// Removes the owner file that an instance left behind in the database at
++/// `path` when it ended without closing it.
++///
++/// Only call this when the host guarantees that no other instance has the
++/// database open. Two instances that have the same database open corrupt it.
++#[cfg(target_os = "wasi")]
++pub fn remove_stale_owner<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
++    match std::fs::remove_file(owner_path(&path.as_ref().join(crate::file::LOCK_FILE))) {
++        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
++        _ => Ok(()),
++    }
++}
++
++#[cfg(target_os = "wasi")]
++impl LockedFileGuard {
++    pub fn create_new(path: &Path) -> crate::Result<Self> {
++        Self::acquire(path, OpenOptions::new().create(true).truncate(false))
++    }
++
++    pub fn try_acquire(path: &Path) -> crate::Result<Self> {
++        Self::acquire(path, &mut OpenOptions::new())
++    }
++
++    fn acquire(path: &Path, options: &mut OpenOptions) -> crate::Result<Self> {
++        use std::io::ErrorKind;
++
++        const EAGAIN: i32 = 6;
++        const EBUSY: i32 = 10;
++
++        log::debug!("Acquiring database ownership at {}", path.display());
++
++        let lock_file = options
++            .read(true)
++            .write(true)
++            .open(path)
++            .map_err(|e| match e.raw_os_error() {
++                // The host refuses a second exclusive handle.
++                Some(EAGAIN | EBUSY) => crate::Error::Locked,
++                _ => crate::Error::Io(e),
++            })?;
++
++        let owner_path = owner_path(path);
++        File::create_new(&owner_path).map_err(|e| match e.kind() {
++            ErrorKind::AlreadyExists => {
++                log::error!(
++                    "Database is open in another instance, or one ended without closing it: {} exists",
++                    owner_path.display(),
++                );
++                crate::Error::Locked
++            }
++            _ => crate::Error::Io(e),
++        })?;
++
++        Ok(Self(Arc::new(LockedFileGuardInner {
++            _lock_file: lock_file,
++            owner_path,
++        })))
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::LockedFileGuard;
+     use std::fs::File;
+ 
+     #[test]
++    fn second_guard_is_refused_until_the_first_is_dropped() -> crate::Result<()> {
++        let dir = tempfile::tempdir()?;
++        let path = dir.path().join("lock");
++
++        let guard = LockedFileGuard::create_new(&path)?;
++        assert!(matches!(
++            LockedFileGuard::create_new(&path),
++            Err(crate::Error::Locked)
++        ));
++        assert!(matches!(
++            LockedFileGuard::try_acquire(&path),
++            Err(crate::Error::Locked)
++        ));
++        drop(guard);
++
++        let guard = LockedFileGuard::try_acquire(&path)?;
++        drop(guard);
++        drop(LockedFileGuard::create_new(&path)?);
++
++        Ok(())
++    }
++
++    #[cfg(target_os = "wasi")]
++    #[test]
++    fn stale_owner_is_refused_until_removed() -> crate::Result<()> {
++        let dir = tempfile::tempdir()?;
++        let path = dir.path().join("lock");
++
++        // an instance that ends without running destructors
++        std::mem::forget(LockedFileGuard::create_new(&path)?);
++        assert!(matches!(
++            LockedFileGuard::try_acquire(&path),
++            Err(crate::Error::Locked)
++        ));
++
++        super::remove_stale_owner(dir.path())?;
++        drop(LockedFileGuard::try_acquire(&path)?);
++        // nothing to remove is not an error
++        super::remove_stale_owner(dir.path())?;
++
++        Ok(())
++    }
++
++    #[test]
+     fn create_new_acquires_lock_when_file_already_exists() -> crate::Result<()> {
+         let dir = tempfile::tempdir()?;
+         let path = dir.path().join("lock");
+--- a/fjall/src/worker_pool.rs
++++ b/fjall/src/worker_pool.rs
+@@ -173,6 +173,65 @@
+ 
+     log::trace!("Worker #{} got message: {item:?}", ctx.worker_id);
+ 
++    handle_message(ctx, item)
++}
++
++/// Runs all currently queued background work on the calling thread.
++///
++/// Used for the inline maintenance mode (no worker threads). Returns the number
++/// of messages handled. Re-entrant calls (e.g. a flush triggering a write) are no-ops.
++pub(crate) fn run_pending_inline(
++    rx: &flume::Receiver<WorkerMessage>,
++    sender: &flume::Sender<WorkerMessage>,
++    supervisor: &Supervisor,
++    stats: &Arc<Stats>,
++) -> crate::Result<usize> {
++    use std::cell::Cell;
++
++    thread_local! {
++        static RUNNING: Cell<bool> = const { Cell::new(false) };
++    }
++
++    if RUNNING.with(Cell::get) {
++        return Ok(0);
++    }
++
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            RUNNING.with(|r| r.set(false));
++        }
++    }
++
++    RUNNING.with(|r| r.set(true));
++    let _reset = Reset;
++
++    let ctx = WorkerState {
++        pool_size: 1,
++        worker_id: 0,
++        supervisor: supervisor.clone(),
++        rx: rx.clone(),
++        sender: sender.clone(),
++        stats: stats.clone(),
++    };
++
++    let mut handled = 0;
++
++    while let Ok(item) = rx.try_recv() {
++        log::trace!("Inline maintenance got message: {item:?}");
++
++        if matches!(item, WorkerMessage::Close) {
++            break;
++        }
++
++        handle_message(&ctx, item)?;
++        handled += 1;
++    }
++
++    Ok(handled)
++}
++
++fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool> {
+     match item {
+         WorkerMessage::Close => {
+             return Ok(true);
+@@ -308,6 +367,125 @@
+ 
+         Ok(())
+     }
++
++    /// Inline maintenance does everything background workers do, on the writing
++    /// thread: it flushes, compacts, and leaves a database that reopens, with
++    /// or without workers.
++    #[test]
++    fn inline_maintenance_flushes_and_compacts() -> crate::Result<()> {
++        let folder = tempfile::tempdir()?;
++        let options = || KeyspaceCreateOptions::default().max_memtable_size(16 * 1_024);
++        let value = |i: u32| format!("{i:0>1000}");
++
++        {
++            let db = Database::builder(&folder)
++                .worker_threads_unchecked(0)
++                .inline_maintenance(true)
++                .open()?;
++            assert_eq!(0, db.active_thread_counter.load(Relaxed));
++
++            let ks = db.keyspace("default", options)?;
++            for i in 0..1_000u32 {
++                ks.insert((i * 7 % 1_000).to_be_bytes(), value(i * 7 % 1_000))?;
++                assert!(ks.tree.sealed_memtable_count() < 4);
++                assert!(ks.tree.l0_run_count() < 20);
++            }
++            assert!(ks.tree.table_count() > 0);
++            assert!(db.compactions_completed() > 0);
++            assert!(db.worker_pool.rx.is_empty());
++
++            // batches run it as well
++            let tables = db.compactions_completed();
++            for i in 1_000..1_200u32 {
++                let mut batch = db.batch();
++                batch.insert(&ks, i.to_be_bytes(), value(i));
++                batch.commit()?;
++            }
++            assert!(db.compactions_completed() > tables);
++
++            ks.insert("x", "x")?;
++            ks.rotate_memtable_and_wait()?;
++            assert_eq!(0, ks.tree.sealed_memtable_count());
++            ks.remove("x")?;
++        }
++
++        for inline in [true, false] {
++            let builder = Database::builder(&folder);
++            let db = if inline {
++                builder.worker_threads_unchecked(0).inline_maintenance(true)
++            } else {
++                builder
++            }
++            .open()?;
++            let ks = db.keyspace("default", options)?;
++            assert_eq!(1_200, ks.iter().count());
++            for i in 0..1_200u32 {
++                assert_eq!(
++                    value(i).as_bytes(),
++                    &*ks.get(i.to_be_bytes())?.expect("should exist"),
++                );
++            }
++        }
++
++        Ok(())
++    }
++
++    /// Work left in the queue when the database was closed is redone when it
++    /// is opened again.
++    #[test]
++    fn inline_maintenance_runs_recovered_work() -> crate::Result<()> {
++        let folder = tempfile::tempdir()?;
++
++        {
++            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
++            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            ks.insert("a", "a")?;
++            assert!(ks.rotate_memtable()?);
++            assert_eq!(1, ks.tree.sealed_memtable_count());
++        }
++
++        let db = Database::builder(&folder)
++            .worker_threads_unchecked(0)
++            .inline_maintenance(true)
++            .open()?;
++        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        assert!(db.worker_pool.rx.is_empty());
++        assert_eq!(0, ks.tree.sealed_memtable_count());
++        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
++
++        Ok(())
++    }
++
++    /// A failure in inline maintenance poisons the database, as a crashed
++    /// worker does: the write that triggered it is already in the journal, but
++    /// no later write is accepted.
++    #[cfg(unix)]
++    #[test]
++    fn inline_maintenance_failure_poisons_database() -> crate::Result<()> {
++        let folder = tempfile::tempdir()?;
++        let db = Database::builder(&folder)
++            .worker_threads_unchecked(0)
++            .inline_maintenance(true)
++            .open()?;
++        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        ks.insert("a", "a")?;
++
++        // A flush writes a table file; make that impossible.
++        let tables = ks.path().join("tables");
++        std::fs::remove_dir_all(&tables)?;
++        std::fs::write(&tables, "not a directory")?;
++        assert!(ks.rotate_memtable()?);
++        assert!(ks.run_inline_maintenance().is_err());
++
++        ks.rotate_memtable()?;
++        ks.insert("b", "b")?;
++        assert!(ks.rotate_memtable()?);
++        ks.insert("c", "c")?;
++        assert!(matches!(ks.insert("d", "d"), Err(crate::Error::Poisoned)));
++        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
++
++        Ok(())
++    }
+ 
+     /// Every worker that is actually spawned holds exactly one slot.
+     #[test]

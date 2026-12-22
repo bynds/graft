@@ -2,8 +2,10 @@
 //!
 //! usage: reader <remote-dir> <log-id> [hydrate|lazy|probe]
 //!
-//! Single threaded: a current-thread Tokio runtime that is never driven by a
-//! second thread, an in-memory local store, a read-only filesystem remote.
+//! Single threaded on wasm: `Runtime::new` drives its Tokio runtime on the
+//! calling thread. The local store is a new fjall database in a temporary
+//! directory (`/tmp` on wasm), or in `GRAFT_STORE` if that is set, where it
+//! stays for the next run.
 //!
 //! `hydrate` fetches and verifies every page up front; `lazy` fetches and
 //! verifies each page when it is read. Exit codes:
@@ -45,19 +47,17 @@ fn main() {
     let log: LogId = args.next().expect("log id").parse().expect("valid log id");
     let mode = args.next().unwrap_or_else(|| "hydrate".into());
 
-    let tokio = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
     let remote = RemoteConfig::Fs { root: dir }
         .build()
         .unwrap_or_else(|e| reject("remote configuration", e.into()));
     let remote = Arc::new(remote);
-    // In memory on wasm, a temporary fjall directory natively.
-    let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+    let storage = match std::env::var_os("GRAFT_STORE") {
+        Some(path) => FjallStorage::open(path),
+        None => FjallStorage::open_temporary(),
+    };
+    let storage = Arc::new(storage.unwrap_or_else(|e| reject("local store", e.into())));
     // strict: every commit must carry leaf hashes, no TOFU grace period
-    let runtime =
-        Runtime::new_with_driven_handle(tokio.handle().clone(), remote, storage, None, true);
+    let runtime = Runtime::new(remote, storage, None, true).unwrap();
 
     if mode == "probe" {
         exit(if probe(&runtime) { 0 } else { 1 });
@@ -113,9 +113,9 @@ fn main() {
     println!("OK: {checked} pages read back and equal to what was written (mode={mode})");
 }
 
-/// Checks the write side: local commits work everywhere; on wasm the owning
-/// constructor and push fail with their documented errors, natively both
-/// work. Returns whether everything behaved as expected.
+/// Checks the write side: local commits work everywhere; on wasm autosync and
+/// push fail with their documented errors, natively both work. Returns
+/// whether everything behaved as expected.
 fn probe(runtime: &Runtime) -> bool {
     use graft::{LogicalErr, core::page::Page, volume_writer::VolumeWrite};
 
@@ -129,14 +129,19 @@ fn probe(runtime: &Runtime) -> bool {
         ok &= passed;
     };
 
-    // 1. The owning constructor needs a driver thread.
+    // 1. Autosync needs a background thread.
     let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-    match Runtime::new(remote, storage, None, true) {
-        Ok(_) => check("Runtime::new", !wasm, "Ok".into()),
+    match Runtime::new(
+        remote,
+        storage,
+        Some(std::time::Duration::from_secs(60)),
+        true,
+    ) {
+        Ok(_) => check("autosync", !wasm, "Ok".into()),
         Err(e) => check(
-            "Runtime::new",
-            wasm && e.to_string().contains("new_with_driven_handle"),
+            "autosync",
+            wasm && e.kind() == std::io::ErrorKind::Unsupported,
             format!("Err({e})"),
         ),
     }

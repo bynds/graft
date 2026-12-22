@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs Graft's own test suites on wasm32-wasip1 under a WASI runtime, against
+# real files. Each test runs in its own instance with its own /tmp.
+#
+# usage: tasks/wasm/test [cargo nextest arguments...]
+# WASI_RUNTIME selects the runtime (see ./runner). Needs cargo-nextest and a C
+# compiler for the target (see docs/wasm.md).
+#
+# Tests that need threads, a multi-thread Tokio runtime, unwinding or the
+# native S3 service are compiled out on this target, each with the reason
+# next to its cfg.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export CARGO_TARGET_WASM32_WASIP1_RUNNER="$PWD/tasks/wasm/runner"
+
+filter="$(grep -v '^#' tasks/wasm/needs-push | sed 's/.*/test(=&)/' | paste -sd '|')"
+exec cargo nextest run --target wasm32-wasip1 --package graft \
+  --features testutil,fuzzing -E "not ($filter)" "$@"

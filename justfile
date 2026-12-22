@@ -47,8 +47,13 @@ run *args:
     # Execute the found file with any remaining arguments.
     exec "$found" "${args[@]:$found_index}"
 
-test:
-    cargo nextest run
+# graft-test turns on fault injection in graft. Cargo would do that for graft's
+# own tests as well if it built them together, so they run on their own.
+test-rust:
+    cargo nextest run --workspace --exclude graft-test --features graft/testutil,graft/fuzzing
+    cargo nextest run --package graft-test
+
+test: test-rust
     cargo test --doc
     just run sqlite test
 

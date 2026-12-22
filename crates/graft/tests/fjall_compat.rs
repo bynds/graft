@@ -42,7 +42,7 @@ fn read_pages(runtime: &Runtime, vid: &VolumeId) -> (PageCount, Vec<Page>) {
 /// pushed; it is only in the journal.
 #[test]
 fn store_written_by_fjall_3_0_1_opens_and_reads() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = graft::testutil::tempdir().unwrap();
     copy_tree(
         Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),

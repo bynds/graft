@@ -943,7 +943,7 @@ mod tests {
     fn push_stops_at_the_head_it_started_with() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let remote = Arc::new(
             crate::remote::RemoteConfig::Fs {
                 root: dir.path().to_str().unwrap().into(),

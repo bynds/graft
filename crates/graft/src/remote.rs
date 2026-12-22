@@ -878,12 +878,17 @@ pub(crate) mod test_hooks {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_family = "wasm")]
+    use std::time::Duration;
+
     use super::*;
+    #[cfg(not(target_family = "wasm"))]
     use opendal::{
         Buffer,
         raw::{HttpBody, HttpFetch},
     };
 
+    #[cfg(not(target_family = "wasm"))]
     fn s3_with_transport(transport: impl HttpFetch) -> Remote {
         let service = S3::default()
             .bucket("segments-test")
@@ -900,6 +905,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[test]
     fn pushed_commit_equals_fetched_wire_value() {
         use crate::{
@@ -953,6 +959,7 @@ mod tests {
 
     /// Deleting a volume while a push holds its sync lock is refused, and
     /// the push completes.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[test]
     fn delete_during_push_is_refused() {
         use crate::{
@@ -1040,6 +1047,23 @@ mod tests {
         ))
     }
 
+    /// Runs `f` and returns its result, or `None` if it takes longer than 5
+    /// seconds. Natively a call that takes longer is abandoned on its
+    /// thread; without threads it is waited for.
+    fn within_5s<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        const LIMIT: Duration = Duration::from_secs(5);
+        if cfg!(target_family = "wasm") {
+            let start = std::time::Instant::now();
+            let result = f();
+            return (start.elapsed() < LIMIT).then_some(result);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(LIMIT).ok()
+    }
+
     /// Found by fuzzing (a libFuzzer timeout): without frames, nothing
     /// stopped the page walk before `MAX_COMMIT_PAGES`, so a 107 byte commit
     /// naming every page cost about 10 s of CPU in a release build before it
@@ -1055,15 +1079,12 @@ mod tests {
         );
         let bytes = commit.encode_to_bytes();
         assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let (result, elapsed) = within_5s(move || {
             let start = std::time::Instant::now();
             let result = decode_untrusted_commit(bytes, move || commit.logref());
-            let _ = tx.send((result, start.elapsed()));
-        });
-        let (result, elapsed) = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("decoding a page set without frames did not finish in 5s");
+            (result, start.elapsed())
+        })
+        .expect("decoding a page set without frames did not finish in 5s");
         assert!(
             matches!(result, Err(RemoteErr::InvalidCommit { .. })),
             "{result:?}"
@@ -1093,12 +1114,7 @@ mod tests {
         let bytes = commit.encode_to_bytes();
         assert!(bytes.len() < 1024, "encoding is {} bytes", bytes.len());
         let logref = commit.logref();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(decode_untrusted_commit(bytes, move || logref.clone()));
-        });
-        let result = rx
-            .recv_timeout(Duration::from_secs(5))
+        let result = within_5s(move || decode_untrusted_commit(bytes, move || logref.clone()))
             .expect("decoding a compact page set of 4 billion pages did not finish in 5s");
         assert!(
             matches!(result, Err(RemoteErr::InvalidCommit { .. })),
@@ -1186,6 +1202,7 @@ mod tests {
 
     /// A panic in the decoder, should there still be one, is contained
     /// natively and reported by `decode_untrusted_commit`.
+    #[cfg(panic = "unwind")]
     #[test]
     fn decoder_panics_are_contained() {
         assert_eq!(contain_panic(|| 7), Some(7));
@@ -1391,6 +1408,7 @@ mod tests {
 
     /// A server that answers a range request with more than the range is
     /// read only until it exceeds the range.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[tokio::test]
     async fn oversized_segment_response_not_collected() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1432,6 +1450,7 @@ mod tests {
     /// Merkle-bearing copy that never reaches verification, then a stripped
     /// copy that is stored as legacy.
     #[cfg(feature = "testutil")]
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[test]
     fn deferred_commit_is_not_requested_again() {
         use crate::{
@@ -1767,7 +1786,7 @@ mod tests {
     #[tokio::test]
     async fn segment_range_past_end_is_an_error() {
         check_segment_range_past_end(RemoteConfig::Memory.build().unwrap()).await;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let config = RemoteConfig::Fs {
             root: dir.path().to_str().unwrap().to_owned(),
         };
@@ -1775,7 +1794,7 @@ mod tests {
     }
 
     fn fs_remote() -> (tempfile::TempDir, Remote) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let config = RemoteConfig::Fs {
             root: dir.path().to_str().unwrap().to_owned(),
         };
@@ -1785,6 +1804,7 @@ mod tests {
 
     /// A reader polling the filesystem remote never sees a commit object
     /// that is empty or partly written.
+    #[cfg(not(target_family = "wasm"))] // multi-thread Tokio runtime
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fs_commit_appears_complete() {
         use crate::core::{PageCount, PageIdx, commit::LeafHashIndex};
@@ -1841,6 +1861,7 @@ mod tests {
 
     /// Two writers racing for the same LSN: exactly one wins and the other
     /// gets a precondition failure. Guards against an overwriting publish.
+    #[cfg(not(target_family = "wasm"))] // multi-thread Tokio runtime
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fs_concurrent_put_commit_one_winner() {
         use crate::core::PageCount;
@@ -1871,6 +1892,7 @@ mod tests {
     }
 
     /// A path that names `target` relative to the current directory.
+    #[cfg(not(target_family = "wasm"))]
     fn relative_path_to(target: &Path) -> String {
         let cwd = std::env::current_dir().unwrap();
         let up = cwd.components().count() - 1;
@@ -1883,9 +1905,10 @@ mod tests {
     /// A relative root is resolved once: Graft publishes commits under the
     /// same absolute root OpenDAL writes segments under, so a later change
     /// of working directory cannot split them.
+    #[cfg(not(target_family = "wasm"))] // native filesystem remote
     #[test]
     fn fs_relative_root_resolved_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let config = RemoteConfig::Fs { root: relative_path_to(dir.path()) };
         let remote = config.build().unwrap();
         let fs = remote.fs_root.as_ref().unwrap();
@@ -1957,13 +1980,14 @@ mod tests {
 
     #[tokio::test]
     async fn segment_collision_fs() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let config = RemoteConfig::Fs {
             root: dir.path().to_str().unwrap().to_owned(),
         };
         check_segment_collision(config.build().unwrap()).await;
     }
 
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[tokio::test]
     async fn s3_segment_uses_one_conditional_put() {
         use std::sync::Mutex;

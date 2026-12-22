@@ -1,0 +1,19 @@
+[package]
+name = "graft-store-check"
+version = "0.0.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Drives the local store with a deterministic operation stream and compares it with a model, natively and on wasm32-wasip1"
+
+[dependencies]
+blake3 = { workspace = true }
+fjall = { workspace = true }
+# The model: an in-memory implementation of the same API.
+fjall-mem = { path = "../fjall-mem" }
+
+[lints]
+workspace = true

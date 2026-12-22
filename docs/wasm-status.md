@@ -75,8 +75,9 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 3 (persistent store) on `wasm/03-persistent-store`. The macOS and
-iOS jobs have not run yet: see Blocked.
+Milestone 4 (push on wasm) on `wasm/04-push`. Next step: build segments inline
+where there are no threads, give the WASI filesystem remote write support, and
+delete `tasks/wasm/needs-push`.
 
 ## Done
 
@@ -128,6 +129,42 @@ which corrupted encodings each target refuses, and runs in debug and release.
   operators between bitmaps of different word types, trait stubs of the
   uninhabited level type, and assertion messages.
 
+### Milestone 3: `wasm/03-persistent-store`
+
+fjall and lsm-tree are vendored with their full test suites and run Graft's
+store on wasm, without threads. `FjallStorage::open` honours its path there and
+refuses a store that is open. `Runtime::new` works on wasm.
+
+- Ran and passed:
+  - upstream suites, pristine and patched: lsm-tree 440 and 440 tests; fjall 127
+    and 133 (six new);
+  - `tasks/wasm/test`: 151 of Graft's unit and integration tests on
+    wasm32-wasip1 under wasmtime 51.0.0 and Node.js 22.24.0, one instance per
+    test, on real files. 43 tests that push are listed in
+    `tasks/wasm/needs-push` and wait for milestone 4; 2 are ignored natively
+    too;
+  - `tasks/wasm/store-diff`: 4 seeds, 1200 steps each, equal digests, each
+    build continuing the store of the other;
+  - `tasks/wasm/store-crash.mjs` with every crash point of its workload: each of
+    2770 calls that change files, stopped before, after and half way (8310
+    runs), a third of them crashed again once and a third twice while they
+    recovered, a quarter verified by the native build. No acknowledged write was
+    lost and no store was refused. CI samples 783 points;
+  - the check list, with `just test-rust` (graft and the rest 224, graft-test
+    25), and the smoke test with release modules.
+- Found and fixed on the way:
+  - fjall could not open a database whose creation had been interrupted. Every
+    crash in the first dozen file system calls made the store unusable for good,
+    natively as well.
+  - Graft's own tests ran with fault injection when they were built together
+    with graft-test, as CI did. A simulated crash exits with code 0, so most
+    tests that push ended early and counted as passed. The coverage reports of
+    milestones 1 and 2 in CI are too low for the same reason.
+- Coverage of changed lines: 91.0% natively (vendored lines against the
+  pristine sources). Not covered: argument handling of `graft-store-check`, and
+  code compiled only for wasm, which cargo-llvm-cov cannot measure; the wasm
+  suites run it.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -147,6 +184,22 @@ which corrupted encodings each target refuses, and runs in debug and release.
 - **`u64` lengths instead of a saturating `usize`** in the vendored
   splinter-rs, including its public traits. Keeping `usize` would have kept the
   silent errors near 2^32 values. The cost is a larger patch.
+
+- **An owner file, and no automatic takeover.** WASI preview 1 cannot tell a
+  store that is in use from one whose owner died. The alternatives were to skip
+  the lock (corrupts silently), to steal it after a timeout (needs a heartbeat,
+  which a single thread that blocks for long cannot keep), or a token checked
+  before each write (leaves a window). Refusing to open and letting the host,
+  which can know, remove the file is the only one that never corrupts. The
+  browser host will do it while it holds a Web Lock.
+- **Smaller memtables (8 MiB) and journals (128 MiB in total, not
+  preallocated) on wasm.** Same format; the defaults assume threads and a large
+  disk.
+- **`fjall-mem` stays, as a test double.** `graft-store-check` uses it as the
+  model for the real store.
+- **The creation fix applies on every target**, so the patched fjall is not
+  byte for byte the release natively. The alternative was to leave a known way
+  to lose a store on native targets.
 
 ## Blocked or needs the owner
 

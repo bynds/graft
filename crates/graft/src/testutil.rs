@@ -13,6 +13,12 @@ use crate::core::{
     pageidx::PageIdx,
 };
 
+/// Creates a temporary directory for a test, deleted when it is dropped. Works
+/// on wasm, where `tempfile::tempdir` panics.
+pub fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    crate::local::fjall_storage::tempdir()
+}
+
 impl Page {
     pub fn test_filled(value: u8) -> Self {
         Page::from(&[value; PAGESIZE.as_usize()])

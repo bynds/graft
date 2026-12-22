@@ -76,7 +76,7 @@ jobs:
         run: just build-all
 
       - name: Test
-        run: cargo nextest run
+        run: just test-rust
 
       - name: Cargo doctests
         run: cargo test --doc
@@ -124,10 +124,10 @@ jobs:
           CARGO_PROFILE_DEV_PANIC: abort
         run: cargo run --package graft --features fuzzing --example decode_abort -- fuzz/seeds/decode_commit fuzz/seeds/decode_pageset
 
-  # The graft crate also builds for wasm32-wasip1 as a read-only client (see
-  # docs/wasm.md). This job type-checks that build, then runs the smoke test:
-  # a native writer publishes a volume, and the wasm reader pulls, verifies
-  # and reads it under node:wasi, including corrupted copies.
+  # The graft crate also builds for wasm32-wasip1 (see docs/wasm.md). This job
+  # type-checks that build, then runs the smoke test: a native writer
+  # publishes a volume, and the wasm reader pulls, verifies and reads it under
+  # node:wasi, including corrupted copies.
   wasm:
     name: wasm32-wasip1 build and smoke test
     runs-on: ubuntu-24.04
@@ -173,6 +173,82 @@ jobs:
           SMOKE_PROFILE: release
         run: crates/graft-wasm-smoke/run-smoke.sh "$RUNNER_TEMP/graft-wasm-smoke-release"
 
+  # Graft's own tests on wasm32-wasip1, and the checks of its local store
+  # there: the same operations as natively, and crashes at many points.
+  wasm-tests:
+    name: wasm32-wasip1 test suites
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      CC_wasm32_wasip1: clang
+      AR_wasm32_wasip1: llvm-ar
+      CFLAGS_wasm32_wasip1: --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi
+    steps:
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: wasm-tests
+
+      - name: Install Nextest and wasmtime
+        env:
+          NEXTEST_VERSION: "0.9.152"
+          NEXTEST_SHA256: d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          WASMTIME_VERSION: "51.0.0"
+          WASMTIME_SHA256: a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -LsSf -o nextest.tar.gz "https://get.nexte.st/${NEXTEST_VERSION}/linux"
+          echo "${NEXTEST_SHA256}  nextest.tar.gz" | sha256sum --check --strict
+          tar zxf nextest.tar.gz -C /usr/local/bin
+          name="wasmtime-v${WASMTIME_VERSION}-x86_64-linux"
+          curl -LsSf -o wasmtime.tar.xz \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/$name.tar.xz"
+          echo "${WASMTIME_SHA256}  wasmtime.tar.xz" | sha256sum --check --strict
+          tar xf wasmtime.tar.xz
+          cp "$name/wasmtime" /usr/local/bin/
+
+      - name: Graft tests on wasm (wasmtime)
+        run: tasks/wasm/test
+
+      - name: Graft tests on wasm (node)
+        env:
+          WASI_RUNTIME: node
+        run: tasks/wasm/test
+
+      - name: Store operations, native and wasm
+        run: tasks/wasm/store-diff
+
+      - name: Store crash consistency
+        run: |
+          set -euo pipefail
+          cargo build -p graft-store-check
+          cargo build -p graft-store-check --target wasm32-wasip1 --release
+          run() {
+            node --no-warnings tasks/wasm/store-crash.mjs \
+              target/wasm32-wasip1/release/graft-store-check.wasm \
+              target/debug/graft-store-check "$@"
+          }
+          run 0-60
+          run 600
+
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).
   vendored:
@@ -198,6 +274,12 @@ jobs:
 
       - name: splinter-rs tests
         run: vendor/test-vendored.sh splinter-rs --features testutil
+
+      - name: lsm-tree tests
+        run: vendor/test-vendored.sh lsm-tree --all-features --lib --tests
+
+      - name: fjall tests
+        run: vendor/test-vendored.sh fjall --all-features --lib --tests
 
   # Native macOS: the same build and tests as the Linux `build` job.
   macos:
@@ -257,7 +339,7 @@ jobs:
         run: just build-all
 
       - name: macOS tests
-        run: cargo nextest run
+        run: just test-rust
 
       - name: macOS doctests
         run: cargo test --doc
@@ -445,11 +527,14 @@ jobs:
           echo "${LLVM_COV_SHA256}  $RUNNER_TEMP/llvm-cov.tar.gz" | sha256sum --check --strict
           tar zxf "$RUNNER_TEMP/llvm-cov.tar.gz" -C "$HOME/.cargo/bin"
 
+      # Two builds: graft-test turns on fault injection in graft.
       - name: Test with coverage
-        run: >-
-          cargo llvm-cov --no-report
-          --package graft --package graft-test --package fjall-mem --package graft-sqlite
-          --features graft/testutil
+        run: |
+          set -euo pipefail
+          cargo llvm-cov --no-report \
+            --package graft --package fjall-mem --package graft-store-check \
+            --features graft/testutil,graft/fuzzing
+          cargo llvm-cov --no-report --package graft-test
 
       - name: Write the coverage report
         run: |

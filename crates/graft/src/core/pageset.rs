@@ -227,6 +227,12 @@ mod tests {
             .encode_to_splinter_ref()
             .encode_to_bytes();
         assert!(Holder::decode(Raw { pageset }.encode_to_bytes()).is_err());
-        assert!(std::panic::catch_unwind(|| PageSet::from(Splinter::from(0..=5))).is_err());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    #[should_panic = "Splinter contains PageIdx 0"]
+    fn constructing_with_index_zero_panics() {
+        let _ = PageSet::from(Splinter::from(0..=5));
     }
 }

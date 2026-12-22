@@ -101,7 +101,7 @@ fn test_export() {
     assert_eq!(count, 3);
 
     // Create a temporary directory for export
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = graft::testutil::tempdir().unwrap();
     let export_path = temp_dir.path().join("exported.db");
     let export_path_str = export_path.to_str().unwrap();
 
@@ -140,7 +140,7 @@ fn test_vacuum_into_import() {
     graft_test::ensure_test_env();
 
     // Create a regular SQLite database with some data
-    let temp_dir = tempfile::tempdir().unwrap();
+    let temp_dir = graft::testutil::tempdir().unwrap();
     let source_path = temp_dir.path().join("source.db");
 
     let source_conn = Connection::open(&source_path).unwrap();
