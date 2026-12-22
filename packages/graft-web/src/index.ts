@@ -45,7 +45,10 @@ export interface GraftOptions {
   lockTimeout?: number;
   /** How long one request to the remote may take, in ms: 120000. */
   requestTimeout?: number;
-  /** How many files to keep ready for the store to create: 64. */
+  /**
+   * How many files to keep ready for the store to create: 64. If an operation
+   * needs more, it takes longer, because it starts again with twice as many.
+   */
   spareFiles?: number;
   /** Where the module is, or the compiled module. By default next to this. */
   wasm?: string | URL | WebAssembly.Module;

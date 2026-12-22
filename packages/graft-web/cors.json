@@ -1,0 +1,17 @@
+[
+  {
+    "AllowedOrigins": ["https://app.example.com"],
+    "AllowedMethods": ["GET", "HEAD", "PUT"],
+    "AllowedHeaders": [
+      "authorization",
+      "cache-control",
+      "content-type",
+      "if-none-match",
+      "range",
+      "x-amz-content-sha256",
+      "x-amz-date",
+      "x-amz-security-token"
+    ],
+    "MaxAgeSeconds": 3600
+  }
+]

@@ -33,12 +33,12 @@ const fails = (errno: number, operation: () => unknown) =>
 /** Kills the worker and opens the pool again. */
 async function reopen(source: MemorySource, spare = 8): Promise<PoolFs> {
   source.kill();
-  return PoolFs.open(source, spare);
+  return PoolFs.open(source, spare, 0);
 }
 
 test("everything survives the worker, flushed or not", async () => {
   const source = new MemorySource();
-  let fs = await PoolFs.open(source, 8);
+  let fs = await PoolFs.open(source, 8, 0);
   fs.createDirectory("/a");
   fs.createDirectory("/a/b");
   fs.createDirectory("/gone");
@@ -66,16 +66,16 @@ test("everything survives the worker, flushed or not", async () => {
 
 test("a closed pool can be opened again, an open one cannot", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 2);
-  await assert.rejects(PoolFs.open(source, 2), { name: "NoModificationAllowedError" });
+  const fs = await PoolFs.open(source, 2, 0);
+  await assert.rejects(PoolFs.open(source, 2, 0), { name: "NoModificationAllowedError" });
   write(fs, "/x", "x");
   fs.close();
-  assert.equal(read(await PoolFs.open(source, 2), "/x"), "x");
+  assert.equal(read(await PoolFs.open(source, 2, 0), "/x"), "x");
 });
 
 test("an open file outlives its name", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 3);
+  const fs = await PoolFs.open(source, 3, 0);
   write(fs, "/x", "deleted");
   write(fs, "/y", "replaced");
   write(fs, "/z", "new");
@@ -101,7 +101,7 @@ test("an open file outlives its name", async () => {
 
 test("closing a replaced file does not free it before the new name is flushed", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 4);
+  const fs = await PoolFs.open(source, 4, 0);
   write(fs, "/current", "old");
   write(fs, "/next", "new");
   const old = fs.openFile("/current", {});
@@ -117,7 +117,7 @@ test("closing a replaced file does not free it before the new name is flushed", 
 });
 
 test("creating files fails clearly when the pool is used up", async () => {
-  const fs = await PoolFs.open(new MemorySource(), 2);
+  const fs = await PoolFs.open(new MemorySource(), 2, 0);
   write(fs, "/1", "");
   write(fs, "/2", "");
   fails(Errno.NFILE, () => write(fs, "/3", ""));
@@ -135,7 +135,7 @@ test("creating files fails clearly when the pool is used up", async () => {
 
 test("a pool that grew too large shrinks", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 2);
+  const fs = await PoolFs.open(source, 2, 0);
   for (let index = 0; index < 20; index++) {
     write(fs, `/${index}`, "");
     await fs.maintain();
@@ -144,15 +144,16 @@ test("a pool that grew too large shrinks", async () => {
   for (let index = 0; index < 20; index++) fs.unlink(`/${index}`);
   await fs.maintain();
   assert.equal(fs.freeFiles, 6);
-  assert.equal(source.files.size, 7);
+  // With the lists of directories and the reserve.
+  assert.equal(source.files.size, 8);
 });
 
 test("running out of space is reported and does no harm", async () => {
   const source = new MemorySource();
-  let fs = await PoolFs.open(source, 4);
+  let fs = await PoolFs.open(source, 4, 0);
   write(fs, "/keep", "kept");
-  source.quota = source.used() + 10;
   const file = fs.openFile("/big", { create: true });
+  source.quota = source.used() + 10;
   fails(Errno.NOSPC, () => fs.write(file, new Uint8Array(100), 0));
   assert.ok(fs.outOfSpace);
   fs.closeFile(file);
@@ -167,19 +168,35 @@ test("running out of space is reported and does no harm", async () => {
   assert.equal(read(fs, "/kept"), "kept");
 });
 
+test("only a complete write counts, whatever the browser returns", async () => {
+  const source = new MemorySource();
+  const fs = await PoolFs.open(source, 4, 0);
+  write(fs, "/x", "12345");
+  const file = fs.openFile("/x", {});
+  for (const count of [0, 3, 32_635]) {
+    source.writeResult = (length) => (length === 10 ? count : length);
+    fails(Errno.NOSPC, () => fs.write(file, bytes("abcdefghij"), 0));
+    source.writeResult = (length) => length;
+    // The file is as large as it is.
+    const content = Math.max(5, Math.min(count, 10));
+    assert.equal(fs.statFile(file).size, content);
+    fs.resize(file, 5);
+  }
+});
+
 test("writing uses the space of files that were just deleted", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 4);
-  write(fs, "/old", "x".repeat(1000));
+  const fs = await PoolFs.open(source, 4, 0);
+  write(fs, "/old", "x".repeat(20_000));
   source.quota = source.used() + 100;
   fs.unlink("/old");
-  write(fs, "/new", "y".repeat(1000));
+  write(fs, "/new", "y".repeat(10_000));
   assert.equal(fs.outOfSpace, false);
 });
 
 test("a failing browser is an I/O error, and nothing changes its name", async () => {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, 4);
+  const fs = await PoolFs.open(source, 4, 0);
   write(fs, "/x", "x");
   fs.createDirectory("/d");
   source.fail = () => true;
@@ -196,7 +213,7 @@ test("a failing browser is an I/O error, and nothing changes its name", async ()
 });
 
 test("names are limited, not cut", async () => {
-  const fs = await PoolFs.open(new MemorySource(), 4);
+  const fs = await PoolFs.open(new MemorySource(), 4, 0);
   fails(Errno.NAMETOOLONG, () => write(fs, `/${"x".repeat(5000)}`, ""));
   write(fs, `/${"x".repeat(4000)}`, "long");
   fails(Errno.NAMETOOLONG, () => fs.rename(`/${"x".repeat(4000)}`, `/${"y".repeat(5000)}`));
@@ -208,7 +225,7 @@ test("names are limited, not cut", async () => {
 
 test("damaged headers make files free, not wrong", async () => {
   const source = new MemorySource();
-  let fs = await PoolFs.open(source, 4);
+  let fs = await PoolFs.open(source, 4, 0);
   write(fs, "/x", "x");
   source.kill();
   const random = generator(1);
@@ -217,7 +234,7 @@ test("damaged headers make files free, not wrong", async () => {
       if (random() < 0.5) file.content[at] = random() * 256;
     }
   }
-  fs = await PoolFs.open(source, 4);
+  fs = await PoolFs.open(source, 4, 0);
   assert.deepEqual(fs.list("/"), []);
   write(fs, "/x", "again");
   assert.equal(read(await reopen(source), "/x"), "again");
@@ -234,7 +251,7 @@ test("a power loss leaves each path with a state it had since the last flush", a
     const random = generator(seed);
     const pick = (count: number) => Math.floor(random() * count);
     const source = new MemorySource();
-    let fs = await PoolFs.open(source, 4);
+    let fs = await PoolFs.open(source, 4, 0);
     const names = ["/a", "/b", "/d/c", "/d/e"];
     fs.createDirectory("/d");
     const now = new Map<string, string | null>(names.map((name) => [name, null]));
@@ -307,7 +324,7 @@ test("a file is not lost when its old name is taken before the new one is flushe
   const rounds = 200;
   for (let seed = 0; seed < rounds; seed++) {
     const source = new MemorySource();
-    const fs = await PoolFs.open(source, 4);
+    const fs = await PoolFs.open(source, 4, 0);
     write(fs, "/a", "first");
     fs.rename("/a", "/b");
     write(fs, "/a", "second");

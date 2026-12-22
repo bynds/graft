@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Graft tests</title>
+<script type="module">
+  import * as graftWeb from "/dist/index.js";
+  // The clients of a page, by the name of their store.
+  window.clients = {};
+  window.graftWeb = graftWeb;
+  window.openStore = async (options) => {
+    window.clients[options.name] = await graftWeb.Graft.open({
+      credentials: (request) => window.provideCredentials(request.reason),
+      log: (line) => console.log(line),
+      ...options,
+    });
+  };
+  /** Runs `operation` and returns the error code and message, if any. */
+  window.failure = async (operation) => {
+    try {
+      await operation();
+      return null;
+    } catch (error) {
+      return { name: error.name, code: error.code, message: error.message };
+    }
+  };
+  window.page = (fill) => new Uint8Array(4096).fill(fill);
+  window.ready = true;
+</script>

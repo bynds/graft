@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Graft example</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  label, textarea, input { display: block; width: 100%; box-sizing: border-box; }
+  label { margin-top: 0.75rem; }
+  textarea { height: 8rem; font: inherit; }
+  button { margin: 0.75rem 0.5rem 0 0; }
+  output { display: block; margin-top: 1rem; white-space: pre-wrap; }
+</style>
+<h1>Graft example</h1>
+<p>A note in a volume. It is stored in this browser, and in a bucket once it is pushed. Without an
+  endpoint, it stays here.</p>
+<form id="settings">
+  <label>Endpoint <input name="endpoint" placeholder="https://s3.eu-central-1.amazonaws.com"></label>
+  <label>Region <input name="region" value="us-east-1"></label>
+  <label>Bucket <input name="bucket"></label>
+  <label>Log of an existing volume, or nothing for a new one <input name="log"></label>
+  <label>Temporary credentials as JSON: accessKeyId, secretAccessKey, sessionToken
+    <input name="credentials" type="password" autocomplete="off"></label>
+  <button>Open</button>
+</form>
+<label>Note <textarea id="note" disabled></textarea></label>
+<button id="save" disabled>Save</button>
+<button id="push" disabled>Push</button>
+<button id="pull" disabled>Pull</button>
+<output id="status">Not open.</output>
+<script type="module" src="./example.js"></script>
+</html>

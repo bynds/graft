@@ -26,6 +26,8 @@ const EXPIRY_MARGIN = 2 * 60_000;
 /** These always talk to the remote, so it is worth asking beforehand. */
 const REMOTE_OPERATIONS = new Set(["push", "pull", "sync", "hydrate"]);
 
+/** The most files that are kept ready. Enough to fetch several GiB at once. */
+const MAX_SPARE = 4096;
 const LOCAL_CHANGES = new Set(["volume-open", "write"]);
 
 export interface SessionOptions {
@@ -59,8 +61,15 @@ export class Session {
    */
   static async open(options: SessionOptions): Promise<Session> {
     const session = new Session(options);
-    await session.#ready();
-    return session;
+    while (true) {
+      try {
+        await session.#ready();
+        return session;
+      } catch (error) {
+        if (!options.fs.outOfFiles || options.fs.spare >= MAX_SPARE) throw error;
+        options.fs.grow();
+      }
+    }
   }
 
   /** Requests must not overlap. */
@@ -74,6 +83,16 @@ export class Session {
     // The module could not wait for credentials, so it failed instead. Nothing
     // was committed, and what was pushed is found again.
     if (this.#wanted && outcome.failed && (await this.#refresh(this.#wanted))) {
+      outcome = await this.#attempt(head, payload);
+    }
+    // A push stores what it pushes once more. If that is not too much, there is
+    // the space that is kept for opening the store.
+    if (this.#options.fs.outOfSpace && outcome.failed && head.op === "push") {
+      outcome = await this.#attempt(head, payload, true);
+    }
+    // The same goes for files, of which more can be created only between calls.
+    while (this.#options.fs.outOfFiles && outcome.failed && this.#options.fs.spare < MAX_SPARE) {
+      this.#options.fs.grow();
       outcome = await this.#attempt(head, payload);
     }
     if (outcome.error) throw outcome.error;
@@ -92,9 +111,11 @@ export class Session {
   async #attempt(
     head: RequestHead,
     payload?: Uint8Array,
+    useReserve = false,
   ): Promise<{ reply?: Reply; error?: GraftError; failed: boolean }> {
     try {
       const instance = await this.#ready();
+      if (useReserve) this.#options.fs.releaseReserve();
       const reply = this.#call(instance, head, payload);
       const failed = head.op === "sync" && (reply.value as SyncFailure[]).length > 0;
       return { reply, failed };
@@ -104,10 +125,25 @@ export class Session {
     }
   }
 
+  /** Opens the store if it is not open. */
   async #ready(): Promise<Instance> {
-    const { fs, http, log, module, remote, requireLeafHashes } = this.#options;
+    const { fs } = this.#options;
     await fs.maintain();
     if (this.#instance) return this.#instance;
+    try {
+      await this.#start();
+    } catch (error) {
+      // What is stored can be opened however little space there is.
+      if (!fs.outOfSpace || !fs.releaseReserve()) throw error;
+      await this.#start();
+    }
+    // Whatever comes next must leave enough to do this again.
+    fs.fillReserve();
+    return this.#instance!;
+  }
+
+  async #start(): Promise<void> {
+    const { fs, http, log, module, remote, requireLeafHashes } = this.#options;
     // The last owner was an instance that is gone.
     try {
       fs.unlink(`${STORE}/lock.owner`);
@@ -122,19 +158,20 @@ export class Session {
     });
     this.#instance = instance;
     this.#call(instance, { op: "open", path: STORE, remote, requireLeafHashes });
-    return instance;
+
   }
 
   #call(instance: Instance, head: RequestHead, payload?: Uint8Array): Reply {
     const { fs, log } = this.#options;
     fs.outOfSpace = false;
+    fs.outOfFiles = false;
     try {
       const reply = instance.call(head, payload);
       // Graft leaves it to the system when local commits get to disk. Here a
       // commit that is acknowledged also survives a power loss.
       if (LOCAL_CHANGES.has(head.op)) fs.flushNames();
       // It worked, but the store may not accept writes any more.
-      if (fs.outOfSpace) this.#discard();
+      if (fs.outOfSpace || fs.outOfFiles) this.#discard();
       return reply;
     } catch (error) {
       const known = error instanceof GraftError;
@@ -144,7 +181,8 @@ export class Session {
       // The local store does not accept writes after a failed one, and
       // nothing is known after a trap. The next request starts over from what
       // is stored.
-      if (code === "storage" || code === "quota" || fs.outOfSpace || head.op === "open") {
+      const broken = fs.outOfSpace || fs.outOfFiles || head.op === "open";
+      if (broken || code === "storage" || code === "quota") {
         this.#discard();
       }
       if (fs.outOfSpace) {

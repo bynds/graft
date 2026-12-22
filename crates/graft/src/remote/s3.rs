@@ -460,6 +460,7 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
             | "ExpiredTokenException"
             | "TokenRefreshRequired"
             | "InvalidToken"
+            | "InvalidTokenId"
             | "InvalidAccessKeyId",
             _,
         ) => Outcome::Expired(error(ErrorKind::PermissionDenied)),

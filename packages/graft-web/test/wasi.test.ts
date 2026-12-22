@@ -57,7 +57,7 @@ class Side {
 
 async function shim(spare = 64) {
   const source = new MemorySource();
-  const fs = await PoolFs.open(source, spare);
+  const fs = await PoolFs.open(source, spare, 0);
   const lines: string[] = [];
   let wasi!: Wasi;
   const side = new Side((memory) => {

@@ -6,8 +6,8 @@ import { createHash, createHmac } from "node:crypto";
 import type { HttpRequest, HttpResponse } from "../src/http.ts";
 import type { PlainCredentials } from "../src/types.ts";
 
-const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
-const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
+export const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
+export const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
 
 function failure(status: number, code: string, message = code): HttpResponse {
   const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>${code}</Code><Message>${message}</Message></Error>`;

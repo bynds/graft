@@ -158,7 +158,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Node 22 crashes at times when a module's memory grows, inside V8.
+      # Node 22.24 segfaults in about half of the runs of one S3 test.
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6
         with:
           node-version: "24.24.0"
@@ -207,7 +207,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # Node 22 crashes at times when a module's memory grows, inside V8.
+      # Node 22.24 segfaults in about half of the runs of one S3 test.
       - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6
         with:
           node-version: "24.24.0"
@@ -260,6 +260,85 @@ jobs:
           crash store graft-store-check 0-60
           crash store graft-store-check 600
           crash push pusher 600
+
+  # packages/graft-web: its tests in Node.js, then the whole client in three
+  # browsers against MinIO.
+  browser:
+    name: browser client
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      CC_wasm32_wasip1: clang
+      AR_wasm32_wasip1: llvm-ar
+      CFLAGS_wasm32_wasip1: --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi
+    steps:
+      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        with:
+          packages: clang libclang-dev llvm wasi-libc build-essential
+          version: 1.0
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          targets: wasm32-wasip1
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6
+        with:
+          node-version: "24.24.0"
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: browser
+
+      # MinIO no longer publishes binaries. The module proxy checks the source.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/go/bin/minio
+          key: minio-RELEASE.2025-09-07T16-13-09Z
+
+      - name: Build MinIO
+        run: |
+          set -euo pipefail
+          test -x ~/go/bin/minio || go install github.com/minio/minio@RELEASE.2025-09-07T16-13-09Z
+
+      - name: Install the package's tools and browsers
+        working-directory: packages/graft-web
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          npx playwright install --with-deps chromium firefox webkit
+
+      - name: Check the types
+        working-directory: packages/graft-web
+        run: npm run check
+
+      - name: Build the package
+        working-directory: packages/graft-web
+        run: npm run build
+
+      - name: Tests in Node.js
+        working-directory: packages/graft-web
+        env:
+          WASI_ROUNDS: "2000"
+          POWER_LOSS_ROUNDS: "10000"
+        run: npm test
+
+      - name: Tests in Chromium, Firefox and WebKit
+        working-directory: packages/graft-web
+        env:
+          GRAFT_E2E_SMALL_DISKS: /mnt/graft-small-disks
+        run: |
+          set -euo pipefail
+          sudo e2e/small-disks.sh "$GRAFT_E2E_SMALL_DISKS"
+          MINIO="$HOME/go/bin/minio" npm run e2e -- --trace off
 
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).

@@ -54,8 +54,9 @@ class MemoryFile implements SyncHandle {
     if (this.source.used() + growth > this.source.quota) {
       throw new DOMException("no more", "QuotaExceededError");
     }
-    this.#change({ at, bytes: buffer.slice() });
-    return buffer.length;
+    const count = this.source.writeResult(buffer.length);
+    this.#change({ at, bytes: buffer.slice(0, count) });
+    return count;
   }
 
   truncate(size: number): void {
@@ -89,6 +90,9 @@ export class MemorySource implements HandleSource {
   changes = 0;
   /** Makes the operation fail while it returns true. */
   fail: (operation: string) => boolean = () => false;
+
+  /** What a write returns. Nothing beyond it is written. */
+  writeResult: (length: number) => number = (length) => length;
 
   failIfAsked(operation: string): void {
     if (this.fail(operation)) throw new DOMException("broken", "UnknownError");

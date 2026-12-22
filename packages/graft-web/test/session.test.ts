@@ -16,6 +16,7 @@ import {
   type Volume,
   type VolumeStatus,
 } from "../src/types.ts";
+import { corruptions, type Objects } from "./corruption.ts";
 import { FakeS3 } from "./fake-s3.ts";
 import { generator, MemorySource } from "./memory-source.ts";
 
@@ -25,6 +26,9 @@ const module = new WebAssembly.Module(
 
 /** Pages that do not compress. */
 const noise = (pages: number) => new Uint8Array(randomBytes(pages * PAGE_SIZE));
+
+/** The pages that the corruption test writes, and some that it does not. */
+const ALL = [1, 2, 3, 4, 5, 700];
 
 const noNetwork: Http = () => {
   throw new Error("offline");
@@ -56,13 +60,14 @@ class Client {
     options: {
       s3?: FakeS3;
       http?: Http;
+      reserve?: number;
       source?: MemorySource;
       provide?: (reason: CredentialsRequest["reason"]) => Promise<PlainCredentials>;
     } & Partial<SessionOptions> = {},
   ): Promise<Client> {
     const { s3, source = new MemorySource(), provide, http, ...rest } = options;
     const client = new Client(source);
-    client.fs = await PoolFs.open(source, 64);
+    client.fs = await PoolFs.open(source, 64, options.reserve ?? 0);
     client.session = await Session.open({
       module,
       fs: client.fs,
@@ -303,7 +308,9 @@ test("a push that fails at any request is completed later", async () => {
 });
 
 test("a full quota is reported, and the store works again when there is space", async () => {
-  const client = await Client.open();
+  const reserve = 8 * 1024 * 1024;
+  const s3 = new FakeS3();
+  let client = await Client.open({ s3, reserve });
   const { vid } = await client.volume();
   await client.write(vid, [1], 1);
   const written: number[] = [];
@@ -323,13 +330,26 @@ test("a full quota is reported, and the store works again when there is space", 
   assert.ok(failure instanceof GraftError);
   assert.equal(failure.code, "quota", failure.message);
   assert.ok(written.length > 3);
-  // What was there can be read while there is no space, or is reported.
-  await client.read(vid, [1]).then(
-    (pages) => assert.deepEqual(pages, [written.at(-1)]),
-    (error) => assert.equal(error.code, "quota", error.message),
-  );
+  // What is there can be read, and a little pushed, without space, also after
+  // several attempts to write more, and by another worker.
+  let last = written.at(-1);
+  for (let attempt = 0; attempt < 10; attempt++) {
+    assert.deepEqual(await client.read(vid, [1]), [last]);
+    await client.session
+      .request({ op: "write", vid, pages: [1, 2, 3] }, new Uint8Array(3 * PAGE_SIZE).fill(250))
+      .then(() => {
+        last = 250;
+      })
+      .catch((error) => assert.equal(error.code, "quota", error.message));
+    if (attempt % 3 === 2) {
+      client.source.kill();
+      client = await Client.open({ s3, source: client.source, reserve });
+    }
+  }
+  assert.deepEqual(await client.read(vid, [1]), [last]);
+  await client.do("push", vid);
   client.source.quota = Number.POSITIVE_INFINITY;
-  assert.deepEqual(await client.read(vid, [1]), [written.at(-1)]);
+  assert.deepEqual(await client.read(vid, [1]), [last]);
   await client.write(vid, [1], 222);
   assert.deepEqual(await client.read(vid, [1]), [222]);
 });
@@ -367,6 +387,75 @@ test("a module that traps is replaced", async () => {
   assert.ok(found === 1 || found === 2);
   await client.write(vid, [1], 4);
   assert.deepEqual(await client.read(vid, [1]), [4]);
+});
+
+test("an operation that needs many files gets them", async () => {
+  const s3 = new FakeS3();
+  const source = new MemorySource();
+  const fs = await PoolFs.open(source, 2, 0);
+  const session = await Session.open({
+    module,
+    fs,
+    http: s3.http,
+    remote: remoteOf(s3),
+    requireLeafHashes: false,
+    requestCredentials: async () => s3.issue(),
+    log: () => {},
+  });
+  assert.ok(fs.spare > 2);
+  const { vid } = (await session.request({ op: "volume-open" })).value as Volume;
+  const payload = new Uint8Array(PAGE_SIZE).fill(1);
+  await session.request({ op: "write", vid, pages: [1] }, payload);
+  assert.deepEqual((await session.request({ op: "sync" })).value, []);
+  assert.deepEqual((await session.request({ op: "read", vid, pages: [1] })).payload, payload);
+});
+
+test("damaged and forged remotes are refused", async () => {
+  const count = Number(process.env.CORRUPTION_COUNT ?? 100);
+  // Two volumes of the same shape and other content.
+  const remotes: { objects: Objects; log: string; pages: Uint8Array }[] = [];
+  for (const salt of [0, 1]) {
+    const s3 = new FakeS3();
+    const writer = await Client.open({ s3 });
+    const { vid, log } = await writer.volume();
+    const random = generator(salt);
+    for (const pages of [[1, 2, 3], [2, 5], [1, 700]]) {
+      const payload = new Uint8Array(pages.length * PAGE_SIZE).map(() => random() * 64);
+      await writer.session.request({ op: "write", vid, pages }, payload);
+      await writer.do("push", vid);
+    }
+    const { payload } = await writer.session.request({ op: "read", vid, pages: ALL });
+    remotes.push({ objects: s3.objects, log, pages: payload });
+  }
+  const [good, other] = remotes as [(typeof remotes)[0], (typeof remotes)[0]];
+
+  const codes = new Map<string, number>();
+  const attempt = async (name: string, objects: Objects) => {
+    const s3 = new FakeS3();
+    for (const [key, data] of objects) s3.objects.set(key, data);
+    const client = await Client.open({ s3 });
+    const { vid } = await client.volume({ log: good.log });
+    try {
+      await client.do("pull", vid);
+      await client.do("hydrate", vid);
+      const { payload } = await client.session.request({ op: "read", vid, pages: ALL });
+      assert.ok(Buffer.from(payload).equals(good.pages), `${name}: wrong data was accepted`);
+      codes.set("accepted", (codes.get("accepted") ?? 0) + 1);
+    } catch (error) {
+      assert.ok(error instanceof GraftError, `${name}: ${error}`);
+      assert.deepEqual(client.lines, [], name);
+      const expected = ["integrity", "not-found", "failed", "invalid"];
+      assert.ok(expected.includes(error.code), `${name}: ${error.code}: ${error.message}`);
+      codes.set(error.code, (codes.get(error.code) ?? 0) + 1);
+    }
+  };
+  await attempt("pristine", good.objects);
+  assert.deepEqual([...codes], [["accepted", 1]]);
+  for (const { name, objects } of corruptions(good.objects, other.objects, count)) {
+    await attempt(name, objects);
+  }
+  console.log(Object.fromEntries(codes));
+  assert.ok(codes.get("integrity")! > count / 2);
 });
 
 test("wrong requests are refused", async () => {

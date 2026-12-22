@@ -154,7 +154,7 @@ export class Wasi {
         try {
           return operation.apply(this, args);
         } catch (error) {
-          if (error instanceof FsError) return error.errno;
+          if (error instanceof FsError && error.errno !== Errno.IO) return error.errno;
           this.#log(`${name} failed: ${error}`);
           return Errno.IO;
         }
@@ -471,10 +471,9 @@ export class Wasi {
     try {
       for (const buffer of this.#buffers(buffers, count)) {
         if (buffer.length === 0) continue;
-        const written = this.#fs.write(open.file, buffer, open.position);
-        open.position += written;
-        total += written;
-        if (written < buffer.length) break;
+        this.#fs.write(open.file, buffer, open.position);
+        open.position += buffer.length;
+        total += buffer.length;
       }
     } catch (error) {
       // What was written counts; the next call reports the error.

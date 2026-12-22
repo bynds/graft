@@ -40,13 +40,16 @@ const isInUse = (error: unknown) =>
 export class OpfsSource implements HandleSource {
   readonly #name: string;
   readonly #directory: FileSystemDirectoryHandle;
+  readonly #timeout: number;
 
-  private constructor(name: string, directory: FileSystemDirectoryHandle) {
+  private constructor(name: string, directory: FileSystemDirectoryHandle, timeout: number) {
     this.#name = name;
     this.#directory = directory;
+    this.#timeout = timeout;
   }
 
-  static async open(name: string): Promise<OpfsSource> {
+  /** The timeout is for files that another worker has open. */
+  static async open(name: string, timeout: number): Promise<OpfsSource> {
     if (
       !navigator.storage?.getDirectory ||
       typeof FileSystemFileHandle === "undefined" ||
@@ -61,7 +64,7 @@ export class OpfsSource implements HandleSource {
       const root = await navigator.storage.getDirectory();
       const stores = await root.getDirectoryHandle(ROOT, { create: true });
       const directory = await stores.getDirectoryHandle(directoryName(name), { create: true });
-      return new OpfsSource(name, directory);
+      return new OpfsSource(name, directory, timeout);
     } catch (error) {
       const { name, message } = error as DOMException;
       throw new GraftError(
@@ -71,7 +74,24 @@ export class OpfsSource implements HandleSource {
     }
   }
 
+  /**
+   * Firefox gives up the lock of a tab that was closed before its files, so
+   * they are waited for as well.
+   */
   async openAll(): Promise<Map<string, SyncHandle>> {
+    const deadline = performance.now() + this.#timeout;
+    while (true) {
+      try {
+        return await this.#tryOpenAll();
+      } catch (error) {
+        if (!isInUse(error)) throw error;
+        if (performance.now() > deadline) throw locked(this.#name);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  }
+
+  async #tryOpenAll(): Promise<Map<string, SyncHandle>> {
     const files: FileSystemFileHandle[] = [];
     for await (const handle of this.#directory.values()) {
       if (handle.kind === "file") files.push(handle as FileSystemFileHandle);
@@ -85,7 +105,7 @@ export class OpfsSource implements HandleSource {
     }
     if (failure) {
       for (const handle of handles.values()) handle.close();
-      throw isInUse(failure) ? locked(this.#name) : failure;
+      throw failure;
     }
     return handles;
   }

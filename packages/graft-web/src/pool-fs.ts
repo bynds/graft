@@ -51,6 +51,13 @@ const SLOT_BYTES = 4096;
 const DATA_START = 2 * SLOT_BYTES;
 /** The name of the pool file that lists the directories. */
 const DIRECTORIES = "directories";
+/**
+ * The name of the pool file that only takes space, which is given back when a
+ * store that is full has to be opened, or a small change in it pushed.
+ */
+const RESERVE = "reserve";
+const RESERVE_BYTES = 8 * 1024 * 1024;
+const RESERVE_STEP_BYTES = 256 * 1024;
 /** The most bytes the list of directories takes. */
 const DIRECTORIES_SLOT_BYTES = 64 * 1024;
 const MAGIC = 0x46_50_46_47; // "GFPF"
@@ -167,17 +174,22 @@ function attempt<T>(operation: () => T): T {
 function mapError(error: unknown): FsError {
   if (error instanceof FsError) return error;
   const { name, message } = error as DOMException;
-  // Browsers do not agree on the error for a full disk or quota.
-  const full = name === "QuotaExceededError" || /quota|space/i.test(message);
+  // Browsers do not agree on the error for a full disk or quota. The last one
+  // is WebKit's for any write that fails, which rarely has another reason.
+  const full =
+    name === "QuotaExceededError" || /quota|space|failed to write to file/i.test(message);
   return new FsError(full ? Errno.NOSPC : Errno.IO, `${name}: ${message}`);
 }
 
+/**
+ * Writes all of `bytes` or fails. When the quota or the disk is full, browsers
+ * throw, write only a part, or return 0. Firefox also returned more than there
+ * was to write, so any other count than the full one says nothing.
+ */
 function writeAll(handle: SyncHandle, bytes: Uint8Array, at: number): void {
-  let written = 0;
-  while (written < bytes.length) {
-    const count = attempt(() => handle.write(bytes.subarray(written), { at: at + written }));
-    if (count === 0) throw new FsError(Errno.NOSPC, "the browser wrote nothing");
-    written += count;
+  const count = attempt(() => handle.write(bytes, { at }));
+  if (count !== bytes.length) {
+    throw new FsError(Errno.NOSPC, `the browser wrote ${count} of ${bytes.length} bytes`);
   }
 }
 
@@ -220,6 +232,14 @@ class PoolFile {
     return header?.sequence ?? 0;
   }
 
+  /**
+   * Takes the space for the whole header, so that the file can always be
+   * renamed or deleted, however full the disk is.
+   */
+  reserveHeader(): void {
+    if (this.handle.getSize() < DATA_START) writeAll(this.handle, new Uint8Array(DATA_START), 0);
+  }
+
   /** Writes the path to the header. It does not change if that fails. */
   storePath(path: string | null, sequence: number): void {
     this.#header.store(path ?? "", sequence);
@@ -238,15 +258,17 @@ class PoolFile {
     return attempt(() => this.handle.read(buffer, { at: DATA_START + at }));
   }
 
-  write(buffer: Uint8Array, at: number): number {
-    const count = attempt(() => this.handle.write(buffer, { at: DATA_START + at }));
-    if (count === 0 && buffer.length > 0) {
-      throw new FsError(Errno.NOSPC, "the browser wrote nothing");
-    }
-    this.size = Math.max(this.size, at + count);
-    this.modified = Date.now();
+  write(buffer: Uint8Array, at: number): void {
     this.dirty = true;
-    return count;
+    this.modified = Date.now();
+    try {
+      writeAll(this.handle, buffer, DATA_START + at);
+      this.size = Math.max(this.size, at + buffer.length);
+    } catch (error) {
+      // A part may have been written.
+      this.size = Math.max(0, attempt(() => this.handle.getSize()) - DATA_START);
+      throw error;
+    }
   }
 
   resize(size: number): void {
@@ -284,7 +306,7 @@ const parentOf = (path: string): string => path.slice(0, path.lastIndexOf("/")) 
  */
 export class PoolFs {
   readonly #source: HandleSource;
-  readonly #spare: number;
+  #spare: number;
   readonly #files = new Map<string, PoolFile>();
   readonly #directories = new Set<string>(["/"]);
   /** Files by a name they had, which is what is on disk until they are flushed. */
@@ -296,6 +318,8 @@ export class PoolFs {
   #directoryRecord!: Record;
   #directoryHandle!: SyncHandle;
   #directoriesDirty = false;
+  #reserve!: SyncHandle;
+  readonly #reserveBytes: number;
   #sequence = 0;
   #inode = 1;
   #poolName = 0;
@@ -303,18 +327,22 @@ export class PoolFs {
   #refusal: FsError | null = null;
   /** Set when an operation failed because no more can be stored. */
   outOfSpace = false;
+  /** Set when an operation failed because the pool was used up. */
+  outOfFiles = false;
 
-  private constructor(source: HandleSource, spare: number) {
+  private constructor(source: HandleSource, spare: number, reserve: number) {
     this.#source = source;
     this.#spare = spare;
+    this.#reserveBytes = reserve;
   }
 
   /**
    * Opens the pool. `spare` is how many files can be created during one call,
-   * beyond those that the call deletes.
+   * beyond those that the call deletes, and `reserve` how many bytes are kept
+   * for opening a store that is full.
    */
-  static async open(source: HandleSource, spare = 64): Promise<PoolFs> {
-    const fs = new PoolFs(source, spare);
+  static async open(source: HandleSource, spare = 64, reserve = RESERVE_BYTES): Promise<PoolFs> {
+    const fs = new PoolFs(source, spare, reserve);
     const handles = await source.openAll();
     try {
       await fs.#load(handles);
@@ -339,9 +367,12 @@ export class PoolFs {
       for (const path of list.text.split("\0")) if (path) this.#directories.add(path);
     }
 
+    this.#reserve = handles.get(RESERVE) ?? (await this.#source.create(RESERVE));
+    handles.set(RESERVE, this.#reserve);
+
     const claims = new Map<string, { file: PoolFile; sequence: number }>();
     for (const [poolName, handle] of handles) {
-      if (poolName === DIRECTORIES) continue;
+      if (poolName === DIRECTORIES || poolName === RESERVE) continue;
       const file = new PoolFile(poolName, handle, this.#inode++);
       const sequence = file.load();
       this.#sequence = Math.max(this.#sequence, sequence);
@@ -391,25 +422,55 @@ export class PoolFs {
     } catch (error) {
       this.#refusal = mapError(error);
     }
+    this.fillReserve();
+  }
+
+  /** Takes as much space for the reserve as there is, up to its size. */
+  fillReserve(): void {
+    let size = 0;
+    try {
+      size = this.#reserve.getSize();
+      for (; size < this.#reserveBytes; size += RESERVE_STEP_BYTES) {
+        writeAll(this.#reserve, new Uint8Array(RESERVE_STEP_BYTES), size);
+      }
+    } catch {
+      this.#truncateReserve(size);
+    }
+  }
+
+  /** Gives the space of the reserve back. Returns whether there was any. */
+  releaseReserve(): boolean {
+    return this.#reserve.getSize() > 0 && this.#truncateReserve(0);
+  }
+
+  #truncateReserve(size: number): boolean {
+    try {
+      this.#reserve.truncate(size);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async #createFree(name: string): Promise<void> {
-    const handle = await this.#source.create(name);
-    try {
-      // The header's space is taken now, so that a file can always be renamed
-      // or deleted, however full the disk is.
-      writeAll(handle, new Uint8Array(DATA_START), 0);
-      this.#free.push(new PoolFile(name, handle, this.#inode++));
-    } catch (error) {
-      handle.close();
-      await this.#source.remove(name);
-      throw error;
-    }
+    // It stays empty until it is used: Chromium sets aside at least 1 MiB of
+    // the quota for each open file that was written to.
+    this.#free.push(new PoolFile(name, await this.#source.create(name), this.#inode++));
+  }
+
+  /** Keeps twice as many files ready from the next `maintain` on. */
+  grow(): void {
+    this.#spare *= 2;
+  }
+
+  get spare(): number {
+    return this.#spare;
   }
 
   /** Closes every handle. Nothing works afterwards. */
   close(): void {
     this.#directoryHandle?.close();
+    this.#reserve?.close();
     for (const file of [...this.#files.values(), ...this.#free, ...this.#freed]) {
       for (const replaced of file.replaced) replaced.handle.close();
       file.handle.close();
@@ -466,8 +527,9 @@ export class PoolFs {
     return file.read(buffer, at);
   }
 
-  write(file: PoolFile, buffer: Uint8Array, at: number): number {
-    return this.#guard(() => this.#withSpace(() => file.write(buffer, at)));
+  /** Writes all of the buffer or fails, having written any part of it. */
+  write(file: PoolFile, buffer: Uint8Array, at: number): void {
+    this.#guard(() => this.#withSpace(() => file.write(buffer, at)));
   }
 
   resize(file: PoolFile, size: number): void {
@@ -606,9 +668,11 @@ export class PoolFs {
     }
     const file = this.#free.at(-1);
     if (!file) {
-      const why = `more than ${this.#spare} files were created in one call`;
-      throw this.#refusal ?? new FsError(Errno.NFILE, `${why}; open with more spare files`);
+      if (this.#refusal) throw this.#refusal;
+      this.outOfFiles = true;
+      throw new FsError(Errno.NFILE, `more than ${this.#spare} files were created in one call`);
     }
+    this.#withSpace(() => file.reserveHeader());
     file.storePath(path, ++this.#sequence);
     file.modified = Date.now();
     this.#free.pop();

@@ -41,7 +41,8 @@ async function open(options: WorkerOptions): Promise<void> {
   const release = await lockStore(options.name, options.lockTimeout);
   let fs: PoolFs | null = null;
   try {
-    fs = await PoolFs.open(await OpfsSource.open(options.name), options.spareFiles);
+    const source = await OpfsSource.open(options.name, options.lockTimeout);
+    fs = await PoolFs.open(source, options.spareFiles);
     session = await Session.open({
       module: await module,
       fs,

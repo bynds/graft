@@ -443,7 +443,7 @@ async fn expired_credentials_are_refreshed() {
 
     // What stores answer once they have forgotten them.
     let (op, asked) = operator(&store);
-    for code in ["InvalidAccessKeyId", "InvalidToken"] {
+    for code in ["InvalidAccessKeyId", "InvalidToken", "InvalidTokenId"] {
         let before = asked.load(Ordering::Relaxed);
         op.write("object", "data").await.unwrap();
         *store.token.lock() = format!("token-{code}");
