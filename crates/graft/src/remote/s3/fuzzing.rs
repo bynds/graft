@@ -293,7 +293,7 @@ pub fn s3_client(data: &[u8]) {
 
 /// Parses `data` as an error body and as a time.
 pub fn s3_response(data: &[u8]) {
-    let body = ErrorBody::parse(data);
+    let body = ErrorBody::parse(data, []);
     for text in [&body.code, &body.message] {
         assert!(text.len() <= 200);
         assert!(text.bytes().all(|b| b == b' ' || b.is_ascii_graphic()));

@@ -32,7 +32,7 @@ use opendal::{
     raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
 };
 
-use credentials::{CredentialCache, CredentialProvider, Credentials};
+use credentials::{CredentialCache, CredentialProvider, Credentials, Secret};
 use response::ErrorBody;
 use sigv4::{Scope, Unsigned, encode_path, sha256_hex, sign};
 
@@ -69,6 +69,10 @@ pub struct HttpRequest {
     /// Lower-case names. `host` is not included: it follows from the URL.
     pub headers: Vec<(&'static str, Header)>,
     pub body: Bytes,
+    /// The most bytes of the body of the response that are of use. The host
+    /// should drop the rest before it hands the body over: what a store sends
+    /// is not limited by what it was asked for.
+    pub max_response: u64,
 }
 
 /// A header value, of which `Debug` shows only what is not a credential.
@@ -166,6 +170,14 @@ impl S3Config {
         let mut base_path = String::from("/");
         let mut host = host.to_owned();
         if self.virtual_host_style {
+            // Browsers send the name of a host in lower case, and the
+            // signature covers it as it is written here.
+            let label = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-.".contains(c);
+            if !self.bucket.chars().all(label) {
+                return Err(invalid(
+                    "a bucket that is addressed as a host needs a name in lower case, without `_`",
+                ));
+            }
             host = format!("{}.{host}", self.bucket);
         } else {
             base_path = format!("/{}/", self.bucket);
@@ -222,6 +234,8 @@ struct Operation {
     path: String,
     headers: Vec<(&'static str, String)>,
     body: Bytes,
+    /// The most bytes of an answer that is not an error.
+    max_response: u64,
 }
 
 /// What to do after an attempt.
@@ -291,6 +305,7 @@ impl Client {
                 .map(|(name, value)| (name, Header(value)))
                 .collect(),
             body: operation.body.clone(),
+            max_response: operation.max_response.max(response::MAX_BODY as u64),
         }
     }
 
@@ -311,7 +326,7 @@ impl Client {
                 Ok(response) if operation.method == "HEAD" && response.status >= 400 => {
                     self.explain(operation, &credentials)
                 }
-                result => classify(result),
+                result => classify(result, &credentials),
             };
             match outcome {
                 Outcome::Done(response) => {
@@ -379,9 +394,10 @@ impl Client {
                 ("range", "bytes=0-0".into()),
             ],
             body: Bytes::new(),
+            max_response: 1,
         };
         let request = self.sign(&operation, &sha256_hex(b""), credentials);
-        match classify(self.host.send(&request)) {
+        match classify(self.host.send(&request), credentials) {
             Outcome::Done(response) if response.status != 404 => {
                 // This was not refused, so it may have been a passing problem.
                 Outcome::Transient(Error::new(
@@ -425,6 +441,8 @@ impl Client {
                 ("range", format!("bytes={offset}-{}", offset + len - 1)),
             ],
             body: Bytes::new(),
+            // one more shows that the store sent more than it was asked for
+            max_response: len + 1,
         })?;
         let body = response.body;
         match response.status {
@@ -452,7 +470,10 @@ fn unexpected(status: u16, to: &'static str, path: &str) -> Error {
         .with_context("path", path)
 }
 
-fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
+fn classify(
+    result: std::result::Result<HttpResponse, String>,
+    credentials: &Credentials,
+) -> Outcome {
     let response = match result {
         Ok(response) => response,
         Err(reason) => {
@@ -466,10 +487,18 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
     if matches!(status, 200..=299 | 412 | 416) {
         return Outcome::Done(response);
     }
-    let body = ErrorBody::parse(&response.body);
-    // A missing object is an answer. A missing bucket must not look like an
-    // empty one.
-    if status == 404 && body.code != "NoSuchBucket" {
+    // The store got the credentials with the request, and may repeat them.
+    let secrets = [
+        Some(credentials.access_key_id.as_str()),
+        Some(credentials.secret_access_key.expose()),
+        credentials.session_token.as_ref().map(Secret::expose),
+    ];
+    let body = ErrorBody::parse(&response.body, secrets.into_iter().flatten());
+    // A missing object is an answer, if it is S3 that gives it: a missing
+    // bucket must not look like an empty one, and neither must a proxy that
+    // is in the way or an endpoint that is something else. Who takes those
+    // for "no such commit" drops a commit that the store has.
+    if status == 404 && matches!(body.code.as_str(), "NoSuchKey" | "NotFound") {
         return Outcome::Done(response);
     }
     let error = |kind| {
@@ -495,11 +524,20 @@ fn classify(result: std::result::Result<HttpResponse, String>) -> Outcome {
             Outcome::Skewed(server_time, error(ErrorKind::PermissionDenied))
         }
         (429, ..) | (_, "SlowDown", _) => Outcome::Transient(error(ErrorKind::RateLimited)),
-        (500 | 502 | 503 | 504, ..)
+        // 408 and 520 to 524 are what proxies in front of a store answer when
+        // they do not get an answer themselves.
+        (408 | 500 | 502 | 503 | 504 | 520..=524, ..)
         | (_, "RequestTimeout" | "ConditionalRequestConflict" | "OperationAborted", _) => {
             Outcome::Transient(error(ErrorKind::Unexpected))
         }
         (_, "NoSuchBucket", _) => Outcome::Failed(error(ErrorKind::ConfigInvalid)),
+        (404, ..) => Outcome::Failed(
+            Error::new(
+                ErrorKind::Unexpected,
+                "a 404 response that does not come from S3; is this the endpoint of the bucket?",
+            )
+            .with_context("code", &body.code),
+        ),
         (401 | 403, ..) => Outcome::Failed(error(ErrorKind::PermissionDenied)),
         _ => Outcome::Failed(error(ErrorKind::Unexpected)),
     }
@@ -566,6 +604,7 @@ impl Access for S3Service {
             path: path.clone(),
             headers: vec![("cache-control", "no-cache".into())],
             body: Bytes::new(),
+            max_response: 0,
         })?;
         match (response.status, response.content_length) {
             (200, Some(length)) => Ok(RpStat::new(
@@ -678,6 +717,7 @@ impl oio::Write for S3Writer {
             path: self.path.clone(),
             headers,
             body,
+            max_response: 0,
         })?;
         match response.status {
             200..=299 => Ok(Metadata::new(EntryMode::FILE).with_content_length(length)),

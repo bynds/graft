@@ -28,6 +28,8 @@ enum Fault {
     /// No response, but the request took effect.
     ResponseLost,
     Status(u16, &'static str),
+    /// A response with this body, whatever it is.
+    Raw(u16, &'static str),
 }
 
 /// An in-memory S3 bucket that checks signatures, sessions and clocks.
@@ -185,6 +187,7 @@ impl S3Host for FakeS3 {
                 return Err("connection reset".into());
             }
             Some(Fault::Status(status, code)) => answer(status, error_body(code, "")),
+            Some(Fault::Raw(status, body)) => answer(status, body),
         };
         // HTTP has no bodies here, so no error codes either.
         if request.method == "HEAD" {
@@ -371,6 +374,10 @@ async fn transient_failures_are_retried_with_growing_pauses() {
         (400, "RequestTimeout"),
         (429, ""),
         (502, ""),
+        // as proxies and content delivery networks answer, without a code
+        (408, ""),
+        (522, ""),
+        (524, ""),
     ] {
         store.fail_next([Some(Fault::Status(status, code))]);
         op.stat("object").await.unwrap();
@@ -613,6 +620,24 @@ async fn wrong_responses_are_refused() {
     assert!(stat(answer(206, "")).await.is_err());
 }
 
+/// Browsers send the name of a host in lower case, whatever was signed.
+#[test]
+fn a_bucket_that_cannot_be_part_of_a_host_is_refused() {
+    for (bucket, virtual_host_style, valid) in [
+        ("MyBucket", true, false),
+        ("my_bucket", true, false),
+        ("MyBucket", false, true),
+        ("my-bucket.1", true, true),
+    ] {
+        let config = S3Config {
+            bucket: bucket.into(),
+            virtual_host_style,
+            ..config()
+        };
+        assert_eq!(config.address().is_ok(), valid, "{bucket}");
+    }
+}
+
 #[test]
 fn configuration_is_checked() {
     let with = |change: fn(&mut S3Config)| {
@@ -713,6 +738,7 @@ fn requests_do_not_show_credentials() {
         path: "/x".into(),
         headers: vec![],
         body: Bytes::new(),
+        max_response: 0,
     };
     let request = service.client.sign(&operation, "", &credentials("token-1"));
     let shown = format!("{request:?} {:?}", service.client.credentials);
@@ -836,5 +862,102 @@ async fn a_short_segment_is_invalid() {
     assert_eq!(
         remote.segment_size_limit(),
         Some((5 << 30u64).min(usize::MAX as u64))
+    );
+}
+
+/// A 404 is the answer of S3 only if it says so. One from a proxy, or from an
+/// endpoint that is something else, must not count as "there is no such
+/// commit": recovery of a push would then drop a commit that did arrive.
+#[tokio::test]
+async fn a_404_that_s3_did_not_send_is_no_missing_object() {
+    let store = FakeS3::new();
+    let (op, _) = operator(&store);
+    op.write("object", "data").await.unwrap();
+    for body in [
+        "",
+        "<html><body>404 Not Found</body></html>",
+        "<Error><Code>",
+    ] {
+        store.fail_next([Some(Fault::Raw(404, body))]);
+        let err = op.read_with("object").range(0..4).await.unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::NotFound, "{body}: {err}");
+        // the same for a size, whose own response has no body
+        store.fail_next([None, Some(Fault::Raw(404, body))]);
+        store.objects.lock().clear();
+        let err = op.stat("object").await.unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::NotFound, "{body}: {err}");
+        op.write("object", "data").await.unwrap();
+    }
+    let err = op.read_with("none").range(0..4).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+    assert_eq!(
+        op.stat("none").await.unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+}
+
+/// A store gets the session token and the access key with every request, and
+/// some repeat what they got in what they answer.
+#[tokio::test]
+async fn an_error_that_repeats_credentials_does_not_show_them() {
+    let store = FakeS3::new();
+    let (op, _) = operator(&store);
+    let long = "x".repeat(190);
+    let bodies = [
+        "<Error><Code>Bad-token-1</Code><Message>token-1 of AKID is bad</Message></Error>".into(),
+        // also when it is cut off by the limit for the length of a message
+        format!("<Error><Code>Bad</Code><Message>{long}token-1</Message></Error>"),
+        "<Error><Code>Bad</Code><Message>signed with secret-key</Message></Error>".into(),
+    ];
+    for body in bodies {
+        store.fail_next([Some(Fault::Raw(400, body.leak()))]);
+        let err = op.read_with("object").range(0..4).await.unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(shown.contains("Bad"), "{shown}");
+        for secret in ["token-1", "oken-", "AKID", SECRET] {
+            assert!(!shown.contains(secret), "{secret} in {shown}");
+        }
+    }
+}
+
+/// The host is told how much to keep of an answer, so that a store cannot
+/// make it hand over more than was asked for.
+#[tokio::test]
+async fn requests_say_how_long_an_answer_may_be() {
+    #[derive(Debug)]
+    struct Limits(Arc<FakeS3>, Mutex<Vec<(&'static str, u64)>>);
+    impl S3Host for Limits {
+        fn send(&self, request: &HttpRequest) -> std::result::Result<HttpResponse, String> {
+            self.1.lock().push((request.method, request.max_response));
+            self.0.send(request)
+        }
+        fn pause(&self, duration: Duration) {
+            self.0.pause(duration);
+        }
+        fn now(&self) -> SystemTime {
+            self.0.now()
+        }
+    }
+    let store = FakeS3::new();
+    let host = Arc::new(Limits(store.clone(), Mutex::default()));
+    let provider = |_: CredentialsNeeded| Ok(credentials("token-1"));
+    let op = S3Service::new(&config(), host.clone(), Arc::new(provider))
+        .unwrap()
+        .operator();
+    op.write("object", vec![7; 100_000]).await.unwrap();
+    op.stat("object").await.unwrap();
+    op.read_with("object").range(10..90_010).await.unwrap();
+    op.read_with("object").range(0..10).await.unwrap();
+    // One byte more than asked for shows that there was more. An error has
+    // a body too, of which no more is read than this.
+    let error = 64 * 1024;
+    assert_eq!(
+        *host.1.lock(),
+        [
+            ("PUT", error),
+            ("HEAD", error),
+            ("GET", 90_001),
+            ("GET", error)
+        ]
     );
 }

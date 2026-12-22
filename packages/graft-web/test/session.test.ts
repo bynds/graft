@@ -471,6 +471,37 @@ test("a store whose files the browser closed is opened again", async () => {
   client.fs.close();
 });
 
+test("an answer that is far too long is refused, and not handed to the module", async () => {
+  const s3 = new FakeS3();
+  const one = await Client.open({ s3 });
+  const { log, vid } = await one.volume();
+  await one.write(vid, [1], 1);
+  await one.do("push", vid);
+  const two = await Client.open({ s3 });
+  const { vid: copy } = await two.volume({ log });
+  // Far more than was asked for. What the module gets of it is noted.
+  const kept: number[] = [];
+  class Flood extends Uint8Array {
+    override subarray(begin?: number, end?: number) {
+      const part = new Uint8Array(this.buffer).subarray(begin, end);
+      kept.push(part.length);
+      return part as never;
+    }
+  }
+  const flood = new Flood(64 << 20);
+  s3.intercept = (request) => {
+    if (request.method !== "GET") return null;
+    return { status: 206, contentLength: flood.length, body: flood };
+  };
+  await assert.rejects(two.do("pull", copy), (error) => error instanceof GraftError);
+  // One byte more than a read asks for, which is 8 MiB at most.
+  assert.ok(kept.length > 0 && kept.every((length) => length <= (8 << 20) + 1), `${kept}`);
+  assert.doesNotMatch(two.lines.join("\n"), /the module failed/);
+  s3.intercept = () => null;
+  await two.do("pull", copy);
+  assert.deepEqual(await two.read(copy, [1]), [1]);
+});
+
 test("a module that traps is replaced", async () => {
   const client = await Client.open();
   const { vid } = await client.volume();
