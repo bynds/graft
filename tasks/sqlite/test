@@ -72,7 +72,7 @@ expected() {
     if [ -z "${GRAFT_SHELL}" ]; then
         cat "$1"
     else
-        sed 's/^vfs.szOsFile   = 144$/vfs.szOsFile   = 92/' "$1"
+        sed 's/^vfs.szOsFile   = 152$/vfs.szOsFile   = 96/' "$1"
     fi
 }
 

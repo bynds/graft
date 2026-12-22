@@ -181,15 +181,23 @@ fn refuse_unsupported(p: &Pragma<'_>) -> Result<(), PragmaErr> {
     let Some(arg) = p.arg.map(|arg| arg.trim().to_ascii_lowercase()) else {
         return Ok(());
     };
+    // SQLite takes the start of a journal mode for the mode: `o` is `off`. No
+    // mode that works starts with the letters of these two.
+    let starts = |mode: &str| !arg.is_empty() && mode.starts_with(arg.as_str());
     match (p.name.to_ascii_lowercase().as_str(), arg.as_str()) {
         // Needs shared memory, which Graft does not provide.
-        ("journal_mode", "wal") => Err(pragma_fail(
+        ("journal_mode", _) if starts("wal") => Err(pragma_fail(
             "Graft does not support write-ahead logging; use journal_mode=MEMORY",
         )),
         // Graft commits what SQLite wrote when it releases the lock, also after
         // a rollback, which only restores the pages that are in a journal.
-        ("journal_mode", "off") => Err(pragma_fail(
+        ("journal_mode", _) if starts("off") => Err(pragma_fail(
             "Graft needs a journal to roll back; use journal_mode=MEMORY",
+        )),
+        // The VFS has no functions for memory mapping, and SQLite calls them
+        // without looking once a size is set.
+        ("mmap_size", size) if size.parse() != Ok(0_i64) => Err(pragma_fail(
+            "Graft does not support memory-mapped I/O; use mmap_size=0",
         )),
         // The lock is never released, so nothing is committed until the
         // connection is closed.

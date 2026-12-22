@@ -9,7 +9,7 @@ export const TESTS = ["test_graft_sanity", "test_info_pragmas", "test_lock_basic
 
 /** What the shell prints, as the `.expected` files have it on a 32-bit target. */
 export const expectedOn32Bit = (/** @type {string} */ text) =>
-  text.replace(/^vfs\.szOsFile {3}= 144$/m, "vfs.szOsFile   = 92");
+  text.replace(/^vfs\.szOsFile {3}= 152$/m, "vfs.szOsFile   = 96");
 
 /**
  * @param {{ Wasi: typeof import("../src/wasi.ts").Wasi, ExitError: typeof import("../src/wasi.ts").ExitError }} shim

@@ -147,7 +147,7 @@ pragma graft_status;
 | Local Log 74ggc1B6R4-2kkvcy9fi4CHJ is grafted to |
 | remote Log 74ggc1B6jg-2udz14pbDayZC.             |
 |                                                  |
-| The Volume is ahead of the remote by 4 commits.  |
+| The Volume is ahead of the remote by 3 commits.  |
 |   (use 'pragma graft_push' to push changes)      |
 +--------------------------------------------------+
 .connection 0
@@ -159,7 +159,7 @@ pragma graft_status;
 | Local Log 74ggc1B6R4-2kkvcy9fi4CHJ is grafted to |
 | remote Log 74ggc1B6jg-2udz14pbDayZC.             |
 |                                                  |
-| The Volume is ahead of the remote by 4 commits.  |
+| The Volume is ahead of the remote by 3 commits.  |
 |   (use 'pragma graft_push' to push changes)      |
 +--------------------------------------------------+
 

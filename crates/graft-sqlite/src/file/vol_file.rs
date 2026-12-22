@@ -294,10 +294,13 @@ impl VfsFile for VolFile {
                     self.state = VolFileState::Idle;
                 }
                 VolFileState::Reserved { .. } => {
-                    tracing::error!("invalid unlock request Unlocked in state Reserved");
+                    // SQLite does this after an error. Dropping the writer
+                    // rolls back, which is what it wants. An error here would
+                    // leave SQLite unsure of the lock that it has, and the
+                    // connection of no use until it is closed.
+                    tracing::warn!("unlock request Unlocked in state Reserved; rolling back");
                     self.state = VolFileState::Idle;
                     self.release_reserved();
-                    return Err(ErrCtx::InvalidLockTransition);
                 }
             },
             LockLevel::Shared => {
@@ -339,7 +342,7 @@ impl VfsFile for VolFile {
     }
 
     fn file_size(&mut self) -> Result<usize, ErrCtx> {
-        Ok(PAGESIZE.as_usize() * self.page_count()?.to_usize())
+        size_in_bytes(self.page_count()?.to_usize() as u64)
     }
 
     fn read(&mut self, offset: usize, data: &mut [u8]) -> Result<usize, ErrCtx> {
@@ -464,9 +467,35 @@ impl VfsFile for VolFile {
     }
 }
 
+/// The size of a file of `pages` pages. On a 32-bit target, a volume of 4 GiB
+/// has no size that fits: a product that wraps would tell SQLite that the
+/// database is smaller than it is, or empty, and SQLite would write over it.
+fn size_in_bytes<T: TryFrom<u64>>(pages: u64) -> Result<T, ErrCtx> {
+    pages
+        .checked_mul(PAGESIZE.as_usize() as u64)
+        .and_then(|bytes| T::try_from(bytes).ok())
+        .ok_or(ErrCtx::Unsupported(
+            "a database of this size on this target",
+        ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As on a 32-bit target, where the size of a file is a `u32`.
+    #[test]
+    fn a_size_that_does_not_fit_is_an_error() {
+        assert_eq!(size_in_bytes::<u32>(0).unwrap(), 0);
+        assert_eq!(size_in_bytes::<u32>(100).unwrap(), 409_600);
+        assert_eq!(size_in_bytes::<u32>(1_048_575).unwrap(), u32::MAX - 4095);
+        // 4 GiB, which wraps to an empty file, and 100 pages more.
+        for pages in [1_048_576, 1_048_676, u64::from(u32::MAX), u64::MAX] {
+            assert!(size_in_bytes::<u32>(pages).is_err(), "{pages}");
+        }
+        assert_eq!(size_in_bytes::<u64>(1_048_576).unwrap(), 1 << 32);
+        assert!(size_in_bytes::<usize>(u64::MAX).is_err());
+    }
 
     /// The numbers are those of `DefaultHasher` on a 64-bit target. The test
     /// runs on wasm too.
