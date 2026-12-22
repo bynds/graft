@@ -502,6 +502,23 @@ test("an answer that is far too long is refused, and not handed to the module", 
   assert.deepEqual(await two.read(copy, [1]), [1]);
 });
 
+test("a store that replaces what was to be created is not pushed to", async () => {
+  const s3 = new FakeS3();
+  s3.ignoresConditions = true;
+  const client = await Client.open({ s3 });
+  const { vid } = await client.volume();
+  await client.write(vid, [1], 1);
+  // Two clients could both push the same commit number, and one would be lost.
+  await assert.rejects(client.do("push", vid), /If-None-Match/);
+  assert.equal((await client.status(vid)).localChanges, true);
+  const commits = () => [...s3.objects.keys()].filter((key) => key.includes("/commits/"));
+  assert.deepEqual(commits(), []);
+  s3.ignoresConditions = false;
+  await client.do("push", vid);
+  assert.equal((await client.status(vid)).localChanges, false);
+  assert.equal(commits().length, 1);
+});
+
 test("a module that traps is replaced", async () => {
   const client = await Client.open();
   const { vid } = await client.volume();

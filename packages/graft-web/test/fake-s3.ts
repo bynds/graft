@@ -24,6 +24,8 @@ export class FakeS3 {
   readonly requests: string[] = [];
   /** Answers instead of the bucket, or throws for a lost connection. */
   intercept: (request: HttpRequest, index: number) => HttpResponse | null = () => null;
+  /** Whether it replaces an object that was to be created only, as some stores do. */
+  ignoresConditions = false;
   /** The time of the store, which need not be the time of the client. */
   clock: () => number = () => Date.now();
 
@@ -59,7 +61,7 @@ export class FakeS3 {
     const object = this.objects.get(key);
     switch (request.method) {
       case "PUT":
-        if (object && headers.get("if-none-match") === "*") {
+        if (object && headers.get("if-none-match") === "*" && !this.ignoresConditions) {
           return failure(412, "PreconditionFailed");
         }
         this.objects.set(key, request.body.slice());
