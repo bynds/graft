@@ -466,7 +466,7 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
         let checksum = runtime.snapshot_checksum(&snapshot)?;
         Ok(formatdoc!(
             "
-                Cached {pages} of {pages} {} (100%%) from the remote Log.
+                Cached {pages} of {pages} {} (100%) from the remote Log.
                 Checksum: {checksum}
             ",
             pluralize!(pages, "page"),
@@ -477,7 +477,7 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
         let pct = (have as f64) / (pages as f64) * 100.0;
         Ok(formatdoc!(
             "
-                Cached {have} of {pages} {} ({pct:.02}%%) from the remote Log.
+                Cached {have} of {pages} {} ({pct:.02}%) from the remote Log.
                   (use 'pragma graft_hydrate' to fetch missing pages)
             ",
             pluralize!(pages, "page"),

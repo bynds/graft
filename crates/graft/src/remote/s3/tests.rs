@@ -407,6 +407,20 @@ async fn a_repeated_create_recognizes_its_own_object() {
     }
 }
 
+/// Found by fuzzing: a read that was answered like a create-only write that
+/// finds its object made another read, and so on for as long as the store
+/// liked.
+#[tokio::test]
+async fn a_read_is_not_taken_for_a_repeated_create() {
+    let store = FakeS3::new();
+    let (op, _) = operator(&store);
+    let refusals = [Fault::Lost, Fault::Status(412, "PreconditionFailed")];
+    store.fail_next(std::iter::repeat_n(refusals, 10).flatten().map(Some));
+    let err = op.read_with("object").range(0..4).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::ConditionNotMatch);
+    assert_eq!(store.methods(), "GET GET");
+}
+
 #[tokio::test]
 async fn permanent_failures_are_not_retried() {
     let store = FakeS3::new();

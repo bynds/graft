@@ -13,7 +13,8 @@ struct Offline;
 
 impl S3Host for Offline {
     fn send(&self, _: &HttpRequest) -> std::result::Result<HttpResponse, String> {
-        Err("offline".into())
+        // What a remote says must not be taken for a format by SQLite.
+        Err("offline %s%s%s".into())
     }
     fn pause(&self, _: std::time::Duration) {}
 }
@@ -200,6 +201,22 @@ fn sql(engine: &mut Engine, sql: &str) -> (Value, Bytes) {
     send(engine, json!({ "op": "sql", "db": 1, "sql": sql }), &[])
 }
 
+/// Found by fuzzing: the storage engine panics if a key is empty, or too long.
+#[test]
+fn names_of_volumes_are_checked() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    for tag in ["", &"x".repeat(100_000)] {
+        let request = json!({ "op": "volume-open", "tag": tag });
+        assert_eq!(code(&mut engine, request), "invalid");
+        let request = json!({ "op": "database-open", "db": 1, "name": tag });
+        assert_ne!(code(&mut engine, request), "");
+    }
+    let longest = "x".repeat(65_535);
+    ok(&mut engine, json!({ "op": "volume-open", "tag": longest }));
+}
+
 #[test]
 fn a_database_runs_statements() {
     let dir = tempdir().unwrap();
@@ -300,6 +317,7 @@ fn failing_statements_say_why() {
     // Not a disk I/O error.
     let (code, _, message) = failure("PRAGMA graft_push");
     assert_eq!(code, "network", "{message}");
+    assert!(message.contains("offline %s%s%s"), "{message}");
     let large = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
                  SELECT zeroblob(50000000) FROM n";
     assert_eq!(failure(large).0, "invalid");
@@ -388,4 +406,39 @@ fn a_statement_can_time_out() {
     let long = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000)
                 SELECT count(*) FROM n";
     assert_eq!(sql(&mut engine, long).0["ok"]["rows"], 1);
+}
+
+/// A database may come from a bucket that others write to, so what it says must
+/// not do more than a query should.
+#[test]
+fn hostile_databases_are_contained() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    ok(
+        &mut engine,
+        json!({ "op": "database-open", "db": 1, "name": "main" }),
+    );
+    let mut failure = |statement: &str| {
+        let head = json!({ "op": "script", "db": 1, "sql": statement });
+        let (response, _) = send(&mut engine, head, &[]);
+        response["error"]["message"].as_str().map(str::to_owned)
+    };
+    assert_eq!(failure("CREATE TABLE t(a)"), None);
+    // The schema cannot be edited as text, which could make SQLite crash.
+    let edited =
+        failure("PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a, b)'");
+    assert!(edited.unwrap().contains("may not be modified"));
+    // Nor the tables inside of a virtual one.
+    assert_eq!(failure("CREATE VIRTUAL TABLE f USING fts5(a)"), None);
+    assert_eq!(failure("INSERT INTO f VALUES ('word')"), None);
+    assert!(failure("DELETE FROM f_data").is_some());
+    // A view or trigger in the file cannot call functions with side effects.
+    let schema = "CREATE VIEW v AS SELECT fts3_tokenizer('simple'); SELECT * FROM v";
+    assert!(failure(schema).is_some());
+    let trusted: Value = {
+        let (_, values) = sql(&mut engine, "PRAGMA trusted_schema");
+        json!(values[..])
+    };
+    assert_eq!(trusted, json!([1, 0, 0, 0, 0, 0, 0, 0, 0]));
 }

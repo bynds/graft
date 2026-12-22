@@ -148,3 +148,19 @@ fn unsupported_files_are_refused() {
     works(&one, &two, "after");
     runtime.shutdown().unwrap();
 }
+
+/// The messages of pragmas have names in them, and for a push what the remote
+/// answered. `SQLite` must not take them for a format.
+#[test]
+fn percent_signs_in_messages_are_text() {
+    graft_test::ensure_test_env();
+    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let conn = runtime.open_sqlite("100%d %s", None);
+    let status = text(&conn, "PRAGMA graft_status").unwrap();
+    assert!(status.contains("On tag 100%d %s\n"), "{status}");
+    let err = text(&conn, "PRAGMA \"graft_%s%s%d%%\"")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("graft_%s%s%d%%`"), "{err}");
+    runtime.shutdown().unwrap();
+}

@@ -173,7 +173,9 @@ export class Graft {
 
   /**
    * Writes pages as one local commit, which is durable when this returns.
-   * `pageCount` sets the size of the volume afterwards.
+   * `pageCount` sets the size of the volume afterwards. Pages beyond it are only
+   * hidden: if the volume grows again, they have their old content, unless they
+   * are written.
    */
   async write(
     vid: string,

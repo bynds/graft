@@ -1,7 +1,7 @@
 import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
-  testDir: "e2e",
+  testMatch: process.env.GRAFT_BENCH ? "bench/*.spec.ts" : "e2e/*.spec.ts",
   globalSetup: "./e2e/minio.ts",
   timeout: 60_000,
   forbidOnly: Boolean(process.env.CI),

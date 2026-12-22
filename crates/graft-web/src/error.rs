@@ -30,7 +30,7 @@ pub enum Code {
     Busy,
     /// The volume and its remote both changed.
     Diverged,
-    /// SQLite refused the statement, or it failed. `sqlite` tells why.
+    /// `SQLite` refused the statement, or it failed. `sqlite` tells why.
     Sql,
     /// The statement took longer than it was allowed to.
     Timeout,
@@ -46,7 +46,7 @@ pub enum Code {
 pub struct WebError {
     pub code: Code,
     pub message: String,
-    /// The extended result code of SQLite.
+    /// The extended result code of `SQLite`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sqlite: Option<i32>,
     /// Where in a script the statement starts that failed, if it can be
@@ -108,7 +108,7 @@ fn logical_code(err: &LogicalErr) -> Code {
         LogicalErr::VolumeNotFound(_) | LogicalErr::PageNotFound { .. } => Code::NotFound,
         LogicalErr::VolumeConcurrentWrite(_) | LogicalErr::VolumeBusy(_) => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
-        LogicalErr::VolumeRemoteMismatch { .. } => Code::Invalid,
+        LogicalErr::InvalidTag(_) | LogicalErr::VolumeRemoteMismatch { .. } => Code::Invalid,
         LogicalErr::PageIntegrity { .. }
         | LogicalErr::MissingLeafHashes { .. }
         | LogicalErr::MissingLeafHash { .. }

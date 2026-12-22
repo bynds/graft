@@ -1,4 +1,9 @@
-# Fuzzing the commit decoder
+# Fuzzing
+
+What Graft reads from a remote, and what the module for browsers reads from its
+worker.
+
+## The commit decoder
 
 A commit fetched from object storage is untrusted. Production decodes it with
 `decode_untrusted_commit` (`crates/graft/src/remote.rs`): bilrost decoding,
@@ -19,6 +24,18 @@ and check that it re-encodes to the same valid commit.
 | `decode_commit` | Arbitrary bytes, decoded as a commit object. |
 | `decode_pageset` | A seed selector byte, a flag byte and a page set body. The harness appends a valid checksum footer to the body and puts it into a copy of a valid seed commit, so mutations get past the outer decoder and the checksum and reach the page set decoder. Flags drop the frames or leaf hashes, set the page count to the maximum, or keep the body's own footer. |
 | `pageset_model` | Two page set bodies and a list of operations. Every read of an accepted set, in encoded and owned form, and every operation on it must agree with a `BTreeSet`. |
+
+## The S3 client and the web module
+
+These check what is in `crates/graft/src/remote/s3/fuzzing.rs`, which a unit test
+also runs on random input, on wasm too.
+
+| Target | Input |
+|---|---|
+| `s3_client` | What a store answers to the requests of a few reads, sizes and writes: honestly, not at all, or with any status, length and body. Every operation has to end after a bounded number of requests and pauses, return no more than was asked for, and show no credentials. |
+| `s3_response` | An error body, and a time. What is kept is short and printable. |
+| `sigv4` | A path, a query and a header value. The canonical forms must decode to what went in, and the signature must cover it. |
+| `web_requests` | Requests to the engine of `crates/graft-web` with a real store: arbitrary frames, and reads, writes and statements with arbitrary pages, sizes and values. Every response must be one, and the store must work to the end. |
 
 This crate is not a member of the repository workspace. It needs a nightly
 toolchain and `cargo-fuzz` (tested with 0.13.2).
@@ -101,7 +118,35 @@ CARGO_PROFILE_DEV_PANIC=abort cargo run -p graft --features fuzzing --example de
 `--slow` adds the two commits that cost validation the most work and prints
 their decode times.
 
-Fuzzing is not run in CI.
+CI builds every target and runs each for a minute (job `fuzz`), which finds what a
+change broke, not what is rare.
+
+## Findings (2026-12-22)
+
+The targets for the S3 client and the web module, at least 30 minutes each on a
+4-core machine with other work, with the code as it is now or with a fix that was
+still missing then:
+
+| Target | Time | Executions | Coverage (edges / features) |
+|---|---|---|---|
+| `s3_client` | 36 min | 11.5 million | 1817 / 7604 |
+| `s3_response` | 31 min | 95.8 million | 250 / 786 |
+| `sigv4` | 32 min | 25.6 million | 533 / 1305 |
+| `web_requests` | 40 min, restarting often | 15.0 million | 6858 / 14765 |
+
+Found, and fixed:
+
+- `s3_client`: a store that answered a read with status 412 after a failure made
+  the client read recursively, without end (`seeds/s3_client/read-answered-412`).
+- `web_requests`: an empty volume name made the storage engine panic
+  (`seeds/web_requests/empty-tag`).
+
+**Not explained:** in the first `web_requests` run, one process of 77 ended with
+"corrupted size vs. prev_size" from glibc, outside of a request, in its first
+second. That is a damaged heap. It did not happen again in 2.8 million executions
+with AddressSanitizer, nor, with the heap checks of glibc, in 1,200 processes of
+9,000 executions each and in the 40 minutes above. Native processes have
+the threads of fjall, which wasm does not. If it is seen again, start there.
 
 ## Findings (2026-12-21)
 

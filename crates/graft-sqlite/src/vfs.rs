@@ -66,6 +66,14 @@ pub fn take_last_error() -> Option<ErrCtx> {
     LAST_ERROR.take()
 }
 
+/// Makes `text` safe to give to `sqlite-plugin`, which passes messages and log
+/// lines to `sqlite3_mprintf` and `sqlite3_log` as the format. A `%s` in the name
+/// of a database, or in what a remote answered, would read memory that is not
+/// there. A NUL would end the text.
+pub fn escape_format(text: &str) -> String {
+    text.replace('%', "%%").replace('\0', "\u{fffd}")
+}
+
 impl ErrCtx {
     #[inline]
     fn wrap<T>(cb: impl FnOnce() -> Result<T, ErrCtx>) -> VfsResult<T> {
@@ -97,6 +105,7 @@ impl ErrCtx {
             GraftErr::Remote(_) => SQLITE_IOERR,
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
+                LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
@@ -252,17 +261,23 @@ impl Vfs for GraftVfs {
         pragma: Pragma<'_>,
     ) -> Result<Option<String>, PragmaErr> {
         tracing::trace!("pragma: file={handle:?}, pragma={pragma:?}");
-        if let FileHandle::VolFile(file) = handle {
-            match GraftPragma::try_from(&pragma)?.eval(&self.runtime, file) {
-                Ok(val) => Ok(val),
-                Err(err) => {
-                    let failure = PragmaErr::Fail(err.sqlite_err(), Some(format!("{err}")));
-                    LAST_ERROR.set(Some(err));
-                    Err(failure)
-                }
-            }
-        } else {
-            Err(PragmaErr::NotFound)
+        let FileHandle::VolFile(file) = handle else {
+            return Err(PragmaErr::NotFound);
+        };
+        let result = GraftPragma::try_from(&pragma).and_then(|pragma| {
+            pragma.eval(&self.runtime, file).map_err(|err| {
+                let failure = PragmaErr::Fail(err.sqlite_err(), Some(format!("{err}")));
+                LAST_ERROR.set(Some(err));
+                failure
+            })
+        });
+        match result {
+            Ok(message) => Ok(message.map(|text| escape_format(&text))),
+            Err(PragmaErr::Fail(code, message)) => Err(PragmaErr::Fail(
+                code,
+                message.map(|text| escape_format(&text)),
+            )),
+            Err(PragmaErr::NotFound) => Err(PragmaErr::NotFound),
         }
     }
 

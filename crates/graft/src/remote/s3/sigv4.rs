@@ -354,7 +354,8 @@ mod tests {
             time: parse_iso8601("2015-08-30T12:36:00Z").unwrap(),
         };
         let host = ("host", "example.amazonaws.com");
-        let cases: [(&str, &[(&str, &str)], Option<&str>, &str); 3] = [
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], Option<&'a str>, &'a str);
+        let cases: [Case<'_>; 3] = [
             (
                 "GET",
                 &[host],

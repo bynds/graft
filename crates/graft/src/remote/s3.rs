@@ -12,6 +12,8 @@
 //! [`response`]).
 
 pub mod credentials;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod response;
 pub mod sigv4;
 
@@ -313,7 +315,8 @@ impl Client {
             };
             match outcome {
                 Outcome::Done(response) => {
-                    if response.status == 412 && attempt > 1 && self.holds(operation)? {
+                    let repeated_write = operation.method == "PUT" && attempt > 1;
+                    if response.status == 412 && repeated_write && self.holds(operation)? {
                         return Ok(HttpResponse { status: 200, ..response });
                     }
                     return Ok(response);

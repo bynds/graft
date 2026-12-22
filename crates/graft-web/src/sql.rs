@@ -20,7 +20,9 @@ use bytes::{Buf, BufMut, Bytes};
 use graft::rt::runtime::Runtime;
 use graft_sqlite::vfs::{ErrCtx, GraftVfs, take_last_error};
 use rusqlite::{
-    Connection, OpenFlags, ffi,
+    Connection, OpenFlags,
+    config::DbConfig,
+    ffi,
     types::{ToSqlOutput, Value, ValueRef},
 };
 use serde::Serialize;
@@ -86,6 +88,11 @@ impl Databases {
             let connection = Connection::open_with_flags_and_vfs(name, flags, self.vfs.as_str())?;
             // Nobody else can release a lock while this thread waits for it.
             connection.busy_timeout(Duration::ZERO)?;
+            // The file may come from someone who may write to the bucket. This
+            // keeps it from calling functions that have side effects from its
+            // schema, and SQL from damaging a database on purpose.
+            connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+            connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
             // As the documentation of Graft recommends.
             connection.pragma_update(None, "journal_mode", "memory")?;
             Ok(connection)

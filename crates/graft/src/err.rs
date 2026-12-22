@@ -29,6 +29,9 @@ pub enum LogicalErr {
     #[error("Concurrent write to Volume {0}")]
     VolumeConcurrentWrite(VolumeId),
 
+    #[error("The name of a volume must have 1 to 65535 bytes, not {0}")]
+    InvalidTag(usize),
+
     #[error("Volume {0} not found")]
     VolumeNotFound(VolumeId),
 
