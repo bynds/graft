@@ -89,7 +89,8 @@ test("the shim does what the system does", async () => {
   const rounds = Number(process.env.WASI_ROUNDS ?? 150);
   const counts = new Map<string, number>();
   const errnos = new Set<string>();
-  for (let seed = 0; seed < rounds; seed++) {
+  const first = Number(process.env.WASI_SEED ?? 0);
+  for (let seed = first; seed < first + rounds; seed++) {
     const random = generator(seed);
     const pick = (count: number) => Math.floor(random() * count);
     const choose = <T>(items: readonly T[]) => items[pick(items.length)]!;

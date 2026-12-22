@@ -5,8 +5,19 @@ import { GraftError } from "./types.ts";
 const ROOT = "graft-web";
 
 const lockName = (name: string) => `${ROOT}:${name}`;
-/** Any text as a valid file name. */
-const directoryName = (name: string) => encodeURIComponent(name).replaceAll(".", "%2E");
+/** The directory of a store, whose name can be any text that is not too long. */
+function directoryName(name: string): string {
+  let encoded = "";
+  try {
+    encoded = encodeURIComponent(name).replaceAll(".", "%2E");
+  } catch {
+    // Half of a surrogate pair.
+  }
+  if (encoded === "" || encoded.length > 200) {
+    throw new GraftError("invalid", "the name of a store must have 1 to 200 characters");
+  }
+  return encoded;
+}
 
 const locked = (name: string) =>
   new GraftError("locked", `the store "${name}" is open in another tab or worker`);
@@ -60,10 +71,11 @@ export class OpfsSource implements HandleSource {
         "this browser has no origin private file system with synchronous access",
       );
     }
+    const path = directoryName(name);
     try {
       const root = await navigator.storage.getDirectory();
       const stores = await root.getDirectoryHandle(ROOT, { create: true });
-      const directory = await stores.getDirectoryHandle(directoryName(name), { create: true });
+      const directory = await stores.getDirectoryHandle(path, { create: true });
       return new OpfsSource(name, directory, timeout);
     } catch (error) {
       const { name, message } = error as DOMException;
@@ -122,11 +134,12 @@ export class OpfsSource implements HandleSource {
 
 /** Deletes a store and everything in it that was not pushed. */
 export async function deleteStore(name: string, lockTimeout: number): Promise<void> {
+  const path = directoryName(name);
   const release = await lockStore(name, lockTimeout);
   try {
     const root = await navigator.storage.getDirectory();
     const stores = await root.getDirectoryHandle(ROOT, { create: true });
-    await stores.removeEntry(directoryName(name), { recursive: true });
+    await stores.removeEntry(path, { recursive: true });
   } catch (error) {
     if ((error as DOMException).name !== "NotFoundError") throw error;
   } finally {

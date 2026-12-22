@@ -68,12 +68,15 @@ npm ci
 npm run build    # needs a C toolchain for wasm32-wasi, see docs/wasm.md
 npm run check
 just run sqlite build-wasm    # SQLite's shell, for the SQL tests
+cargo build -p graft-web --example native_engine    # to compare with
 npm test         # in Node.js 22 or later, with the module but no browser
 MINIO=/path/to/minio npm run e2e -- --trace off
+MINIO=/path/to/minio npm run bench -- --trace off    # against bench/budgets.json
 ```
 
 `npm run e2e` runs Playwright, whose browsers `npx playwright install`
 downloads. The quota test needs the small disks of `e2e/small-disks.sh`;
 without them it imitates a quota in Firefox and WebKit. These make the tests in
-Node.js longer: `WASI_ROUNDS`, `POWER_LOSS_ROUNDS`, `STORE_CRASH_ROUNDS` and
-`CORRUPTION_COUNT`.
+Node.js longer: `WASI_ROUNDS`, `POWER_LOSS_ROUNDS`, `STORE_CRASH_ROUNDS`,
+`CORRUPTION_COUNT`, `DIFFERENTIAL_STREAMS` and `DIFFERENTIAL_STEPS`. `WASI_SEED`
+and `DIFFERENTIAL_SEED` choose where the random ones start.

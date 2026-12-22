@@ -12,6 +12,8 @@
 //! [`response`]).
 
 pub mod credentials;
+#[cfg(any(test, feature = "fuzzing"))]
+pub mod fuzzing;
 pub mod response;
 pub mod sigv4;
 

@@ -26,7 +26,8 @@
     "build": "./build.sh",
     "check": "tsc --noEmit",
     "test": "node --test --no-warnings test/*.test.ts",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "bench": "GRAFT_BENCH=1 playwright test --workers 1"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0",

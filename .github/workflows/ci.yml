@@ -339,6 +339,9 @@ jobs:
         working-directory: packages/graft-web
         run: npm run build
 
+      - name: Build the native client that the wasm one is compared with
+        run: cargo build --package graft-web --example native_engine
+
       - name: Build SQLite's shell for the SQL tests
         run: just run sqlite build-wasm
 
@@ -347,6 +350,7 @@ jobs:
         env:
           WASI_ROUNDS: "2000"
           POWER_LOSS_ROUNDS: "10000"
+          DIFFERENTIAL_STREAMS: "20"
         run: npm test
 
       - name: Tests in Chromium, Firefox and WebKit
@@ -357,6 +361,21 @@ jobs:
           set -euo pipefail
           sudo e2e/small-disks.sh "$GRAFT_E2E_SMALL_DISKS"
           MINIO="$HOME/go/bin/minio" npm run e2e -- --trace off
+
+      - name: Size and time, against bench/budgets.json
+        working-directory: packages/graft-web
+        run: |
+          set -euo pipefail
+          export GRAFT_BENCH_RESULTS="$RUNNER_TEMP/bench"
+          mkdir -p "$GRAFT_BENCH_RESULTS"
+          result=0
+          MINIO="$HOME/go/bin/minio" npm run bench -- --trace off || result=$?
+          {
+            echo "| | | Measured | Budget |"
+            echo "|---|---|---:|---:|"
+            cat "$GRAFT_BENCH_RESULTS"/*.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
 
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).

@@ -9,8 +9,12 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+bytes = "1"
 graft = { path = "../crates/graft", features = ["fuzzing"] }
+graft-web = { path = "../crates/graft-web" }
+serde_json = "1"
 splinter-rs = "0.12.1"
+tempfile = "3"
 
 # Not a member of the repository workspace: cargo-fuzz builds this crate on
 # its own with a nightly toolchain and sanitizer flags.
@@ -34,6 +38,34 @@ bench = false
 [[bin]]
 name = "pageset_model"
 path = "fuzz_targets/pageset_model.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_client"
+path = "fuzz_targets/s3_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "s3_response"
+path = "fuzz_targets/s3_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sigv4"
+path = "fuzz_targets/sigv4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "web_requests"
+path = "fuzz_targets/web_requests.rs"
 test = false
 doc = false
 bench = false

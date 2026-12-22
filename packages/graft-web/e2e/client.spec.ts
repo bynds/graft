@@ -494,6 +494,11 @@ test("wrong use fails clearly", async ({ profile, remote }) => {
     remote.options,
   );
   expect(without).toMatchObject({ code: "invalid" });
+  // Names are not paths, and cannot be empty or too long.
+  for (const name of ["", "x".repeat(300), "\ud800"]) {
+    expect(await openFailure(page, remote, name), name).toMatchObject({ code: "invalid" });
+  }
+  for (const name of ["..", ".", "a/b", "../store", "ü %2F", "CON"]) await open(page, remote, name);
   const missing = await openFailure(page, remote, "store", { wasm: "/none.wasm" });
   expect(missing).toMatchObject({ code: "failed", message: expect.stringContaining("404") });
   // That gave up the lock and the files.
