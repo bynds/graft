@@ -9,6 +9,7 @@ pub mod pageset;
 
 pub mod commit;
 pub mod logref;
+pub mod merkle;
 
 pub mod bilrost_util;
 pub mod byte_unit;
@@ -17,7 +18,11 @@ pub mod hash_table;
 pub mod merge_runs;
 pub mod zerocopy_ext;
 
-pub use commit_hash::{CommitHashBuilder, CommitHashParseErr};
+pub use commit::LeafHashIndex;
+pub use commit_hash::{
+    CommitHashBuilder, CommitHashParseErr, CommitMerkleTree, MerkleInclusionProof,
+    MerkleProofError, compute_leaf_hash,
+};
 pub use gid::{LogId, SegmentId, VolumeId};
 pub use page_count::PageCount;
 pub use pageidx::PageIdx;

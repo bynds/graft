@@ -27,10 +27,11 @@ clap = "4.5.49"
 config = { version = "0.15.18", features = ["toml"] }
 enum_dispatch = "0.3.13"
 file-lock = "2.1.11"
-fjall = { version = "3.0.0-rc.6", features = ["bytes_1", "lz4"] }
+fjall = { version = "3.1.13", features = ["bytes_1", "lz4"] }
 foldhash = "0.2.0"
 futures = "0.3.31"
 hashbrown = "0.16.0"
+http = "1"
 indoc = "2.0.7"
 itertools = "0.14.0"
 parking_lot = "0.12.5"
@@ -39,6 +40,8 @@ precept = "0.3.0"
 rand = "0.10.0"
 range-set-blaze = "0.4.1"
 reqwest = { version = "0.12.26", default-features = false, features = ["hickory-dns"] }
+rs_merkle = "1.4"
+toml = "0.8"
 rusqlite = "0.38.0"
 serde = "1.0.228"
 splinter-rs = "0.12.1"
@@ -62,7 +65,9 @@ zstd = "0.13.3"
 # version = "0.55.0"
 features = ["services-s3", "services-fs"]
 git = "https://github.com/apache/opendal"
-branch = "main"
+# Pinned: vendor/opendal-core is a frozen copy of this revision's
+# `opendal-core`, and must match the sibling crates taken from git.
+rev = "06f088d93e38e1150a3f1558f327ec0252446302"
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"
@@ -78,3 +83,23 @@ redundant_imports = "warn"
 redundant_lifetimes = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
+
+# The two patches below are needed to build `graft` for wasm32-wasip1 and
+# apply to every target. See vendor/README.md and docs/wasm.md. A workspace
+# that depends on `graft` and builds it for wasm must repeat both entries.
+
+# splinter-rs 0.12.1 only builds on 64-bit targets. This vendored copy adds
+# 32-bit support (vendor/splinter-rs.patch). On 64-bit targets its behavior
+# and encoding are identical to the crates.io release. On 32-bit targets the
+# encoding is identical too, but a set is correct only up to 2^32 - 2 values
+# (and can be optimized only below about 2^30 values); Graft refuses page
+# sets beyond the former there (`core::pageset`). See vendor/README.md.
+[patch.crates-io]
+splinter-rs = { path = "vendor/splinter-rs" }
+
+# opendal-core keys its browser-only code on `target_arch = "wasm32"`, which
+# also matches WASI. This copy restricts those cfgs to
+# `all(target_arch = "wasm32", target_os = "unknown")`
+# (vendor/opendal-core.patch). Identical on every other target.
+[patch."https://github.com/apache/opendal"]
+opendal-core = { path = "vendor/opendal-core" }

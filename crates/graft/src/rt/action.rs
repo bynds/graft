@@ -18,6 +18,11 @@ pub type Result<T> = std::result::Result<T, GraftErr>;
 
 /// A one-off async action.
 pub trait Action: Debug {
-    /// Run the action.
-    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<()>;
+    /// Run the action. The future is `Send` so a synchronous caller can run
+    /// it on Graft's runtime from another thread.
+    fn run(
+        self,
+        storage: Arc<FjallStorage>,
+        remote: Arc<Remote>,
+    ) -> impl Future<Output = Result<()>> + Send;
 }

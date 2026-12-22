@@ -73,13 +73,32 @@ impl ErrCtx {
     fn map_graft_err(err: &GraftErr) -> SqliteErr {
         match err {
             GraftErr::Storage(_) => SQLITE_IOERR,
+            GraftErr::Remote(err) if err.is_invalid_data() => vars::SQLITE_IOERR_DATA,
             GraftErr::Remote(_) => SQLITE_IOERR,
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
+                LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
+                | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. } => SQLITE_INTERNAL,
+                // Data that failed verification is an I/O data error, as with
+                // SQLite's own checksum VFS. It is not an engine malfunction.
+                LogicalErr::PageIntegrity { .. }
+                | LogicalErr::MissingLeafHashes { .. }
+                | LogicalErr::MissingLeafHash { .. }
+                | LogicalErr::InvalidMerkleCommit { .. }
+                | LogicalErr::StoredCommitMismatch { .. }
+                | LogicalErr::UnverifiedLeafIndex { .. }
+                | LogicalErr::InvalidCheckpoint { .. }
+                | LogicalErr::CommitHashMismatch { .. } => vars::SQLITE_IOERR_DATA,
+                LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
+                // The embedder called Graft from inside the runtime it runs on.
+                LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
+                LogicalErr::RuntimeShutDown => SQLITE_IOERR,
+                // Only on wasm targets, where the client is read-only.
+                LogicalErr::PushUnsupported => vars::SQLITE_READONLY,
             },
         }
     }
