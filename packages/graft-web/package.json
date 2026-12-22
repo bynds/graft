@@ -1,0 +1,36 @@
+{
+  "name": "graft-web",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Graft in the browser: a transactional page store that syncs with S3-compatible object storage",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/orbitinghail/graft",
+    "directory": "packages/graft-web"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": "./dist/worker.js",
+    "./graft_web.wasm": "./dist/graft_web.wasm"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "./build.sh",
+    "check": "tsc --noEmit",
+    "test": "node --test --no-warnings test/*.test.ts",
+    "e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0",
+    "@types/node": "22.19.3",
+    "typescript": "5.9.3"
+  }
+}

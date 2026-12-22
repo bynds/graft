@@ -79,7 +79,8 @@ know:
   Only compiling is needed; Rust links the module with its own linker and
   libc.
 - To run it: any WASI preview 1 host. The smoke test uses Node.js
-  (`node:wasi`).
+  (`node:wasi`), version 24: version 22.24 segfaults in about half of
+  the runs of one test that moves large buffers, 24.24 did not in 16.
 
 ## Build
 

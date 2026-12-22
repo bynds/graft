@@ -1,0 +1,65 @@
+# graft-web
+
+Graft in the browser: a transactional store of 4096-byte pages that keeps
+working offline and syncs with S3-compatible object storage. Every commit and
+page that comes from the bucket is verified.
+
+The store runs in a dedicated worker, as WebAssembly, and keeps its files in
+the origin private file system. It uses the same storage engine and formats as
+the native library, so both can share a bucket.
+
+## Use
+
+```js
+import { Graft } from "graft-web";
+
+const graft = await Graft.open({
+  name: "notes",
+  remote: {
+    type: "s3",
+    endpoint: "https://s3.eu-central-1.amazonaws.com",
+    region: "eu-central-1",
+    bucket: "my-bucket",
+  },
+  // Returns { accessKeyId, secretAccessKey, sessionToken, expiration }.
+  credentials: async ({ reason }) => (await fetch("/credentials")).json(),
+});
+
+const { vid, log } = await graft.openVolume({ tag: "notes" });
+await graft.write(vid, [{ page: 1, data: new Uint8Array(4096) }]);
+await graft.push(vid);
+```
+
+Another client opens the volume with `openVolume({ log })` and `pull`.
+
+`write` returns once the commit is on disk. Errors are `GraftError`s with a
+`code`; `src/types.ts` lists them. The bucket needs a CORS policy such as
+[cors.json](cors.json), with your origins.
+
+## Files
+
+| Path | What it is |
+|---|---|
+| `src/index.ts` | The client, on the main thread |
+| `src/worker.ts` | The worker: locks, requests one at a time |
+| `src/session.ts` | Credentials, repeated requests, replacing a failed instance |
+| `src/instance.ts` | Calls into the module, see `crates/graft-web` |
+| `src/wasi.ts`, `src/pool-fs.ts`, `src/opfs.ts` | WASI, over a file system, over pool files |
+| `src/http.ts` | Blocking requests |
+| `example/` | A page that uses it |
+
+## Build and test
+
+```sh
+npm ci
+npm run build    # needs a C toolchain for wasm32-wasi, see docs/wasm.md
+npm run check
+npm test         # in Node.js 22 or later, with the module but no browser
+MINIO=/path/to/minio npm run e2e -- --trace off
+```
+
+`npm run e2e` runs Playwright, whose browsers `npx playwright install`
+downloads. The quota test needs the small disks of `e2e/small-disks.sh`;
+without them it imitates a quota in Firefox and WebKit. These make the tests in
+Node.js longer: `WASI_ROUNDS`, `POWER_LOSS_ROUNDS`, `STORE_CRASH_ROUNDS` and
+`CORRUPTION_COUNT`.
