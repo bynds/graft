@@ -167,6 +167,7 @@ export class Proxy {
           ([name]) => /^(x-amz-|authorization$|cache-control$|range$|if-none-match$)/.test(name),
         ) as [string, string][],
         body,
+        maxResponse: Number.POSITIVE_INFINITY,
       });
       const headers = { "content-length": `${contentLength}` };
       const answer = request.method === "HEAD" ? undefined : Buffer.from(content);

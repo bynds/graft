@@ -127,6 +127,7 @@ export class Instance {
         url,
         headers,
         body: this.#bytes(body, bodyLength),
+        maxResponse,
       });
       // A store can answer with more than it was asked for. The module
       // copies what it is given into its memory, and ends if that is full.

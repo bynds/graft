@@ -5,6 +5,23 @@ export interface HttpRequest {
   url: string;
   headers: [string, string][];
   body: Uint8Array;
+  /** The most bytes of the answer that are of use. */
+  maxResponse: number;
+}
+
+/**
+ * The slowest connection that a transfer is not given up on, in bytes per
+ * second. A phone at the edge of its network does better.
+ */
+const SLOWEST = 32 * 1024;
+
+/**
+ * How long a request may take. The timeout of `XMLHttpRequest` is for the
+ * whole transfer, not for a silence in it, so one that is right for a small
+ * request ends a large upload on a slow connection, every time it is tried.
+ */
+export function timeoutFor(base: number, bytes: number): number {
+  return base + Math.ceil((bytes / SLOWEST) * 1000);
 }
 
 export interface HttpResponse {
@@ -18,11 +35,11 @@ export interface HttpResponse {
 export type Http = (request: HttpRequest) => HttpResponse;
 
 export function xhr(timeout: number): Http {
-  return ({ method, url, headers, body }) => {
+  return ({ method, url, headers, body, maxResponse }) => {
     const request = new XMLHttpRequest();
     request.open(method, url, false);
     request.responseType = "arraybuffer";
-    request.timeout = timeout;
+    request.timeout = timeoutFor(timeout, body.length + maxResponse);
     for (const [name, value] of headers) request.setRequestHeader(name, value);
     // Browsers tell pages nothing about why a request failed, and their
     // messages contain the URL.

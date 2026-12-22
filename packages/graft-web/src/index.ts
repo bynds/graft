@@ -53,7 +53,12 @@ export interface GraftOptions {
   requireLeafHashes?: boolean;
   /** How long to wait for another tab to close the store, in ms: 2000. */
   lockTimeout?: number;
-  /** How long one request to the remote may take, in ms: 120000. */
+  /**
+   * How long one attempt of a request to the remote may take, in ms: 120000,
+   * and a second more for every 32 KiB that it sends or may receive. A
+   * request that fails for a passing reason is tried up to four times, and
+   * the worker does nothing else meanwhile.
+   */
   requestTimeout?: number;
   /**
    * How many files to keep ready for the store to create: 64, and at least 1.
