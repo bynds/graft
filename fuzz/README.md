@@ -121,6 +121,33 @@ their decode times.
 CI builds every target and runs each for a minute (job `fuzz`), which finds what a
 change broke, not what is rare.
 
+## Findings (2026-12-22)
+
+The targets for the S3 client and the web module, at least 30 minutes each on a
+4-core machine with other work, with the code as it is now or with a fix that was
+still missing then:
+
+| Target | Time | Executions | Coverage (edges / features) |
+|---|---|---|---|
+| `s3_client` | 36 min | 11.5 million | 1817 / 7604 |
+| `s3_response` | 31 min | 95.8 million | 250 / 786 |
+| `sigv4` | 32 min | 25.6 million | 533 / 1305 |
+| `web_requests` | 40 min, restarting often | 15.0 million | 6858 / 14765 |
+
+Found, and fixed:
+
+- `s3_client`: a store that answered a read with status 412 after a failure made
+  the client read recursively, without end (`seeds/s3_client/read-answered-412`).
+- `web_requests`: an empty volume name made the storage engine panic
+  (`seeds/web_requests/empty-tag`).
+
+**Not explained:** in the first `web_requests` run, one process of 77 ended with
+"corrupted size vs. prev_size" from glibc, outside of a request, in its first
+second. That is a damaged heap. It did not happen again in 2.8 million executions
+with AddressSanitizer, nor, with the heap checks of glibc, in 1,200 processes of
+9,000 executions each and in the 40 minutes above. Native processes have
+the threads of fjall, which wasm does not. If it is seen again, start there.
+
 ## Findings (2026-12-21)
 
 After the vendored splinter-rs learned to validate page sets, each target ran

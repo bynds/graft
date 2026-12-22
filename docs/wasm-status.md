@@ -75,10 +75,8 @@ just run sqlite test
 
 ## Current milestone and next step
 
-Milestone 6 (SQLite in the browser) on `wasm/06-sqlite` is done. Next step:
-milestone 7 on `wasm/07-hardening`: fuzz targets for S3 responses, SigV4 and
-the requests of the web module; long random runs of native and wasm clients on
-one remote; budgets and a benchmark in CI; the security review.
+Milestone 7 (hardening) on `wasm/07-hardening` is done. Next step: milestone 8 on
+`wasm/08-docs`, the documentation of the finished state.
 
 ## Done
 
@@ -265,6 +263,45 @@ Found and fixed, on native targets too:
   same operations wrote other bytes on 32-bit targets. It is now what 64-bit
   targets always wrote.
 
+### Milestone 7: `wasm/07-hardening`
+
+- Fuzz targets for the S3 client against a store that answers anything, for error
+  bodies, for SigV4, and for the requests of the web module. Numbers in
+  [`fuzz/README.md`](../fuzz/README.md). CI builds all targets and runs each for a
+  minute.
+- `packages/graft-web/test/differential.test.ts`: a native and a wasm client share
+  volumes and databases, with pushes, pulls, conflicts, restarts and lost
+  connections, and are compared with a model.
+- Budgets for size, time and the number of requests, which CI checks in each
+  browser and prints: `packages/graft-web/bench`.
+- The security review: [wasm-security.md](wasm-security.md).
+
+Ran and passed, locally:
+
+- the native and wasm clients: 120 streams of 400 steps, with 2,343 conflicts,
+  2,403 kills and 2,482 lost connections (CI runs 20 streams of 150);
+- the shim against `node:wasi`: 19,973 further rounds, until Node.js ran out of
+  file descriptors, of which it keeps one for each WASI instance;
+- `tasks/wasm/test` with release modules (231 tests of `graft`, 1 of
+  `graft-sqlite`, 19 of `graft-test`), besides the smoke test, the SQL tests, the
+  crash sweeps and all browser tests, which already ran them;
+- all 60 browser tests, and the budgets;
+- 60,000 writes of 32 KiB, reads and SQL statements in one session: the module's
+  memory stays at 83 MiB;
+- the check list.
+
+Coverage of changed Rust lines: 98.9% (349 of 353).
+
+Found and fixed. The first two were on native targets too:
+
+- Messages with a percent sign crashed the process, or could show its memory:
+  `sqlite-plugin` gives them to SQLite's `printf` as the format. An error message
+  from a hostile bucket was enough.
+- An empty volume name made the storage engine panic.
+- A store that answered reads with status 412 made the S3 client recurse without
+  end.
+- A crafted database could rely on SQLite's lenient defaults.
+
 ## Decisions
 
 - **The `checkDocs` failure is fixed, not worked around.** The "edit page"
@@ -334,7 +371,16 @@ Found and fixed, on native targets too:
 
 ## Blocked or needs the owner
 
-Nothing is blocked.
+Nothing is blocked. For the owner to decide or to know:
+
+- **`sqlite-plugin` 0.9.0 has a format string bug** (`SqliteApi::mprintf` and
+  `SqliteLogger::log`). Graft works around it, but the task forbids contacting
+  upstream projects. Recommendation: report it to its authors, and release a
+  version of the SQLite extension with the workaround: released ones have
+  probably the same bug, which was not checked.
+- **Settings of SQLite that are errors now** (milestone 6) are a change that users
+  of the native extension will notice. Recommendation: mention it in the release
+  notes.
 
 - **macOS and iOS evidence** exists since milestone 5 (run 50936646071): macOS
   build and tests on Intel, and the iOS build with simulator tests on Apple
@@ -348,6 +394,8 @@ Nothing is blocked.
 - A 32-bit target refuses a page set encoded as one bitmap over the whole
   range (512 MiB), which only a set of more than about 134 million scattered
   pages uses. The commit size limits refuse it anyway.
+- One process of the `web_requests` fuzz target ended with a damaged heap, which was
+  not seen again and is not explained: see `fuzz/README.md`.
 - In WebKit, private windows have no origin private file system. The client
   fails with `unsupported` there.
 - `XMLHttpRequest` cannot be told not to follow redirects. A response that came
