@@ -160,7 +160,7 @@ impl VolFile {
     }
 }
 
-/// Hashes `value` with the same result everywhere: SQLite writes the change
+/// Hashes `value` with the same result everywhere: `SQLite` writes the change
 /// counter that is made from it into the database.
 ///
 /// `DefaultHasher` has a fixed seed. Lengths and discriminants are pointer

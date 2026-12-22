@@ -52,7 +52,10 @@ impl S3Host for Parent {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
         let headers: Vec<_> = request.headers.iter().map(|(n, v)| (n, &v.0)).collect();
         let head = json!({ "method": request.method, "url": request.url, "headers": headers });
-        let (head, body) = ask(b'H', &frame::join(&head, &[request.body.clone()]));
+        let (head, body) = ask(
+            b'H',
+            &frame::join(&head, std::slice::from_ref(&request.body)),
+        );
         match head["error"].as_str() {
             Some(error) => Err(error.to_owned()),
             None => Ok(HttpResponse {
