@@ -1,0 +1,59 @@
+name: Advisories
+
+# Checks the locked Rust dependencies against the RustSec advisory database:
+# known vulnerabilities, unsound code, and crates that were yanked or are no
+# longer maintained. Daily, because an advisory appears without anything
+# changing here, and for every pull request that changes a lockfile.
+#
+# Not part of the required check: a new advisory would otherwise block every
+# pull request, the one that fixes it included. A failed run here is the
+# signal. deny.toml lists the advisories that are accepted, each with a reason.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 5 * * *"
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - deny.toml
+      - .github/workflows/advisories.yml
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: known advisories (${{ matrix.manifest }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest: [Cargo.toml, fuzz/Cargo.toml]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        env:
+          VERSION: "0.19.8"
+          SHA256: 70e769ae3872e34d45132b17040859175e11401dc12dddb0303e0b8c7d088f3f
+        run: |
+          set -euo pipefail
+          name="cargo-deny-${VERSION}-x86_64-unknown-linux-musl"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-deny.tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${VERSION}/${name}.tar.gz"
+          echo "${SHA256}  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum --check --strict
+          tar xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP"
+          sudo install -m 755 "$RUNNER_TEMP/${name}/cargo-deny" /usr/local/bin/cargo-deny
+
+      - name: Check the advisories
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: cargo deny --manifest-path "$MANIFEST" check --config deny.toml advisories

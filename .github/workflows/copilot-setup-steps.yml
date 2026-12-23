@@ -1,0 +1,42 @@
+name: Copilot setup steps
+
+# Prepares the environment of the Copilot coding agent: the job below runs
+# before the agent starts, so that it can build and test the workspace.
+# The job must be called `copilot-setup-steps`.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/copilot-setup-steps.yml
+
+permissions:
+  contents: read
+
+jobs:
+  copilot-setup-steps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      # What the Linux jobs of ci.yml install: libclang for bindgen, and a C
+      # toolchain with the wasi-libc headers for the wasm32-wasip1 build.
+      - name: System dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc \
+            build-essential libncurses-dev libreadline-dev
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          targets: wasm32-wasip1
+
+      - name: Fetch the crates
+        run: cargo fetch --locked

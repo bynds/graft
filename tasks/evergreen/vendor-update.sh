@@ -10,6 +10,9 @@
 #   - if a patch conflicts, a draft pull request is opened that only records
 #     the new version, so its checks fail, and says how to finish by hand.
 #
+# Every pull request it opens gets the label `needs-agent`, which asks for a
+# review; none is merged without one.
+#
 # It only reads from upstream (crates.io and the upstream git repositories)
 # and only writes to the repository it runs in.
 #
@@ -70,7 +73,7 @@ Before merging, read what upstream changed and run the checks that \`vendor/READ
     sed -i "/^\[$crate\]\$/,/^\[/ s/^version = .*/version = \"$version\"/" vendor/sources.toml
     draft=(--draft)
     title="Update vendored $crate to $version (a patch conflicts)"
-    body="A patch of $crate does not apply to $version. This branch only records the new version, so the vendored crate check fails until the update is finished by hand:
+    body="A patch of $crate does not apply to $version. This branch only records the new version, so the vendored crate check fails until the update is finished:
 
 \`\`\`sh
 git checkout $base
@@ -104,6 +107,9 @@ $(tail -n 40 "$log")
     # A pull request opened with the token of a workflow does not start other
     # workflows, so start the checks for the branch here.
     gh workflow run ci.yml --ref "$branch" || echo "::warning::could not start CI for $branch"
+    # A vendored crate is code that is built into Graft: every update gets
+    # the review that tasks/evergreen/README.md describes.
+    gh pr edit "$branch" --add-label needs-agent || echo "::warning::could not label $branch"
   fi
   git checkout -q "$back"
   echo "::endgroup::"
