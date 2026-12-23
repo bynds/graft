@@ -133,6 +133,17 @@ def fetch_git(url, commit, dest):
     return dest
 
 
+def commit_of_tag(url, version):
+    """The commit of the release tag `v<version>` in an upstream repository."""
+    listing = git(REPO, "ls-remote", "--tags", url, f"refs/tags/v{version}*", capture=True).stdout
+    found = dict(reversed(line.split("\t")) for line in listing.splitlines())
+    # An annotated tag lists the commit it points to as `<tag>^{}`.
+    for name in (f"refs/tags/v{version}^{{}}", f"refs/tags/v{version}"):
+        if name in found:
+            return found[name]
+    raise Failure(f"{url} has no tag v{version}; pass --commit")
+
+
 def copy_path(source, destination):
     if not source.exists():
         raise Failure(f"upstream has no {source.name} (looked for {source})")
@@ -373,6 +384,8 @@ def command_update(arguments):
     else:
         if not arguments.version:
             raise Failure("update needs a version (or --resume <dir>)")
+        if not arguments.commit and not source.get("crates_io", False):
+            arguments.commit = commit_of_tag(source["git"], arguments.version)
         if arguments.version == source["version"] and not arguments.commit:
             raise Failure(f"{crate} is already at {arguments.version}")
         work = Path(tempfile.mkdtemp(prefix=f"vendor-update-{crate}-"))

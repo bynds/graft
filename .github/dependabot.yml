@@ -1,0 +1,38 @@
+# Ordinary dependencies. The vendored crates (vendor/) are followed by
+# .github/workflows/vendor-update.yml instead, and are ignored here together
+# with OpenDAL, whose revision must match the vendored opendal-core.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: ["/", "/fuzz"]
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: "splinter-rs"
+      - dependency-name: "fjall"
+      - dependency-name: "lsm-tree"
+      - dependency-name: "opendal*"
+    groups:
+      rust-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: npm
+    directories: ["/docs", "/packages/graft-web"]
+    schedule:
+      interval: weekly
+    groups:
+      npm-minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories: ["/", "/tests/antithesis"]
+    schedule:
+      interval: monthly
