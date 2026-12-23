@@ -12,7 +12,8 @@
 #
 # The pull request is marked to be merged by GitHub once the required check
 # has passed if upstream changed nothing but documentation and lockfiles
-# (AUTO_MERGE_PATHS below). Anything else, code above all, waits for a person.
+# (AUTO_MERGE_PATHS below). Anything else, code above all, gets the label
+# `needs-agent`, which asks for a review (tasks/evergreen/README.md).
 #
 # It only fetches from upstream and only writes to the repository it runs in.
 #
@@ -84,7 +85,7 @@ Upstream changed only documentation and lockfiles, so this is merged by GitHub w
 "
 else
   body+="
-Needs a person to read it, because upstream changed more than documentation and lockfiles:
+Needs a review, because upstream changed more than documentation and lockfiles:
 
 $(printf '%s\n' "$for_a_person" | head -n 40 | sed 's/^/- /')
 "
@@ -99,6 +100,9 @@ else
   gh workflow run ci.yml --ref "$branch" || echo "::warning::could not start CI for $branch"
   if [ -z "$for_a_person" ]; then
     gh pr merge --auto --merge "$branch" || echo "::warning::could not enable auto-merge for $branch"
+  else
+    # Asks for the review that tasks/evergreen/README.md describes.
+    gh pr edit "$branch" --add-label needs-agent || echo "::warning::could not label $branch"
   fi
 fi
 git checkout -q "$back"

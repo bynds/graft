@@ -9,7 +9,7 @@
 #   - if that works, the lockfiles are updated and a pull request is opened.
 #     If the release changed none of the crate's sources (vendor/<crate>/src),
 #     it is marked to be merged by GitHub once the required check has passed;
-#     otherwise it waits for a person;
+#     otherwise it gets the label `needs-agent`, which asks for a review;
 #   - if a patch conflicts, a draft pull request is opened that only records
 #     the new version, so its checks fail, and says how to finish by hand.
 #
@@ -73,7 +73,7 @@ Before merging, read what upstream changed and run the checks that \`vendor/READ
     sed -i "/^\[$crate\]\$/,/^\[/ s/^version = .*/version = \"$version\"/" vendor/sources.toml
     draft=(--draft)
     title="Update vendored $crate to $version (a patch conflicts)"
-    body="A patch of $crate does not apply to $version. This branch only records the new version, so the vendored crate check fails until the update is finished by hand:
+    body="A patch of $crate does not apply to $version. This branch only records the new version, so the vendored crate check fails until the update is finished:
 
 \`\`\`sh
 git checkout $base
@@ -117,6 +117,9 @@ The release changed none of the crate's sources, so this is merged by GitHub whe
     gh workflow run ci.yml --ref "$branch" || echo "::warning::could not start CI for $branch"
     if [ -n "$auto" ]; then
       gh pr merge --auto --merge "$branch" || echo "::warning::could not enable auto-merge for $branch"
+    else
+      # Asks for the review that tasks/evergreen/README.md describes.
+      gh pr edit "$branch" --add-label needs-agent || echo "::warning::could not label $branch"
     fi
   fi
   git checkout -q "$back"

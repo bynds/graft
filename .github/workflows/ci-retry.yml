@@ -7,7 +7,11 @@ name: CI retry
 #
 # Bounded: a run is retried at most three times (four attempts in all), after
 # a pause, and only if no job that did run failed. A run that was cancelled as
-# a whole, by a newer push or by a person, is left alone. This workflow checks out
+# a whole, by a newer push or by a person, is left alone.
+#
+# If a job that did run failed, and the run belongs to a pull request that
+# automation opened (Dependabot, vendored crate update, upstream sync), the
+# pull request gets the label `needs-agent`, which asks for a review. This workflow checks out
 # and runs no code from the run it looks at; it only reads the list of jobs
 # and asks for the failed ones to be run again.
 
@@ -20,7 +24,7 @@ permissions: {}
 
 jobs:
   retry:
-    name: run jobs again that got no runner
+    name: retry jobs without a runner, or ask for a review
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.run_attempt < 4
@@ -28,6 +32,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       actions: write # re-run jobs
+      pull-requests: write # label a pull request whose checks really failed
     steps:
       - name: Re-run if the only failures are jobs without a runner
         env:
@@ -35,6 +40,8 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
         run: |
           set -euo pipefail
           jobs="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --jq '.jobs[]')"
@@ -45,7 +52,21 @@ jobs:
           # A job that ran and did not pass, other than the summary job.
           failed="$(jq -rs '[.[] | select(.name != "CI result" and (.conclusion == "failure" or .conclusion == "timed_out" or (.conclusion == "cancelled" and ((.runner_name // "") != "")))) ] | length' <<<"$jobs")"
           echo "attempt $ATTEMPT: $unassigned jobs got no runner, $failed jobs failed after running"
-          if [ "$unassigned" -eq 0 ] || [ "$failed" -ne 0 ]; then
+          if [ "$failed" -ne 0 ]; then
+            # A real failure on a pull request that automation opened: ask
+            # for the review that tasks/evergreen/README.md describes.
+            # Only for a branch of this repository: a fork can name its
+            # branch anything.
+            [ "$HEAD_REPOSITORY" = "$REPOSITORY" ] || exit 0
+            case "$HEAD_BRANCH" in
+              dependabot/*|vendor-update/*|upstream-sync/*)
+                gh pr edit "$HEAD_BRANCH" --repo "$REPOSITORY" --add-label needs-agent ||
+                  echo "::warning::could not label the pull request of $HEAD_BRANCH"
+                ;;
+            esac
+            exit 0
+          fi
+          if [ "$unassigned" -eq 0 ]; then
             echo "not retrying"
             exit 0
           fi

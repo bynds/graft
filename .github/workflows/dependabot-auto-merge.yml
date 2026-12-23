@@ -1,8 +1,8 @@
 name: Dependabot auto-merge
 
 # Marks Dependabot's patch and minor updates to be merged by GitHub once the
-# required check of main ("CI result") has passed. Major updates are left for
-# a person. Nothing is merged here directly, and no code of the pull request
+# required check of main ("CI result") has passed. Major updates get the label
+# `needs-agent`, which asks for a review. Nothing is merged here directly, and no code of the pull request
 # is checked out or run by this workflow.
 
 on:
@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write # merge
-      pull-requests: write # enable auto-merge
+      pull-requests: write # enable auto-merge, add the label
     steps:
       - name: What the update is
         id: metadata
@@ -35,3 +35,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: gh pr merge --auto --merge "$PR_URL"
+
+      # Asks for the review that tasks/evergreen/README.md describes.
+      - name: Ask for a review of anything else
+        if: >-
+          steps.metadata.outputs.update-type != 'version-update:semver-patch' &&
+          steps.metadata.outputs.update-type != 'version-update:semver-minor'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr edit "$PR_URL" --add-label needs-agent
