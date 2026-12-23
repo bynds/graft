@@ -7,10 +7,9 @@
 //! single-threaded executor is what a wasm build has to do anyway.
 //!
 //! It can read and write objects, which is all Graft does with a remote.
-//! Deleting, listing and the rest are left at `OpenDAL`'s default, which fails
-//! with `ErrorKind::Unsupported`. An object is written to a temporary file and
-//! appears under its name complete or not at all. Commits are published by
-//! `FsRemote::publish_commit`, as natively.
+//! Deleting, listing and the rest fail with `ErrorKind::Unsupported`. An object
+//! is written to a temporary file and appears under its name complete or not at
+//! all. Commits are published by `FsRemote::publish_commit`, as natively.
 //!
 //! The module only needs `std::fs`, so it is also compiled for native test
 //! builds, where its unit tests run. See `docs/wasm.md`.
@@ -23,11 +22,15 @@ use std::{
 };
 
 use opendal::{
-    Buffer, Builder, Capability, EntryMode, Error, ErrorKind, Metadata, Result,
-    raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
+    Buffer, Builder, BytesRange, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
+    OperationContext, Result,
+    raw::{
+        OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, RpCreateDir,
+        RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, oio,
+    },
 };
 
-use super::FS_TMP_DIR;
+use super::{FS_TMP_DIR, forward_range, unsupported};
 
 /// Most bytes one call to the reader returns. A caller that streams an
 /// object (as `Remote::get_commit` does, to enforce its size limit) holds at
@@ -54,7 +57,7 @@ impl Builder for WasiFsBuilder {
     /// Fails unless the root exists and is a directory. A missing root (for
     /// example a path the WASI host did not preopen) would otherwise make
     /// every lookup `NotFound`, which reads as an empty remote.
-    fn build(self) -> Result<impl Access> {
+    fn build(self) -> Result<impl Service> {
         let invalid = |message: &'static str| {
             Error::new(ErrorKind::ConfigInvalid, message)
                 .with_context("root", self.root.to_string_lossy())
@@ -73,22 +76,9 @@ impl Builder for WasiFsBuilder {
                 .set_source(err));
             }
         }
-        let info = AccessorInfo::default();
-        info.set_scheme("wasi-fs")
-            .set_root(&self.root.to_string_lossy())
-            .set_name("wasi-fs")
-            .set_native_capability(Capability {
-                read: true,
-                stat: true,
-                write: true,
-                write_can_empty: true,
-                write_can_multi: true,
-                write_with_if_not_exists: true,
-                ..Default::default()
-            });
         Ok(WasiFs {
+            info: ServiceInfo::new("wasi-fs", self.root.to_string_lossy(), "wasi-fs"),
             root: self.root,
-            info: Arc::new(info),
             #[cfg(test)]
             bytes_read: self.bytes_read,
         })
@@ -98,7 +88,7 @@ impl Builder for WasiFsBuilder {
 #[derive(Debug, Clone)]
 pub(crate) struct WasiFs {
     root: PathBuf,
-    info: Arc<AccessorInfo>,
+    info: ServiceInfo,
     /// Test-only: total bytes read from files by this service.
     #[cfg(test)]
     bytes_read: Arc<std::sync::atomic::AtomicU64>,
@@ -143,56 +133,55 @@ impl WasiFs {
     }
 }
 
-impl Access for WasiFs {
-    type Reader = WasiFsReader;
+impl Service for WasiFs {
+    type Reader = oio::StreamReader<WasiFsObject>;
     type Writer = WasiFsWriter;
     type Lister = ();
     type Deleter = ();
+    type Copier = ();
+    type Composer = ();
 
-    fn info(&self) -> Arc<AccessorInfo> {
+    fn info(&self) -> ServiceInfo {
         self.info.clone()
     }
 
-    async fn stat(&self, path: &str, _: OpStat) -> Result<RpStat> {
-        let meta = std::fs::metadata(self.resolve(path)?).map_err(|e| io_err("stat", path, e))?;
-        let mode = if meta.is_dir() {
-            EntryMode::DIR
-        } else {
-            EntryMode::FILE
-        };
-        Ok(RpStat::new(
-            Metadata::new(mode).with_content_length(meta.len()),
-        ))
+    fn capability(&self) -> Capability {
+        Capability::new()
+            .with_read(true)
+            .with_stat(true)
+            .with_write(true)
+            .with_write_can_empty(true)
+            .with_write_can_multi(true)
+            .with_write_with_if_not_exists(true)
     }
 
-    async fn read(&self, path: &str, args: OpRead) -> Result<(RpRead, Self::Reader)> {
-        let mut file = File::open(self.resolve(path)?).map_err(|e| io_err("open", path, e))?;
-        let meta = file.metadata().map_err(|e| io_err("stat", path, e))?;
-        if meta.is_dir() {
-            return Err(Error::new(ErrorKind::IsADirectory, "read").with_context("path", path));
-        }
-        let range = args.range();
-        // The bytes of the requested range that exist. A range that starts
-        // at or past the end of the file is empty, and one that runs past
-        // the end is cut short, like OpenDAL's own Fs service; Graft checks
-        // that it got exactly the bytes it asked for.
-        let available = meta.len().saturating_sub(range.offset());
-        let remaining = range.size().map_or(available, |size| size.min(available));
-        if remaining > 0 {
-            file.seek(SeekFrom::Start(range.offset()))
-                .map_err(|e| io_err("seek", path, e))?;
-        }
-        let reader = WasiFsReader {
-            file,
-            remaining,
+    fn hints(&self) -> Hints {
+        // `stat` resolves directories itself.
+        Hints::new().with_dir_stat(true)
+    }
+
+    async fn stat(&self, _: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
+        let meta = std::fs::metadata(self.resolve(path)?).map_err(|e| io_err("stat", path, e))?;
+        let meta = if meta.is_dir() {
+            MetadataBuilder::dir()
+        } else {
+            MetadataBuilder::file(meta.len())
+        };
+        Ok(RpStat::new(meta.build()))
+    }
+
+    /// Refuses a path that is not below the root. The file is opened for each
+    /// range that is read, so that is where a missing object is reported.
+    fn read(&self, _: &OperationContext, path: &str, _: OpRead) -> Result<Self::Reader> {
+        Ok(oio::StreamReader::new(WasiFsObject {
+            file: self.resolve(path)?,
             path: path.to_string(),
             #[cfg(test)]
             bytes_read: self.bytes_read.clone(),
-        };
-        Ok((RpRead::new(), reader))
+        }))
     }
 
-    async fn write(&self, path: &str, args: OpWrite) -> Result<(RpWrite, Self::Writer)> {
+    fn write(&self, _: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
         let target = self.resolve(path)?;
         if target == self.root {
             return Err(Error::new(ErrorKind::IsADirectory, "write").with_context("path", path));
@@ -201,14 +190,86 @@ impl Access for WasiFs {
         std::fs::create_dir_all(&tmp_dir).map_err(|e| io_err("create directory", path, e))?;
         let tmp = tempfile::NamedTempFile::new_in(&tmp_dir)
             .map_err(|e| io_err("create temporary file", path, e))?;
-        let writer = WasiFsWriter {
+        Ok(WasiFsWriter {
             tmp: Some(tmp),
             written: 0,
             target,
             if_not_exists: args.if_not_exists(),
             path: path.to_string(),
+        })
+    }
+
+    async fn create_dir(
+        &self,
+        _: &OperationContext,
+        _: &str,
+        _: OpCreateDir,
+    ) -> Result<RpCreateDir> {
+        Err(unsupported())
+    }
+
+    fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
+        Err(unsupported())
+    }
+
+    fn list(&self, _: &OperationContext, _: &str, _: OpList) -> Result<Self::Lister> {
+        Err(unsupported())
+    }
+
+    fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> Result<Self::Copier> {
+        Err(unsupported())
+    }
+
+    async fn rename(
+        &self,
+        _: &OperationContext,
+        _: &str,
+        _: &str,
+        _: OpRename,
+    ) -> Result<RpRename> {
+        Err(unsupported())
+    }
+
+    async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
+        Err(unsupported())
+    }
+}
+
+/// An object that ranges are read from.
+pub(crate) struct WasiFsObject {
+    file: PathBuf,
+    path: String,
+    #[cfg(test)]
+    bytes_read: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl oio::StreamRead for WasiFsObject {
+    async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        let (offset, size) = forward_range(range)?;
+        let path = self.path.as_str();
+        let mut file = File::open(&self.file).map_err(|e| io_err("open", path, e))?;
+        let meta = file.metadata().map_err(|e| io_err("stat", path, e))?;
+        if meta.is_dir() {
+            return Err(Error::new(ErrorKind::IsADirectory, "read").with_context("path", path));
+        }
+        // The bytes of the requested range that exist. A range that starts
+        // at or past the end of the file is empty, and one that runs past
+        // the end is cut short. An `Operator` turns a range that is empty or
+        // short into an error.
+        let available = meta.len().saturating_sub(offset);
+        let remaining = size.map_or(available, |size| size.min(available));
+        if remaining > 0 {
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|e| io_err("seek", path, e))?;
+        }
+        let reader = WasiFsReader {
+            file,
+            remaining,
+            path: self.path.clone(),
+            #[cfg(test)]
+            bytes_read: self.bytes_read.clone(),
         };
-        Ok((RpWrite::new(), writer))
+        Ok((RpRead::default(), Box::new(reader)))
     }
 }
 
@@ -264,7 +325,7 @@ impl oio::Write for WasiFsWriter {
         let tmp = self.tmp.take().ok_or_else(|| self.finished())?;
         self.publish(tmp)
             .map_err(|e| io_err("publish", &self.path, e))?;
-        Ok(Metadata::new(EntryMode::FILE).with_content_length(self.written))
+        Ok(MetadataBuilder::file(self.written).build())
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -283,7 +344,7 @@ pub(crate) struct WasiFsReader {
     bytes_read: Arc<std::sync::atomic::AtomicU64>,
 }
 
-impl oio::Read for WasiFsReader {
+impl oio::ReadStream for WasiFsReader {
     /// Returns the next chunk, or an empty buffer at the end of the range.
     async fn read(&mut self) -> Result<Buffer> {
         let want = self.remaining.min(READ_CHUNK_BYTES) as usize;
@@ -320,7 +381,7 @@ impl oio::Read for WasiFsReader {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use opendal::{Operator, raw::BytesRange};
+    use opendal::Operator;
 
     use super::*;
     use crate::{
@@ -349,7 +410,7 @@ mod tests {
         }
 
         fn operator(&self) -> Operator {
-            Operator::new(self.builder()).unwrap().finish()
+            Operator::new(self.builder()).unwrap()
         }
 
         fn write(&self, path: &str, data: &[u8]) {
@@ -423,19 +484,26 @@ mod tests {
         assert_eq!(fx.bytes_read(), 5000);
     }
 
+    fn ctx() -> OperationContext {
+        OperationContext::new()
+    }
+
+    /// Opens a range straight from the service.
+    async fn open(fs: &impl Service, path: &str, range: BytesRange) -> Box<dyn oio::ReadStreamDyn> {
+        let object = fs.read(&ctx(), path, OpRead::new()).unwrap();
+        oio::Read::open(&object, range).await.unwrap().1
+    }
+
     /// Reads `range` straight from the service, as `OpenDAL` does for one
     /// request, and returns the chunks the reader yields.
-    async fn read_chunks(fs: &impl Access, path: &str, range: BytesRange) -> Vec<Vec<u8>> {
-        let (_, mut reader) = fs
-            .read(path, OpRead::new().with_range(range))
-            .await
-            .unwrap();
+    async fn read_chunks(fs: &impl Service, path: &str, range: BytesRange) -> Vec<Vec<u8>> {
+        let mut reader = open(fs, path, range).await;
         let mut chunks = Vec::new();
         loop {
-            let chunk = oio::Read::read(&mut reader).await.unwrap();
+            let chunk = oio::ReadStream::read(&mut reader).await.unwrap();
             if chunk.is_empty() {
                 // The end is stable: reading again yields nothing more.
-                assert!(oio::Read::read(&mut reader).await.unwrap().is_empty());
+                assert!(oio::ReadStream::read(&mut reader).await.unwrap().is_empty());
                 return chunks;
             }
             chunks.push(chunk.to_vec());
@@ -496,9 +564,9 @@ mod tests {
 
         // Opening a reader reads nothing; each call reads one chunk.
         let before = fx.bytes_read();
-        let (_, mut reader) = fs.read("object", OpRead::new()).await.unwrap();
+        let mut reader = open(&fs, "object", BytesRange::new(0, None)).await;
         assert_eq!(fx.bytes_read(), before);
-        oio::Read::read(&mut reader).await.unwrap();
+        oio::ReadStream::read(&mut reader).await.unwrap();
         assert_eq!(fx.bytes_read(), before + READ_CHUNK_BYTES);
     }
 
@@ -507,10 +575,10 @@ mod tests {
         let fx = Fixture::new();
         fx.write("object", &pattern(3000));
         let fs = fx.builder().build().unwrap();
-        let (_, mut reader) = fs.read("object", OpRead::new()).await.unwrap();
+        let mut reader = open(&fs, "object", BytesRange::new(0, None)).await;
         std::fs::write(fx.dir.path().join("object"), pattern(100)).unwrap();
-        assert_eq!(oio::Read::read(&mut reader).await.unwrap().len(), 100);
-        assert!(oio::Read::read(&mut reader).await.unwrap().is_empty());
+        assert_eq!(oio::ReadStream::read(&mut reader).await.unwrap().len(), 100);
+        assert!(oio::ReadStream::read(&mut reader).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -534,9 +602,9 @@ mod tests {
             "/inside",
             outside.to_str().unwrap(),
         ] {
-            let err = fs.stat(path, OpStat::new()).await.unwrap_err();
+            let err = fs.stat(&ctx(), path, OpStat::new()).await.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::PermissionDenied, "stat {path}");
-            let Err(err) = fs.read(path, OpRead::new()).await else {
+            let Err(err) = fs.read(&ctx(), path, OpRead::new()) else {
                 panic!("read {path} was accepted");
             };
             assert_eq!(err.kind(), ErrorKind::PermissionDenied, "read {path}");
@@ -545,7 +613,7 @@ mod tests {
         // a file under the root.
         fx.write("root/a/b", b"ok");
         for path in ["inside", "a/b", "a//b"] {
-            fs.stat(path, OpStat::new()).await.unwrap();
+            fs.stat(&ctx(), path, OpStat::new()).await.unwrap();
         }
     }
 
@@ -631,12 +699,12 @@ mod tests {
         assert!(files(fx.dir.path()).is_empty());
 
         let fs = fx.builder().build().unwrap();
-        let (_, mut writer) = fs.write("object", OpWrite::new()).await.unwrap();
+        let mut writer = fs.write(&ctx(), "object", OpWrite::new()).unwrap();
         oio::Write::close(&mut writer).await.unwrap();
         assert!(oio::Write::close(&mut writer).await.is_err());
         assert!(oio::Write::write(&mut writer, "x".into()).await.is_err());
         for path in ["../outside", "/", ""] {
-            assert!(fs.write(path, OpWrite::new()).await.is_err(), "{path:?}");
+            assert!(fs.write(&ctx(), path, OpWrite::new()).is_err(), "{path:?}");
         }
     }
 
@@ -645,9 +713,9 @@ mod tests {
         let fx = Fixture::new();
         fx.write("object", b"data");
         let op = fx.operator();
-        let capability = op.info().full_capability();
-        assert!(capability.read && capability.stat && capability.write);
-        assert!(!capability.delete && !capability.list);
+        let capability = op.info().capability();
+        assert!(capability.read() && capability.stat() && capability.write());
+        assert!(!capability.delete() && !capability.list());
 
         let err = op.delete("object").await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Unsupported);

@@ -28,10 +28,15 @@ use std::{
 
 use bytes::Bytes;
 use opendal::{
-    Buffer, Capability, EntryMode, Error, ErrorKind, Metadata, OperatorBuilder, Result,
-    raw::{Access, AccessorInfo, OpRead, OpStat, OpWrite, RpRead, RpStat, RpWrite, oio},
+    Buffer, Builder, BytesRange, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
+    OperationContext, Operator, Result,
+    raw::{
+        OpCopy, OpCreateDir, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite, RpCreateDir,
+        RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, oio,
+    },
 };
 
+use super::{forward_range, unsupported};
 use credentials::{CredentialCache, CredentialProvider, Credentials, Secret};
 use response::ErrorBody;
 use sigv4::{Scope, Unsigned, encode_path, sha256_hex, sign};
@@ -597,7 +602,7 @@ fn classify(
 #[derive(Debug, Clone)]
 pub(crate) struct S3Service {
     client: Arc<Client>,
-    info: Arc<AccessorInfo>,
+    info: ServiceInfo,
 }
 
 impl S3Service {
@@ -607,19 +612,7 @@ impl S3Service {
         credentials: Arc<dyn CredentialProvider>,
     ) -> Result<Self> {
         let address = config.address()?;
-        let info = AccessorInfo::default();
-        info.set_scheme(super::S3_SCHEME)
-            .set_name(&config.bucket)
-            .set_root(&address.base_path)
-            .set_native_capability(Capability {
-                read: true,
-                stat: true,
-                write: true,
-                write_can_empty: true,
-                write_can_multi: true,
-                write_with_if_not_exists: true,
-                ..Default::default()
-            });
+        let info = ServiceInfo::new(super::S3_SCHEME, &address.base_path, &config.bucket);
         Ok(Self {
             client: Arc::new(Client {
                 address,
@@ -630,26 +623,57 @@ impl S3Service {
                 creates_checked: AtomicBool::new(false),
                 probes: AtomicU64::new(0),
             }),
-            info: Arc::new(info),
+            info,
         })
     }
 
-    pub(crate) fn operator(self) -> opendal::Operator {
-        OperatorBuilder::new(self).finish()
+    pub(crate) fn operator(self) -> Operator {
+        // Not `Operator::from_parts`, which leaves out the layers that check
+        // the length of a read and the options of a request.
+        Operator::new(S3ServiceBuilder(Some(self))).expect("the service is built already")
     }
 }
 
-impl Access for S3Service {
-    type Reader = S3Reader;
+/// Hands a service that is already built to `Operator::new`.
+#[derive(Default)]
+struct S3ServiceBuilder(Option<S3Service>);
+
+impl Builder for S3ServiceBuilder {
+    type Config = ();
+
+    fn build(self) -> Result<impl Service> {
+        self.0
+            .ok_or_else(|| Error::new(ErrorKind::ConfigInvalid, "the S3 service is not configured"))
+    }
+}
+
+impl Service for S3Service {
+    type Reader = oio::StreamReader<S3Object>;
     type Writer = S3Writer;
     type Lister = ();
     type Deleter = ();
+    type Copier = ();
+    type Composer = ();
 
-    fn info(&self) -> Arc<AccessorInfo> {
+    fn info(&self) -> ServiceInfo {
         self.info.clone()
     }
 
-    async fn stat(&self, key: &str, _: OpStat) -> Result<RpStat> {
+    fn capability(&self) -> Capability {
+        Capability::new()
+            .with_read(true)
+            .with_stat(true)
+            .with_write(true)
+            .with_write_can_empty(true)
+            .with_write_can_multi(true)
+            .with_write_with_if_not_exists(true)
+    }
+
+    fn hints(&self) -> Hints {
+        Hints::new()
+    }
+
+    async fn stat(&self, _: &OperationContext, key: &str, _: OpStat) -> Result<RpStat> {
         let path = self.client.path(key)?;
         let response = self.client.send(&Operation {
             method: "HEAD",
@@ -659,35 +683,83 @@ impl Access for S3Service {
             max_response: 0,
         })?;
         match (response.status, response.content_length) {
-            (200, Some(length)) => Ok(RpStat::new(
-                Metadata::new(EntryMode::FILE).with_content_length(length),
-            )),
+            (200, Some(length)) => Ok(RpStat::new(MetadataBuilder::file(length).build())),
             (status, _) => Err(unexpected(status, "a size request", &path)),
         }
     }
 
-    async fn read(&self, key: &str, args: OpRead) -> Result<(RpRead, Self::Reader)> {
-        let mut reader = S3Reader {
+    fn read(&self, _: &OperationContext, key: &str, _: OpRead) -> Result<Self::Reader> {
+        Ok(oio::StreamReader::new(S3Object {
             client: self.client.clone(),
             path: self.client.path(key)?,
-            offset: args.range().offset(),
-            remaining: args.range().size().unwrap_or(u64::MAX),
+        }))
+    }
+
+    fn write(&self, _: &OperationContext, key: &str, args: OpWrite) -> Result<Self::Writer> {
+        Ok(S3Writer {
+            client: self.client.clone(),
+            path: self.client.path(key)?,
+            if_not_exists: args.if_not_exists(),
+            parts: Some(Vec::new()),
+        })
+    }
+
+    async fn create_dir(
+        &self,
+        _: &OperationContext,
+        _: &str,
+        _: OpCreateDir,
+    ) -> Result<RpCreateDir> {
+        Err(unsupported())
+    }
+
+    fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
+        Err(unsupported())
+    }
+
+    fn list(&self, _: &OperationContext, _: &str, _: OpList) -> Result<Self::Lister> {
+        Err(unsupported())
+    }
+
+    fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> Result<Self::Copier> {
+        Err(unsupported())
+    }
+
+    async fn rename(
+        &self,
+        _: &OperationContext,
+        _: &str,
+        _: &str,
+        _: OpRename,
+    ) -> Result<RpRename> {
+        Err(unsupported())
+    }
+
+    async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
+        Err(unsupported())
+    }
+}
+
+/// An object that ranges are read from.
+pub(crate) struct S3Object {
+    client: Arc<Client>,
+    path: String,
+}
+
+impl oio::StreamRead for S3Object {
+    async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        let (offset, size) = forward_range(range)?;
+        let mut reader = S3Reader {
+            client: self.client.clone(),
+            path: self.path.clone(),
+            offset,
+            remaining: size.unwrap_or(u64::MAX),
             first: None,
         };
         // Request the first part now, so a missing object is reported here.
         let first = reader.fetch()?;
         reader.first = Some(first);
-        Ok((RpRead::new(), reader))
-    }
-
-    async fn write(&self, key: &str, args: OpWrite) -> Result<(RpWrite, Self::Writer)> {
-        let writer = S3Writer {
-            client: self.client.clone(),
-            path: self.client.path(key)?,
-            if_not_exists: args.if_not_exists(),
-            parts: Some(Vec::new()),
-        };
-        Ok((RpWrite::new(), writer))
+        Ok((RpRead::default(), Box::new(reader)))
     }
 }
 
@@ -722,7 +794,7 @@ impl S3Reader {
     }
 }
 
-impl oio::Read for S3Reader {
+impl oio::ReadStream for S3Reader {
     async fn read(&mut self) -> Result<Buffer> {
         let part = match self.first.take() {
             Some(part) => part,
@@ -773,7 +845,7 @@ impl oio::Write for S3Writer {
             max_response: 0,
         })?;
         match response.status {
-            200..=299 => Ok(Metadata::new(EntryMode::FILE).with_content_length(length)),
+            200..=299 => Ok(MetadataBuilder::file(length).build()),
             status => Err(unexpected(status, "a write", &self.path)),
         }
     }

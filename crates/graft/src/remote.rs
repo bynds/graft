@@ -19,16 +19,20 @@ use futures::{
     stream::{self, FuturesOrdered},
 };
 use opendal::{
-    ErrorKind, Operator,
+    BytesRange, ErrorKind, Operator,
     options::{ReaderOptions, WriteOptions},
-    services::{MEMORY_SCHEME, Memory},
+    services::Memory,
 };
 #[cfg(not(target_family = "wasm"))]
 use opendal::{
-    layers::{HttpClientLayer, RetryLayer},
-    raw::HttpClient,
+    Executor, HttpTransporter, OperationContext,
+    layers::RetryLayer,
     services::{Fs, S3, S3_SCHEME},
 };
+#[cfg(not(target_family = "wasm"))]
+use opendal_executor_tokio::TokioExecutor;
+#[cfg(not(target_family = "wasm"))]
+use opendal_http_transport_reqwest::ReqwestTransport;
 /// The S3 service is not built on wasm, so no remote ever reports this
 /// scheme; the constant keeps the S3-only branches compiling.
 #[cfg(target_family = "wasm")]
@@ -198,6 +202,89 @@ fn resolve_fs_root(root: &str) -> opendal::Result<PathBuf> {
     Ok(root)
 }
 
+/// What `OpenDAL` runs concurrent requests and the pauses between retries on.
+///
+/// Set on each operator: `OpenDAL`'s process-wide default is installed by code
+/// that runs before `main`, which a linker may leave out of a static library.
+#[cfg(not(target_family = "wasm"))]
+fn native_context() -> OperationContext {
+    OperationContext::new().with_executor(Executor::with(TokioExecutor::default()))
+}
+
+/// The HTTP client of the native S3 remote.
+#[cfg(not(target_family = "wasm"))]
+fn http_client() -> reqwest::Result<reqwest::Client> {
+    let builder = reqwest::ClientBuilder::new()
+        // use http1 to maximize throughput
+        // http2 routes all requests through a single connection
+        .http1_only()
+        .tls_backend_preconfigured(tls_config())
+        // enable hickory DNS resolver for DNS caching
+        .hickory_dns(true)
+        .connect_timeout(Duration::from_secs(5));
+
+    // tcp_user_timeout is only available on linux/android/fuchsia
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    let builder = builder.tcp_user_timeout(Duration::from_secs(60));
+
+    builder.build()
+}
+
+/// TLS with the root certificates of Mozilla, which are part of the program.
+///
+/// By default reqwest asks the platform to verify certificates. That needs a
+/// certificate store, which a minimal container does not have, and on Android
+/// an initialization with a Java context, which an extension of `SQLite`
+/// cannot do.
+#[cfg(not(target_family = "wasm"))]
+fn tls_config() -> rustls::ClientConfig {
+    use rustls::crypto::{CryptoProvider, ring};
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(ring::default_provider()));
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+/// The offset and size of the range that a service is asked for. A range
+/// counted from the end is only asked for if the service says it can do that.
+fn forward_range(range: BytesRange) -> opendal::Result<(u64, Option<u64>)> {
+    match range {
+        BytesRange::Range { offset, size } => Ok((offset, size)),
+        BytesRange::Suffix { .. } => Err(unsupported()),
+    }
+}
+
+/// The answer of Graft's own services to what they do not implement.
+fn unsupported() -> opendal::Error {
+    opendal::Error::new(ErrorKind::Unsupported, "operation is not supported")
+}
+
+/// Recognises a read that ended because the store sent fewer or more bytes
+/// than the range has, as opposed to a request that failed.
+///
+/// `OpenDAL` compares the two itself, and has an error kind only for a range
+/// that starts at or after the end. It words the rest like this, which the
+/// tests of `Remote::get_segment_range` hold it to.
+fn wrong_length(err: &opendal::Error) -> Option<std::io::ErrorKind> {
+    match (err.kind(), err.message()) {
+        (ErrorKind::RangeNotSatisfied, _)
+        | (ErrorKind::Unexpected, "reader got too little data") => {
+            Some(std::io::ErrorKind::UnexpectedEof)
+        }
+        (ErrorKind::Unexpected, "reader got too much data") => {
+            Some(std::io::ErrorKind::InvalidData)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(target_os = "wasi")]
 const EBADF: i32 = 8;
 #[cfg(target_os = "wasi")]
@@ -354,6 +441,10 @@ impl RemoteErr {
         )
     }
 
+    /// True when a create-only write found that the object exists.
+    ///
+    /// Not true for `ErrorKind::Conflict`, S3's answer to a write that
+    /// competes with one in progress: which of them wins is not known yet.
     pub fn precondition_failed(&self) -> bool {
         matches!(
             self.objectstore_err_kind(),
@@ -409,12 +500,12 @@ impl Remote {
     pub fn with_config(config: RemoteConfig) -> Result<Self> {
         let mut fs_root = None;
         let store = match config {
-            RemoteConfig::Memory => Operator::new(Memory::default())?.finish(),
+            RemoteConfig::Memory => Operator::new(Memory::default())?,
             // WASI: a std::fs service over a directory the host preopened.
             // WASI cannot canonicalise a path; the root is used as given.
             #[cfg(target_os = "wasi")]
             RemoteConfig::Fs { root } => {
-                let store = Operator::new(wasi_fs::WasiFsBuilder::default().root(&root))?.finish();
+                let store = Operator::new(wasi_fs::WasiFsBuilder::default().root(&root))?;
                 fs_root = Some(Arc::new(FsRemote::new(PathBuf::from(root))));
                 store
             }
@@ -430,8 +521,8 @@ impl Remote {
             #[cfg(not(target_family = "wasm"))]
             RemoteConfig::Fs { root } => {
                 let root = resolve_fs_root(&root)?;
-                let store =
-                    Operator::new(Fs::default().root(root.to_str().expect("UTF-8 root")))?.finish();
+                let store = Operator::new(Fs::default().root(root.to_str().expect("UTF-8 root")))?
+                    .with_context(native_context());
                 fs_root = Some(Arc::new(FsRemote::new(root)));
                 store
             }
@@ -454,24 +545,12 @@ impl Remote {
                 if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
                     builder = builder.endpoint(&endpoint);
                 }
-                let client_builder = reqwest::ClientBuilder::new()
-                    // use http1 to maximize throughput
-                    // http2 routes all requests through a single connection
-                    .http1_only()
-                    // enable hickory DNS resolver for DNS caching
-                    .hickory_dns(true)
-                    .connect_timeout(Duration::from_secs(5));
-
-                // tcp_user_timeout is only available on linux/android/fuchsia
-                #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
-                let client_builder = client_builder.tcp_user_timeout(Duration::from_secs(60));
-
-                let client = client_builder.build()?;
-
+                let transport = ReqwestTransport::new(http_client()?);
                 Operator::new(builder)?
-                    .layer(HttpClientLayer::new(HttpClient::with(client)))
+                    .with_context(
+                        native_context().with_http_transport(HttpTransporter::new(transport)),
+                    )
                     .layer(RetryLayer::new())
-                    .finish()
             }
         };
 
@@ -665,8 +744,8 @@ impl Remote {
     ) -> Result<()> {
         let path = RemotePath::Segment(sid).build();
         if self.store.info().scheme() == S3_SCHEME {
-            // OpenDAL 06f088d omits If-None-Match on multipart completion.
-            // One non-contiguous Buffer, with no explicit chunk size, is
+            // Create the segment with one conditional PutObject, not with a
+            // multipart upload. One non-contiguous Buffer, with no explicit chunk size, is
             // delivered to the S3 writer as one write and closed with PutObject.
             let parts: Vec<Bytes> = chunks.into_iter().collect();
             let size = parts
@@ -734,21 +813,13 @@ impl Remote {
             });
         }
         let path = RemotePath::Segment(sid).build();
-        let short = |len: u64| RemoteErr::InvalidSegment {
+        let invalid = |kind, what: String| RemoteErr::InvalidSegment {
             sid: sid.clone(),
             source: std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("requested bytes {bytes:?} of a segment, got {len}"),
+                kind,
+                format!("requested bytes {bytes:?} of a segment, {what}"),
             ),
         };
-        // OpenDAL's memory backend panics on a range past the end of the
-        // object instead of returning an error, so check the length first.
-        if self.store.info().scheme() == MEMORY_SCHEME {
-            let len = self.store.stat(&path).await?.content_length();
-            if bytes.end > len {
-                return Err(short(len.saturating_sub(bytes.start)));
-            }
-        }
         // Read the parts as they arrive and stop as soon as they exceed the
         // range, so a response larger than requested is never collected.
         let expected = bytes.end.saturating_sub(bytes.start);
@@ -766,21 +837,25 @@ impl Remote {
             .await?;
         let mut parts = Vec::new();
         let mut len = 0u64;
-        while let Some(part) = stream.try_next().await? {
+        while let Some(part) = stream
+            .try_next()
+            .await
+            .map_err(|err| match wrong_length(&err) {
+                Some(kind) => invalid(kind, err.to_string()),
+                None => err.into(),
+            })?
+        {
             len = len.saturating_add(part.len() as u64);
             if len > expected {
-                return Err(RemoteErr::InvalidSegment {
-                    sid: sid.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("requested bytes {bytes:?} of a segment, got more"),
-                    ),
-                });
+                return Err(invalid(std::io::ErrorKind::InvalidData, "got more".into()));
             }
             parts.push(part);
         }
         if len != expected {
-            return Err(short(len));
+            return Err(invalid(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("got {len}"),
+            ));
         }
         Ok(parts
             .into_iter()
@@ -918,21 +993,17 @@ mod tests {
 
     use super::*;
     #[cfg(not(target_family = "wasm"))]
-    use opendal::{
-        Buffer,
-        raw::{HttpBody, HttpFetch},
-    };
+    use opendal::{Buffer, HttpBody, HttpTransport};
 
     #[cfg(not(target_family = "wasm"))]
-    fn s3_with_transport(transport: impl HttpFetch) -> Remote {
+    fn s3_with_transport(transport: impl HttpTransport) -> Remote {
         let service = S3::default()
             .bucket("segments-test")
             .region("us-east-1")
-            .allow_anonymous();
+            .skip_signature();
         let store = Operator::new(service)
             .unwrap()
-            .layer(HttpClientLayer::new(HttpClient::with(transport)))
-            .finish();
+            .with_context(native_context().with_http_transport(HttpTransporter::new(transport)));
         Remote {
             store,
             fs_root: None,
@@ -951,7 +1022,7 @@ mod tests {
         };
 
         struct FetchDuringPush(Arc<FjallStorage>);
-        impl HttpFetch for FetchDuringPush {
+        impl HttpTransport for FetchDuringPush {
             async fn fetch(
                 &self,
                 req: http::Request<Buffer>,
@@ -1012,7 +1083,7 @@ mod tests {
             vid: VolumeId,
             result: Arc<Mutex<DeleteResult>>,
         }
-        impl HttpFetch for DeleteDuringPush {
+        impl HttpTransport for DeleteDuringPush {
             async fn fetch(
                 &self,
                 req: http::Request<Buffer>,
@@ -1449,8 +1520,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         const PART: usize = 64 * 1024;
         const PARTS: usize = 64;
-        struct IgnoresRange(Arc<AtomicUsize>);
-        impl HttpFetch for IgnoresRange {
+        /// The flag is whether the response has the header that a 206 needs.
+        struct IgnoresRange(Arc<AtomicUsize>, bool);
+        impl HttpTransport for IgnoresRange {
             async fn fetch(
                 &self,
                 req: http::Request<Buffer>,
@@ -1461,14 +1533,17 @@ mod tests {
                     polled.fetch_add(1, Ordering::SeqCst);
                     Ok(Buffer::from(vec![0u8; PART]))
                 });
-                Ok(http::Response::builder()
-                    .status(http::StatusCode::PARTIAL_CONTENT)
-                    .body(HttpBody::new(body, None))
-                    .unwrap())
+                let mut response =
+                    http::Response::builder().status(http::StatusCode::PARTIAL_CONTENT);
+                if self.1 {
+                    let range = format!("bytes 0-{}/{}", PART - 1, PART * PARTS);
+                    response = response.header(http::header::CONTENT_RANGE, range);
+                }
+                Ok(response.body(HttpBody::new(body, None)).unwrap())
             }
         }
         let polled = Arc::new(AtomicUsize::new(0));
-        let remote = s3_with_transport(IgnoresRange(polled.clone()));
+        let remote = s3_with_transport(IgnoresRange(polled.clone(), true));
         let result = remote
             .get_segment_range(&SegmentId::random(), 0..PART as u64)
             .await;
@@ -1476,8 +1551,16 @@ mod tests {
             matches!(result, Err(RemoteErr::InvalidSegment { .. })),
             "{result:?}"
         );
-        let polled = polled.load(Ordering::SeqCst);
-        assert!(polled <= 2, "read {polled} parts of {PART} bytes");
+        let read = polled.load(Ordering::SeqCst);
+        assert!((1..=2).contains(&read), "read {read} parts of {PART} bytes");
+
+        // Without the header it is refused before any of it is read.
+        let remote = s3_with_transport(IgnoresRange(polled.clone(), false));
+        let result = remote
+            .get_segment_range(&SegmentId::random(), 0..PART as u64)
+            .await;
+        assert!(result.is_err());
+        assert_eq!(polled.load(Ordering::SeqCst), read);
     }
 
     /// A fetch chunk that cannot take a commit carries it into the next
@@ -1503,7 +1586,7 @@ mod tests {
             objects: Arc<Mutex<HashMap<String, VecDeque<Bytes>>>>,
             gets: Arc<Mutex<Vec<String>>>,
         }
-        impl HttpFetch for VersionedS3 {
+        impl HttpTransport for VersionedS3 {
             async fn fetch(
                 &self,
                 req: http::Request<Buffer>,
@@ -1814,7 +1897,14 @@ mod tests {
                 .catch_unwind()
                 .await;
             let result = result.unwrap_or_else(|_| panic!("range {range:?} panicked"));
-            assert!(result.is_err(), "range {range:?}: {result:?}");
+            assert!(
+                matches!(
+                    &result,
+                    Err(RemoteErr::InvalidSegment { source, .. })
+                        if source.kind() == std::io::ErrorKind::UnexpectedEof
+                ),
+                "range {range:?}: {result:?}"
+            );
         }
     }
 
@@ -2022,13 +2112,178 @@ mod tests {
         check_segment_collision(config.build().unwrap()).await;
     }
 
+    /// An S3 store that answers one request after the other with a status and an
+    /// error code or a body, and repeats the last answer. The client retries, as
+    /// in production. Also returns the number of requests.
+    #[cfg(not(target_family = "wasm"))]
+    fn s3_answering(answers: &[(u16, &'static str)]) -> (Remote, Arc<std::sync::Mutex<usize>>) {
+        struct Answers(Vec<(u16, &'static str)>, Arc<std::sync::Mutex<usize>>);
+        impl HttpTransport for Answers {
+            async fn fetch(
+                &self,
+                _: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                let mut count = self.1.lock().unwrap();
+                let (status, body) = self.0[(*count).min(self.0.len() - 1)];
+                *count += 1;
+                let body = match status {
+                    400.. if !body.is_empty() => {
+                        format!("<Error><Code>{body}</Code></Error>").into_bytes()
+                    }
+                    _ => body.as_bytes().to_vec(),
+                };
+                let size = body.len() as u64;
+                Ok(http::Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_LENGTH, size)
+                    .body(HttpBody::new(
+                        stream::once(future::ready(Ok(Buffer::from(body)))),
+                        Some(size),
+                    ))
+                    .unwrap())
+            }
+        }
+        let count = Arc::default();
+        let mut remote = s3_with_transport(Answers(answers.to_vec(), Arc::clone(&count)));
+        remote.store = remote.store.layer(RetryLayer::new());
+        (remote, count)
+    }
+
+    /// Pushes and fetches decide by these: a commit that exists starts the
+    /// recovery of the push, and one that is missing is the end of the log.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test]
+    async fn s3_errors_keep_their_meaning() {
+        let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
+        for answer in [(412, "PreconditionFailed"), (412, "")] {
+            let (remote, count) = s3_answering(&[answer]);
+            let err = remote.put_commit(&commit).await.unwrap_err();
+            assert!(err.precondition_failed(), "{err}");
+            assert_eq!(*count.lock().unwrap(), 1, "not repeated");
+        }
+        // Two writers at once: who wins is not known, so the commit must not
+        // be taken for one that exists.
+        let (remote, _) = s3_answering(&[(409, "ConditionalRequestConflict"), (200, "")]);
+        remote.put_commit(&commit).await.unwrap();
+        let (remote, _) = s3_answering(&[(403, "AccessDenied")]);
+        let err = remote.put_commit(&commit).await.unwrap_err();
+        assert!(!err.precondition_failed() && !err.is_not_found(), "{err}");
+
+        let (log, lsn) = (LogId::random(), LSN::FIRST);
+        for answer in [(404, "NoSuchKey"), (404, "")] {
+            let (remote, _) = s3_answering(&[answer]);
+            assert!(remote.get_commit(&log, lsn).await.unwrap().is_none());
+        }
+        for answer in [(404, "NoSuchBucket"), (403, "AccessDenied"), (400, "Other")] {
+            let (remote, _) = s3_answering(&[answer]);
+            let err = remote.get_commit(&log, lsn).await.unwrap_err();
+            assert!(!err.is_not_found(), "{answer:?}: {err}");
+        }
+    }
+
+    /// A passing failure is retried after a pause. The pause needs the
+    /// executor that each native operator is given.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test(start_paused = true)]
+    async fn s3_retries_after_a_pause() {
+        let (remote, count) = s3_answering(&[(503, "SlowDown"), (500, ""), (206, "abcd")]);
+        let start = tokio::time::Instant::now();
+        let bytes = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        assert_eq!(&bytes.unwrap()[..], b"abcd");
+        assert_eq!(*count.lock().unwrap(), 3);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+
+        let (remote, count) = s3_answering(&[(503, "SlowDown")]);
+        let err = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        assert!(
+            matches!(&err, Err(RemoteErr::ObjectStore(err)) if err.kind() == ErrorKind::RateLimited),
+            "{err:?}"
+        );
+        assert_eq!(*count.lock().unwrap(), 4, "it gives up");
+    }
+
+    /// A segment that is shorter than its frame index says is invalid data,
+    /// and a request that failed is not.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test]
+    async fn s3_segment_of_the_wrong_length_is_invalid() {
+        for (answer, kind) in [
+            ((206, "ab"), std::io::ErrorKind::UnexpectedEof),
+            ((206, ""), std::io::ErrorKind::UnexpectedEof),
+            ((416, "InvalidRange"), std::io::ErrorKind::UnexpectedEof),
+            ((206, "abcde"), std::io::ErrorKind::InvalidData),
+        ] {
+            let (remote, _) = s3_answering(&[answer]);
+            let result = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+            assert!(
+                matches!(&result, Err(RemoteErr::InvalidSegment { source, .. })
+                    if source.kind() == kind),
+                "{answer:?}: {result:?}"
+            );
+        }
+        for answer in [(403, "AccessDenied"), (404, "NoSuchKey")] {
+            let (remote, _) = s3_answering(&[answer]);
+            let result = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+            assert!(
+                matches!(result, Err(RemoteErr::ObjectStore(_))),
+                "{answer:?}: {result:?}"
+            );
+        }
+    }
+
+    /// Requests are signed. That needs a feature of `opendal-core`, without
+    /// which every request fails.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test]
+    async fn s3_requests_are_signed() {
+        struct ExpectSignature;
+        impl HttpTransport for ExpectSignature {
+            async fn fetch(
+                &self,
+                req: http::Request<Buffer>,
+            ) -> opendal::Result<http::Response<HttpBody>> {
+                let header = req.headers()[http::header::AUTHORIZATION].to_str().unwrap();
+                assert!(
+                    header.starts_with("AWS4-HMAC-SHA256 Credential=AKID/"),
+                    "{header}"
+                );
+                assert!(header.contains("/eu-test-1/s3/aws4_request"), "{header}");
+                assert!(header.contains("if-none-match"), "{header}");
+                Ok(http::Response::new(HttpBody::new(stream::empty(), Some(0))))
+            }
+        }
+        let service = S3::default()
+            .bucket("segments-test")
+            .region("eu-test-1")
+            .access_key_id("AKID")
+            .secret_access_key("secret")
+            .disable_config_load();
+        let context = native_context().with_http_transport(HttpTransporter::new(ExpectSignature));
+        let remote = Remote {
+            store: Operator::new(service).unwrap().with_context(context),
+            fs_root: None,
+            commit_size_limit: MAX_COMMIT_BYTES,
+        };
+        let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
+        remote.put_commit(&commit).await.unwrap();
+    }
+
+    /// The TLS configuration has a type that reqwest recognises, and works
+    /// without a process-wide crypto provider.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_http_client_can_be_built() {
+        http_client().unwrap();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+
     #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[tokio::test]
     async fn s3_segment_uses_one_conditional_put() {
         use std::sync::Mutex;
 
         struct ExpectPut(Arc<Mutex<Vec<u64>>>);
-        impl HttpFetch for ExpectPut {
+        impl HttpTransport for ExpectPut {
             async fn fetch(
                 &self,
                 req: http::Request<Buffer>,
