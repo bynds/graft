@@ -12,4 +12,5 @@
 
 # what the tests of the vendored crates leave behind
 /vendor/*/.test/
+/vendor/*/.hegel/
 /vendor/__pycache__/
