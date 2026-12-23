@@ -143,6 +143,13 @@ Found, and fixed:
 
 - `s3_client`: a store that answered a read with status 412 after a failure made
   the client read recursively, without end (`seeds/s3_client/read-answered-412`).
+- `s3_client`: no fault of the client, but of the bounds that the target checked.
+  The first create-only write of a client probes whether the store refuses to
+  create what exists, and the probe's requests retry like any other, so that one
+  write makes more requests and pauses for longer than the bounds for an
+  ordinary operation allowed. CI found it on 2026-12-22. The bounds now count
+  the probe (`seeds/s3_client/probe-retries`, `probe-requests`); a run of 10
+  minutes on three cores (8.6 million executions) found nothing more.
 - `web_requests`: an empty volume name made the storage engine panic
   (`seeds/web_requests/empty-tag`).
 

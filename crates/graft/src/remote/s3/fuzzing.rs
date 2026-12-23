@@ -13,7 +13,7 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 
 use super::{
-    HttpRequest, HttpResponse, S3Config, S3Host, S3Service,
+    HttpRequest, HttpResponse, PROBE_KEY, S3Config, S3Host, S3Service,
     credentials::{Credentials, CredentialsNeeded},
     response::ErrorBody,
     sigv4::{Scope, Unsigned, encode_path, encode_query, parse_iso8601, sha256_hex, sign},
@@ -272,11 +272,31 @@ pub fn s3_client(data: &[u8]) {
         }
 
         let requests = store.requests.lock();
-        // At most four attempts, one more for new credentials and one for the
-        // clock, a `HEAD` with a request each that explains the failure. A write
-        // that finds its object may read it, with as many attempts.
-        assert!(requests.len() <= 12, "{} requests", requests.len());
-        assert!(*store.paused.lock() <= Duration::from_millis(2800));
+        // One send is at most four attempts with three pauses between them
+        // (0.2, 0.4 and 0.8 seconds), one more attempt for new credentials
+        // and one for the clock: six requests and 1.4 seconds. A `HEAD` adds
+        // a request each that explains the failure, which counts as a second
+        // send here, and a write that finds its object may read it, which is
+        // one.
+        //
+        // The first create-only write of a client also probes whether the
+        // store refuses to create what exists: two writes of the probe
+        // object, each of which may read it back. That is four more sends,
+        // once in the life of a client.
+        let probed = requests
+            .iter()
+            .any(|request| request.url.ends_with(PROBE_KEY));
+        let sends: u32 = if probed { 6 } else { 2 };
+        assert!(
+            requests.len() <= 6 * sends as usize,
+            "{} requests in {sends} sends",
+            requests.len()
+        );
+        let paused = *store.paused.lock();
+        assert!(
+            paused <= Duration::from_millis(1400) * sends,
+            "paused for {paused:?} in {sends} sends"
+        );
         for request in &*requests {
             assert!(request.url.starts_with(origin), "{}", request.url);
             assert!(request.url.bytes().all(|b| b.is_ascii_graphic()));
@@ -389,6 +409,20 @@ fn percent_decode(text: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by the fuzzer: the probe before the first create-only write
+    /// retries like any request, so that write makes more requests and
+    /// pauses for longer than one that does not probe
+    /// (`fuzz/seeds/s3_client/probe-retries` and `probe-requests`).
+    #[test]
+    fn a_write_that_probes_stays_within_its_bounds() {
+        s3_client(include_bytes!(
+            "../../../../../fuzz/seeds/s3_client/probe-retries"
+        ));
+        s3_client(include_bytes!(
+            "../../../../../fuzz/seeds/s3_client/probe-requests"
+        ));
+    }
 
     /// Keeps the checks working where the fuzzer does not run, on wasm too.
     #[test]

@@ -118,9 +118,10 @@ case "$sandbox" in
     ;;
   msb)
     # microsandbox does not run programs from a host directory, so the scratch
-    # space is a disk of its own, kept between runs as a cache. To discard it:
-    # msb volume rm graft-vendor-test
-    volume=graft-vendor-test
+    # space is a disk of its own, kept between runs as a cache: one for each
+    # checkout, named after its path. `msb volume ls` shows them and
+    # `msb volume rm <name>` discards one.
+    volume="graft-vendor-test-$(printf %s "$repo" | sha256sum | cut -c1-12)"
     disk="kind=disk,size=${VENDOR_SANDBOX_DISK:-20G}"
     run=(msb run --no-tty --no-stdin -c "$(nproc)" -m "${VENDOR_SANDBOX_MEMORY:-8G}"
       -v "$repo:/repo:ro" --mount-named "$volume:/scratch:$disk" -v "$handover:/handover:ro"
