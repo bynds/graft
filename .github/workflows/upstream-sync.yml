@@ -38,6 +38,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # cargo completes a lockfile that both sides changed.
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
       - name: Open the pull request
         env:
           GH_TOKEN: ${{ github.token }}

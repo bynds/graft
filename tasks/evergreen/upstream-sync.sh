@@ -7,8 +7,10 @@
 # act on upstream's accounts. Upstream changes to them are listed in the pull
 # request and left out of the merge.
 #
-# If upstream and this repository changed the same lines elsewhere, nothing is
-# opened and the script fails with the list of files, to be merged by hand.
+# A Cargo.lock that both sides changed is kept as it is here and completed by
+# cargo. If upstream and this repository changed the same lines elsewhere,
+# nothing is opened and the script fails with the list of files, to be merged
+# by hand.
 #
 # The pull request is marked to be merged by GitHub once the required check
 # has passed if upstream changed nothing but text and pictures
@@ -56,6 +58,17 @@ git merge --no-commit --no-ff "$theirs" >/dev/null 2>&1 || true
 # Our workflows, whatever upstream did to them.
 git restore --source=HEAD --staged --worktree -- "$ours"
 conflicts="$(git diff --name-only --diff-filter=U)"
+# A lockfile that both sides changed cannot be merged line by line. Keep ours
+# and let cargo add what the merged manifests ask for. Upstream's choice of
+# versions is not taken over; Dependabot proposes newer ones here anyway.
+relocked=""
+for lock in $(printf '%s\n' "$conflicts" | grep -E '(^|/)Cargo\.lock$' || true); do
+  git checkout -q --ours -- "$lock"
+  (cd "$(dirname "$lock")" && cargo metadata --format-version 1 >/dev/null)
+  git add -- "$lock"
+  relocked+="- $lock"$'\n'
+done
+conflicts="$(git diff --name-only --diff-filter=U)"
 if [ -n "$conflicts" ]; then
   git merge --abort
   git checkout -q "$back"
@@ -79,6 +92,12 @@ Left out, because this repository keeps its own workflows:
 
 $(printf '%s\n' "$left_out" | sed 's/^/- /')
 "
+fi
+if [ -n "$relocked" ]; then
+  body+="
+Both sides had changed these lockfiles. Ours were kept and completed by cargo; the versions upstream had locked were not taken over:
+
+$relocked"
 fi
 if [ -z "$for_a_person" ]; then
   body+="
