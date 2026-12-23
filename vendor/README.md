@@ -24,11 +24,11 @@ spell-checked with the rest of the repository.
 | | |
 |---|---|
 | Upstream | <https://github.com/orbitinghail/splinter-rs> |
-| Version | 0.12.1, the crates.io release (upstream commit `6930f8d90665b7632da70f231c1bc728f1422c3d`) |
+| Version | 0.12.2, the crates.io release (upstream commit `7f53e9e8bf516f98655a3005d9b62c4cfbbb6239`) |
 | Licence | MIT OR Apache-2.0 (`splinter-rs/LICENSE-MIT`, `splinter-rs/LICENSE-APACHE`) |
 | Modified | Yes: [`patches/splinter-rs/`](patches/splinter-rs) |
 
-**Why:** 0.12.1 has two problems for Graft. It does not compile on 32-bit
+**Why:** 0.12.2 has two problems for Graft. It does not compile on 32-bit
 targets: its bitmap partition stores bits in `u64` words, which `bitvec`
 supports only on 64-bit targets, and `1 << 32` overflows a 32-bit `usize`. And
 its decoder checks only a checksum and the outermost partition, so a set from
@@ -59,6 +59,8 @@ a panic.
 - `Cargo.toml`: the example and bench targets are removed (their sources are
   not vendored) with the `criterion` dev-dependency, and `proptest` is used
   without its default features, which do not build for wasm.
+- The tests that use `hegeltest`, which came with 0.12.2, are not built for
+  wasm: they need Unix sockets and a server process.
 
 **The encoding is unchanged.** The encoder chooses the same representation and
 writes the same bytes on 64-bit targets as the release, and on 32-bit targets
@@ -81,8 +83,13 @@ does not know is refused. Then run the crate's own suite on both targets,
 targets `decode_pageset` and `pageset_model` for half an hour each.
 
 **Tests:** `vendor/test-vendored.sh splinter-rs --features testutil` runs the
-crate's own suite. For wasm, set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime
-run"` and add `--lib --release --target wasm32-wasip1`.
+crate's own suite. It needs [`uv`](https://docs.astral.sh/uv/) and network
+access: the `hegeltest` tests install a Python server from PyPI into
+`splinter-rs/.hegel`, which git and `vendor.py` ignore. The script fixes the
+date up to which its dependencies are resolved, because the server does not
+start with newer ones; look at that date when `hegeltest` changes. For wasm,
+set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run"` and add `--lib --release
+--target wasm32-wasip1`; `uv` is not needed there.
 
 **Removed from the vendored copy** (not needed to build, and not required by
 the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,

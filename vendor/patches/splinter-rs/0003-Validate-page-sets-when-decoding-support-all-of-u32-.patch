@@ -7,7 +7,7 @@ Subject: [PATCH] Validate page sets when decoding; support all of u32 on
 From graft commit 3edb5d9f: fix(vendor): validate page sets when decoding and support all of u32 on 32-bit
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 9f0a481110c5a09799fe2ffe801d7f25f4a36a20..b19edf5e0c4023ec271fdb8efa9458ff84d5ab27 100644
+index b5fd2a94ef4d188f889a80d7ec690ba6ad388c20..470c678d511edefa11ea3feb60ffc2785d6ba64f 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -70,9 +70,13 @@ version = "0.14"
@@ -31,11 +31,11 @@ index 9f0a481110c5a09799fe2ffe801d7f25f4a36a20..b19edf5e0c4023ec271fdb8efa9458ff
 -[dev-dependencies.criterion]
 -version = "=0.8.2"
 -
- [dev-dependencies.lz4]
- version = "=1.28.1"
+ [dev-dependencies.hegeltest]
+ version = "0.1.15"
  
 diff --git a/src/codec.rs b/src/codec.rs
-index 4166eba954439939367802d4ef99ba7be4ab9d55..c313094ec6cfd790c6e3c4d607cdd288a73b1480 100644
+index e53188da0b930e457cfc027d82a6720d07edc434..e58cc247161160e9efd4f08701a063b38f2222ed 100644
 --- a/src/codec.rs
 +++ b/src/codec.rs
 @@ -83,6 +83,13 @@ pub enum DecodeErr {
@@ -58,7 +58,7 @@ index 4166eba954439939367802d4ef99ba7be4ab9d55..c313094ec6cfd790c6e3c4d607cdd288
              setgen.runs(4096, 0.9),
 -            (0..Low::MAX_LEN)
 +            (0..Low::MAX_LEN as usize)
-                 .map(|v| <Low as Level>::Value::truncate_from(v))
+                 .map(<Low as Level>::Value::truncate_from)
                  .collect_vec(),
          ];
 @@ -318,6 +325,162 @@ mod tests {
@@ -885,7 +885,7 @@ index 5792d7646202e49464ef3ef3dfc7c72295a78721..02e2db53864dd2b3420947557bd2016f
      }
  
 diff --git a/src/partition.rs b/src/partition.rs
-index 824a615bbb24bd67138e1c3ddc9e022741116967..59d196cf1054e14fae9761cc3e3c4eac47a4508c 100644
+index 70af0848fd5cb6ad07761ef56b453624db4a60c8..4a9fc267c5d02474b951dc99565e0e9e0230766c 100644
 --- a/src/partition.rs
 +++ b/src/partition.rs
 @@ -5,7 +5,7 @@ use std::{
@@ -1004,17 +1004,17 @@ index 824a615bbb24bd67138e1c3ddc9e022741116967..59d196cf1054e14fae9761cc3e3c4eac
                      .with_size_hint(L::MAX_LEN),
              ),
              Partition::Bitmap(p) => Iter::Bitmap(p.iter()),
-@@ -521,7 +521,7 @@ mod tests {
+@@ -517,7 +517,7 @@ mod tests {
              setgen.runs(4096, 0.2),
              setgen.runs(4096, 0.5),
              setgen.runs(4096, 0.9),
 -            (0..Block::MAX_LEN)
 +            (0..Block::MAX_LEN as usize)
-                 .map(|v| <Low as Level>::Value::truncate_from(v))
+                 .map(<Low as Level>::Value::truncate_from)
                  .collect_vec(),
          ];
 diff --git a/src/partition/bitmap.rs b/src/partition/bitmap.rs
-index 5cfeaaf7ed85e0704c1ec2e43e96da5a976ec0bb..0ad969e40e48e790f8a7359c6ec01d838a92fe3a 100644
+index 73d5dec33349b5889405672b71b8a09fe3606204..5106e24b4a1188dda92f37bd96953f76d8a4e1fc 100644
 --- a/src/partition/bitmap.rs
 +++ b/src/partition/bitmap.rs
 @@ -37,17 +37,37 @@ pub(crate) type BitmapWord = u32;
@@ -1233,8 +1233,72 @@ index 5cfeaaf7ed85e0704c1ec2e43e96da5a976ec0bb..0ad969e40e48e790f8a7359c6ec01d83
      }
  }
  
+@@ -445,12 +465,12 @@ mod test {
+             .len()
+     }
+ 
+-    fn position(values: &[u16], needle: u16) -> Option<usize> {
+-        values.binary_search(&needle).ok()
++    fn position(values: &[u16], needle: u16) -> Option<u64> {
++        values.binary_search(&needle).ok().map(|i| i as u64)
+     }
+ 
+-    fn rank(values: &[u16], needle: u16) -> usize {
+-        values.partition_point(|&value| value <= needle)
++    fn rank(values: &[u16], needle: u16) -> u64 {
++        values.partition_point(|&value| value <= needle) as u64
+     }
+ 
+     #[test]
+@@ -559,7 +579,7 @@ mod test {
+         let expected = sorted_unique_u16(values);
+         let partition = BitmapPartition::<Low>::from_iter(expected.iter().copied());
+ 
+-        assert_eq!(partition.cardinality(), expected.len());
++        assert_eq!(partition.cardinality(), expected.len() as u64);
+         assert_eq!(partition.iter().collect_vec(), expected);
+         assert_eq!(partition.last(), expected.last().copied());
+         assert_eq!(
+@@ -578,9 +598,9 @@ mod test {
+         }
+ 
+         for (idx, &value) in expected.iter().enumerate() {
+-            assert_eq!(partition.select(idx), Some(value));
++            assert_eq!(partition.select(idx as u64), Some(value));
+         }
+-        assert_eq!(partition.select(expected.len()), None);
++        assert_eq!(partition.select(expected.len() as u64), None);
+     }
+ 
+     #[hegel::test]
+@@ -611,7 +631,7 @@ mod test {
+             .collect_vec();
+ 
+         assert_eq!(partition.iter().collect_vec(), after);
+-        assert_eq!(partition.cardinality(), after.len());
++        assert_eq!(partition.cardinality(), after.len() as u64);
+     }
+ 
+     #[hegel::test]
+@@ -647,7 +667,7 @@ mod test {
+ 
+         assert_eq!(cut.iter().collect_vec(), expected_cut);
+         assert_eq!(lhs.iter().collect_vec(), expected_remaining);
+-        assert_eq!(lhs.cardinality(), expected_remaining.len());
++        assert_eq!(lhs.cardinality(), expected_remaining.len() as u64);
+     }
+ 
+     #[hegel::test]
+@@ -667,6 +687,6 @@ mod test {
+             .collect_vec();
+ 
+         assert_eq!(partition.iter().collect_vec(), expected);
+-        assert_eq!(partition.cardinality(), expected.len());
++        assert_eq!(partition.cardinality(), expected.len() as u64);
+     }
+ }
 diff --git a/src/partition/run.rs b/src/partition/run.rs
-index ce91dc4d5f4d47fed7d7a1c390f3201c75a809ec..49ecd577ddd4eb7e06e4263595c1a52d4474e70d 100644
+index e76cbdfe2d0ff225b8ce1c4531a281299ac247b0..73fa5c9bec8289a716a3603f8cb197a143905efc 100644
 --- a/src/partition/run.rs
 +++ b/src/partition/run.rs
 @@ -22,14 +22,14 @@ use crate::{
@@ -1500,7 +1564,7 @@ index 310a7437ea9f387b63bc1b86fdf8dbc0a7265062..58a8a6a2d280e7ebce68e087e5006452
  
      fn last(&self) -> Option<L::Value> {
 diff --git a/src/splinter.rs b/src/splinter.rs
-index d69867a18dd9de42ce3450f197dd1e70aed4f85a..f20044cd741e9fe743cf8a73ece9f8ca6c6f5f91 100644
+index 1fdd8119a4dcc301838dd94fbc0df4f37d03146c..46f4b1e7499d7585962b51b893e6572df23f8cda 100644
 --- a/src/splinter.rs
 +++ b/src/splinter.rs
 @@ -138,7 +138,7 @@ impl PartitionRead<High> for Splinter {
@@ -1629,7 +1693,43 @@ index d69867a18dd9de42ce3450f197dd1e70aed4f85a..f20044cd741e9fe743cf8a73ece9f8ca
      }
  
      proptest! {
-@@ -601,6 +657,8 @@ mod tests {
+@@ -624,7 +680,7 @@ mod tests {
+     fn test_cardinality_equals_iter_count(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+         let splinter = Splinter::from_iter(values);
+-        assert_eq!(splinter.cardinality(), splinter.iter().count());
++        assert_eq!(splinter.cardinality(), splinter.iter().count() as u64);
+     }
+ 
+     /// Every inserted value is contained; every iterated value is contained.
+@@ -690,7 +746,7 @@ mod tests {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()).min_size(1));
+         let splinter = Splinter::from_iter(values);
+         let cardinality = splinter.cardinality();
+-        let idx = tc.draw(generators::integers::<usize>().max_value(cardinality - 1));
++        let idx = tc.draw(generators::integers::<u64>().max_value(cardinality - 1));
+         let value = splinter.select(idx).unwrap();
+         assert_eq!(splinter.position(value), Some(idx));
+     }
+@@ -703,7 +759,7 @@ mod tests {
+         let splinter = Splinter::from_iter(values);
+         let query = tc.draw(generators::integers::<u32>().max_value(65535));
+         let rank = splinter.rank(query);
+-        let count_leq = splinter.iter().filter(|&v| v <= query).count();
++        let count_leq = splinter.iter().filter(|&v| v <= query).count() as u64;
+         assert_eq!(rank, count_leq);
+     }
+ 
+@@ -741,7 +797,7 @@ mod tests {
+         let start = a as u32;
+         let end = b as u32;
+         let splinter = Splinter::from(start..=end);
+-        assert_eq!(splinter.cardinality(), (end - start + 1) as usize);
++        assert_eq!(splinter.cardinality(), (end - start + 1) as u64);
+         assert!(splinter.contains(start));
+         assert!(splinter.contains(end));
+         if start > 0 {
+@@ -752,6 +808,8 @@ mod tests {
          }
      }
  
@@ -1638,7 +1738,7 @@ index d69867a18dd9de42ce3450f197dd1e70aed4f85a..f20044cd741e9fe743cf8a73ece9f8ca
      #[test]
      fn test_expected_compression() {
          fn to_roaring(set: impl Iterator<Item = u32>) -> Vec<u8> {
-@@ -778,12 +836,12 @@ mod tests {
+@@ -929,12 +987,12 @@ mod tests {
  
          let random_cases = [
              // random sets drawing from the enire u32 range
@@ -1657,7 +1757,7 @@ index d69867a18dd9de42ce3450f197dd1e70aed4f85a..f20044cd741e9fe743cf8a73ece9f8ca
              // random sets with values < 65536
              (32, 65536, 99, 80),
              (256, 65536, 547, 528),
-@@ -799,7 +857,7 @@ mod tests {
+@@ -950,7 +1008,7 @@ mod tests {
          ];
  
          for (count, max, expected_splinter, expected_roaring) in random_cases {
@@ -1667,7 +1767,7 @@ index d69867a18dd9de42ce3450f197dd1e70aed4f85a..f20044cd741e9fe743cf8a73ece9f8ca
              } else {
                  format!("random/{count}/{max}")
 diff --git a/src/splinter_ref.rs b/src/splinter_ref.rs
-index 516a228ca4e3e33dc6098b982e664e01cc6e3850..338b52c4af2940e16d70101a87d1f4e9df86ba5d 100644
+index 0b34fe15a9bb82a0033c8aa309169d15d269195d..a89866b87850e5e7aef614af3af41e8a6e20e78c 100644
 --- a/src/splinter_ref.rs
 +++ b/src/splinter_ref.rs
 @@ -202,11 +202,13 @@ impl<B: Deref<Target = [u8]>> SplinterRef<B> {
@@ -1733,8 +1833,17 @@ index 516a228ca4e3e33dc6098b982e664e01cc6e3850..338b52c4af2940e16d70101a87d1f4e9
          self.load_unchecked().select(idx)
      }
  
+@@ -484,7 +487,7 @@ mod test {
+         let splinter = mksplinter(&values);
+         let splinter_ref = splinter.encode_to_splinter_ref();
+         let cardinality = splinter.cardinality();
+-        let idx = tc.draw(generators::integers::<usize>().max_value(cardinality - 1));
++        let idx = tc.draw(generators::integers::<u64>().max_value(cardinality - 1));
+         assert_eq!(splinter.select(idx), splinter_ref.select(idx));
+         let val = splinter.select(idx).unwrap();
+         assert_eq!(splinter.rank(val), splinter_ref.rank(val));
 diff --git a/src/testutil.rs b/src/testutil.rs
-index 946cdb0fe3a92ba9d6eadcf2342f4a5cf641f531..d58b28dc3a25904ed22d1f9b731214edd7924fea 100644
+index 9b8b9e18ec5e1c816a7c5e3ba2f526c14065a893..c7933275eafb8f9cee984b7dcf89b997d54ffc5d 100644
 --- a/src/testutil.rs
 +++ b/src/testutil.rs
 @@ -94,12 +94,13 @@ impl<L: Level> LevelSetGen<L> {
@@ -1743,7 +1852,7 @@ index 946cdb0fe3a92ba9d6eadcf2342f4a5cf641f531..d58b28dc3a25904ed22d1f9b731214ed
      pub fn linear(&mut self, count: usize) -> Vec<L::Value> {
 -        assert!(count <= L::MAX_LEN, "count must be less than L::MAX_LEN");
 +        assert!(count as u64 <= L::MAX_LEN, "count must be less than L::MAX_LEN");
-         (0..count).map(|i| L::Value::truncate_from(i)).collect()
+         (0..count).map(L::Value::truncate_from).collect()
      }
  
      pub fn random(&mut self, len: usize) -> Vec<L::Value> {

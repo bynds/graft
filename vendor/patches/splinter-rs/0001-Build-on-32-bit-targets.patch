@@ -54,7 +54,7 @@ index 247c222fa526014e4209d3346a319cca24c969b7..95d806bc737f528d682c3133b8482c92
  }
  
 diff --git a/src/partition/bitmap.rs b/src/partition/bitmap.rs
-index 5a9c5ed1308cd7c5c7b51f076e9778408f629c47..5cfeaaf7ed85e0704c1ec2e43e96da5a976ec0bb 100644
+index 08692cf1245dfde82f0b0c542f252e2c7fdc1673..73d5dec33349b5889405672b71b8a09fe3606204 100644
 --- a/src/partition/bitmap.rs
 +++ b/src/partition/bitmap.rs
 @@ -25,9 +25,18 @@ use crate::{
@@ -114,7 +114,7 @@ index 5a9c5ed1308cd7c5c7b51f076e9778408f629c47..5cfeaaf7ed85e0704c1ec2e43e96da5a
              bitmap.set(v.as_(), true);
          }
 diff --git a/src/splinter.rs b/src/splinter.rs
-index 70345c31665707de5099b09ee8b127fd25837158..d69867a18dd9de42ce3450f197dd1e70aed4f85a 100644
+index 4b44a37b242b9fc250900a07d4172461cca163fe..1fdd8119a4dcc301838dd94fbc0df4f37d03146c 100644
 --- a/src/splinter.rs
 +++ b/src/splinter.rs
 @@ -55,6 +55,7 @@ use crate::{

@@ -6,7 +6,7 @@ Subject: [PATCH] Remove targets whose sources are not vendored
 From graft commit 333949d8: chore(vendor): pin opendal, document and trim the vendored crates
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 58ae763e81ccd5b86d8d046a8d70667b72a29622..9f0a481110c5a09799fe2ffe801d7f25f4a36a20 100644
+index 32ba4a2aac62bc3813fecc32363031f96d7cf7ec..b5fd2a94ef4d188f889a80d7ec690ba6ad388c20 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -7,7 +7,9 @@

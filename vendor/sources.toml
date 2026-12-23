@@ -13,11 +13,11 @@
 # pins        files in this repository that name `commit` and must change with it
 
 [splinter-rs]
-version = "0.12.1"
+version = "0.12.2"
 crates_io = true
-sha256 = "ec260c3b3c366b149ba8cc264497b5d03ef38a9efd14923dffd931a641365096"
+sha256 = "5bc0ed077d222cc1539ed0de827c5b47a5be820060d9477c7651fcdd4457bc40"
 git = "https://github.com/orbitinghail/splinter-rs"
-commit = "6930f8d90665b7632da70f231c1bc728f1422c3d"
+commit = "7f53e9e8bf516f98655a3005d9b62c4cfbbb6239"
 keep = ["CHANGELOG.md", "Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src"]
 
 [opendal-core]
