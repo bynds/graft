@@ -514,16 +514,19 @@ jobs:
       - name: fjall tests
         run: vendor/test-vendored.sh fjall --all-features --lib --tests
 
-  # Native macOS: the same build and tests as the Linux `build` job. Runners
-  # with Apple silicon are at times not available at all, so Intel ones run it
-  # too.
+  # Native macOS: the same build and tests as the Linux `build` job, on Intel
+  # runners. Runners with Apple silicon (macos-15) are often not available to
+  # this repository at all: their jobs wait in the queue and are cancelled
+  # without having started. So pull requests do not ask for them. Pushes to
+  # main and manual runs do, and such a job may fail without failing the run.
   macos:
     name: macOS build and tests (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: ${{ fromJSON(github.event_name == 'pull_request' && '["macos-15-intel"]' || '["macos-15", "macos-15-intel"]') }}
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.runner == 'macos-15' }}
     needs: skip-check
     timeout-minutes: 60
     permissions:
@@ -641,15 +644,13 @@ jobs:
   # does, and runs the graft tests in a simulator.
   ios:
     name: iOS build and simulator tests (${{ matrix.runner }})
+    # Apple silicon only outside of pull requests, as for the macOS job.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-15
-            simulator: aarch64-apple-ios-sim
-          - runner: macos-15-intel
-            simulator: x86_64-apple-ios
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"runner":"macos-15-intel","simulator":"x86_64-apple-ios"}]' || '[{"runner":"macos-15","simulator":"aarch64-apple-ios-sim"},{"runner":"macos-15-intel","simulator":"x86_64-apple-ios"}]') }}
     runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.runner == 'macos-15' }}
     needs: skip-check
     timeout-minutes: 60
     permissions:
