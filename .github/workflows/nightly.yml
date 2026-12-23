@@ -27,6 +27,9 @@ env:
 jobs:
   antithesis:
     name: Antithesis test run
+    # Uses the upstream project's registry and Antithesis tenant, so it can
+    # only run there. In a fork it would fail at the registry login.
+    if: github.repository == 'orbitinghail/graft'
     runs-on: ubuntu-24.04
     env:
       DOCKER_BUILD_SUMMARY: false
