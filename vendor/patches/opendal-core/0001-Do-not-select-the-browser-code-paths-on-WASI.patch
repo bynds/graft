@@ -3,15 +3,22 @@ From: graft-wasm-experiment <noreply@example.invalid>
 Date: Fri, 18 Dec 2026 06:42:00 +0000
 Subject: [PATCH] Do not select the browser code paths on WASI
 
-From graft commit 76877fef: experiment: build graft for wasm32-wasip1 with an in-memory store and a read-only fs remote
+`target_arch = "wasm32"` is also true on WASI, which has no JavaScript.
+Every cfg that means a browser becomes
+`all(target_arch = "wasm32", target_os = "unknown")`. On WASI boxed futures,
+HTTP transports and bodies, and copy futures are then `Send`, as natively, and
+the `js` features of jiff and uuid and the timers of tokio are not enabled.
+
+The manifest names the versions that it inherits from the upstream workspace,
+and has no dev-dependencies: they are not needed to build.
 
 diff --git a/Cargo.toml b/Cargo.toml
-index c97c8eea2ae5a363b068f341c07e03710b33da67..0c84b8f3cae1fb648ca3cded7e59f35a02f2de77 100644
+index 2e3c9467d7b52b1ee857f07bf542a15811f942e2..6af41454fbec20815a49eb0d2d1a84ac065a9426 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -22,13 +22,13 @@ exclude = ["/tests/"]
- keywords = ["storage", "fs", "s3", "azblob", "gcs"]
+@@ -23,13 +23,13 @@ keywords = ["storage", "fs", "s3", "azblob", "gcs"]
  name = "opendal-core"
+ readme = "README.md"
  
 -authors = { workspace = true }
 -edition = { workspace = true }
@@ -25,82 +32,181 @@ index c97c8eea2ae5a363b068f341c07e03710b33da67..0c84b8f3cae1fb648ca3cded7e59f35a
 +homepage = "https://opendal.apache.org/"
 +license = "Apache-2.0"
 +repository = "https://github.com/apache/opendal"
-+rust-version = "1.85"
-+version = "0.55.0"
++rust-version = "1.95"
++version = "0.60.0"
  
  [lints.clippy]
  unused_async = "warn"
-@@ -40,6 +40,7 @@ all-features = true
- default = ["reqwest-rustls-tls", "executors-tokio"]
- 
- # Enable reqwest rustls tls support.
-+# (not available on wasi: reqwest is not a dependency there)
- reqwest-rustls-tls = ["reqwest/rustls-tls"]
- 
- # Enable opendal's blocking support.
-@@ -64,38 +65,34 @@ doctest = false
+@@ -77,41 +77,27 @@ bench = false
  [dependencies]
  # Required dependencies
  anyhow = { version = "1.0.100", features = ["std"] }
+-asyncband = { workspace = true, features = ["mutex", "once-cell", "semaphore"] }
 -base64 = { workspace = true }
 -bytes = { workspace = true }
 -futures = { workspace = true, features = ["std", "async-await"] }
 -http = { workspace = true }
-+base64 = { version = "0.22" }
++asyncband = { version = "0.8.0", features = ["mutex", "once-cell", "semaphore"] }
++base64 = { version = "0.23" }
 +bytes = { version = "1.10" }
 +futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
-+http = { version = "1.1" }
- http-body = "1"
- jiff = { version = "0.2.17", features = ["serde"] }
++http = { version = "1.4" }
+ jiff = { version = "1.0.1", features = ["serde"] }
 -log = { workspace = true }
-+log = { version = "0.4.29" }
- md-5 = "0.10"
--mea = { workspace = true }
-+mea = { version = "0.6" }
++log = { version = "0.4.32" }
+ md-5 = "0.11.0"
  percent-encoding = "2"
 -quick-xml = { workspace = true, features = ["serialize", "overlapped-lists"] }
--reqwest = { version = "0.12.24", features = [
--  "stream",
--], default-features = false }
++quick-xml = { version = "0.42.0", default-features = false, features = ["serialize", "overlapped-lists"] }
+ reqsign = { version = "0.21.0", default-features = false, optional = true }
+ reqsign-core = { version = "4.0.0", default-features = false, optional = true }
+ reqsign-crypto-rustcrypto = { version = "1.0.0", optional = true }
 -serde = { workspace = true, features = ["derive"] }
 -serde_json = { workspace = true }
 -tokio = { workspace = true, features = ["macros", "io-util"] }
-+quick-xml = { version = "0.38", default-features = false, features = ["serialize", "overlapped-lists"] }
-+serde = { version = "1", default-features = false, features = ["derive"] }
-+serde_json = { version = "1" }
-+tokio = { version = "1.48", default-features = false, features = ["macros", "io-util"] }
- url = "2.5"
+-url = { workspace = true }
 -uuid = { workspace = true, features = ["serde", "v4"] }
-+uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
- 
- # Optional dependencies
- moka = { version = "0.12", optional = true, features = ["sync"] }
- 
+-
 -[target.'cfg(target_arch = "wasm32")'.dependencies]
-+[target.'cfg(not(target_os = "wasi"))'.dependencies]
-+reqwest = { version = "0.12.24", features = [
-+  "stream",
-+], default-features = false }
-+
-+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
- jiff = { version = "0.2.15", features = ["serde", "js"] }
+-jiff = { version = "1.0.1", features = ["serde", "js"] }
 -tokio = { workspace = true, features = ["time"] }
 -uuid = { workspace = true, features = ["serde", "v4", "js"] }
-+tokio = { version = "1.48", default-features = false, features = ["time"] }
++serde = { version = "1", default-features = false, features = ["derive"] }
++serde_json = { version = "1" }
++tokio = { version = "1.52", default-features = false, features = ["macros", "io-util"] }
++url = { version = "2.5" }
++uuid = { version = "1", default-features = false, features = ["serde", "v4"] }
+ 
+ [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
++jiff = { version = "1.0.1", features = ["serde", "js"] }
++tokio = { version = "1.52", default-features = false, features = ["time"] }
 +uuid = { version = "1", default-features = false, features = ["serde", "v4", "js"] }
  web-time = { version = "1.1.0" }
- 
+-
 -[dev-dependencies]
 -logforth = { workspace = true }
 -pretty_assertions = "1"
 -rand = { workspace = true }
 -sha2 = { workspace = true }
--tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
+-tokio = { workspace = true, features = [
+-  "fs",
+-  "macros",
+-  "rt-multi-thread",
+-  "time",
+-] }
+diff --git a/src/layers/simulate/glob.rs b/src/layers/simulate/glob.rs
+index 9dcbd3ebf9ab8465d5563f0666d447ede50e03eb..f595a2c8190590733b81f43a7292b14766fc519b 100644
+--- a/src/layers/simulate/glob.rs
++++ b/src/layers/simulate/glob.rs
+@@ -16,17 +16,17 @@
+ // under the License.
+ 
+ use std::collections::{HashSet, VecDeque};
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ use std::pin::pin;
+ use std::sync::Arc;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ use asyncband::semaphore::{OwnedSemaphorePermit, Semaphore};
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ use futures::FutureExt;
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ use futures::future::{Either, select};
+ 
+ use super::{SimulateService, is_directory_permission_denied};
+@@ -34,7 +34,7 @@ use crate::raw::oio::{self, List};
+ use crate::raw::*;
+ use crate::*;
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ const LIST_CONCURRENCY: usize = 8;
+ 
+ pub(super) enum GlobLister {
+@@ -154,7 +154,7 @@ pub(super) fn simulate_list(
+         // The active directory has a reserved slot. Descent can always make
+         // progress even while earlier levels have outstanding sibling reads.
+         // On wasm32, background Tokio tasks would require a LocalSet.
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+         prefetch_slots: Some(Arc::new(Semaphore::new(LIST_CONCURRENCY - 1))),
+     }))
+ }
+@@ -188,7 +188,7 @@ impl Walk {
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ type ListedEntry = (oio::Lister, Result<Option<oio::Entry>>);
+ 
+ #[derive(Default)]
+@@ -196,7 +196,7 @@ enum Listing {
+     #[default]
+     Unopened,
+     Open(oio::Lister),
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     Prefetched {
+         task: Task<Result<Option<ListedEntry>>>,
+         started: Arc<AtomicBool>,
+@@ -237,7 +237,7 @@ impl Directory {
+     /// Open the listing and get its first entry. A paged lister buffers the
+     /// rest of the page itself. Reading another entry here could start a second
+     /// request and delay a match that is already available.
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     fn prefetch(&mut self, walk: &Arc<Walk>, permit: OwnedSemaphorePermit) -> Result<()> {
+         let walk = walk.clone();
+         let path = self.path.clone();
+@@ -277,7 +277,7 @@ impl Directory {
+     }
+ 
+     async fn next_entry(&mut self, walk: &Walk) -> Result<Option<oio::Entry>> {
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+         if matches!(self.listing, Listing::Prefetched { .. }) {
+             let Listing::Prefetched { task, started } = std::mem::take(&mut self.listing) else {
+                 unreachable!("directory has a prefetch task");
+@@ -342,7 +342,7 @@ impl Directory {
+         Ok(None)
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     fn prefetch_siblings(
+         &mut self,
+         walk: &Arc<Walk>,
+@@ -388,7 +388,7 @@ pub(super) struct GuidedLister {
+     directories: Vec<Directory>,
+     // A matching directory must be yielded before starting its listing.
+     next_directory: Option<Directory>,
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     prefetch_slots: Option<Arc<Semaphore>>,
+ }
+ 
+@@ -399,7 +399,7 @@ impl List for GuidedLister {
+                 return Ok(None);
+             };
+             if let Some(child) = self.next_directory.take() {
+-                #[cfg(not(target_arch = "wasm32"))]
++                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                 // Refill alongside a foreground request. A child with a
+                 // prefetch task is already part of an earlier group.
+                 if matches!(child.listing, Listing::Unopened)
 diff --git a/src/raw/futures_util.rs b/src/raw/futures_util.rs
-index 17134f1e661ca37facac2c1363ec0e8c9f95cd05..d3706945e8e886a46403a99968a3b9a23d9d702b 100644
+index adbb662e8bab12eaf317c1d7bc6ac1139446997a..ca875a3cc09beaff0b5c5cce4f7fa97d4efb9a53 100644
 --- a/src/raw/futures_util.rs
 +++ b/src/raw/futures_util.rs
-@@ -25,16 +25,16 @@ use futures::FutureExt;
+@@ -26,16 +26,16 @@ use futures::FutureExt;
  use crate::*;
  
  /// BoxedFuture is the type alias of [`futures::future::BoxFuture`].
@@ -121,7 +227,7 @@ index 17134f1e661ca37facac2c1363ec0e8c9f95cd05..d3706945e8e886a46403a99968a3b9a2
  /// BoxedStaticFuture is the type alias of [`futures::future::LocalBoxFuture`].
  pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
  
-@@ -45,7 +45,7 @@ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
+@@ -46,7 +46,7 @@ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
  ///
  /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
  /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
@@ -130,7 +236,7 @@ index 17134f1e661ca37facac2c1363ec0e8c9f95cd05..d3706945e8e886a46403a99968a3b9a2
  pub trait MaybeSend: Send {}
  
  /// MaybeSend is a marker to determine whether a type is `Send` or not.
-@@ -55,12 +55,12 @@ pub trait MaybeSend: Send {}
+@@ -56,12 +56,12 @@ pub trait MaybeSend: Send {}
  ///
  /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
  /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
@@ -145,14 +251,94 @@ index 17134f1e661ca37facac2c1363ec0e8c9f95cd05..d3706945e8e886a46403a99968a3b9a2
 +#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
  impl<T> MaybeSend for T {}
  
- /// ConcurrentTasks is used to execute tasks concurrently.
-diff --git a/src/raw/http_util/body.rs b/src/raw/http_util/body.rs
-index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0fa2b37e5 100644
---- a/src/raw/http_util/body.rs
-+++ b/src/raw/http_util/body.rs
-@@ -29,9 +29,9 @@ use crate::*;
- /// We implement [`oio::Read`] for the `HttpBody`. Services can use `HttpBody` as
- /// [`Access::Read`].
+ /// ConcurrentTasks executes tasks concurrently and collects outputs in submission order.
+diff --git a/src/raw/http_transport_cache.rs b/src/raw/http_transport_cache.rs
+index f8514e90f72a38e9b2059100966e3a4de0e3a0d6..ab1bffc06b0360579d7f808896058e11ad46df95 100644
+--- a/src/raw/http_transport_cache.rs
++++ b/src/raw/http_transport_cache.rs
+@@ -203,13 +203,13 @@ mod tests {
+     struct DummyTransport;
+ 
+     impl HttpTransport for DummyTransport {
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+         async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+             let stream = futures::stream::iter(vec![Ok(Buffer::new())]);
+             Ok(Response::new(HttpBody::new(stream, Some(0))))
+         }
+ 
+-        #[cfg(target_arch = "wasm32")]
++        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+         async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+             let stream = futures::stream::iter(vec![Ok(Buffer::new())]);
+             Ok(Response::new(HttpBody::new(stream, Some(0))))
+@@ -219,14 +219,14 @@ mod tests {
+     struct NonZstTransport(u64);
+ 
+     impl HttpTransport for NonZstTransport {
+-        #[cfg(not(target_arch = "wasm32"))]
++        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+         async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+             let _ = self.0;
+             let stream = futures::stream::iter(vec![Ok(Buffer::new())]);
+             Ok(Response::new(HttpBody::new(stream, Some(0))))
+         }
+ 
+-        #[cfg(target_arch = "wasm32")]
++        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+         async fn fetch(&self, _req: Request<Buffer>) -> Result<Response<HttpBody>> {
+             let _ = self.0;
+             let stream = futures::stream::iter(vec![Ok(Buffer::new())]);
+@@ -362,7 +362,7 @@ mod tests {
+         assert_eq!(loop_drops.load(Ordering::SeqCst), 99);
+     }
+ 
+-    #[cfg(all(feature = "reqsign", not(target_arch = "wasm32")))]
++    #[cfg(all(feature = "reqsign", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+     #[tokio::test]
+     async fn test_weak_transport_http_send_and_dropped_error() {
+         use std::sync::Mutex;
+@@ -416,7 +416,7 @@ mod tests {
+         assert!(!err.is_retryable());
+     }
+ 
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     #[tokio::test]
+     async fn test_concurrent_get_or_init_converges_and_allows_reentrant_init() {
+         use std::sync::Barrier;
+diff --git a/src/raw/oio/copy/api.rs b/src/raw/oio/copy/api.rs
+index a4aecc9e3323ba34e617ffe69a3641f866de5915..57362a56d460eb0b77d76064060a94876a7d6b7d 100644
+--- a/src/raw/oio/copy/api.rs
++++ b/src/raw/oio/copy/api.rs
+@@ -53,9 +53,9 @@ impl Copy for () {
+     }
+ }
+ 
+-#[cfg(not(target_arch = "wasm32"))]
++#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+ type CopyFutureFactory = Box<dyn FnMut() -> BoxedStaticFuture<Result<Metadata>> + Send>;
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ type CopyFutureFactory = Box<dyn FnMut() -> BoxedStaticFuture<Result<Metadata>>>;
+ 
+ /// OneShotCopier drives a single asynchronous copy step.
+@@ -74,7 +74,7 @@ unsafe impl Sync for OneShotCopier {}
+ /// # Safety
+ ///
+ /// On wasm targets, futures and factories are local and only polled through `&mut self`.
+-#[cfg(target_arch = "wasm32")]
++#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+ unsafe impl Send for OneShotCopier {}
+ 
+ impl OneShotCopier {
+diff --git a/src/types/http_transport/body.rs b/src/types/http_transport/body.rs
+index 242c625ce15c7391439c5c1fd92bf94b36e6fe88..2be015b68de1d9aa54960e6a5794f6b6f2c8b1ff 100644
+--- a/src/types/http_transport/body.rs
++++ b/src/types/http_transport/body.rs
+@@ -35,9 +35,9 @@ use crate::types::Result;
+ /// [`HttpTransporter`]: super::HttpTransporter
+ /// [`Service::Reader`]: crate::raw::Service::Reader
  pub struct HttpBody {
 -    #[cfg(not(target_arch = "wasm32"))]
 +    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -162,7 +348,7 @@ index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0
      stream: Box<dyn Stream<Item = Result<Buffer>> + Unpin + 'static>,
      size: Option<u64>,
      consumed: u64,
-@@ -49,7 +49,7 @@ unsafe impl Sync for HttpBody {}
+@@ -55,7 +55,7 @@ unsafe impl Sync for HttpBody {}
  
  impl HttpBody {
      /// Create a new `HttpBody` with given stream and optional size.
@@ -171,7 +357,7 @@ index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0
      pub fn new<S>(stream: S, size: Option<u64>) -> Self
      where
          S: Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static,
-@@ -62,7 +62,7 @@ impl HttpBody {
+@@ -68,7 +68,7 @@ impl HttpBody {
      }
  
      /// Create a new `HttpBody` with given stream and optional size.
@@ -180,7 +366,7 @@ index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0
      pub fn new<S>(stream: S, size: Option<u64>) -> Self
      where
          S: Stream<Item = Result<Buffer>> + Unpin + 'static,
-@@ -75,7 +75,7 @@ impl HttpBody {
+@@ -81,7 +81,7 @@ impl HttpBody {
      }
  
      /// Map the inner stream.
@@ -189,7 +375,7 @@ index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0
      pub fn map_inner(
          mut self,
          f: impl FnOnce(
-@@ -88,7 +88,7 @@ impl HttpBody {
+@@ -94,7 +94,7 @@ impl HttpBody {
      }
  
      /// Map the inner stream.
@@ -198,171 +384,63 @@ index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0
      pub fn map_inner(
          mut self,
          f: impl FnOnce(
-diff --git a/src/raw/http_util/client.rs b/src/raw/http_util/client.rs
-index 4c69cb8907e3669d7294c04bd13f23bf334db79f..d21b398eed452e9b175850f7fa8199fa06c1317f 100644
---- a/src/raw/http_util/client.rs
-+++ b/src/raw/http_util/client.rs
-@@ -1,3 +1,4 @@
-+#![cfg_attr(target_os = "wasi", allow(unused_imports))]
- // Licensed to the Apache Software Foundation (ASF) under one
- // or more contributor license agreements.  See the NOTICE file
- // distributed with this work for additional information
-@@ -47,6 +48,7 @@ use crate::*;
- /// This is merely a temporary solution because reqsign requires a reqwest client to be passed.
- /// We will remove it after the next major version of reqsign, which will enable users to provide their own client.
- #[allow(dead_code)]
-+#[cfg(not(target_os = "wasi"))]
- pub static GLOBAL_REQWEST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+diff --git a/src/types/http_transport/mod.rs b/src/types/http_transport/mod.rs
+index e3ea740dfce8b9c200614fd29d3b31755ec0072a..7ca3c894a67684d3dc4796a198ff9821dbfc241a 100644
+--- a/src/types/http_transport/mod.rs
++++ b/src/types/http_transport/mod.rs
+@@ -55,14 +55,14 @@ static DEFAULT_HTTP_TRANSPORTER: OnceLock<HttpTransporter> = OnceLock::new();
+ /// [Customize request headers]: crate::docs::performance::http_optimization#customize-request-headers
+ pub trait HttpTransport: Send + Sync + Unpin + 'static {
+     /// Fetch a request and return a streamable [`HttpBody`].
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     fn fetch(
+         &self,
+         req: Request<Buffer>,
+     ) -> impl Future<Output = Result<Response<HttpBody>>> + Send;
  
- /// HttpFetcher is a type erased [`HttpFetch`].
-@@ -70,11 +72,34 @@ impl Debug for HttpClient {
+     /// Fetch a request and return a streamable [`HttpBody`].
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+     fn fetch(&self, req: Request<Buffer>) -> impl Future<Output = Result<Response<HttpBody>>>;
  }
  
- impl Default for HttpClient {
-+    #[cfg(not(target_os = "wasi"))]
-     fn default() -> Self {
-         Self {
-             fetcher: Arc::new(GLOBAL_REQWEST_CLIENT.clone()),
-         }
-     }
-+
-+    /// wasi: there is no built-in HTTP client. Every request fails with
-+    /// `Unsupported` until the host installs one with `HttpClient::with`.
-+    #[cfg(target_os = "wasi")]
-+    fn default() -> Self {
-+        Self { fetcher: Arc::new(NoHttpClient) }
-+    }
-+}
-+
-+/// wasi stand-in for the reqwest client: fails loudly on every request.
-+#[cfg(target_os = "wasi")]
-+struct NoHttpClient;
-+
-+#[cfg(target_os = "wasi")]
-+impl HttpFetch for NoHttpClient {
-+    async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
-+        Err(Error::new(
-+            ErrorKind::Unsupported,
-+            "no HTTP client is available on wasi; install one with HttpClient::with",
-+        )
-+        .with_context("url", req.uri().to_string()))
-+    }
+@@ -167,12 +167,12 @@ impl HttpTransporter {
  }
  
- impl HttpClient {
-@@ -141,6 +166,7 @@ impl<T: HttpFetchDyn + ?Sized> HttpFetch for Arc<T> {
-     }
- }
- 
-+#[cfg(not(target_os = "wasi"))]
- impl HttpFetch for reqwest::Client {
+ impl HttpTransport for HttpTransporter {
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
      async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
-         // Uri stores all string alike data in `Bytes` which means
-@@ -160,18 +186,18 @@ impl HttpFetch for reqwest::Client {
-         let mut req_builder = self.request(parts.method, url).headers(parts.headers);
+         HttpTransporter::fetch(self, req).await
+     }
  
-         // Client under wasm doesn't support set version.
--        #[cfg(not(target_arch = "wasm32"))]
-+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-         {
-             req_builder = req_builder.version(parts.version);
-         }
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+         HttpTransporter::fetch(self, req).await
+     }
+@@ -208,12 +208,12 @@ impl reqsign_core::HttpSend for HttpTransporter {
+ struct DefaultHttpTransport;
  
-         // Don't set body if body is empty.
-         if !body.is_empty() {
--            #[cfg(not(target_arch = "wasm32"))]
-+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-             {
-                 req_builder = req_builder.body(reqwest::Body::wrap(HttpBufferBody(body)))
-             }
--            #[cfg(target_arch = "wasm32")]
-+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-             {
-                 req_builder = req_builder.body(reqwest::Body::from(body.to_bytes()))
-             }
-@@ -202,7 +228,7 @@ impl HttpFetch for reqwest::Client {
-             .extension(uri.clone());
+ impl HttpTransport for DefaultHttpTransport {
+-    #[cfg(not(target_arch = "wasm32"))]
++    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+         fetch_with_default_transport(req).await
+     }
  
-         // Response builder under wasm doesn't support set version.
--        #[cfg(not(target_arch = "wasm32"))]
-+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-         {
-             hr = hr.version(resp.version());
-         }
-@@ -229,6 +255,7 @@ impl HttpFetch for reqwest::Client {
+-    #[cfg(target_arch = "wasm32")]
++    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+     async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
+         fetch_with_default_transport(req).await
+     }
+@@ -234,7 +234,7 @@ async fn fetch_with_default_transport(req: Request<Buffer>) -> Result<Response<H
      }
  }
  
-+#[cfg(not(target_os = "wasi"))]
- #[inline]
- fn is_temporary_error(err: &reqwest::Error) -> bool {
-     // error sending request
-@@ -239,8 +266,10 @@ fn is_temporary_error(err: &reqwest::Error) -> bool {
-     err.is_decode()
- }
+-#[cfg(all(test, feature = "reqsign", not(target_arch = "wasm32")))]
++#[cfg(all(test, feature = "reqsign", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+ mod tests {
+     use std::sync::Mutex;
  
-+#[cfg(not(target_os = "wasi"))]
- struct HttpBufferBody(Buffer);
- 
-+#[cfg(not(target_os = "wasi"))]
- impl http_body::Body for HttpBufferBody {
-     type Data = Bytes;
-     type Error = Infallible;
-diff --git a/src/raw/http_util/mod.rs b/src/raw/http_util/mod.rs
-index ae6b1e585999ce89fac6a231a6dbbfe88404abdf..b963b51fa89c083420780872940f9032ee3d591b 100644
---- a/src/raw/http_util/mod.rs
-+++ b/src/raw/http_util/mod.rs
-@@ -25,6 +25,7 @@
- mod client;
- /// temporary client used by several features
- #[allow(unused_imports)]
-+#[cfg(not(target_os = "wasi"))]
- pub use client::GLOBAL_REQWEST_CLIENT;
- pub use client::HttpClient;
- pub use client::HttpFetch;
-diff --git a/src/raw/time.rs b/src/raw/time.rs
-index b43f61a82f741c693c4da2c0c060b2d114945f44..f1a3e3c4dc6de7f14ed49055ba9631ebb31a1226 100644
---- a/src/raw/time.rs
-+++ b/src/raw/time.rs
-@@ -24,9 +24,9 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
- use std::str::FromStr;
- 
- pub use std::time::{Duration, UNIX_EPOCH};
--#[cfg(not(target_arch = "wasm32"))]
-+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
- pub use std::time::{Instant, SystemTime};
--#[cfg(target_arch = "wasm32")]
-+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
- pub use web_time::{Instant, SystemTime};
- 
- /// An instant in time represented as the number of nanoseconds since the Unix epoch.
-@@ -179,12 +179,12 @@ impl From<jiff::Timestamp> for Timestamp {
- 
- impl From<Timestamp> for SystemTime {
-     fn from(ts: Timestamp) -> Self {
--        #[cfg(not(target_arch = "wasm32"))]
-+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-         {
-             SystemTime::from(ts.0)
-         }
- 
--        #[cfg(target_arch = "wasm32")]
-+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-         {
-             use std::time::SystemTime as StdSystemTime;
- 
-@@ -199,12 +199,12 @@ impl TryFrom<SystemTime> for Timestamp {
- 
-     fn try_from(t: SystemTime) -> Result<Self> {
-         let t = {
--            #[cfg(not(target_arch = "wasm32"))]
-+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-             {
-                 t
-             }
- 
--            #[cfg(target_arch = "wasm32")]
-+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-             {
-                 <web_time::SystemTime as web_time::web::SystemTimeExt>::to_std(t)
-             }

@@ -21,12 +21,12 @@ commit = "7f53e9e8bf516f98655a3005d9b62c4cfbbb6239"
 keep = ["CHANGELOG.md", "Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src"]
 
 [opendal-core]
-version = "0.55.0"
+version = "0.60.0"
 crates_io = false
 git = "https://github.com/apache/opendal"
-commit = "06f088d93e38e1150a3f1558f327ec0252446302"
+commit = "5680570a88347660c075d9d190c880e78adab4b4"
 git_subdir = "core/core"
-keep = ["Cargo.toml", "src"]
+keep = ["CHANGELOG.md", "Cargo.toml", "README.md", "src"]
 from_git = ["LICENSE = LICENSE", "NOTICE = NOTICE"]
 pins = ["Cargo.toml", "crates/graft/Cargo.toml"]
 

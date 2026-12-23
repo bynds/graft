@@ -15,42 +15,57 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::ops::Bound;
 use std::ops::Range;
-use std::ops::RangeBounds;
-use std::sync::Arc;
+use std::sync::OnceLock;
 
+use crate::raw::oio::Read as _;
 use crate::raw::*;
 use crate::*;
 
-/// ReadContext holds the immutable context for give read operation.
+/// ReadContext holds the immutable context for a given read operation.
 pub struct ReadContext {
-    /// The accessor to the storage services.
-    acc: Accessor,
+    /// The composed context used to execute operations.
+    ctx: OperationContext,
+    /// The composed service to the underlying object storage.
+    srv: Servicer,
     /// Path to the file.
     path: String,
     /// Arguments for the read operation.
     args: OpRead,
     /// Options for the reader.
     options: OpReader,
+    /// Raw reader returned by [`Service::read`].
+    reader: oio::Reader,
+    /// Complete object metadata observed from successful read opens.
+    metadata: OnceLock<Metadata>,
 }
 
 impl ReadContext {
     /// Create a new ReadContext.
     #[inline]
-    pub fn new(acc: Accessor, path: String, args: OpRead, options: OpReader) -> Self {
+    pub fn new(
+        ctx: OperationContext,
+        srv: Servicer,
+        path: String,
+        args: OpRead,
+        options: OpReader,
+        reader: oio::Reader,
+    ) -> Self {
         Self {
-            acc,
+            ctx,
+            srv,
             path,
             args,
             options,
+            reader,
+            metadata: OnceLock::new(),
         }
     }
 
-    /// Get the accessor.
+    /// Get the composed context.
     #[inline]
-    pub fn accessor(&self) -> &Accessor {
-        &self.acc
+    pub(crate) fn context(&self) -> &OperationContext {
+        &self.ctx
     }
 
     /// Get the path.
@@ -71,103 +86,218 @@ impl ReadContext {
         &self.options
     }
 
-    /// Parse the range bounds into a range.
+    /// Get the raw reader.
+    #[inline]
+    pub fn reader(&self) -> &oio::Reader {
+        &self.reader
+    }
+
+    /// Get complete object metadata observed by this reader.
+    #[inline]
+    pub fn metadata(&self) -> Option<&Metadata> {
+        self.metadata.get()
+    }
+
+    /// Set cached object metadata observed from successful read opens once.
+    pub(crate) fn set_metadata(&self, metadata: Metadata) {
+        let _ = self.metadata.set(metadata);
+    }
+
+    /// Observe read response and cache metadata if available.
+    pub(crate) fn observe_read_response(&self, rp: RpRead) {
+        if let Some(metadata) = rp.into_metadata()
+            && self.metadata().is_none()
+        {
+            self.set_metadata(metadata);
+        }
+    }
+
+    pub(crate) fn check_range(&self, range: BytesRange) -> Result<()> {
+        if matches!(range, BytesRange::Suffix { size } if size > 0) {
+            self.args
+                .check_range(&self.srv.capability(), range)
+                .map_err(|err| err.with_context("service", self.srv.info().scheme()))?;
+            self.reader.check_range(range)?;
+        }
+        Ok(())
+    }
+
+    async fn stat_content_length(&self, op_stat: OpStat) -> Result<u64> {
+        op_stat
+            .check(&self.srv.capability())
+            .map_err(|err| err.with_context("service", self.srv.info().scheme()))?;
+
+        Ok(self
+            .srv
+            .stat(&self.ctx, self.path(), op_stat)
+            .await?
+            .into_metadata()
+            .content_length())
+    }
+
+    pub(crate) async fn content_length(&self) -> Result<u64> {
+        if let Some(v) = self
+            .args()
+            .content_length_hint()
+            .or_else(|| self.metadata().map(|v| v.content_length()))
+        {
+            return Ok(v);
+        }
+
+        self.stat_content_length(OpStat::from_read(self.args()))
+            .await
+    }
+
+    pub(crate) async fn suffix_content_length(&self) -> Result<Option<u64>> {
+        if let Some(metadata) = self.metadata().filter(|metadata| metadata.is_file()) {
+            return Ok(Some(metadata.content_length()));
+        }
+
+        // A reader can stream a suffix directly when a stat cannot supply its length.
+        let Some(args) = OpStat::for_suffix_length(self.args()) else {
+            return Ok(None);
+        };
+        match self.stat_content_length(args).await {
+            Ok(length) => Ok(Some(length)),
+            Err(err) if err.kind() == ErrorKind::Unsupported => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Open the first range of a suffix read resolved ahead of time, revalidating
+    /// the object size against `RpRead` metadata or re-stating once on
+    /// `RangeNotSatisfied`.
+    pub(crate) async fn open_revalidated_suffix(
+        &self,
+        reval: &mut SuffixRevalidation,
+        plan_first: impl Fn(Range<u64>) -> Option<BytesRange>,
+    ) -> Result<Option<RevalidatedSuffixOpen>> {
+        let mut retried = false;
+        loop {
+            let full_range = reval.resolved_range();
+            let Some(first_range) = plan_first(full_range.clone()) else {
+                return Ok(None);
+            };
+            match self.reader.open(first_range).await {
+                Ok((rp, reader)) => {
+                    if let Some(actual_len) = rp
+                        .metadata()
+                        .filter(|m| m.is_file())
+                        .map(Metadata::content_length)
+                        && actual_len != reval.expected_len
+                    {
+                        drop(reader);
+                        let expected_len = reval.expected_len;
+                        reval.expected_len = actual_len;
+                        if !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Err(Error::new(
+                            ErrorKind::Conflict,
+                            "object size changed while resolving suffix read",
+                        )
+                        .set_temporary()
+                        .with_operation(Operation::Read)
+                        .with_context("service", self.srv.info().scheme())
+                        .with_context("path", &self.path)
+                        .with_context("expected_size", expected_len.to_string())
+                        .with_context("actual_size", actual_len.to_string()));
+                    }
+                    return Ok(Some(RevalidatedSuffixOpen {
+                        full_range,
+                        first_range,
+                        rp,
+                        reader,
+                    }));
+                }
+                Err(err) if err.kind() == ErrorKind::RangeNotSatisfied && !retried => {
+                    let Some(args) = OpStat::for_suffix_length(self.args()) else {
+                        return Err(err);
+                    };
+                    let new_len = match self.stat_content_length(args).await {
+                        Ok(length) => length,
+                        Err(stat_error) if stat_error.kind() == ErrorKind::Unsupported => {
+                            return Err(err);
+                        }
+                        Err(stat_error) => return Err(stat_error),
+                    };
+                    if new_len == reval.expected_len {
+                        return Err(err);
+                    }
+                    retried = true;
+                    reval.expected_len = new_len;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Parse the range into an absolute bounded range.
     pub(crate) async fn parse_into_range(
         &self,
-        range: impl RangeBounds<u64>,
+        range: impl Into<BytesRange>,
     ) -> Result<Range<u64>> {
-        let start = match range.start_bound() {
-            Bound::Included(v) => *v,
-            Bound::Excluded(v) => v + 1,
-            Bound::Unbounded => 0,
-        };
-
-        let end = match range.end_bound() {
-            Bound::Included(v) => v + 1,
-            Bound::Excluded(v) => *v,
-            Bound::Unbounded => {
-                let mut op_stat = OpStat::new();
-
-                if let Some(v) = self.args().version() {
-                    op_stat = op_stat.with_version(v);
-                }
-
-                self.accessor()
-                    .stat(self.path(), op_stat)
-                    .await?
-                    .into_metadata()
-                    .content_length()
+        let range = range.into();
+        let (start, end) = match range {
+            BytesRange::Range { offset, size } => {
+                let end = match size {
+                    Some(size) => offset.checked_add(size).ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::RangeNotSatisfied,
+                            "range end overflow: offset + size exceeds u64::MAX",
+                        )
+                    })?,
+                    None => self.content_length().await?,
+                };
+                (offset, end)
+            }
+            BytesRange::Suffix { size } => {
+                let content_length = self.content_length().await?;
+                (content_length.saturating_sub(size), content_length)
             }
         };
+
+        if start > end {
+            return Err(Error::new(
+                ErrorKind::RangeNotSatisfied,
+                "range starts after the end of the object",
+            )
+            .with_context("offset", start)
+            .with_context("content_length", end));
+        }
 
         Ok(start..end)
     }
 }
 
-/// ReadGenerator is used to generate new readers.
-///
-/// If chunk is None, ReaderGenerator will only return one reader.
-/// Otherwise, ReaderGenerator will return multiple readers, each with size
-/// of chunk.
-///
-/// It's design that we didn't implement the generator as a stream, because
-/// we don't expose the generator to the user. Instead, we use the async method
-/// directly to keep it simple and easy to understand.
-pub struct ReadGenerator {
-    ctx: Arc<ReadContext>,
-
-    offset: u64,
-    size: Option<u64>,
+/// State required to revalidate a suffix range that was resolved via `stat`
+/// before opening the first read request.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SuffixRevalidation {
+    suffix_size: u64,
+    expected_len: u64,
 }
 
-impl ReadGenerator {
-    /// Create a new ReadGenerator.
-    #[inline]
-    pub fn new(ctx: Arc<ReadContext>, offset: u64, size: Option<u64>) -> Self {
-        Self { ctx, offset, size }
-    }
-
-    /// Generate next range to read.
-    fn next_range(&mut self) -> Option<BytesRange> {
-        if self.size == Some(0) {
-            return None;
+impl SuffixRevalidation {
+    pub(crate) fn new(suffix_size: u64, expected_len: u64) -> Self {
+        Self {
+            suffix_size,
+            expected_len,
         }
-
-        let next_offset = self.offset;
-        let next_size = match self.size {
-            // Given size is None, read all data.
-            None => {
-                // Update size to Some(0) to indicate that there is no more data to read.
-                self.size = Some(0);
-                None
-            }
-            Some(remaining) => {
-                // If chunk is set, read data in chunks.
-                let read_size = self
-                    .ctx
-                    .options
-                    .chunk()
-                    .map_or(remaining, |chunk| remaining.min(chunk as u64));
-                // Update (offset, size) before building future.
-                self.offset += read_size;
-                self.size = Some(remaining - read_size);
-                Some(read_size)
-            }
-        };
-
-        Some(BytesRange::new(next_offset, next_size))
     }
 
-    /// Generate next reader.
-    pub async fn next_reader(&mut self) -> Result<Option<oio::Reader>> {
-        let Some(range) = self.next_range() else {
-            return Ok(None);
-        };
-
-        let args = self.ctx.args.clone().with_range(range);
-        let (_, r) = self.ctx.acc.read(&self.ctx.path, args).await?;
-        Ok(Some(r))
+    pub(crate) fn resolved_range(&self) -> Range<u64> {
+        let start = self.expected_len.saturating_sub(self.suffix_size);
+        start..self.expected_len
     }
+}
+
+pub(crate) struct RevalidatedSuffixOpen {
+    pub(crate) full_range: Range<u64>,
+    pub(crate) first_range: BytesRange,
+    pub(crate) rp: RpRead,
+    pub(crate) reader: Box<dyn oio::ReadStreamDyn>,
 }
 
 #[cfg(test)]
@@ -176,55 +306,88 @@ mod tests {
 
     use super::*;
 
+    fn new_read_context(
+        ctx: OperationContext,
+        srv: Servicer,
+        path: &str,
+        options: crate::raw::OpReader,
+    ) -> crate::Result<ReadContext> {
+        new_read_context_with_args(ctx, srv, path, crate::raw::OpRead::new(), options)
+    }
+
+    fn new_read_context_with_args(
+        ctx: OperationContext,
+        srv: Servicer,
+        path: &str,
+        args: crate::raw::OpRead,
+        options: crate::raw::OpReader,
+    ) -> crate::Result<ReadContext> {
+        let reader = srv.read(&ctx, path, args.clone())?;
+        Ok(ReadContext::new(
+            ctx,
+            srv,
+            path.to_string(),
+            args,
+            options,
+            reader,
+        ))
+    }
+
     #[tokio::test]
-    async fn test_next_reader() -> Result<()> {
+    async fn test_parse_into_range_bounded_end_overflow() -> Result<()> {
         let op = Operator::via_iter(services::MEMORY_SCHEME, [])?;
-        op.write(
-            "test",
-            Buffer::from(vec![Bytes::from("Hello"), Bytes::from("World")]),
-        )
-        .await?;
+        op.write("test", Buffer::from(Bytes::new())).await?;
 
-        let acc = op.into_inner();
-        let ctx = Arc::new(ReadContext::new(
-            acc,
-            "test".to_string(),
-            OpRead::new(),
-            OpReader::new().with_chunk(3),
-        ));
-        let mut generator = ReadGenerator::new(ctx, 0, Some(10));
-        let mut readers = vec![];
-        while let Some(r) = generator.next_reader().await? {
-            readers.push(r);
-        }
+        let ctx = op.context().clone();
+        let srv = op.service().clone();
+        let ctx = new_read_context(ctx, srv, "test", OpReader::new())?;
 
-        pretty_assertions::assert_eq!(readers.len(), 4);
+        let result = ctx
+            .parse_into_range(BytesRange::new(u64::MAX, Some(1)))
+            .await;
+        assert!(
+            result.is_err(),
+            "bounded range whose end overflows should return error"
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::RangeNotSatisfied);
         Ok(())
     }
 
     #[tokio::test]
-    async fn test_next_reader_without_size() -> Result<()> {
+    async fn test_parse_into_range_uses_content_length_hint() -> Result<()> {
         let op = Operator::via_iter(services::MEMORY_SCHEME, [])?;
-        op.write(
-            "test",
-            Buffer::from(vec![Bytes::from("Hello"), Bytes::from("World")]),
-        )
-        .await?;
-
-        let acc = op.into_inner();
-        let ctx = Arc::new(ReadContext::new(
-            acc,
-            "test".to_string(),
-            OpRead::new(),
-            OpReader::new().with_chunk(3),
-        ));
-        let mut generator = ReadGenerator::new(ctx, 0, None);
-        let mut readers = vec![];
-        while let Some(r) = generator.next_reader().await? {
-            readers.push(r);
+        let (_, args, options) = options::ReadOptions {
+            content_length_hint: Some(42),
+            ..Default::default()
         }
+        .into();
 
-        pretty_assertions::assert_eq!(readers.len(), 1);
+        let ctx = op.context().clone();
+        let srv = op.service().clone();
+        let ctx = new_read_context_with_args(ctx, srv, "test", args, options)?;
+
+        let range = ctx.parse_into_range(10..).await?;
+
+        pretty_assertions::assert_eq!(range, 10..42);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parse_into_range_suffix_uses_content_length_hint() -> Result<()> {
+        let op = Operator::via_iter(services::MEMORY_SCHEME, [])?;
+        let (_, args, options) = options::ReadOptions {
+            content_length_hint: Some(42),
+            ..Default::default()
+        }
+        .into();
+
+        let ctx = op.context().clone();
+        let srv = op.service().clone();
+        let ctx = new_read_context_with_args(ctx, srv, "test", args, options)?;
+
+        let range = ctx.parse_into_range(BytesRange::suffix(10)).await?;
+
+        pretty_assertions::assert_eq!(range, 32..42);
         Ok(())
     }
 }
