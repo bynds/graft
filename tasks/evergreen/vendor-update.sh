@@ -6,7 +6,10 @@
 #   - a branch vendor-update/<crate>-<version> is made, unless it exists
 #     already (then a pull request is open or was closed on purpose);
 #   - `vendor/vendor.py update` rebases the crate's patches onto the release;
-#   - if that works, the lockfiles are updated and a pull request is opened;
+#   - if that works, the lockfiles are updated and a pull request is opened.
+#     If the release changed none of the crate's sources (vendor/<crate>/src),
+#     it is marked to be merged by GitHub once the required check has passed;
+#     otherwise it waits for a person;
 #   - if a patch conflicts, a draft pull request is opened that only records
 #     the new version, so its checks fail, and says how to finish by hand.
 #
@@ -95,8 +98,16 @@ $(tail -n 40 "$log")
 
   git add -A vendor Cargo.toml Cargo.lock crates/graft/Cargo.toml fuzz/Cargo.lock fuzz/Cargo.toml
   git commit -q -m "chore(vendor): update $crate to $version"
+  # A release that changes no source of the crate needs no person.
+  auto=""
+  if [ "$status" -eq 0 ] && [ -z "$(git diff --name-only HEAD~1 HEAD -- "vendor/$crate/src")" ]; then
+    auto=1
+    body+="
+
+The release changed none of the crate's sources, so this is merged by GitHub when the required check has passed."
+  fi
   if [ -n "$dry_run" ]; then
-    echo "DRY_RUN: would push $branch and open: $title"
+    echo "DRY_RUN: would push $branch and open: $title${auto:+ (to be merged when the check passes)}"
     git --no-pager show --stat --format='%h %s' HEAD | tail -n 8
   else
     git push -q origin "$branch"
@@ -104,6 +115,9 @@ $(tail -n 40 "$log")
     # A pull request opened with the token of a workflow does not start other
     # workflows, so start the checks for the branch here.
     gh workflow run ci.yml --ref "$branch" || echo "::warning::could not start CI for $branch"
+    if [ -n "$auto" ]; then
+      gh pr merge --auto --merge "$branch" || echo "::warning::could not enable auto-merge for $branch"
+    fi
   fi
   git checkout -q "$back"
   echo "::endgroup::"

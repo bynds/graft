@@ -10,6 +10,10 @@
 # If upstream and this repository changed the same lines elsewhere, nothing is
 # opened and the script fails with the list of files, to be merged by hand.
 #
+# The pull request is marked to be merged by GitHub once the required check
+# has passed if upstream changed nothing but documentation and lockfiles
+# (AUTO_MERGE_PATHS below). Anything else, code above all, waits for a person.
+#
 # It only fetches from upstream and only writes to the repository it runs in.
 #
 # environment:
@@ -23,6 +27,9 @@ upstream="${UPSTREAM:-https://github.com/orbitinghail/graft}"
 base="${BASE:-main}"
 dry_run="${DRY_RUN:-}"
 ours=.github/workflows
+# What upstream may change for the merge to need no person: documentation, and
+# the versions of dependencies that were resolved, not which ones are asked for.
+AUTO_MERGE_PATHS='^(docs/|[^/]*\.md$|Cargo\.lock$|fuzz/Cargo\.lock$)'
 
 git fetch -q "$upstream" main
 theirs="$(git rev-parse FETCH_HEAD)"
@@ -38,6 +45,8 @@ fi
 
 commits="$(git log --no-merges --format='- %s' "HEAD..$theirs" | head -n 60)"
 left_out="$(git diff --name-only "HEAD...$theirs" -- "$ours")"
+# Changed by upstream, outside of the workflows and of what merges by itself.
+for_a_person="$(git diff --name-only "HEAD...$theirs" -- . ":!$ours" | grep -Ev "$AUTO_MERGE_PATHS" || true)"
 
 back="$(git symbolic-ref -q --short HEAD || git rev-parse HEAD)"
 git checkout -q -B "$branch"
@@ -69,6 +78,17 @@ Left out, because this repository keeps its own workflows:
 $(printf '%s\n' "$left_out" | sed 's/^/- /')
 "
 fi
+if [ -z "$for_a_person" ]; then
+  body+="
+Upstream changed only documentation and lockfiles, so this is merged by GitHub when the required check has passed.
+"
+else
+  body+="
+Needs a person to read it, because upstream changed more than documentation and lockfiles:
+
+$(printf '%s\n' "$for_a_person" | head -n 40 | sed 's/^/- /')
+"
+fi
 if [ -n "$dry_run" ]; then
   echo "DRY_RUN: would push $branch and open a pull request:"
   printf '%s\n' "$body"
@@ -77,5 +97,8 @@ else
   git push -q origin "$branch"
   gh pr create --base "$base" --head "$branch" --title "Merge upstream main (${theirs:0:12})" --body "$body"
   gh workflow run ci.yml --ref "$branch" || echo "::warning::could not start CI for $branch"
+  if [ -z "$for_a_person" ]; then
+    gh pr merge --auto --merge "$branch" || echo "::warning::could not enable auto-merge for $branch"
+  fi
 fi
 git checkout -q "$back"
