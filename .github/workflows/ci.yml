@@ -794,3 +794,34 @@ jobs:
             target/llvm-cov/html
           if-no-files-found: error
           retention-days: 14
+
+  # The one check that the protection of main requires. It passes if every
+  # job above passed, or was skipped as a duplicate by skip-check. A macOS or
+  # iOS job that never got a runner fails it: ci-retry.yml runs such jobs
+  # again, a few times, and until they have run nothing is merged.
+  required:
+    name: CI result
+    if: always()
+    needs:
+      - skip-check
+      - build
+      - decode-panic-abort
+      - wasm
+      - wasm-tests
+      - browser
+      - fuzz
+      - vendored
+      - macos
+      - android
+      - ios
+      - coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null
