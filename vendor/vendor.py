@@ -260,6 +260,10 @@ def write_series(tree, crate):
     )
 
 
+def plural(count, one, many):
+    return f"{count} {one if count == 1 else many}"
+
+
 def chosen(sources, names):
     for name in names:
         source_of(sources, name)
@@ -281,8 +285,8 @@ def command_check(arguments):
             if len(report) > 50:
                 print(f"  ... and {len(report) - 50} more")
         else:
-            count = len(series_of(crate))
-            print(f"{crate}: ok ({sources[crate]['version']} plus {count} patch{'es' if count != 1 else ''})")
+            count = plural(len(series_of(crate)), "patch", "patches")
+            print(f"{crate}: ok ({sources[crate]['version']} plus {count})")
     if failed:
         print(
             "\nTo keep a change made in vendor/: vendor/vendor.py record <crate> -m <message>\n"
@@ -420,7 +424,7 @@ def command_update(arguments):
             print(f"{crate}: {pin} does not name {old_commit}; update its pin by hand")
     shutil.rmtree(work, ignore_errors=True)
     print(
-        f"{crate}: now {state['version']} with {len(series_of(crate))} patches.\n"
+        f"{crate}: now {state['version']} plus {plural(len(series_of(crate)), 'patch', 'patches')}.\n"
         f"Next: update Cargo.lock (`cargo update -p {crate}` or a build), run the checks that\n"
         f"vendor/README.md lists for {crate}, and review `git diff`."
     )
