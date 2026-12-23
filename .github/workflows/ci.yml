@@ -493,8 +493,9 @@ jobs:
       - name: vendored crates equal upstream plus patches
         run: vendor/vendor.py check
 
-      # The property tests of splinter-rs start a Python server that they
-      # install with uv.
+      # The property tests of splinter-rs start a Python server from PyPI. It
+      # is installed from vendor/hegel-server.lock, pinned by hash, and the
+      # tests then run in a container without network (vendor/test-vendored.sh).
       - name: Install uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -502,6 +503,9 @@ jobs:
           cache-dependency-glob: ""
 
       - name: splinter-rs tests
+        env:
+          VENDOR_SANDBOX: docker
+          VENDOR_SANDBOX_DIR: ${{ runner.temp }}/vendor-sandbox
         run: vendor/test-vendored.sh splinter-rs --features testutil
 
       - name: lsm-tree tests

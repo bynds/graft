@@ -83,13 +83,27 @@ does not know is refused. Then run the crate's own suite on both targets,
 targets `decode_pageset` and `pageset_model` for half an hour each.
 
 **Tests:** `vendor/test-vendored.sh splinter-rs --features testutil` runs the
-crate's own suite. It needs [`uv`](https://docs.astral.sh/uv/) and network
-access: the `hegeltest` tests install a Python server from PyPI into
-`splinter-rs/.hegel`, which git and `vendor.py` ignore. The script fixes the
-date up to which its dependencies are resolved, because the server does not
-start with newer ones; look at that date when `hegeltest` changes. For wasm,
-set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run"` and add `--lib --release
---target wasm32-wasip1`; `uv` is not needed there.
+crate's own suite. The `hegeltest` tests that came with 0.12.2 start a Python
+server (`hegel-core`) from PyPI, which is third-party code that is not part of
+any build. The script therefore does two things:
+
+- It installs the server from [`hegel-server.lock`](hegel-server.lock), where
+  every file is pinned by hash, and points the tests at it
+  (`HEGEL_SERVER_COMMAND`), so they install nothing themselves. The file's
+  header says how to regenerate it; do so when `hegeltest` asks for another
+  server version, and look at what changed.
+- It confines the run: in a [microsandbox](https://microsandbox.dev) virtual
+  machine if `msb` is installed, otherwise in a podman container;
+  `VENDOR_SANDBOX=msb|podman|docker|none` chooses. A first phase with network
+  access downloads the server and the crates; the tests are then built and run
+  without network. Both phases see the repository read-only and work on a
+  copy. CI uses `docker`.
+
+It needs [`uv`](https://docs.astral.sh/uv/) on the host, and network access
+for the first phase. For wasm, set
+`CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run"` and add `--lib --release
+--target wasm32-wasip1`; those tests are left out there, and the run is not
+confined.
 
 **Removed from the vendored copy** (not needed to build, and not required by
 the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,
