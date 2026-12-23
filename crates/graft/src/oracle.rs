@@ -1,5 +1,5 @@
 use crate::core::PageIdx;
-use circular_buffer::CircularBuffer;
+use circular_buffer::FixedCircularBuffer;
 
 pub trait Oracle {
     /// `observe_cache_hit` is called whenever Graft satisfies a page read from
@@ -42,7 +42,7 @@ pub struct LeapOracle {
     /// the last observed read
     last_read: PageIdx,
     /// history of page index deltas ordered from most recent to least recent
-    history: CircularBuffer<32, isize>,
+    history: FixedCircularBuffer<isize, 32>,
     /// the last prediction
     prediction: Vec<PageIdx>,
     /// cache hits since the last prediction

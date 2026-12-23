@@ -119,14 +119,14 @@ impl Databases {
     }
 
     /// A connection that gives up after `timeout`, from now on.
-    fn connection(&self, db: u32, timeout: Option<Duration>) -> Result<&Connection> {
-        let connection = self.open.get(&db).ok_or_else(closed)?;
+    fn connection(&mut self, db: u32, timeout: Option<Duration>) -> Result<&Connection> {
+        let connection = self.open.get_mut(&db).ok_or_else(closed)?;
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let handler = deadline.map(|deadline| move || Instant::now() >= deadline);
         connection
             .progress_handler(TIMEOUT_STEPS, handler)
             .map_err(sql_error)?;
-        Ok(connection)
+        Ok(&*connection)
     }
 
     pub fn close(&mut self, db: u32) -> Result<()> {
@@ -137,7 +137,7 @@ impl Databases {
 
     /// Runs the statement that `query` describes. `values` are its parameters.
     pub fn run(
-        &self,
+        &mut self,
         db: u32,
         query: &Query<'_>,
         values: Bytes,
@@ -159,7 +159,7 @@ impl Databases {
     /// Runs every statement of `sql` from `start` on, without parameters, and
     /// drops their rows. What was done before a failure stays.
     pub fn run_script(
-        &self,
+        &mut self,
         db: u32,
         sql: &str,
         mut start: usize,
