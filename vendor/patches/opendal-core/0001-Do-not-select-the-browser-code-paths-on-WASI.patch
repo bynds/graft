@@ -1,6 +1,15 @@
---- a/opendal-core/Cargo.toml
-+++ b/opendal-core/Cargo.toml
-@@ -22,13 +22,13 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: graft-wasm-experiment <noreply@example.invalid>
+Date: Fri, 18 Dec 2026 06:42:00 +0000
+Subject: [PATCH] Do not select the browser code paths on WASI
+
+From graft commit 76877fef: experiment: build graft for wasm32-wasip1 with an in-memory store and a read-only fs remote
+
+diff --git a/Cargo.toml b/Cargo.toml
+index c97c8eea2ae5a363b068f341c07e03710b33da67..0c84b8f3cae1fb648ca3cded7e59f35a02f2de77 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -22,13 +22,13 @@ exclude = ["/tests/"]
  keywords = ["storage", "fs", "s3", "azblob", "gcs"]
  name = "opendal-core"
  
@@ -21,7 +30,7 @@
  
  [lints.clippy]
  unused_async = "warn"
-@@ -40,6 +40,7 @@
+@@ -40,6 +40,7 @@ all-features = true
  default = ["reqwest-rustls-tls", "executors-tokio"]
  
  # Enable reqwest rustls tls support.
@@ -29,7 +38,7 @@
  reqwest-rustls-tls = ["reqwest/rustls-tls"]
  
  # Enable opendal's blocking support.
-@@ -64,38 +65,34 @@
+@@ -64,38 +65,34 @@ doctest = false
  [dependencies]
  # Required dependencies
  anyhow = { version = "1.0.100", features = ["std"] }
@@ -87,9 +96,11 @@
 -rand = { workspace = true }
 -sha2 = { workspace = true }
 -tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
---- a/opendal-core/src/raw/futures_util.rs
-+++ b/opendal-core/src/raw/futures_util.rs
-@@ -25,16 +25,16 @@
+diff --git a/src/raw/futures_util.rs b/src/raw/futures_util.rs
+index 17134f1e661ca37facac2c1363ec0e8c9f95cd05..d3706945e8e886a46403a99968a3b9a23d9d702b 100644
+--- a/src/raw/futures_util.rs
++++ b/src/raw/futures_util.rs
+@@ -25,16 +25,16 @@ use futures::FutureExt;
  use crate::*;
  
  /// BoxedFuture is the type alias of [`futures::future::BoxFuture`].
@@ -110,7 +121,7 @@
  /// BoxedStaticFuture is the type alias of [`futures::future::LocalBoxFuture`].
  pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
  
-@@ -45,7 +45,7 @@
+@@ -45,7 +45,7 @@ pub type BoxedStaticFuture<T> = futures::future::LocalBoxFuture<'static, T>;
  ///
  /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
  /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
@@ -119,7 +130,7 @@
  pub trait MaybeSend: Send {}
  
  /// MaybeSend is a marker to determine whether a type is `Send` or not.
-@@ -55,12 +55,12 @@
+@@ -55,12 +55,12 @@ pub trait MaybeSend: Send {}
  ///
  /// [`MaybeSend`] is equivalent to `Send` on non-wasm32 target.
  /// And it's empty trait on wasm32 target to indicate that a type is not `Send`.
@@ -135,9 +146,11 @@
  impl<T> MaybeSend for T {}
  
  /// ConcurrentTasks is used to execute tasks concurrently.
---- a/opendal-core/src/raw/http_util/body.rs
-+++ b/opendal-core/src/raw/http_util/body.rs
-@@ -29,9 +29,9 @@
+diff --git a/src/raw/http_util/body.rs b/src/raw/http_util/body.rs
+index f694633db86887bd83baf3e4668df397e688de26..e9c61eb8297a94a18a757340671f0aa0fa2b37e5 100644
+--- a/src/raw/http_util/body.rs
++++ b/src/raw/http_util/body.rs
+@@ -29,9 +29,9 @@ use crate::*;
  /// We implement [`oio::Read`] for the `HttpBody`. Services can use `HttpBody` as
  /// [`Access::Read`].
  pub struct HttpBody {
@@ -149,7 +162,7 @@
      stream: Box<dyn Stream<Item = Result<Buffer>> + Unpin + 'static>,
      size: Option<u64>,
      consumed: u64,
-@@ -49,7 +49,7 @@
+@@ -49,7 +49,7 @@ unsafe impl Sync for HttpBody {}
  
  impl HttpBody {
      /// Create a new `HttpBody` with given stream and optional size.
@@ -158,7 +171,7 @@
      pub fn new<S>(stream: S, size: Option<u64>) -> Self
      where
          S: Stream<Item = Result<Buffer>> + Send + Sync + Unpin + 'static,
-@@ -62,7 +62,7 @@
+@@ -62,7 +62,7 @@ impl HttpBody {
      }
  
      /// Create a new `HttpBody` with given stream and optional size.
@@ -167,7 +180,7 @@
      pub fn new<S>(stream: S, size: Option<u64>) -> Self
      where
          S: Stream<Item = Result<Buffer>> + Unpin + 'static,
-@@ -75,7 +75,7 @@
+@@ -75,7 +75,7 @@ impl HttpBody {
      }
  
      /// Map the inner stream.
@@ -176,7 +189,7 @@
      pub fn map_inner(
          mut self,
          f: impl FnOnce(
-@@ -88,7 +88,7 @@
+@@ -88,7 +88,7 @@ impl HttpBody {
      }
  
      /// Map the inner stream.
@@ -185,14 +198,16 @@
      pub fn map_inner(
          mut self,
          f: impl FnOnce(
---- a/opendal-core/src/raw/http_util/client.rs
-+++ b/opendal-core/src/raw/http_util/client.rs
+diff --git a/src/raw/http_util/client.rs b/src/raw/http_util/client.rs
+index 4c69cb8907e3669d7294c04bd13f23bf334db79f..d21b398eed452e9b175850f7fa8199fa06c1317f 100644
+--- a/src/raw/http_util/client.rs
++++ b/src/raw/http_util/client.rs
 @@ -1,3 +1,4 @@
 +#![cfg_attr(target_os = "wasi", allow(unused_imports))]
  // Licensed to the Apache Software Foundation (ASF) under one
  // or more contributor license agreements.  See the NOTICE file
  // distributed with this work for additional information
-@@ -47,6 +48,7 @@
+@@ -47,6 +48,7 @@ use crate::*;
  /// This is merely a temporary solution because reqsign requires a reqwest client to be passed.
  /// We will remove it after the next major version of reqsign, which will enable users to provide their own client.
  #[allow(dead_code)]
@@ -200,7 +215,7 @@
  pub static GLOBAL_REQWEST_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
  
  /// HttpFetcher is a type erased [`HttpFetch`].
-@@ -70,11 +72,34 @@
+@@ -70,11 +72,34 @@ impl Debug for HttpClient {
  }
  
  impl Default for HttpClient {
@@ -235,7 +250,7 @@
  }
  
  impl HttpClient {
-@@ -141,6 +166,7 @@
+@@ -141,6 +166,7 @@ impl<T: HttpFetchDyn + ?Sized> HttpFetch for Arc<T> {
      }
  }
  
@@ -243,7 +258,7 @@
  impl HttpFetch for reqwest::Client {
      async fn fetch(&self, req: Request<Buffer>) -> Result<Response<HttpBody>> {
          // Uri stores all string alike data in `Bytes` which means
-@@ -160,18 +186,18 @@
+@@ -160,18 +186,18 @@ impl HttpFetch for reqwest::Client {
          let mut req_builder = self.request(parts.method, url).headers(parts.headers);
  
          // Client under wasm doesn't support set version.
@@ -265,7 +280,7 @@
              {
                  req_builder = req_builder.body(reqwest::Body::from(body.to_bytes()))
              }
-@@ -202,7 +228,7 @@
+@@ -202,7 +228,7 @@ impl HttpFetch for reqwest::Client {
              .extension(uri.clone());
  
          // Response builder under wasm doesn't support set version.
@@ -274,7 +289,7 @@
          {
              hr = hr.version(resp.version());
          }
-@@ -229,6 +255,7 @@
+@@ -229,6 +255,7 @@ impl HttpFetch for reqwest::Client {
      }
  }
  
@@ -282,7 +297,7 @@
  #[inline]
  fn is_temporary_error(err: &reqwest::Error) -> bool {
      // error sending request
-@@ -239,8 +266,10 @@
+@@ -239,8 +266,10 @@ fn is_temporary_error(err: &reqwest::Error) -> bool {
      err.is_decode()
  }
  
@@ -293,8 +308,10 @@
  impl http_body::Body for HttpBufferBody {
      type Data = Bytes;
      type Error = Infallible;
---- a/opendal-core/src/raw/http_util/mod.rs
-+++ b/opendal-core/src/raw/http_util/mod.rs
+diff --git a/src/raw/http_util/mod.rs b/src/raw/http_util/mod.rs
+index ae6b1e585999ce89fac6a231a6dbbfe88404abdf..b963b51fa89c083420780872940f9032ee3d591b 100644
+--- a/src/raw/http_util/mod.rs
++++ b/src/raw/http_util/mod.rs
 @@ -25,6 +25,7 @@
  mod client;
  /// temporary client used by several features
@@ -303,9 +320,11 @@
  pub use client::GLOBAL_REQWEST_CLIENT;
  pub use client::HttpClient;
  pub use client::HttpFetch;
---- a/opendal-core/src/raw/time.rs
-+++ b/opendal-core/src/raw/time.rs
-@@ -24,9 +24,9 @@
+diff --git a/src/raw/time.rs b/src/raw/time.rs
+index b43f61a82f741c693c4da2c0c060b2d114945f44..f1a3e3c4dc6de7f14ed49055ba9631ebb31a1226 100644
+--- a/src/raw/time.rs
++++ b/src/raw/time.rs
+@@ -24,9 +24,9 @@ use std::ops::{Add, AddAssign, Sub, SubAssign};
  use std::str::FromStr;
  
  pub use std::time::{Duration, UNIX_EPOCH};
@@ -317,7 +336,7 @@
  pub use web_time::{Instant, SystemTime};
  
  /// An instant in time represented as the number of nanoseconds since the Unix epoch.
-@@ -179,12 +179,12 @@
+@@ -179,12 +179,12 @@ impl From<jiff::Timestamp> for Timestamp {
  
  impl From<Timestamp> for SystemTime {
      fn from(ts: Timestamp) -> Self {
@@ -332,7 +351,7 @@
          {
              use std::time::SystemTime as StdSystemTime;
  
-@@ -199,12 +199,12 @@
+@@ -199,12 +199,12 @@ impl TryFrom<SystemTime> for Timestamp {
  
      fn try_from(t: SystemTime) -> Result<Self> {
          let t = {

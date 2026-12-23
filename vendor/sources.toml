@@ -1,0 +1,49 @@
+# Where each vendored crate comes from. `vendor/vendor.py` reads this file:
+# it rebuilds vendor/<crate> from the upstream sources named here plus the
+# patches in vendor/patches/<crate>/, and CI checks that the result equals
+# what is committed. See vendor/README.md.
+#
+# crates_io   take the release from crates.io, verified against `sha256`
+# git, commit the upstream repository and the commit of this version
+# git_subdir  the crate's directory in that repository (crates without a
+#             crates.io source are copied from there)
+# keep        top-level paths of the crate that are kept; all others are left out
+# from_git    paths copied from the git commit as well: "source = destination",
+#             the source relative to the repository root
+# pins        files in this repository that name `commit` and must change with it
+
+[splinter-rs]
+version = "0.12.1"
+crates_io = true
+sha256 = "ec260c3b3c366b149ba8cc264497b5d03ef38a9efd14923dffd931a641365096"
+git = "https://github.com/orbitinghail/splinter-rs"
+commit = "6930f8d90665b7632da70f231c1bc728f1422c3d"
+keep = ["CHANGELOG.md", "Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src"]
+
+[opendal-core]
+version = "0.55.0"
+crates_io = false
+git = "https://github.com/apache/opendal"
+commit = "06f088d93e38e1150a3f1558f327ec0252446302"
+git_subdir = "core/core"
+keep = ["Cargo.toml", "src"]
+from_git = ["LICENSE = LICENSE", "NOTICE = NOTICE"]
+pins = ["Cargo.toml", "crates/graft/Cargo.toml"]
+
+[fjall]
+version = "3.1.13"
+crates_io = true
+sha256 = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
+git = "https://github.com/fjall-rs/fjall"
+commit = "cfcdce3ef8425c1877e45e9b3ab88ed667132d92"
+keep = ["Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src"]
+from_git = ["tests = tests", "test_fixture = test_fixture"]
+
+[lsm-tree]
+version = "3.1.10"
+crates_io = true
+sha256 = "5498808f4d41cf785079d3ef3f28716f1b4364af1b512f3097bfb651bded1b3e"
+git = "https://github.com/fjall-rs/lsm-tree"
+commit = "9812163ae144213b6bb576a147fda066e7ab4ab1"
+keep = ["Cargo.toml", "LICENSE-APACHE", "LICENSE-MIT", "README.md", "src"]
+from_git = ["tests = tests", "test_fixture = test_fixture"]

@@ -12,3 +12,4 @@
 
 # what the tests of the vendored crates leave behind
 /vendor/*/.test/
+/vendor/__pycache__/

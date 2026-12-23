@@ -487,6 +487,12 @@ jobs:
         with:
           key: vendored
 
+      # Each vendored crate must be exactly its upstream release plus the
+      # patches in vendor/patches/ (see vendor/README.md). Read-only: this
+      # downloads from crates.io and fetches from the upstream repositories.
+      - name: vendored crates equal upstream plus patches
+        run: vendor/vendor.py check
+
       - name: splinter-rs tests
         run: vendor/test-vendored.sh splinter-rs --features testutil
 

@@ -6,8 +6,15 @@ run on `wasm32-wasip1`, in browsers and elsewhere (see
 `Cargo.toml` (and repeated in `fuzz/Cargo.toml`, a separate workspace), so they
 replace the upstream crates on every target, not only on wasm.
 
-Each is kept in two commits, the unmodified upstream sources and then the
-changes, and its `.patch` file has the changes as well.
+Each directory is exactly the upstream sources named in
+[`sources.toml`](sources.toml) with the patches in `patches/<crate>/` applied in
+order. [`vendor.py`](vendor.py) rebuilds a crate from those two, and CI fails if
+the result differs from what is committed (`vendor/vendor.py check`), so a
+change made in `vendor/` by hand has to become a patch: see "Changing and
+updating" below.
+
+Nothing here contacts an upstream project. The tool only downloads releases
+from crates.io and fetches commits from the upstream repositories.
 
 These sources are third-party code: they are not formatted, linted or
 spell-checked with the rest of the repository.
@@ -19,7 +26,7 @@ spell-checked with the rest of the repository.
 | Upstream | <https://github.com/orbitinghail/splinter-rs> |
 | Version | 0.12.1, the crates.io release (upstream commit `6930f8d90665b7632da70f231c1bc728f1422c3d`) |
 | Licence | MIT OR Apache-2.0 (`splinter-rs/LICENSE-MIT`, `splinter-rs/LICENSE-APACHE`) |
-| Modified | Yes: [`splinter-rs.patch`](splinter-rs.patch) |
+| Modified | Yes: [`patches/splinter-rs/`](patches/splinter-rs) |
 
 **Why:** 0.12.1 has two problems for Graft. It does not compile on 32-bit
 targets: its bitmap partition stores bits in `u64` words, which `bitvec`
@@ -66,9 +73,8 @@ reads, and refuses to decode the bitmap with `DecodeErr::Unsupported`. A page
 set fetched from a remote is capped at about 7.4 million pages on every
 target, so no commit can hold one.
 
-**Updating:** replace the directory with the new release without the files
-listed below, commit that, then apply the patch in a second commit. Most of it
-is the validation in `from_bytes`, which has to follow any change of the
+**Updating:** `vendor/vendor.py update splinter-rs <version>`. Most of the
+series is the validation in `from_bytes`, which has to follow any change of the
 encoding: a representation that the encoder starts to write and the validation
 does not know is refused. Then run the crate's own suite on both targets,
 `splinter_xcheck` (part of `crates/graft-wasm-smoke/run-smoke.sh`), and the fuzz
@@ -90,7 +96,7 @@ the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,
 | Upstream | <https://github.com/apache/opendal>, directory `core/core` |
 | Version | 0.55.0 at git revision `06f088d93e38e1150a3f1558f327ec0252446302` |
 | Licence | Apache-2.0 (`opendal-core/LICENSE`, `opendal-core/NOTICE`, copied from the root of the upstream repository) |
-| Modified | Yes: [`opendal-core.patch`](opendal-core.patch) |
+| Modified | Yes: [`patches/opendal-core/`](patches/opendal-core) |
 
 **Why:** `opendal-core` selects its browser code paths (JavaScript timers,
 `fetch`-based HTTP, futures that are not `Send`) with
@@ -105,8 +111,8 @@ Nothing changes on any other target.
 **Updating:** the other `opendal` crates (`opendal`, the layers and
 services) come from the same git revision, pinned with `rev` in the root
 `Cargo.toml` and in `crates/graft/Cargo.toml`. To move to a newer OpenDAL,
-change both pins, replace this directory with the new `core/core`, commit that,
-and apply the patch again in a second commit. Search the new sources for
+run `vendor/vendor.py update opendal-core <version> --commit <sha>`, which
+changes both pins as well. Search the new sources for
 `wasm32`: each `cfg` that means a browser needs the same change. Graft has two
 services of its own that implement OpenDAL's raw traits, `remote/wasi_fs.rs` and
 `remote/s3.rs`, so run `tasks/wasm/test` and the tests of `packages/graft-web`.
@@ -119,7 +125,7 @@ services of its own that implement OpenDAL's raw traits, `remote/wasi_fs.rs` and
 | Version | 3.1.13, the crates.io release | 3.1.10, the crates.io release |
 | Commit | `cfcdce3ef8425c1877e45e9b3ab88ed667132d92` | `9812163ae144213b6bb576a147fda066e7ab4ab1` |
 | Licence | MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE` in each directory) | the same |
-| Modified | Yes: [`fjall.patch`](fjall.patch) | Yes: [`lsm-tree.patch`](lsm-tree.patch) |
+| Modified | Yes: [`patches/fjall/`](patches/fjall) | Yes: [`patches/lsm-tree/`](patches/lsm-tree) |
 
 `tests/` and `test_fixture/` are not in the releases. They come from the
 commits above, whose `src/` equals that of the releases.
@@ -182,31 +188,53 @@ continue the store of the other.
 **Tests:** `vendor/test-vendored.sh fjall --all-features --lib --tests` and the
 same for `lsm-tree`.
 
-**Updating:** replace the directory with the new release, add `tests/` and
-`test_fixture/` from its commit, commit that, then apply the patch in a second
-commit. fjall pins a range of lsm-tree versions, so update both. Run the two
+**Updating:** `vendor/vendor.py update fjall <version>` and the same for
+`lsm-tree`. fjall pins a range of lsm-tree versions, so update both. Run the two
 suites, `tasks/wasm/store-diff`, `tasks/wasm/crash.mjs`, and `npm test` in
 `packages/graft-web`, which counts the files that a new store creates and
 simulates power loss. A browser gives a store only the WASI functions in
 `packages/graft-web/src/wasi.ts`; a new one shows up there as a module that does
 not start.
 
-## Regenerating the patches
+## Changing and updating
 
-Each `.patch` file is the diff between the unmodified upstream files and the
-files kept here. Files that upstream does not have are not in it: for fjall
-that is `tests/interrupted_creation.rs`. After changing a vendored source, regenerate them:
+`vendor.py` needs Python 3.11 or later, git and network access.
+
+**Check** that every directory is upstream plus its patches (CI does):
 
 ```sh
-mkdir /tmp/upstream
-cargo fetch
-for crate in splinter-rs-0.12.1 fjall-3.1.13 lsm-tree-3.1.10; do
-  curl -fsSL "https://static.crates.io/crates/${crate%-*}/$crate.crate" | tar xz -C /tmp/upstream
-  mv "/tmp/upstream/$crate" "/tmp/upstream/${crate%-*}"
-done
-cp -r ~/.cargo/git/checkouts/opendal-*/06f088d/core/core /tmp/upstream/opendal-core
-vendor/regen-patches.sh /tmp/upstream
+vendor/vendor.py check
 ```
 
-To check a patch, apply it to the unmodified crate (`patch -p1` in a directory
-that holds the upstream crate) and compare the result with the directory here.
+**Change a vendored source:** edit the files in `vendor/<crate>`, then turn
+the edit into a new patch at the end of that crate's series:
+
+```sh
+vendor/vendor.py record fjall -m "What the change does"
+```
+
+To throw an edit away instead, `vendor/vendor.py rebuild fjall`. To change or
+reorder existing patches, edit the files in `patches/<crate>/` (they are `git
+format-patch` output) and rebuild.
+
+**Move to a new upstream version:**
+
+```sh
+vendor/vendor.py outdated              # what crates.io has that is newer
+vendor/vendor.py update fjall 3.1.14   # opendal-core also needs --commit <sha>
+```
+
+`update` fetches the new release, rebases the patch series onto it, and on
+success rewrites `vendor/<crate>`, the patches and `sources.toml` (for
+opendal-core also the `rev` pins in the two `Cargo.toml` files). When a patch
+conflicts it stops, names the directory where the rebase is waiting, and is
+continued with `vendor/vendor.py update <crate> --resume <dir>` once the
+conflict is resolved there. After an update, run the checks listed above
+under that crate's "Updating".
+
+What `sources.toml` records for each crate: the version, the checksum of the
+crates.io release, the upstream commit, which top-level paths are kept (the
+rest of a release, such as benches, examples and CI configuration, is left
+out), and which paths are taken from the upstream repository because the
+release does not contain them (`tests/` and `test_fixture/` of fjall and
+lsm-tree, the licence files of opendal-core).
