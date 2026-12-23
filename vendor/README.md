@@ -135,8 +135,8 @@ crates of their own, which Graft uses only natively.
 **Updating:** the other `opendal` crates (`opendal`, the layers, services,
 HTTP client and executor) come from the same git revision, pinned with `rev` in
 the root `Cargo.toml` and in `crates/graft/Cargo.toml`. To move to a newer OpenDAL,
-run `vendor/vendor.py update opendal-core <version> --commit <sha>`, which
-changes both pins as well. Search the new sources for
+run `vendor/vendor.py update opendal-core <version>`, which takes the commit
+of the release tag and changes both pins as well. Search the new sources for
 `wasm32`: each `cfg` that means a browser needs the same change. Graft has two
 services of its own that implement OpenDAL's raw traits, `remote/wasi_fs.rs` and
 `remote/s3.rs`, so run `tasks/wasm/test` and the tests of `packages/graft-web`.
@@ -248,7 +248,7 @@ format-patch` output) and rebuild.
 
 ```sh
 vendor/vendor.py outdated              # what crates.io has that is newer
-vendor/vendor.py update fjall 3.1.14   # opendal-core also needs --commit <sha>
+vendor/vendor.py update fjall 3.1.14
 ```
 
 `update` fetches the new release, rebases the patch series onto it, and on
@@ -260,6 +260,14 @@ conflict is resolved there. If the new version has another layout, change `keep`
 `from_git` or `git_subdir` in `sources.toml` first: the current version is still
 built from the committed entry. After an update, run the checks listed above
 under that crate's "Updating".
+
+**Automatically:** every Monday `.github/workflows/vendor-update.yml` runs
+`tasks/evergreen/vendor-update.sh`, which does the above for each crate that
+`outdated` lists and opens a pull request in this repository: a normal one if
+the patches rebased cleanly, a draft that only records the new version (so its
+check fails) and says how to finish if a patch conflicts. It skips an update
+whose branch exists, so closing such a pull request without deleting its
+branch declines that version. The run has a dry-run input for trying it out.
 
 What `sources.toml` records for each crate: the version, the checksum of the
 crates.io release, the upstream commit, which top-level paths are kept (the

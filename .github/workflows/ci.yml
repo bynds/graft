@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  # Started by the workflows that open update pull requests: a pull request
+  # opened with a workflow's token does not start this one by itself.
+  workflow_dispatch:
   push:
     branches: ["main", "wasm/**"]
   pull_request:
