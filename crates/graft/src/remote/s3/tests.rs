@@ -275,6 +275,23 @@ async fn objects_round_trip() {
     assert_eq!(op.read("a/b").await.unwrap().to_vec(), b"hello");
 }
 
+/// A segment that ends before the requested range does is invalid data.
+#[tokio::test]
+async fn a_segment_range_past_the_end_is_invalid() {
+    let store = FakeS3::new();
+    let remote = remote(&store);
+    let sid = SegmentId::random();
+    remote.put_segment(&sid, ["abcdef".into()]).await.unwrap();
+    assert_eq!(remote.get_segment_range(&sid, 2..6).await.unwrap(), "cdef");
+    for range in [0..10, 4..7, 6..7, 8..10] {
+        let result = remote.get_segment_range(&sid, range.clone()).await;
+        let err = result.expect_err("the range is not there");
+        assert!(err.is_invalid_data(), "{range:?}: {err}");
+    }
+    let missing = remote.get_segment_range(&SegmentId::random(), 0..1).await;
+    assert!(missing.unwrap_err().is_not_found());
+}
+
 /// A read asks for bounded parts, and stops when one is short.
 #[tokio::test]
 async fn large_objects_are_read_in_parts() {
@@ -306,10 +323,15 @@ async fn large_objects_are_read_in_parts() {
         Arc::new(|_| Ok(credentials("token-1"))),
     )
     .unwrap();
-    let (_, mut reader) = service.read("exact", OpRead::new()).await.unwrap();
+    let object = service
+        .read(&OperationContext::new(), "exact", OpRead::new())
+        .unwrap();
+    let (_, mut reader) = oio::Read::open(&object, BytesRange::new(0, None))
+        .await
+        .unwrap();
     let mut parts = Vec::new();
     loop {
-        let part = oio::Read::read(&mut reader).await.unwrap();
+        let part = oio::ReadStream::read(&mut reader).await.unwrap();
         if part.is_empty() {
             break;
         }
@@ -331,10 +353,9 @@ async fn a_writer_is_used_once() {
     assert_eq!(op.read("object").await.unwrap().to_vec(), b"one two");
 
     let service = S3Service::new(&config(), store, Arc::new(|_| Ok(credentials("token-1"))));
-    let (_, mut writer) = service
+    let mut writer = service
         .unwrap()
-        .write("object", OpWrite::new())
-        .await
+        .write(&OperationContext::new(), "object", OpWrite::new())
         .unwrap();
     oio::Write::abort(&mut writer).await.unwrap();
     assert!(oio::Write::write(&mut writer, "x".into()).await.is_err());
@@ -589,13 +610,13 @@ async fn wrong_responses_are_refused() {
     let host = Arc::new(Fixed(Mutex::default()));
     let provider = Arc::new(|_| Ok(credentials("token")));
     let service = S3Service::new(&config(), host.clone(), provider).unwrap();
-    let read = async |response: HttpResponse, range: opendal::raw::BytesRange| {
+    let read = async |response: HttpResponse, range: BytesRange| {
         *host.0.lock() = response;
-        let args = OpRead::new().with_range(range);
-        let (_, mut reader) = service.read("object", args).await?;
-        oio::Read::read(&mut reader).await
+        let object = service.read(&OperationContext::new(), "object", OpRead::new())?;
+        let (_, mut reader) = oio::Read::open(&object, range).await?;
+        oio::ReadStream::read(&mut reader).await
     };
-    let range = |offset, size| opendal::raw::BytesRange::new(offset, Some(size));
+    let range = |offset, size| BytesRange::new(offset, Some(size));
     // more than was asked for, or from the wrong place
     assert!(read(answer(206, "abcde"), range(0, 4)).await.is_err());
     assert!(read(answer(200, "abcde"), range(0, 4)).await.is_err());
@@ -616,7 +637,9 @@ async fn wrong_responses_are_refused() {
 
     let stat = async |response| {
         *host.0.lock() = response;
-        service.stat("object", OpStat::new()).await
+        service
+            .stat(&OperationContext::new(), "object", OpStat::new())
+            .await
     };
     assert!(
         stat(HttpResponse { status: 200, ..Default::default() })
@@ -726,10 +749,14 @@ async fn keys_that_a_url_parser_would_change_are_refused() {
         Arc::new(|_| Ok(credentials("token-1"))),
     )
     .unwrap();
+    let ctx = OperationContext::new();
     for key in ["", "/a", "a//b", "a/../b", ".", "a/"] {
-        assert!(service.stat(key, OpStat::new()).await.is_err(), "{key}");
-        assert!(service.read(key, OpRead::new()).await.is_err(), "{key}");
-        assert!(service.write(key, OpWrite::new()).await.is_err(), "{key}");
+        assert!(
+            service.stat(&ctx, key, OpStat::new()).await.is_err(),
+            "{key}"
+        );
+        assert!(service.read(&ctx, key, OpRead::new()).is_err(), "{key}");
+        assert!(service.write(&ctx, key, OpWrite::new()).is_err(), "{key}");
     }
     assert!(op.delete("a").await.is_err() && op.list("").await.is_err());
 }
