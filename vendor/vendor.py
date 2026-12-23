@@ -21,6 +21,9 @@ with the patches in vendor/patches/<crate>/ applied in order.
         the refreshed patches and sources.toml. If a patch conflicts, the
         work directory is kept; resolve it there with `git rebase` and run
         `vendor/vendor.py update <crate> --resume <dir>`.
+        If the new version has another layout, change `keep`, `from_git` or
+        `git_subdir` in sources.toml first: the current version is still
+        built from the committed entry.
 
     vendor/vendor.py outdated
         List crates for which crates.io has a newer release.
@@ -86,6 +89,18 @@ def git(cwd, *args, check=True, capture=False):
 def load_sources():
     with open(SOURCES, "rb") as file:
         return tomllib.load(file)
+
+
+def committed_source(crate, source):
+    """The entry of a crate as committed. `update` rebuilds the current version
+    from it, so that a changed layout (`keep`, `from_git`, `git_subdir`) can be
+    written into sources.toml for the new version before the update."""
+    shown = git(REPO, "show", f"HEAD:{SOURCES.relative_to(REPO).as_posix()}", check=False, capture=True)
+    if shown.returncode != 0:
+        return source
+    committed = tomllib.loads(shown.stdout).get(crate, source)
+    # An update that is not committed yet: its entry is the current one.
+    return committed if committed["version"] == source["version"] else source
 
 
 def source_of(sources, crate):
@@ -380,7 +395,7 @@ def command_update(arguments):
         # git has the blobs a three-way merge of the patches starts from.
         old_work = work / "old"
         old_work.mkdir()
-        old_tree, _, _ = pristine(crate, source, old_work)
+        old_tree, _, _ = pristine(crate, committed_source(crate, source), old_work)
         new_work = work / "new"
         new_work.mkdir()
         new_tree, digest, commit = pristine(
