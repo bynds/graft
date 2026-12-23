@@ -236,16 +236,22 @@ fn http_client() -> reqwest::Result<reqwest::Client> {
 /// certificate store, which a minimal container does not have, and on Android
 /// an initialization with a Java context, which an extension of `SQLite`
 /// cannot do.
+///
+/// The key exchange offered first is X25519MLKEM768, a hybrid of X25519 and
+/// the post-quantum ML-KEM-768: traffic that someone records today stays
+/// secret even if X25519 is broken later, as long as the store supports the
+/// group too. With a store that does not, the connection uses a classical
+/// group, as before. This needs the aws-lc-rs provider; ring has no ML-KEM.
+///
+/// A program that has installed a provider of its own
+/// (`CryptoProvider::install_default`) keeps it, and with it that provider's
+/// choice of key exchange.
 #[cfg(not(target_family = "wasm"))]
 fn tls_config() -> rustls::ClientConfig {
-    use rustls::crypto::{CryptoProvider, ring};
-    // rustls deprecates the ring provider because it has no post-quantum key
-    // exchange. It stays for the reasons above; moving to aws-lc-rs is a
-    // decision about every platform Graft is built for.
-    #[allow(deprecated)]
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
     let provider = CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(ring::default_provider()));
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -2270,6 +2276,27 @@ mod tests {
         };
         let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
         remote.put_commit(&commit).await.unwrap();
+    }
+
+    /// The key exchange offered first is the post-quantum hybrid, and a
+    /// classical group is still offered for stores without it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn tls_prefers_a_post_quantum_key_exchange() {
+        use rustls::NamedGroup;
+        let config = tls_config();
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
     }
 
     /// The TLS configuration has a type that reqwest recognises, and works

@@ -51,7 +51,10 @@ reqwest = { version = "0.13.4", default-features = false, features = ["hickory-d
 rs_merkle = "1.4"
 toml = "0.8"
 rusqlite = "0.41.1"
-rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs, not ring: it is the provider with post-quantum key exchange
+# (X25519MLKEM768), which `prefer-post-quantum` offers first. At least the
+# release that fixed the advisories of 2026.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = "1.0.228"
 serde_json = "1.0.149"
 sha2 = "0.10.9"
