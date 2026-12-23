@@ -1,0 +1,8 @@
+# cargo-deny: known security advisories for the locked dependencies.
+# Run by .github/workflows/advisories.yml. Only the advisories check is used.
+[graph]
+all-features = true
+
+[advisories]
+# Each entry needs the advisory's id and the reason it does not apply here.
+ignore = []

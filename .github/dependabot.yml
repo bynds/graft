@@ -4,8 +4,9 @@
 #
 # A release is proposed only once it is a week old (`cooldown`), which keeps
 # out a release that is withdrawn or found to be compromised in its first
-# days. .github/workflows/dependabot-auto-merge.yml merges patch and minor
-# updates when the required check passes.
+# days. Nothing of Dependabot is merged without a review:
+# .github/workflows/dependabot-review.yml asks for one on every pull request
+# (tasks/evergreen/README.md).
 version: 2
 updates:
   - package-ecosystem: cargo

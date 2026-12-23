@@ -3,23 +3,29 @@
 Three things follow other projects automatically. All of them write only to
 this repository; none opens anything in another project.
 
-| What | How | When it merges by itself |
+| What | How | Merged |
 |---|---|---|
-| Ordinary dependencies | Dependabot (`.github/dependabot.yml`), a week after a release | patch and minor updates |
-| Vendored crates (`vendor/`) | `vendor-update.sh`, weekly | the release changed none of the crate's sources |
-| Upstream Graft | `upstream-sync.sh`, weekly | upstream changed only documentation and lockfiles |
+| Ordinary dependencies | Dependabot (`.github/dependabot.yml`), a week after a release | after a review |
+| Vendored crates (`vendor/`) | `vendor-update.sh`, weekly | after a review |
+| Upstream Graft | `upstream-sync.sh`, weekly | by itself if upstream changed only text and pictures, otherwise after a review |
 
-"By itself" means that the pull request is marked for GitHub's auto-merge,
-and GitHub merges it once the required check of `main`, **CI result**, has
-passed. `ci-retry.yml` runs jobs again that failed only because no runner took
-them.
+Anything that changes code that is built or run is reviewed before it is
+merged, however small the version step: a compromised release usually looks
+like an ordinary patch release.
+
+Merging is always done by GitHub's auto-merge, once the required check of
+`main`, **CI result**, has passed. `ci-retry.yml` runs jobs again that failed
+only because no runner took them.
+
+`advisories.yml` checks the locked Rust dependencies against the RustSec
+advisory database every day. It is not part of the required check; a failed
+run is the signal that a dependency has a known problem.
 
 ## The label `needs-agent`
 
-Every other pull request of the three kinds gets the label `needs-agent`: a
-major update, a vendored update that changes sources or whose patches
-conflict, an upstream merge that changes code, and any of them whose checks
-really failed.
+A pull request that needs a review gets the label `needs-agent`: every one
+of Dependabot and of the vendored crate update, an upstream merge that changes
+more than text and pictures, and any of them whose checks really failed.
 
 The label starts a review by Claude, run as a cloud session of the
 repository owner's account and configured there, not in this repository: the

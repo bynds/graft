@@ -11,7 +11,7 @@
 # opened and the script fails with the list of files, to be merged by hand.
 #
 # The pull request is marked to be merged by GitHub once the required check
-# has passed if upstream changed nothing but documentation and lockfiles
+# has passed if upstream changed nothing but text and pictures
 # (AUTO_MERGE_PATHS below). Anything else, code above all, gets the label
 # `needs-agent`, which asks for a review (tasks/evergreen/README.md).
 #
@@ -28,9 +28,10 @@ upstream="${UPSTREAM:-https://github.com/orbitinghail/graft}"
 base="${BASE:-main}"
 dry_run="${DRY_RUN:-}"
 ours=.github/workflows
-# What upstream may change for the merge to need no person: documentation, and
-# the versions of dependencies that were resolved, not which ones are asked for.
-AUTO_MERGE_PATHS='^(docs/|[^/]*\.md$|Cargo\.lock$|fuzz/Cargo\.lock$)'
+# What upstream may change for the merge to need no review: text and pictures.
+# Not lockfiles or manifests, which decide what code is built, and not the
+# documentation site's own code or dependencies.
+AUTO_MERGE_PATHS='\.(md|mdx|txt|png|jpg|jpeg|gif|svg|webp)$'
 
 git fetch -q "$upstream" main
 theirs="$(git rev-parse FETCH_HEAD)"
@@ -81,11 +82,11 @@ $(printf '%s\n' "$left_out" | sed 's/^/- /')
 fi
 if [ -z "$for_a_person" ]; then
   body+="
-Upstream changed only documentation and lockfiles, so this is merged by GitHub when the required check has passed.
+Upstream changed only text and pictures, so this is merged by GitHub when the required check has passed.
 "
 else
   body+="
-Needs a review, because upstream changed more than documentation and lockfiles:
+Needs a review, because upstream changed more than text and pictures:
 
 $(printf '%s\n' "$for_a_person" | head -n 40 | sed 's/^/- /')
 "
