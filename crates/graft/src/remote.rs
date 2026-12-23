@@ -239,6 +239,10 @@ fn http_client() -> reqwest::Result<reqwest::Client> {
 #[cfg(not(target_family = "wasm"))]
 fn tls_config() -> rustls::ClientConfig {
     use rustls::crypto::{CryptoProvider, ring};
+    // rustls deprecates the ring provider because it has no post-quantum key
+    // exchange. It stays for the reasons above; moving to aws-lc-rs is a
+    // decision about every platform Graft is built for.
+    #[allow(deprecated)]
     let provider = CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(ring::default_provider()));
