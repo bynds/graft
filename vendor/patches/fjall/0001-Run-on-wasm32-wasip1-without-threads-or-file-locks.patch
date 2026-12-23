@@ -1,5 +1,14 @@
---- a/fjall/Cargo.toml
-+++ b/fjall/Cargo.toml
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:06:26 +0000
+Subject: [PATCH] Run on wasm32-wasip1 without threads or file locks
+
+From graft commit d6ca94b8: feat(vendor): run fjall and lsm-tree on wasm32-wasip1
+
+diff --git a/Cargo.toml b/Cargo.toml
+index b9061befafdb9991ec2f4ba286e8967d56ea0936..a7d8ca417011f7dddcadf209b4e4fc922f5121f9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
 @@ -7,7 +7,9 @@
  #
  # If you are reading this file be aware that the original Cargo.toml
@@ -11,7 +20,7 @@
  
  [package]
  edition = "2021"
-@@ -24,7 +26,7 @@
+@@ -24,7 +26,7 @@ include = [
  autolib = false
  autobins = false
  autoexamples = false
@@ -20,7 +29,7 @@
  autobenches = false
  description = "Log-structured, embeddable key-value storage engine"
  homepage = "https://github.com/fjall-rs/fjall"
-@@ -102,3 +104,9 @@
+@@ -102,3 +104,9 @@ version = "0.10.0"
  
  [dev-dependencies.test-log]
  version = "0.2.18"
@@ -30,9 +39,11 @@
 +[lints.rust.warnings]
 +level = "allow"
 +priority = -1
---- a/fjall/src/batch/mod.rs
-+++ b/fjall/src/batch/mod.rs
-@@ -178,6 +178,7 @@
+diff --git a/src/batch/mod.rs b/src/batch/mod.rs
+index 1bba5efa74718361f4354259fa6bdc544bc21f17..54c875a530c5c28430eb21d305376617ec64d021 100644
+--- a/src/batch/mod.rs
++++ b/src/batch/mod.rs
+@@ -178,6 +178,7 @@ impl WriteBatch {
              let memtable_size = keyspace.tree.active_memtable().size();
              keyspace.check_memtable_rotate(memtable_size);
              keyspace.local_backpressure();
@@ -40,9 +51,11 @@
          }
  
          Ok(())
---- a/fjall/src/builder.rs
-+++ b/fjall/src/builder.rs
-@@ -90,6 +90,20 @@
+diff --git a/src/builder.rs b/src/builder.rs
+index a804e74f969b91311267a0ddf23426c00dda87ea..fc3a46e041d72a9c469209b072ccf385d049bdd1 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -90,6 +90,20 @@ impl<O: Openable> Builder<O> {
          self
      }
  
@@ -63,9 +76,11 @@
      /// Sets the upper limit for cached file descriptors.
      ///
      /// # Note
---- a/fjall/src/compaction/worker.rs
-+++ b/fjall/src/compaction/worker.rs
-@@ -46,6 +46,7 @@
+diff --git a/src/compaction/worker.rs b/src/compaction/worker.rs
+index 33b121cfaec95047c0deb980b011a94ee1ba19af..faa04b9c5eb6622274625f3b47feae4a3f353f57 100644
+--- a/src/compaction/worker.rs
++++ b/src/compaction/worker.rs
+@@ -46,6 +46,7 @@ pub fn run(
  
      // NOTE: Throttle a bit to avoid a storm of compaction choice attempts
      // (in case of write throttling)
@@ -73,9 +88,11 @@
      std::thread::sleep(std::time::Duration::from_millis(1));
  
      #[expect(clippy::cast_possible_truncation)]
---- a/fjall/src/db.rs
-+++ b/fjall/src/db.rs
-@@ -60,6 +60,33 @@
+diff --git a/src/db.rs b/src/db.rs
+index a5530a04b7d235bb01ac1ecb48a5702f133bd806..fa3a9474e38f4b295593e17679a2053573d8edea 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -60,6 +60,33 @@ pub struct DatabaseInner {
      pub(crate) lock_file: LockedFileGuard,
  }
  
@@ -109,51 +126,24 @@
  impl Drop for DatabaseInner {
      fn drop(&mut self) {
          log::debug!("Dropping database");
-@@ -843,6 +870,25 @@
+@@ -843,6 +870,16 @@ impl Database {
              &db.active_thread_counter,
          )?;
  
 +        if db.config.inline_maintenance {
-+            // No workers: run work queued by recovery (flushes, compactions) now.
-+            //
-+            // A failure poisons the database, as the failure of a worker
-+            // does, and does not fail the recovery: what is stored can still
-+            // be read, and the work is queued again by the next recovery.
-+            // Failing here would keep a database that is out of space, or has
-+            // one damaged table, from ever being opened again.
-+            if let Err(e) = crate::worker_pool::run_pending_inline(
++            // No workers: run work queued by recovery (flushes, compactions) now
++            crate::worker_pool::run_pending_inline(
 +                &db.worker_pool.rx,
 +                &db.worker_pool.sender,
 +                &db.supervisor,
 +                &db.stats,
-+            ) {
-+                log::error!("Inline maintenance failed during recovery: {e:?}");
-+                db.is_poisoned.poison();
-+            }
++            )?;
 +        }
 +
          log::trace!("Database recovery successful");
  
          Ok(db)
-@@ -856,12 +902,25 @@
- 
-         let lock_file = LockedFileGuard::create_new(&config.path.join(LOCK_FILE))?;
- 
-+        // With the lock held: someone may have created the database since
-+        // the caller looked for the marker. What follows is for the remains
-+        // of a creation that was interrupted, and would take a database
-+        // whose journal happens to be empty for one, although its keyspaces
-+        // exist.
-+        if config.path.join(VERSION_MARKER).try_exists()? {
-+            return Err(crate::Error::Io(std::io::Error::new(
-+                std::io::ErrorKind::AlreadyExists,
-+                "the database exists already",
-+            )));
-+        }
-+
-         let journal_folder_path = &config.path;
-         let keyspaces_folder_path = config.path.join(KEYSPACES_FOLDER);
- 
+@@ -862,6 +899,7 @@ impl Database {
          std::fs::create_dir_all(&keyspaces_folder_path)?;
  
          let active_journal_path = journal_folder_path.join("0.jnl");
@@ -161,7 +151,7 @@
          let journal = Journal::create_new(&active_journal_path)?.with_compression(
              config.journal_compression_type,
              config.journal_compression_threshold,
-@@ -869,9 +928,16 @@
+@@ -869,9 +907,16 @@ impl Database {
          let journal = Arc::new(journal);
  
          // NOTE: Lastly, fsync version marker, which contains the version
@@ -179,9 +169,11 @@
  
          // IMPORTANT: fsync folders on Unix
          fsync_directory(&keyspaces_folder_path)?;
---- a/fjall/src/db_config.rs
-+++ b/fjall/src/db_config.rs
-@@ -41,6 +41,10 @@
+diff --git a/src/db_config.rs b/src/db_config.rs
+index 0ea7222014fb3555fcbdae5220fd055f8742d9b3..ec1708119f90816fe658c214d470c0c4fc5039b3 100644
+--- a/src/db_config.rs
++++ b/src/db_config.rs
+@@ -41,6 +41,10 @@ pub struct Config {
      /// Number of concurrent worker threads
      pub(crate) worker_threads: usize,
  
@@ -192,7 +184,7 @@
      pub(crate) journal_compression_type: CompressionType,
  
      pub(crate) journal_compression_threshold: usize,
-@@ -53,9 +57,12 @@
+@@ -53,9 +57,12 @@ pub struct Config {
  const DEFAULT_CPU_CORES: usize = 4;
  
  fn get_open_file_limit() -> usize {
@@ -206,7 +198,7 @@
      #[cfg(target_os = "windows")]
      return 400;
  
-@@ -66,8 +73,15 @@
+@@ -66,8 +73,15 @@ fn get_open_file_limit() -> usize {
  impl Config {
      /// Creates a new configuration
      pub fn new(path: &Path) -> Self {
@@ -224,7 +216,7 @@
  
          Self {
              path: absolute_path(path),
-@@ -76,6 +90,7 @@
+@@ -76,6 +90,7 @@ impl Config {
              max_write_buffer_size_in_bytes: None,
              max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
              worker_threads,
@@ -232,9 +224,11 @@
              // journal_recovery_mode: RecoveryMode::default(),
              manual_journal_persist: false,
  
---- a/fjall/src/file.rs
-+++ b/fjall/src/file.rs
-@@ -23,7 +23,26 @@
+diff --git a/src/file.rs b/src/file.rs
+index 0a6ccbccb175cce6909841bd39e82d2aa42d3e00..2fdab1c90765bf3e0b2508c309e34379e10619db 100644
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -23,7 +23,26 @@ pub fn fsync_directory<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
  
      debug_assert!(file.metadata()?.is_dir());
  
@@ -262,125 +256,11 @@
          log::error!("Failed to fsync directory at {}: {e:?}", path.display());
      })
  }
---- a/fjall/src/journal/entry.rs
-+++ b/fjall/src/journal/entry.rs
-@@ -187,14 +187,28 @@
- 
-                 let value = match compression {
-                     CompressionType::None => {
--                        debug_assert_eq!(value_len, on_disk_value_len);
--                        Slice::from_reader(reader, on_disk_value_len as usize)?
-+                        // Damage, which the checksum of the batch would
-+                        // report as well. Not an assertion: this is input.
-+                        if value_len != on_disk_value_len {
-+                            return Err(crate::Error::Io(std::io::Error::new(
-+                                std::io::ErrorKind::InvalidData,
-+                                "journal item has two different lengths",
-+                            )));
-+                        }
-+                        read_value(reader, on_disk_value_len as usize)?
-                     }
- 
-                     #[cfg(feature = "lz4")]
-                     CompressionType::Lz4 => {
--                        let compressed_value =
--                            Slice::from_reader(reader, on_disk_value_len as usize)?;
-+                        let compressed_value = read_value(reader, on_disk_value_len as usize)?;
-+
-+                        // LZ4 cannot make a block more than 255 times smaller,
-+                        // so a larger claim is damage, and must not decide how
-+                        // much is allocated.
-+                        if u64::from(value_len) > u64::from(on_disk_value_len) * 255 + 64 {
-+                            log::error!("Decompressed size is impossible for the compressed size");
-+                            return Err(crate::Error::Decompress(CompressionType::Lz4));
-+                        }
- 
-                         #[warn(unsafe_code)]
-                         let mut value = unsafe { Slice::builder_unzeroed(value_len as usize) };
-@@ -243,12 +257,80 @@
-     }
- }
- 
-+/// Reads a value of `len` bytes.
-+///
-+/// The length comes from the file, and is covered by a checksum only at the
-+/// end of its batch. A damaged one must not decide how much is allocated: a
-+/// length of some GiB aborts a 32-bit process, which for a WebAssembly module
-+/// is the end of it, on every start. So a long value is read as far as there
-+/// are bytes for it.
-+fn read_value<R: Read>(reader: &mut R, len: usize) -> std::io::Result<Slice> {
-+    const AT_ONCE: usize = 1 << 20;
-+
-+    if len <= AT_ONCE {
-+        return Slice::from_reader(reader, len);
-+    }
-+
-+    let mut bytes = Vec::with_capacity(AT_ONCE);
-+    let read = reader.by_ref().take(len as u64).read_to_end(&mut bytes)?;
-+    if read != len {
-+        return Err(std::io::ErrorKind::UnexpectedEof.into());
-+    }
-+    Ok(Slice::from(bytes))
-+}
-+
- #[cfg(test)]
- mod tests {
-     use super::*;
-     use test_log::test;
- 
-     #[test]
-+    fn test_damaged_value_length_is_eof() {
-+        let item = Entry::Item {
-+            keyspace_id: 0,
-+            key: vec![1, 2, 3].into(),
-+            value: vec![7; 100].into(),
-+            value_type: ValueType::Value,
-+            compression: CompressionType::None,
-+        };
-+        let mut data = item.encode_into_vec();
-+        // tag, value type, compression, keyspace, key length, value length
-+        let on_disk_len = 1 + 1 + 1 + 8 + 2 + 4;
-+        for len in [u32::MAX, 1 << 31, (1 << 20) + 1, 101] {
-+            // only the length on disk, which contradicts the other one
-+            data[on_disk_len..on_disk_len + 4].copy_from_slice(&len.to_le_bytes());
-+            match Entry::decode_from(&mut &data[..]) {
-+                Err(crate::Error::Io(e)) => {
-+                    assert_eq!(std::io::ErrorKind::InvalidData, e.kind());
-+                }
-+                _ => panic!("should throw InvalidData"),
-+            }
-+            // both lengths
-+            data[on_disk_len - 4..on_disk_len].copy_from_slice(&len.to_le_bytes());
-+            match Entry::decode_from(&mut &data[..]) {
-+                Err(crate::Error::Io(e)) => {
-+                    assert_eq!(std::io::ErrorKind::UnexpectedEof, e.kind());
-+                }
-+                _ => panic!("should throw UnexpectedEof"),
-+            }
-+        }
-+    }
-+
-+    #[test]
-+    fn test_long_value_roundtrip() -> crate::Result<()> {
-+        let item = Entry::Item {
-+            keyspace_id: 5,
-+            key: vec![1, 2, 3].into(),
-+            value: (0..3_000_000u32).map(|i| i as u8).collect::<Vec<_>>().into(),
-+            value_type: ValueType::Value,
-+            compression: CompressionType::None,
-+        };
-+        let data = item.encode_into_vec();
-+        assert_eq!(item, Entry::decode_from(&mut &data[..])?);
-+        Ok(())
-+    }
-+
-+    #[test]
-     fn test_serialize_and_deserialize_success() -> crate::Result<()> {
-         let item = Entry::Item {
-             keyspace_id: 0,
---- a/fjall/src/journal/writer.rs
-+++ b/fjall/src/journal/writer.rs
-@@ -16,8 +16,14 @@
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index 9cac11c523575de1aa835707169d83fb10687384..e1069744f733d326568c34476aecef99c7dee57a 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -16,8 +16,14 @@ use std::{
  };
  
  // TODO: this should be a database configuration
@@ -395,9 +275,11 @@
  pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
  
  pub struct Writer {
---- a/fjall/src/keyspace/mod.rs
-+++ b/fjall/src/keyspace/mod.rs
-@@ -88,6 +88,9 @@
+diff --git a/src/keyspace/mod.rs b/src/keyspace/mod.rs
+index d4efecbe95f27a43794ad71ff95d728bd7da459c..3d742cec7a3e1060abd2d164e746dbbe0c893e23 100644
+--- a/src/keyspace/mod.rs
++++ b/src/keyspace/mod.rs
+@@ -88,6 +88,9 @@ pub struct KeyspaceInner {
  
      pub(crate) worker_messager: flume::Sender<WorkerMessage>,
  
@@ -407,7 +289,7 @@
      #[expect(unused)]
      lock_file: LockedFileGuard,
  }
-@@ -315,6 +318,7 @@
+@@ -315,6 +318,7 @@ impl Keyspace {
              config,
              supervisor: db.supervisor.clone(),
              worker_messager: db.worker_pool.sender.clone(),
@@ -415,7 +297,7 @@
              is_deleted: AtomicBool::default(),
              is_poisoned: db.is_poisoned.clone(),
              lock_file: db.lock_file.clone(),
-@@ -353,6 +357,7 @@
+@@ -353,6 +357,7 @@ impl Keyspace {
          Ok(Self(Arc::new(KeyspaceInner {
              supervisor: db.supervisor.clone(),
              worker_messager: db.worker_pool.sender.clone(),
@@ -423,7 +305,7 @@
              id: keyspace_id,
              name,
              config,
-@@ -712,6 +717,12 @@
+@@ -712,6 +717,12 @@ impl Keyspace {
      #[doc(hidden)]
      pub fn rotate_memtable_and_wait(&self) -> crate::Result<()> {
          if self.rotate_memtable()? {
@@ -436,7 +318,7 @@
              self.supervisor.flush_manager.wait_for_empty();
  
              while self.tree.sealed_memtable_count() > 0 {
-@@ -721,6 +732,21 @@
+@@ -721,6 +732,21 @@ impl Keyspace {
          Ok(())
      }
  
@@ -458,7 +340,7 @@
      #[doc(hidden)]
      pub fn rotate_memtable(&self) -> crate::Result<bool> {
          log::trace!("acquiring journal lock");
-@@ -798,6 +824,12 @@
+@@ -798,6 +824,12 @@ impl Keyspace {
      }
  
      pub(crate) fn local_backpressure(&self) -> bool {
@@ -471,7 +353,7 @@
          let mut throttled = false;
  
          let l0_run_count = self.tree.l0_run_count();
-@@ -839,9 +871,17 @@
+@@ -839,9 +871,17 @@ impl Keyspace {
          }
      }
  
@@ -489,9 +371,11 @@
      }
  
      #[doc(hidden)]
---- a/fjall/src/lib.rs
-+++ b/fjall/src/lib.rs
-@@ -169,6 +169,9 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index cca66a5ff90183423fabf1eaec0e8b0cc4f8031b..7196e1289f8642bfeaeff7815461ca1c63a45139 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -169,6 +169,9 @@ pub use tx::optimistic::{
  };
  
  #[doc(hidden)]
@@ -501,9 +385,11 @@
  pub use lsm_tree::{AbstractTree, AnyTree, Error as LsmError, TreeType};
  
  pub use lsm_tree::{
---- a/fjall/src/locked_file.rs
-+++ b/fjall/src/locked_file.rs
-@@ -8,8 +8,10 @@
+diff --git a/src/locked_file.rs b/src/locked_file.rs
+index 34bcafafedbbb932818a9aaa5e5a6fd6a847af3c..c62d4b6e251e017a568afa413f61260b3199ce55 100644
+--- a/src/locked_file.rs
++++ b/src/locked_file.rs
+@@ -8,8 +8,10 @@ use std::{
      sync::Arc,
  };
  
@@ -514,7 +400,7 @@
  impl Drop for LockedFileGuardInner {
      fn drop(&mut self) {
          log::debug!("Unlocking database lock");
-@@ -27,6 +29,7 @@
+@@ -27,6 +29,7 @@ impl Drop for LockedFileGuardInner {
  #[expect(unused)]
  pub struct LockedFileGuard(Arc<LockedFileGuardInner>);
  
@@ -522,7 +408,7 @@
  impl LockedFileGuard {
      pub fn create_new(path: &Path) -> crate::Result<Self> {
          log::debug!("Acquiring database lock at {}", path.display());
-@@ -81,12 +84,150 @@
+@@ -81,11 +84,147 @@ impl LockedFileGuard {
      }
  }
  
@@ -623,7 +509,7 @@
      use super::LockedFileGuard;
      use std::fs::File;
  
-     #[test]
++    #[test]
 +    fn second_guard_is_refused_until_the_first_is_dropped() -> crate::Result<()> {
 +        let dir = tempfile::tempdir()?;
 +        let path = dir.path().join("lock");
@@ -649,9 +535,7 @@
 +    #[cfg(target_os = "wasi")]
 +    #[test]
 +    fn stale_owner_is_refused_until_removed() -> crate::Result<()> {
-+        // WASI has no temporary directory of its own: `tempdir()` panics.
-+        // The host has to preopen this one.
-+        let dir = tempfile::tempdir_in("/tmp")?;
++        let dir = tempfile::tempdir()?;
 +        let path = dir.path().join("lock");
 +
 +        // an instance that ends without running destructors
@@ -669,13 +553,14 @@
 +        Ok(())
 +    }
 +
-+    #[test]
+     #[test]
      fn create_new_acquires_lock_when_file_already_exists() -> crate::Result<()> {
          let dir = tempfile::tempdir()?;
-         let path = dir.path().join("lock");
---- a/fjall/src/worker_pool.rs
-+++ b/fjall/src/worker_pool.rs
-@@ -173,6 +173,65 @@
+diff --git a/src/worker_pool.rs b/src/worker_pool.rs
+index 4a2245eb09f23f26735a7b4d87ca8d71765ff9c2..1e0ebfe327a7da99a09e6dc7191395d6c0f846a0 100644
+--- a/src/worker_pool.rs
++++ b/src/worker_pool.rs
+@@ -173,6 +173,65 @@ fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
  
      log::trace!("Worker #{} got message: {item:?}", ctx.worker_id);
  
@@ -741,7 +626,7 @@
      match item {
          WorkerMessage::Close => {
              return Ok(true);
-@@ -309,6 +368,182 @@
+@@ -309,6 +368,125 @@ mod tests {
          Ok(())
      }
  
@@ -864,63 +749,66 @@
 +        Ok(())
 +    }
 +
-+    /// The same failure while the database is opened must not keep it from
-+    /// opening: what is in it can still be read, as with workers, whose
-+    /// failures do not fail `open` either. Without this, a store that is out
-+    /// of space, or has one damaged table, could never be opened again.
-+    #[cfg(unix)]
-+    #[test]
-+    fn inline_maintenance_failure_in_recovery_poisons_database() -> crate::Result<()> {
-+        let folder = tempfile::tempdir()?;
-+        // Tables that are due for a compaction, which recovery queues. The
-+        // compaction is left undone: there are no workers.
-+        let keyspace = {
-+            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
-+            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
-+            for key in ["a", "b", "c", "d", "e", "f"] {
-+                ks.insert(key, key)?;
-+                assert!(ks.rotate_memtable()?);
-+                let lock = ks.tree.get_flush_lock();
-+                lsm_tree::AbstractTree::flush(&ks.tree, &lock, 0)?;
-+            }
-+            ks.path().to_path_buf()
-+        };
-+        // A flush ends with a new version file; make that impossible.
-+        let latest = std::fs::read_dir(&keyspace)?
-+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix('v')?.parse().ok())
-+            .max()
-+            .unwrap_or(0_u64);
-+        let blocked: Vec<_> = (1..4).map(|n| keyspace.join(format!("v{}", latest + n))).collect();
-+        for path in &blocked {
-+            std::fs::create_dir(path)?;
-+        }
-+
-+        let open = || {
-+            Database::builder(&folder)
-+                .worker_threads_unchecked(0)
-+                .inline_maintenance(true)
-+                .open()
-+        };
-+        {
-+            let db = open()?;
-+            let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
-+            assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
-+            assert!(db.is_poisoned.is_poisoned());
-+        }
-+
-+        // Once the reason is gone, the next start does the work.
-+        for path in &blocked {
-+            std::fs::remove_dir(path)?;
-+        }
-+        let db = open()?;
-+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
-+        assert!(!db.is_poisoned.is_poisoned());
-+        assert_eq!(0, ks.tree.sealed_memtable_count());
-+        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
-+        ks.insert("b", "b")?;
-+        Ok(())
-+    }
-+
      /// Every worker that is actually spawned holds exactly one slot.
      #[test]
      fn claim_and_spawn_claims_one_slot_per_worker() {
+diff --git a/tests/interrupted_creation.rs b/tests/interrupted_creation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8c833e4ba560dc96e4101c9e98676122468975a
+--- /dev/null
++++ b/tests/interrupted_creation.rs
+@@ -0,0 +1,54 @@
++use fjall::{Database, KeyspaceCreateOptions};
++use std::fs::{create_dir_all, exists, read, write, File};
++use test_log::test;
++
++fn works(path: &std::path::Path) -> fjall::Result<()> {
++    for _ in 0..2 {
++        let db = Database::builder(path).open()?;
++        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        ks.insert("a", "a")?;
++        assert_eq!(b"a", &*ks.get("a")?.expect("should exist"));
++    }
++    Ok(())
++}
++
++/// Whatever part of a new database exists when its creation is interrupted,
++/// it can be created again.
++#[test]
++fn interrupted_creation_is_repeated() -> fjall::Result<()> {
++    // only the lock file
++    let folder = tempfile::tempdir()?;
++    File::create(folder.path().join("lock"))?;
++    works(folder.path())?;
++
++    // a journal, with and without its preallocation
++    for size in [0, 64 * 1_024 * 1_024] {
++        let folder = tempfile::tempdir()?;
++        create_dir_all(folder.path().join("keyspaces"))?;
++        File::create(folder.path().join("0.jnl"))?.set_len(size)?;
++        works(folder.path())?;
++    }
++
++    // a version marker that was not finished
++    let folder = tempfile::tempdir()?;
++    write(folder.path().join("version.tmp"), "FJ")?;
++    works(folder.path())?;
++    assert!(!exists(folder.path().join("version.tmp"))?);
++
++    Ok(())
++}
++
++/// A journal that holds data is never replaced.
++#[test]
++fn journal_with_data_is_kept() -> fjall::Result<()> {
++    let folder = tempfile::tempdir()?;
++    works(folder.path())?;
++    std::fs::remove_file(folder.path().join("version"))?;
++
++    let journal = folder.path().join("0.jnl");
++    let before = read(&journal)?;
++    assert!(Database::builder(folder.path()).open().is_err());
++    assert_eq!(before, read(&journal)?);
++
++    Ok(())
++}

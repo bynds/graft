@@ -99,12 +99,12 @@ unused_lifetimes = "warn"
 # that depends on `graft` and builds it for wasm must repeat them.
 
 # splinter-rs 0.12.1 only builds on 64-bit targets, and panics on malformed
-# input. This vendored copy (vendor/splinter-rs.patch) supports 32-bit targets
+# input. This vendored copy (vendor/patches/splinter-rs/) supports 32-bit targets
 # and validates a set when it is decoded. The encoding is identical.
 [patch.crates-io]
 splinter-rs = { path = "vendor/splinter-rs" }
 # fjall and lsm-tree with support for wasm32-wasip1, which has no threads and
-# no file locks (vendor/fjall.patch, vendor/lsm-tree.patch). vendor/README.md
+# no file locks (vendor/patches/fjall/, vendor/patches/lsm-tree/). vendor/README.md
 # lists the few fixes that apply on every target; the file formats are
 # unchanged.
 fjall = { path = "vendor/fjall" }
@@ -113,6 +113,6 @@ lsm-tree = { path = "vendor/lsm-tree" }
 # opendal-core keys its browser-only code on `target_arch = "wasm32"`, which
 # also matches WASI. This copy restricts those cfgs to
 # `all(target_arch = "wasm32", target_os = "unknown")`
-# (vendor/opendal-core.patch). Identical on every other target.
+# (vendor/patches/opendal-core/). Identical on every other target.
 [patch."https://github.com/apache/opendal"]
 opendal-core = { path = "vendor/opendal-core" }

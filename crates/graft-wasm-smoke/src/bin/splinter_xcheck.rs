@@ -1,5 +1,5 @@
 //! Cross-architecture check of the vendored `splinter-rs` (the 32-bit
-//! support in `vendor/splinter-rs.patch`). Prints, for several deterministic
+//! support in `vendor/patches/splinter-rs/`). Prints, for several deterministic
 //! sets, the length and BLAKE3 of the encoded splinter and whether decoding
 //! it yields exactly the input. Run natively (64-bit) and under node:wasi
 //! (32-bit) and diff the output: the encodings must be byte-identical.

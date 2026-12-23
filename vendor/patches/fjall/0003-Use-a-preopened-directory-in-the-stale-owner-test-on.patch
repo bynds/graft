@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:17:57 +0000
+Subject: [PATCH] Use a preopened directory in the stale owner test on WASI
+
+From graft commit 0227a062: test: make the checks that the review found hollow check something
+
+diff --git a/src/locked_file.rs b/src/locked_file.rs
+index c62d4b6e251e017a568afa413f61260b3199ce55..c2aaafb872dd386a335e3a8e535d0f34aabd1be0 100644
+--- a/src/locked_file.rs
++++ b/src/locked_file.rs
+@@ -207,7 +207,9 @@ mod tests {
+     #[cfg(target_os = "wasi")]
+     #[test]
+     fn stale_owner_is_refused_until_removed() -> crate::Result<()> {
+-        let dir = tempfile::tempdir()?;
++        // WASI has no temporary directory of its own: `tempdir()` panics.
++        // The host has to preopen this one.
++        let dir = tempfile::tempdir_in("/tmp")?;
+         let path = dir.path().join("lock");
+ 
+         // an instance that ends without running destructors

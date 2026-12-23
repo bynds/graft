@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: bynds <4720155+bynds@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 08:21:07 -0800
+Subject: [PATCH] Remove targets whose sources are not vendored
+
+From graft commit 333949d8: chore(vendor): pin opendal, document and trim the vendored crates
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 58ae763e81ccd5b86d8d046a8d70667b72a29622..9f0a481110c5a09799fe2ffe801d7f25f4a36a20 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,7 +7,9 @@
+ #
+ # If you are reading this file be aware that the original Cargo.toml
+ # will likely look very different (and much more reasonable).
+-# See Cargo.toml.orig for the original contents.
++#
++# Vendored copy (see ../README.md): the example and bench targets were
++# removed together with their sources.
+ 
+ [package]
+ edition = "2024"
+@@ -47,20 +49,6 @@ testutil = [
+ name = "splinter_rs"
+ path = "src/lib.rs"
+ 
+-[[example]]
+-name = "zerocopy"
+-path = "examples/zerocopy.rs"
+-
+-[[bench]]
+-name = "count_bench"
+-path = "benches/count_bench.rs"
+-harness = false
+-
+-[[bench]]
+-name = "op_bench"
+-path = "benches/op_bench.rs"
+-harness = false
+-
+ [dependencies.assert_matches]
+ version = "1.5.0"
+ 
+diff --git a/src/level.rs b/src/level.rs
+index 95d806bc737f528d682c3133b8482c92f95c3a37..8b5ef7973366ff09886dd1104173030f20a1bc7f 100644
+--- a/src/level.rs
++++ b/src/level.rs
+@@ -79,7 +79,18 @@ pub trait Level: Sized + Clone + Copy {
+     const BITS: usize;
+     /// Number of values this level can hold. On targets where `usize` is
+     /// narrower than `BITS + 1` bits (wasm32: `High::BITS == 32`) the exact
+-    /// value does not fit, so it saturates at `usize::MAX`.
++    /// value, 2^32, does not fit, so it saturates at `usize::MAX` (2^32 - 1).
++    ///
++    /// LIMIT on such targets: a top-level set is correct only while it holds
++    /// at most 2^32 - 2 values. With 2^32 - 1 values its cardinality equals
++    /// this saturated constant, so optimizing it turns it into `Full`, a
++    /// different set; a `Full` top-level partition iterates `0..u32::MAX`
++    /// and so omits `u32::MAX`; and the cardinality of all 2^32 values
++    /// overflows `usize`. Separately, optimizing a top-level set of about 2^30
++    /// or more values overflows the size estimates (`cardinality * 4 + 5`), which
++    /// panics where overflow is checked. Lower levels (16 and 8 bits) are
++    /// exact. 64-bit targets are unaffected: there this constant is 2^32
++    /// as upstream.
+     const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
+         usize::MAX
+     } else {

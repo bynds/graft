@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: graft-wasm-experiment <noreply@example.invalid>
+Date: Fri, 18 Dec 2026 06:42:00 +0000
+Subject: [PATCH] Build on 32-bit targets
+
+From graft commit 76877fef: experiment: build graft for wasm32-wasip1 with an in-memory store and a read-only fs remote
+
+diff --git a/src/codec/encoder.rs b/src/codec/encoder.rs
+index e9ae20d762becc04342e9e0470d890a8b0070150..6773686ec974b8547716e73ffc7ed850f456bd6b 100644
+--- a/src/codec/encoder.rs
++++ b/src/codec/encoder.rs
+@@ -62,7 +62,7 @@ impl<B: BufMut> Encoder<B> {
+     }
+ 
+     /// Encode a Bitmap partition into the buffer.
+-    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<u64, Lsb0>) {
++    pub(crate) fn put_bitmap_partition(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
+         self.put_bitmap_raw(bitmap);
+     }
+ 
+@@ -131,10 +131,13 @@ impl<B: BufMut> Encoder<B> {
+         self.put_slice(L::ValueUnaligned::from(v).as_bytes());
+     }
+ 
+-    fn put_bitmap_raw(&mut self, bitmap: &BitBox<u64, Lsb0>) {
++    fn put_bitmap_raw(&mut self, bitmap: &BitBox<crate::partition::bitmap::BitmapWord, Lsb0>) {
+         let raw = bitmap.as_raw_slice();
+         static_assertions::assert_cfg!(target_endian = "little");
++        #[cfg(target_pointer_width = "64")]
+         let raw: &[zerocopy::U64<zerocopy::LittleEndian>] = transmute_ref!(raw);
++        #[cfg(not(target_pointer_width = "64"))]
++        let raw: &[zerocopy::U32<zerocopy::LittleEndian>] = transmute_ref!(raw);
+         self.put_slice(raw.as_bytes());
+     }
+ 
+diff --git a/src/level.rs b/src/level.rs
+index 247c222fa526014e4209d3346a319cca24c969b7..95d806bc737f528d682c3133b8482c92f95c3a37 100644
+--- a/src/level.rs
++++ b/src/level.rs
+@@ -77,7 +77,14 @@ pub trait Level: Sized + Clone + Copy {
+         + Copy;
+ 
+     const BITS: usize;
+-    const MAX_LEN: usize = 1 << Self::BITS;
++    /// Number of values this level can hold. On targets where `usize` is
++    /// narrower than `BITS + 1` bits (wasm32: `High::BITS == 32`) the exact
++    /// value does not fit, so it saturates at `usize::MAX`.
++    const MAX_LEN: usize = if Self::BITS >= usize::BITS as usize {
++        usize::MAX
++    } else {
++        1 << Self::BITS
++    };
+     const ALLOW_TREE: bool = Self::BITS > 8;
+ }
+ 
+diff --git a/src/partition/bitmap.rs b/src/partition/bitmap.rs
+index 5a9c5ed1308cd7c5c7b51f076e9778408f629c47..5cfeaaf7ed85e0704c1ec2e43e96da5a976ec0bb 100644
+--- a/src/partition/bitmap.rs
++++ b/src/partition/bitmap.rs
+@@ -25,9 +25,18 @@ use crate::{
+     util::RangeExt,
+ };
+ 
++/// Storage word of the in-memory bitmap. `bitvec` only implements `BitStore`
++/// for `u64` on 64-bit targets, so 32-bit targets (wasm32) use `u32`. Bits are
++/// `Lsb0` in both, and on little-endian targets the in-memory bytes are
++/// identical, so the encoded format does not change.
++#[cfg(target_pointer_width = "64")]
++pub(crate) type BitmapWord = u64;
++#[cfg(not(target_pointer_width = "64"))]
++pub(crate) type BitmapWord = u32;
++
+ #[derive(Clone, Eq)]
+ pub struct BitmapPartition<L: Level> {
+-    bitmap: BitBox<u64, Lsb0>,
++    bitmap: BitBox<BitmapWord, Lsb0>,
+     cardinality: usize,
+     _marker: std::marker::PhantomData<L>,
+ }
+@@ -46,7 +55,7 @@ impl<L: Level> BitmapPartition<L> {
+     }
+ 
+     #[inline]
+-    pub(crate) fn as_bitbox(&self) -> &BitBox<u64, Lsb0> {
++    pub(crate) fn as_bitbox(&self) -> &BitBox<BitmapWord, Lsb0> {
+         &self.bitmap
+     }
+ 
+@@ -63,7 +72,7 @@ impl<L: Level> BitmapPartition<L> {
+ 
+     /// iterate over the unique segments in the bitmap along with their
+     /// corresponding bitslice
+-    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<u64, Lsb0>)> {
++    pub(crate) fn iter_segments(&self) -> impl Iterator<Item = (Segment, &BitSlice<BitmapWord, Lsb0>)> {
+         let chunks = self.bitmap.chunks_exact(Self::SEGMENT_SIZE);
+         assert!(
+             chunks.remainder().is_empty(),
+@@ -77,7 +86,7 @@ impl<L: Level> BitmapPartition<L> {
+ impl<L: Level> Default for BitmapPartition<L> {
+     fn default() -> Self {
+         Self {
+-            bitmap: bitbox![u64, Lsb0; 0; L::MAX_LEN],
++            bitmap: bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN],
+             cardinality: 0,
+             _marker: std::marker::PhantomData,
+         }
+@@ -108,7 +117,7 @@ impl<L: Level> Encodable for BitmapPartition<L> {
+ 
+ impl<L: Level> FromIterator<L::Value> for BitmapPartition<L> {
+     fn from_iter<I: IntoIterator<Item = L::Value>>(iter: I) -> Self {
+-        let mut bitmap = bitbox![u64, Lsb0; 0; L::MAX_LEN];
++        let mut bitmap = bitbox![BitmapWord, Lsb0; 0; L::MAX_LEN];
+         for v in iter {
+             bitmap.set(v.as_(), true);
+         }
+diff --git a/src/splinter.rs b/src/splinter.rs
+index 70345c31665707de5099b09ee8b127fd25837158..d69867a18dd9de42ce3450f197dd1e70aed4f85a 100644
+--- a/src/splinter.rs
++++ b/src/splinter.rs
+@@ -55,6 +55,7 @@ use crate::{
+ #[derive(Clone, PartialEq, Eq, Default, Debug)]
+ pub struct Splinter(Partition<High>);
+ 
++#[cfg(target_pointer_width = "64")]
+ static_assertions::const_assert_eq!(std::mem::size_of::<Splinter>(), 40);
+ 
+ impl Splinter {
