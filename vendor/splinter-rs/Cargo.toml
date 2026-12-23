@@ -15,7 +15,7 @@
 edition = "2024"
 rust-version = "1.87"
 name = "splinter-rs"
-version = "0.12.1"
+version = "0.12.2"
 authors = ["orbitinghail <hello@orbitinghail.dev>"]
 build = false
 autolib = false
@@ -104,6 +104,10 @@ version = "=1.28.1"
 
 [dev-dependencies.roaring]
 version = "=0.11.3"
+
+# Needs Unix sockets and a server process, which wasm32-wasip1 does not have.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies.hegeltest]
+version = "0.1.15"
 
 [lints.clippy]
 disallowed_methods = "deny"

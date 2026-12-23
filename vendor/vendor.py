@@ -50,7 +50,7 @@ SOURCES = VENDOR / "sources.toml"
 PATCHES = VENDOR / "patches"
 USER_AGENT = "graft-vendor-tool"
 # Left behind by the crates' test suites; ignored by git and by `check`.
-IGNORED = {".test"}
+IGNORED = {".test", ".hegel"}
 GIT_IDENTITY = [
     "-c", "user.name=vendor",
     "-c", "user.email=vendor@localhost",
@@ -181,6 +181,10 @@ def series_of(crate):
 
 def start_repo(tree, message):
     git(tree, "init", "-q")
+    # Also for the `git rebase --continue` that is run by hand after a conflict:
+    # git refuses to commit without an identity.
+    for key, _, value in (setting.partition("=") for setting in GIT_IDENTITY[1::2]):
+        git(tree, "config", key, value)
     git(tree, "add", "-A", "-f")
     git(tree, "commit", "-q", "--allow-empty", "-m", message)
 
@@ -241,7 +245,8 @@ def export(tree, destination):
             shutil.rmtree(child) if child.is_dir() and not child.is_symlink() else child.unlink()
     destination.mkdir(parents=True, exist_ok=True)
     for child in tree.iterdir():
-        if child.name == ".git":
+        # `record` exports from vendor/<crate>, where test suites leave files.
+        if child.name in IGNORED or child.name == ".git":
             continue
         target = destination / child.name
         shutil.copytree(child, target, symlinks=True) if child.is_dir() else shutil.copy2(child, target)
@@ -359,6 +364,12 @@ def command_update(arguments):
             raise Failure(f"{work} holds an update of {state['crate']}, not {crate}")
         if any((tree / ".git" / name).exists() for name in ("rebase-merge", "rebase-apply")):
             raise Failure(f"a patch is still being applied in {tree}: finish with `git rebase --continue`")
+        # After `git rebase --abort` the series is on the old release again.
+        if git(tree, "merge-base", "--is-ancestor", "new-upstream", "HEAD", check=False).returncode != 0:
+            raise Failure(f"the series in {tree} is not on {state['version']}: "
+                          "run `git rebase --onto new-upstream old-upstream series` there")
+        if git(tree, "status", "--porcelain", capture=True).stdout.strip():
+            raise Failure(f"{tree} has changes that are not committed, so no patch would contain them")
     else:
         if not arguments.version:
             raise Failure("update needs a version (or --resume <dir>)")

@@ -1,0 +1,353 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Tue, 22 Dec 2026 19:20:14 -0800
+Subject: [PATCH] Run the Hegel tests only where they can run
+
+They talk over a Unix socket to a server process that they start, and
+hegeltest does not compile for wasm32-wasip1, which has neither. Every other
+test still runs there.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 470c678d511edefa11ea3feb60ffc2785d6ba64f..6e53a1bd1133424dcb73f571b9709e303853ecdf 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -99,15 +99,16 @@ features = ["range-set-blaze"]
+ version = "0.8"
+ features = ["derive"]
+ 
+-[dev-dependencies.hegeltest]
+-version = "0.1.15"
+-
+ [dev-dependencies.lz4]
+ version = "=1.28.1"
+ 
+ [dev-dependencies.roaring]
+ version = "=0.11.3"
+ 
++# Needs Unix sockets and a server process, which wasm32-wasip1 does not have.
++[target.'cfg(not(target_family = "wasm"))'.dev-dependencies.hegeltest]
++version = "0.1.15"
++
+ [lints.clippy]
+ disallowed_methods = "deny"
+ doc-markdown = "warn"
+diff --git a/src/partition/bitmap.rs b/src/partition/bitmap.rs
+index 5106e24b4a1188dda92f37bd96953f76d8a4e1fc..89f66d700b088577b9a292b9ed00dbcaeabb11c0 100644
+--- a/src/partition/bitmap.rs
++++ b/src/partition/bitmap.rs
+@@ -426,9 +426,11 @@ impl<L: Level> Extend<L::Value> for BitmapPartition<L> {
+ }
+ 
+ #[cfg(test)]
++#[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+ mod test {
+     use std::collections::{BTreeSet, HashSet};
+ 
++    #[cfg(not(target_family = "wasm"))]
+     use hegel::generators;
+     use itertools::Itertools;
+     use proptest::proptest;
+@@ -567,6 +569,7 @@ mod test {
+         }
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_bitmap_low_matches_model(tc: hegel::TestCase) {
+         let values = tc.draw(
+@@ -603,6 +606,7 @@ mod test {
+         assert_eq!(partition.select(expected.len() as u64), None);
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_bitmap_low_range_ops_match_model(tc: hegel::TestCase) {
+         let values = tc.draw(
+@@ -634,6 +638,7 @@ mod test {
+         assert_eq!(partition.cardinality(), after.len() as u64);
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_bitmap_low_cut_matches_model(tc: hegel::TestCase) {
+         let lhs_values = tc.draw(
+@@ -670,6 +675,7 @@ mod test {
+         assert_eq!(lhs.cardinality(), expected_remaining.len() as u64);
+     }
+ 
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_bitmap_block_complement_matches_model(tc: hegel::TestCase) {
+         let values = tc.draw(
+diff --git a/src/splinter.rs b/src/splinter.rs
+index 46f4b1e7499d7585962b51b893e6572df23f8cda..15e6d33476ce4d920db6070e06c72be03b64a879 100644
+--- a/src/splinter.rs
++++ b/src/splinter.rs
+@@ -659,9 +659,11 @@ mod tests {
+ 
+     // -- Hegel property-based tests --
+ 
++    #[cfg(not(target_family = "wasm"))]
+     use hegel::generators;
+ 
+     /// Iter always produces sorted, deduplicated output.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_iter_sorted_and_deduped(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -676,6 +678,7 @@ mod tests {
+     }
+ 
+     /// Cardinality equals the number of items yielded by iter.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_cardinality_equals_iter_count(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -684,6 +687,7 @@ mod tests {
+     }
+ 
+     /// Every inserted value is contained; every iterated value is contained.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_contains_all_inserted_values(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -694,6 +698,7 @@ mod tests {
+     }
+ 
+     /// Insert returns true for new values, false for duplicates.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_insert_returns_correct_bool(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -706,6 +711,7 @@ mod tests {
+     }
+ 
+     /// Remove returns true when value was present, false otherwise.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_remove_returns_correct_bool(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -719,6 +725,7 @@ mod tests {
+     }
+ 
+     /// Optimize preserves the set of elements.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_optimize_preserves_elements(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -730,6 +737,7 @@ mod tests {
+     }
+ 
+     /// Optimize is idempotent: optimizing twice gives the same result.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_optimize_idempotent(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -741,6 +749,7 @@ mod tests {
+     }
+ 
+     /// Select and position are inverses: select(position(v)) == v and position(select(i)) == i.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_select_position_inverse(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()).min_size(1));
+@@ -752,6 +761,7 @@ mod tests {
+     }
+ 
+     /// Rank is consistent: rank(v) == number of elements <= v.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_rank_consistency(tc: hegel::TestCase) {
+         let values: Vec<u32> =
+@@ -764,6 +774,7 @@ mod tests {
+     }
+ 
+     /// Encode/decode roundtrip: encode → `SplinterRef` → decode recovers the same set.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_encode_decode_roundtrip(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -776,6 +787,7 @@ mod tests {
+     }
+ 
+     /// `encoded_size` matches actual encoded byte length.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_encoded_size_matches(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -787,6 +799,7 @@ mod tests {
+     }
+ 
+     /// Splinter from a range contains exactly the values in that range.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_from_range_contains_all(tc: hegel::TestCase) {
+         let mut a = tc.draw(generators::integers::<u16>());
+diff --git a/src/splinter_ops.rs b/src/splinter_ops.rs
+index 2b49317b93bbfbe541f56f35b655c266db4b62c2..19738c4c683ca89e9d128a2f5c98c5d44174b418 100644
+--- a/src/splinter_ops.rs
++++ b/src/splinter_ops.rs
+@@ -291,6 +291,7 @@ impl SubAssign<Splinter> for Splinter {
+ }
+ 
+ #[cfg(test)]
++#[cfg_attr(target_family = "wasm", allow(dead_code, unused_imports))]
+ mod tests {
+     use std::ops::{
+         BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Sub, SubAssign,
+@@ -512,9 +513,11 @@ mod tests {
+ 
+     // -- Hegel property-based tests --
+ 
++    #[cfg(not(target_family = "wasm"))]
+     use hegel::generators;
+ 
+     /// Union is commutative: a | b == b | a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_union_commutative(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -525,6 +528,7 @@ mod tests {
+     }
+ 
+     /// Intersection is commutative: a & b == b & a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_intersection_commutative(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -535,6 +539,7 @@ mod tests {
+     }
+ 
+     /// XOR is commutative: a ^ b == b ^ a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_xor_commutative(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -545,6 +550,7 @@ mod tests {
+     }
+ 
+     /// Union with self is idempotent: a | a == a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_union_idempotent(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -553,6 +559,7 @@ mod tests {
+     }
+ 
+     /// Intersection with self is idempotent: a & a == a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_intersection_idempotent(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -561,6 +568,7 @@ mod tests {
+     }
+ 
+     /// XOR with self is empty: a ^ a == empty
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_xor_self_is_empty(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -569,6 +577,7 @@ mod tests {
+     }
+ 
+     /// Difference with self is empty: a - a == empty
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_difference_self_is_empty(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -577,6 +586,7 @@ mod tests {
+     }
+ 
+     /// Union with empty is identity: a | empty == a
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_union_empty_identity(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -585,6 +595,7 @@ mod tests {
+     }
+ 
+     /// Intersection with empty is empty: a & empty == empty
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_intersection_empty_is_empty(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -593,6 +604,7 @@ mod tests {
+     }
+ 
+     /// |a & b| <= min(|a|, |b|)
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_intersection_cardinality_bound(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -604,6 +616,7 @@ mod tests {
+     }
+ 
+     /// |a | b| >= max(|a|, |b|)
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_union_cardinality_bound(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -615,6 +628,7 @@ mod tests {
+     }
+ 
+     /// Inclusion-exclusion: |a | b| = |a| + |b| - |a & b|
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_inclusion_exclusion(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -630,6 +644,7 @@ mod tests {
+     }
+ 
+     /// Cut decomposes into intersection + remainder: cut(a, b) returns a&b, leaves a-b.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_cut_decomposition(tc: hegel::TestCase) {
+         let va: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+diff --git a/src/splinter_ref.rs b/src/splinter_ref.rs
+index a89866b87850e5e7aef614af3af41e8a6e20e78c..94f3124649c20c746b42a6c781b743e07ebc44f0 100644
+--- a/src/splinter_ref.rs
++++ b/src/splinter_ref.rs
+@@ -428,9 +428,11 @@ mod test {
+ 
+     // -- Hegel property-based tests --
+ 
++    #[cfg(not(target_family = "wasm"))]
+     use hegel::generators;
+ 
+     /// `SplinterRef` contains exactly the same values as the original Splinter.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_splinter_ref_contains_same_values(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -445,6 +447,7 @@ mod test {
+     }
+ 
+     /// `SplinterRef` iter matches the original Splinter iter.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_splinter_ref_iter_matches(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -456,6 +459,7 @@ mod test {
+     }
+ 
+     /// Optimized Splinter encodes to an equivalent `SplinterRef`.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_optimized_splinter_ref_equivalence(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -468,6 +472,7 @@ mod test {
+     }
+ 
+     /// Double encode/decode roundtrip: encode → decode → encode → decode is stable.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_double_roundtrip(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()));
+@@ -481,6 +486,7 @@ mod test {
+     }
+ 
+     /// `SplinterRef` select and rank match owned Splinter.
++    #[cfg(not(target_family = "wasm"))]
+     #[hegel::test]
+     fn test_splinter_ref_select_rank(tc: hegel::TestCase) {
+         let values: Vec<u32> = tc.draw(generators::vecs(generators::integers::<u32>()).min_size(1));

@@ -24,11 +24,11 @@ spell-checked with the rest of the repository.
 | | |
 |---|---|
 | Upstream | <https://github.com/orbitinghail/splinter-rs> |
-| Version | 0.12.1, the crates.io release (upstream commit `6930f8d90665b7632da70f231c1bc728f1422c3d`) |
+| Version | 0.12.2, the crates.io release (upstream commit `7f53e9e8bf516f98655a3005d9b62c4cfbbb6239`) |
 | Licence | MIT OR Apache-2.0 (`splinter-rs/LICENSE-MIT`, `splinter-rs/LICENSE-APACHE`) |
 | Modified | Yes: [`patches/splinter-rs/`](patches/splinter-rs) |
 
-**Why:** 0.12.1 has two problems for Graft. It does not compile on 32-bit
+**Why:** 0.12.2 has two problems for Graft. It does not compile on 32-bit
 targets: its bitmap partition stores bits in `u64` words, which `bitvec`
 supports only on 64-bit targets, and `1 << 32` overflows a 32-bit `usize`. And
 its decoder checks only a checksum and the outermost partition, so a set from
@@ -59,6 +59,8 @@ a panic.
 - `Cargo.toml`: the example and bench targets are removed (their sources are
   not vendored) with the `criterion` dev-dependency, and `proptest` is used
   without its default features, which do not build for wasm.
+- The tests that use `hegeltest`, which came with 0.12.2, are not built for
+  wasm: they need Unix sockets and a server process.
 
 **The encoding is unchanged.** The encoder chooses the same representation and
 writes the same bytes on 64-bit targets as the release, and on 32-bit targets
@@ -81,8 +83,27 @@ does not know is refused. Then run the crate's own suite on both targets,
 targets `decode_pageset` and `pageset_model` for half an hour each.
 
 **Tests:** `vendor/test-vendored.sh splinter-rs --features testutil` runs the
-crate's own suite. For wasm, set `CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime
-run"` and add `--lib --release --target wasm32-wasip1`.
+crate's own suite. The `hegeltest` tests that came with 0.12.2 start a Python
+server (`hegel-core`) from PyPI, which is third-party code that is not part of
+any build. The script therefore does two things:
+
+- It installs the server from [`hegel-server.lock`](hegel-server.lock), where
+  every file is pinned by hash, and points the tests at it
+  (`HEGEL_SERVER_COMMAND`), so they install nothing themselves. The file's
+  header says how to regenerate it; do so when `hegeltest` asks for another
+  server version, and look at what changed.
+- It confines the run: in a [microsandbox](https://microsandbox.dev) virtual
+  machine if `msb` is installed, otherwise in a podman container;
+  `VENDOR_SANDBOX=msb|podman|docker|none` chooses. A first phase with network
+  access downloads the server and the crates; the tests are then built and run
+  without network. Both phases see the repository read-only and work on a
+  copy. CI uses `docker`.
+
+It needs [`uv`](https://docs.astral.sh/uv/) on the host, and network access
+for the first phase. For wasm, set
+`CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run"` and add `--lib --release
+--target wasm32-wasip1`; those tests are left out there, and the run is not
+confined.
 
 **Removed from the vendored copy** (not needed to build, and not required by
 the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,

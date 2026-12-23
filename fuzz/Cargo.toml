@@ -13,7 +13,7 @@ bytes = "1"
 graft = { path = "../crates/graft", features = ["fuzzing"] }
 graft-web = { path = "../crates/graft-web" }
 serde_json = "1"
-splinter-rs = "0.12.1"
+splinter-rs = "0.12.2"
 tempfile = "3"
 
 # Not a member of the repository workspace: cargo-fuzz builds this crate on
