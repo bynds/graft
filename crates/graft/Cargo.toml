@@ -53,17 +53,22 @@ zstd = { workspace = true }
 # Native: S3 + filesystem OpenDAL services, multi-thread Tokio.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 opendal = { workspace = true }
+opendal-core = { workspace = true }
+opendal-executor-tokio = { workspace = true }
+opendal-http-transport-reqwest = { workspace = true }
 reqwest = { workspace = true }
+rustls = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+webpki-roots = { workspace = true }
 
 # wasm (wasm32-wasip1, see docs/wasm.md): OpenDAL is limited to the always-on
 # memory service plus the std::fs based service in `remote::wasi_fs`. No
 # reqwest, rustls or tokio fs.
 [target.'cfg(target_family = "wasm")'.dependencies]
 # No services, layers or TLS: only the always-on memory service and
-# raw::Access, on top of which `remote::wasi_fs` implements a std::fs
+# raw::Service, on top of which `remote::wasi_fs` implements a std::fs
 # service and `remote::s3` one for S3. Same revision as the workspace dependency.
-opendal = { git = "https://github.com/apache/opendal", rev = "06f088d93e38e1150a3f1558f327ec0252446302", default-features = false }
+opendal = { git = "https://github.com/apache/opendal", rev = "5680570a88347660c075d9d190c880e78adab4b4", default-features = false }
 
 [dev-dependencies]
 crc64fast-nvme = "1.2.1"

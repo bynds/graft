@@ -25,33 +25,33 @@ use futures::Stream;
 use crate::raw::*;
 use crate::*;
 
-/// Lister is designed to list entries at given path in an asynchronous
-/// manner.
+/// `Lister` lists entries at a given path asynchronously.
 ///
-/// - Lister implements `Stream<Item = Result<Entry>>`.
-/// - Lister will return `None` if there is no more entries or error has been returned.
+/// - `Lister` implements `Stream<Item = Result<Entry>>`.
+/// - `Lister` returns `None` after it yields all entries or encounters an error.
 pub struct Lister {
     lister: Option<oio::Lister>,
-
     fut: Option<BoxedStaticFuture<(oio::Lister, Result<Option<oio::Entry>>)>>,
-    errored: bool,
 }
 
 /// # Safety
 ///
-/// Lister will only be accessed by `&mut Self`
+/// All access to `Lister`'s internal state requires `&mut self`.
 unsafe impl Sync for Lister {}
 
 impl Lister {
     /// Create a new lister.
-    pub(crate) async fn create(acc: Accessor, path: &str, args: OpList) -> Result<Self> {
-        let (_, lister) = acc.list(path, args).await?;
+    pub(crate) fn create(
+        ctx: OperationContext,
+        srv: Servicer,
+        path: &str,
+        args: OpList,
+    ) -> Result<Self> {
+        let lister = srv.list(&ctx, path, args)?;
 
         Ok(Self {
             lister: Some(lister),
-
             fut: None,
-            errored: false,
         })
     }
 }
@@ -60,11 +60,6 @@ impl Stream for Lister {
     type Item = Result<Entry>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Returns `None` if we have errored.
-        if self.errored {
-            return Poll::Ready(None);
-        }
-
         if let Some(mut lister) = self.lister.take() {
             let fut = async move {
                 let res = lister.next_dyn().await;
@@ -75,22 +70,91 @@ impl Stream for Lister {
 
         if let Some(fut) = self.fut.as_mut() {
             let (lister, entry) = ready!(fut.as_mut().poll(cx));
-            self.lister = Some(lister);
             self.fut = None;
 
             return match entry {
-                Ok(Some(oe)) => Poll::Ready(Some(Ok(oe.into_entry()))),
-                Ok(None) => {
-                    self.lister = None;
-                    Poll::Ready(None)
+                Ok(Some(entry)) => {
+                    self.lister = Some(lister);
+                    Poll::Ready(Some(Ok(entry.into_entry())))
                 }
-                Err(err) => {
-                    self.errored = true;
-                    Poll::Ready(Some(Err(err)))
-                }
+                Ok(None) => Poll::Ready(None),
+                Err(err) => Poll::Ready(Some(Err(err))),
             };
         }
 
         Poll::Ready(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+    use std::pin::pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use futures::{StreamExt, channel::oneshot};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn terminal_error_releases_the_inner_lister() {
+        struct FailingLister {
+            error: Option<oneshot::Receiver<Error>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl oio::List for FailingLister {
+            async fn next(&mut self) -> Result<Option<oio::Entry>> {
+                let error = self
+                    .error
+                    .take()
+                    .expect("the pending list call must not restart")
+                    .await
+                    .expect("the test must send the list error");
+                Err(error)
+            }
+        }
+
+        impl Drop for FailingLister {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let (send_error, receive_error) = oneshot::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut lister = Lister {
+            lister: Some(Box::new(FailingLister {
+                error: Some(receive_error),
+                dropped: dropped.clone(),
+            })),
+            fut: None,
+        };
+
+        {
+            let mut next = pin!(lister.next());
+            assert!(futures::poll!(&mut next).is_pending());
+        }
+        assert!(!dropped.load(Ordering::Relaxed));
+
+        let failure = Error::new(ErrorKind::PermissionDenied, "directory read failed")
+            .with_operation("list")
+            .with_context("path", "dir/")
+            .set_source(io::Error::from(io::ErrorKind::PermissionDenied));
+        let expected = failure.to_string();
+        send_error.send(failure).unwrap();
+
+        let error = lister.next().await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), expected);
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            dropped.load(Ordering::Relaxed),
+            "terminal error must release the inner lister while the stream is alive"
+        );
+        assert!(lister.next().await.is_none());
+        assert!(lister.next().await.is_none());
     }
 }

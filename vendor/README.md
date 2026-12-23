@@ -115,28 +115,34 @@ the licence): `benches/`, `examples/`, `proptest-regressions/`, `.github/`,
 | | |
 |---|---|
 | Upstream | <https://github.com/apache/opendal>, directory `core/core` |
-| Version | 0.55.0 at git revision `06f088d93e38e1150a3f1558f327ec0252446302` |
+| Version | 0.60.0 at git revision `5680570a88347660c075d9d190c880e78adab4b4` (tag `v0.60.0`) |
 | Licence | Apache-2.0 (`opendal-core/LICENSE`, `opendal-core/NOTICE`, copied from the root of the upstream repository) |
 | Modified | Yes: [`patches/opendal-core/`](patches/opendal-core) |
 
-**Why:** `opendal-core` selects its browser code paths (JavaScript timers,
-`fetch`-based HTTP, futures that are not `Send`) with
+**Why:** `opendal-core` selects its browser code paths (futures and HTTP bodies
+that are not `Send`, the JavaScript features of `jiff` and `uuid`) with
 `target_arch = "wasm32"`, which is also true on WASI, where none of that
-exists.
+exists. Graft does not compile for WASI with the unmodified 0.60.0: its actions
+must be `Send`.
 
 **What the patch changes:** those `cfg`s become
-`all(target_arch = "wasm32", target_os = "unknown")`, and `reqwest` is not a
-dependency on WASI (the HTTP client there is a stub that returns an error).
-Nothing changes on any other target.
+`all(target_arch = "wasm32", target_os = "unknown")`. `Cargo.toml` names the
+values that it inherits from the upstream workspace, and has no
+dev-dependencies. Nothing changes on any other target. Up to 0.55 the patch
+also had to take `reqwest` out on WASI. Since then the HTTP clients are
+crates of their own, which Graft uses only natively.
 
-**Updating:** the other `opendal` crates (`opendal`, the layers and
-services) come from the same git revision, pinned with `rev` in the root
-`Cargo.toml` and in `crates/graft/Cargo.toml`. To move to a newer OpenDAL,
+**Updating:** the other `opendal` crates (`opendal`, the layers, services,
+HTTP client and executor) come from the same git revision, pinned with `rev` in
+the root `Cargo.toml` and in `crates/graft/Cargo.toml`. To move to a newer OpenDAL,
 run `vendor/vendor.py update opendal-core <version>`, which takes the commit
 of the release tag and changes both pins as well. Search the new sources for
 `wasm32`: each `cfg` that means a browser needs the same change. Graft has two
 services of its own that implement OpenDAL's raw traits, `remote/wasi_fs.rs` and
 `remote/s3.rs`, so run `tasks/wasm/test` and the tests of `packages/graft-web`.
+`remote.rs` recognises a read of the wrong length by OpenDAL's error messages
+(`wrong_length`), which its tests check. `CHANGELOG.md` and `README.md` are kept
+because the sources include them.
 
 ## fjall and lsm-tree
 
@@ -250,7 +256,9 @@ success rewrites `vendor/<crate>`, the patches and `sources.toml` (for
 opendal-core also the `rev` pins in the two `Cargo.toml` files). When a patch
 conflicts it stops, names the directory where the rebase is waiting, and is
 continued with `vendor/vendor.py update <crate> --resume <dir>` once the
-conflict is resolved there. After an update, run the checks listed above
+conflict is resolved there. If the new version has another layout, change `keep`,
+`from_git` or `git_subdir` in `sources.toml` first: the current version is still
+built from the committed entry. After an update, run the checks listed above
 under that crate's "Updating".
 
 **Automatically:** every Monday `.github/workflows/vendor-update.yml` runs

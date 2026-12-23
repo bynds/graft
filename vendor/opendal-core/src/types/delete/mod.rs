@@ -16,9 +16,9 @@
 // under the License.
 
 mod input;
-pub use input::DeleteInput;
 pub use input::IntoDeleteInput;
 
+mod concurrent;
 mod deleter;
 pub use deleter::Deleter;
 

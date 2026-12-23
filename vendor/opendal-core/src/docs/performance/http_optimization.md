@@ -1,124 +1,230 @@
 # HTTP Optimization
 
-All OpenDAL HTTP-based storage services use the same [HttpClient][crate::raw::HttpClient] abstraction. This design offers users a unified interface for configuring HTTP clients. The default HTTP client is [reqwest](https://crates.io/crates/reqwest), a popular and widely used HTTP client library in Rust.
+Most OpenDAL services use HTTP, so transport configuration can dominate
+throughput and tail latency. This guide uses reqwest because the `opendal`
+facade installs it as the default transport when an HTTP transport feature is
+enabled.
 
-Many of the services supported by OpenDAL are HTTP-based. This guide aims to provide optimization tips for using HTTP-based storage services. While these tips are also applicable to other HTTP clients, the configuration methods may vary.
+The default `auto-register-services` feature calls `opendal::install_default()`
+before `main`. Applications that need a different process-wide default must
+disable `auto-register-services`, initialize the service registry when needed,
+and install their transport before another default is installed.
 
-Please note that the following optimizations are based on experience and may not be suitable for all scenarios. The most effective way to determine the optimal configuration is to test it in your specific environment.
+To replace the transport for one operator, add `opendal`,
+`opendal-http-transport-reqwest`, and `reqwest` 0.13 as direct dependencies.
+Build one client and reuse the resulting operator.
 
-## HTTP/1.1
+```rust,ignore
+use opendal::{HttpTransporter, Operator};
+use opendal_http_transport_reqwest::ReqwestTransport;
 
-According to benchmarks from OpenDAL users, `HTTP/1.1` is generally faster than `HTTP/2` for large-scale download and upload operations.
-
-`reqwest` tends to maintain only a single TCP connection for `HTTP/2`, relying on its built-in multiplexing capabilities. While this works well for small files, such as web page downloads, the design is not ideal for handling large files or massive file scan OLAP workloads.
-
-When `HTTP/2` is disabled, `reqwest` falls back to `HTTP/1.1` and utilizes its default connection pool. This approach is better suited for large files, as it allows multiple TCP connections to be opened and used concurrently, significantly improving performance for large file downloads and uploads.
-
-If your workloads involve large files or require high throughput, and are not sensitive to latency, consider disabling `HTTP/2` in your configuration.
-
-```rust
-let client = reqwest::ClientBuilder::new()
-  // Disable http2 for better performance.
-  .http1_only()
-  .build()
-  .expect("http client must be created");
-
-// Update the http client in the operator via layer.
-let op = op.layer(HttpClientLayer::new(HttpClient::with(client)));
+fn with_reqwest_client(op: Operator, client: reqwest::Client) -> Operator {
+    let transport = HttpTransporter::new(ReqwestTransport::new(client));
+    let ctx = op.base_context().with_http_transport(transport);
+    op.with_context(ctx)
+}
 ```
 
-## DNS Caching
+Creating a client or operator per request discards DNS and connection-pool
+state and repeatedly pays connection setup costs.
 
-`reqwest` uses the DNS resolver provided by Rust's standard library by default, which is backed by the `getaddrinfo` system call under the hood. This system call does not cache results by default, meaning that each time you make a request to a new domain, a DNS lookup will be performed.
+## Customize request headers
 
-Under high-throughput workloads, this can cause a significant performance degradation, as each request incurs the overhead of a DNS lookup. It can also negatively affect the resolver, potentially overwhelming it with the volume of requests. In extreme cases, this may result in a DoS attack on the resolver, rendering it unresponsive.
+### Set default request headers
 
-To mitigate this issue, you can enable DNS caching in `reqwest` by using the `hickory-dns` feature. This feature provides a more efficient DNS resolver that caches results.
+Use `ClientBuilder::default_headers` on the reqwest client you install with
+`with_reqwest_client` to set a default header for one operator.
 
-```rust
-let client = reqwest::ClientBuilder::new()
-  // Enable hickory dns for dns caching and async dns resolve.
-  .hickory_dns(true)
-  .build()
-  .expect("http client must be created");
+```rust,ignore
+use reqwest::header::{HeaderMap, HeaderValue};
 
-// Update the http client in the operator via layer.
-let op = op.layer(HttpClientLayer::new(HttpClient::with(client)));
+let mut headers = HeaderMap::new();
+headers.insert("x-client-label", HeaderValue::from_static("example"));
+let client = reqwest::Client::builder().default_headers(headers).build()?;
+let op = with_reqwest_client(op, client);
 ```
 
-The default DNS cache settings from `hickory_dns` are generally sufficient for most workloads. However, if you have specific requirements—such as sharing the same DNS cache across multiple HTTP clients or configuring the DNS cache size—you can use the `Xuanwo/reqwest-hickory-resolver` crate to set up a custom DNS resolver.
+Reqwest fills in missing headers. Explicit request headers take precedence.
+Use values suitable for every endpoint the client may contact, including
+credential endpoints and redirect destinations.
 
-```rust
-/// Global shared hickory resolver.
-static GLOBAL_HICKORY_RESOLVER: LazyLock<Arc<HickoryResolver>> = LazyLock::new(|| {
-    let mut opts = ResolverOpts::default();
-    // Only query for the ipv4 address.
-    opts.ip_strategy = LookupIpStrategy::Ipv4Only;
-    // Use larger cache size for better performance.
-    opts.cache_size = 1024;
-    // Positive TTL is set to 5 minutes.
-    opts.positive_min_ttl = Some(Duration::from_secs(300));
-    // Negative TTL is set to 1 minute.
-    opts.negative_min_ttl = Some(Duration::from_secs(60));
+### Set headers for specific operations
 
-    Arc::new(
-        HickoryResolver::default()
-            // Always shuffle the DNS results for better performance.
-            .with_shuffle(true)
-            .with_options(opts),
-    )
-});
+Wrap the operator's [`HttpTransporter`] when a header should apply only to
+particular operations. For example, a gateway might serve objects in their
+stored zstd encoding when the client advertises it. The wrapper below adds
+`Accept-Encoding: zstd` to requests tagged `Operation::Read` that lack an
+`Accept-Encoding` header. It preserves any existing value and passes through
+listing `GET` requests tagged `Operation::List` and untagged requests such as
+credential fetches.
 
-let client = reqwest::ClientBuilder::new()
-  // Use our global hickory resolver instead.
-  .dns_resolver(GLOBAL_HICKORY_RESOLVER.clone())
-  .build()
-  .expect("http client must be created");
+Add `http` 1 as a direct dependency for the request and response types.
 
-// Update the http client in the operator via layer.
-let op = op.layer(HttpClientLayer::new(HttpClient::with(client)));
+```rust,ignore
+use http::{HeaderValue, Request, Response, header::ACCEPT_ENCODING};
+use opendal::raw::Operation;
+use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, Operator, Result};
+
+struct ReadZstdTransport {
+    inner: HttpTransporter,
+}
+
+impl HttpTransport for ReadZstdTransport {
+    async fn fetch(&self, mut req: Request<Buffer>) -> Result<Response<HttpBody>> {
+        if req.extensions().get::<Operation>() == Some(&Operation::Read) {
+            req.headers_mut()
+                .entry(ACCEPT_ENCODING)
+                .or_insert(HeaderValue::from_static("zstd"));
+        }
+        self.inner.fetch(req).await
+    }
+}
+
+fn with_read_zstd(op: Operator) -> Operator {
+    let inner = op.base_context().http_transport().clone();
+    let transport = HttpTransporter::new(ReadZstdTransport { inner });
+    let ctx = op.base_context().with_http_transport(transport);
+    op.with_context(ctx)
+}
 ```
 
-The `ResolverOpts` has many options that can be configured. For a complete list of options, please refer to the [hickory_resolver documentation](https://docs.rs/hickory-resolver/latest/hickory_resolver/config/struct.ResolverOpts.html).
+Call `with_read_zstd(op)` to install the wrapper on an existing operator. The
+wrapper starts from the operator's base transport. [`Operator::with_context`]
+reapplies the existing layers to the new base context.
 
-Here is a summary of the most commonly used options:
+Services such as S3 sign requests before handing them to the transport. Use
+either approach only for headers the service accepts outside the signature,
+and preserve the values of signed headers.
 
-- `ip_strategy`: `hickory_resolver` default to use `Ipv4thenIpv6` strategy, which means it will first query for the IPv4 address and then the IPv6 address. This is generally a good strategy for most workloads. However, if you only need IPv4 addresses, you can set this option to `Ipv4Only` to avoid unnecessary DNS lookups.
-- `cache_size`: This option controls the size of the DNS cache. A larger cache size can improve performance, but it may also increase memory usage. The default value is `32`.
-- `positive_min_ttl` and `negative_min_ttl`: This option controls the minimum TTL for positive and negative DNS responses. A longer TTL can improve performance, but it may also increase the risk of stale DNS records. The default value is `None`. Some bad DNS servers may return a TTL of `0` even when the record is valid. In this case, you can set a longer TTL to avoid unnecessary DNS lookups.
+`Accept-Encoding` advertises a response encoding. With reqwest, automatic
+zstd decoding depends on the `zstd` feature and client configuration. Use
+`ClientBuilder::no_zstd` to disable automatic zstd decoding when the application
+needs the encoded response bytes.
 
-In addition to the options mentioned above, `Xuanwo/reqwest-hickory-resolver` also offers a `shuffle` option. This setting determines whether the DNS results are shuffled before being returned. Shuffling can enhance performance by distributing the load more evenly across multiple IP addresses.
+[`HttpTransporter`]: crate::HttpTransporter
+[`Operator::with_context`]: crate::Operator::with_context
 
-## Timeout
+## Prefer HTTP/1.1 for large transfers
 
-`reqwest` didn't set a default timeout for HTTP requests. This means that if a request hangs or takes too long to complete, it can block the entire process, leading to performance degradation or even application crashes.
+For high-throughput uploads and downloads of large objects, benchmark HTTP/1.1
+first. OpenDAL users often see higher aggregate throughput with HTTP/1.1 because
+reqwest can open several pooled connections, while HTTP/2 normally multiplexes
+requests over one connection.
 
-It's recommended to set a connect timeout for HTTP requests to prevent this issue.
+One HTTP/2 connection can become the bottleneck when it reaches its stream
+limit or the bandwidth available to one TCP connection. The hyper client does
+not currently open another pooled HTTP/2 connection when the existing one
+reaches its maximum concurrent streams; see [hyper issue #3623]. This matters
+most for long-lived streams and highly concurrent large transfers.
 
-```rust
-let client = reqwest::ClientBuilder::new()
-  // Set a connect timeout of 5 seconds.
-  .connect_timeout(Duration::from_secs(5))
-  .build()
-  .expect("http client must be created");
+Force HTTP/1.1 with `ClientBuilder::http1_only`:
 
-// Update the http client in the operator via layer.
-let op = op.layer(HttpClientLayer::new(HttpClient::with(client)));
+```rust,ignore
+let client = reqwest::Client::builder()
+    .http1_only()
+    .build()?;
+let op = with_reqwest_client(op, client);
 ```
 
-It's also recommended to use opendal's [`TimeoutLayer`][crate::layers::TimeoutLayer] to prevent slow requests hangs forever. This layer will automatically cancel the request if it takes too long to complete.
+HTTP/1.1 can open many TCP connections when no idle connection is available.
+Bound OpenDAL request concurrency so the client cannot exhaust host resources
+or overload the service. HTTP/2 can still be better for many small requests or
+when connection count matters, so measure both protocols against the real
+endpoint and object-size distribution.
 
-```rust
-let op = op.layer(TimeoutLayer::new());
+## Enable DNS caching
+
+Without the optional Hickory resolver, reqwest uses a `getaddrinfo`-based
+resolver and does not maintain a reqwest-level DNS cache. Repeated resolution
+can become visible at high request rates and can overload a constrained local
+resolver.
+
+Enable reqwest's `hickory-dns` feature in the application and select it on the
+client:
+
+```toml
+[dependencies]
+reqwest = { version = "0.13", features = ["hickory-dns"] }
 ```
 
-## Connection Pool
+```rust,ignore
+let client = reqwest::Client::builder()
+    .hickory_dns(true)
+    .build()?;
+let op = with_reqwest_client(op, client);
+```
 
-`reqwest` uses a connection pool to manage HTTP connections. This allows multiple requests to share the same connection, reducing the overhead of establishing new connections for each request.
+The built-in Hickory settings are a good starting point. Use
+`ClientBuilder::dns_resolver` when the application needs to share a custom
+resolver or control cache size, positive and negative TTLs, IP selection, or
+address shuffling. Longer TTLs reduce resolver traffic but retain stale records
+longer, so test failover behavior before increasing them.
 
-By default, the connection pool is unlimited, allowing `reqwest` to open as many connections as needed. The default keep-alive timeout is 90 seconds, meaning any connection idle for longer than that will be closed.
+## Set timeouts deliberately
 
-You can tune those settings via:
+Reqwest 0.13 has no request, read, or connect timeout by default. At minimum,
+set a connect timeout so an unreachable endpoint cannot leave connection setup
+unbounded:
 
-- [pool_idle_timeout](https://docs.rs/reqwest/0.12.15/reqwest/struct.ClientBuilder.html#method.pool_idle_timeout): Set an optional timeout for idle sockets being kept-alive.
-- [pool_max_idle_per_host](https://docs.rs/reqwest/0.12.15/reqwest/struct.ClientBuilder.html#method.pool_max_idle_per_host): Sets the maximum idle connection per host allowed in the pool.
+```rust,ignore
+use std::time::Duration;
+
+let client = reqwest::Client::builder()
+    .connect_timeout(Duration::from_secs(5))
+    .read_timeout(Duration::from_secs(30))
+    .build()?;
+let op = with_reqwest_client(op, client);
+```
+
+`read_timeout` limits inactivity between successful reads. A total request
+timeout created with `ClientBuilder::timeout` covers the complete transfer, so
+do not set it below the expected duration of a healthy large upload or
+download.
+
+The facade's optional `layers-timeout` feature also provides `TimeoutLayer` for
+OpenDAL operation and I/O timeouts:
+
+```rust,ignore
+use std::time::Duration;
+
+use opendal::layers::TimeoutLayer;
+
+let op = op.layer(
+    TimeoutLayer::new()
+        .with_timeout(Duration::from_secs(30))
+        .with_io_timeout(Duration::from_secs(60)),
+);
+```
+
+Transport timeouts bound HTTP phases. `TimeoutLayer` applies at OpenDAL's
+operation and I/O boundaries. Configure both when the application needs bounds
+at both levels.
+
+## Size the connection pool
+
+Reqwest reuses idle connections. In reqwest 0.13, the default idle timeout is
+90 seconds and the default maximum number of idle connections per host is
+unlimited. Tune both values for the traffic pattern; neither setting limits
+active connections:
+
+```rust,ignore
+use std::time::Duration;
+
+let client = reqwest::Client::builder()
+    .pool_idle_timeout(Duration::from_secs(60))
+    .pool_max_idle_per_host(32)
+    .build()?;
+let op = with_reqwest_client(op, client);
+```
+
+- Keep enough idle connections for expected HTTP/1.1 concurrency so bursts do
+  not repeat DNS, TCP, and TLS setup.
+- Set a finite idle per-host limit for applications that contact many
+  endpoints. Bound active connections with OpenDAL request concurrency.
+- Shorten the idle timeout when traffic is sparse and connection reuse is rare.
+
+Measure connection reuse, open sockets, handshake rate, request concurrency,
+throughput, and tail latency together. A pool setting that improves a steady
+single-endpoint workload can waste resources in a bursty multi-endpoint one.
+
+[hyper issue #3623]: https://github.com/hyperium/hyper/issues/3623

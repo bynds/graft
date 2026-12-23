@@ -22,18 +22,6 @@
 //! This mod is not a part of OpenDAL's public API. We expose them out to make
 //! it easier to develop services and layers outside opendal.
 
-mod client;
-/// temporary client used by several features
-#[allow(unused_imports)]
-#[cfg(not(target_os = "wasi"))]
-pub use client::GLOBAL_REQWEST_CLIENT;
-pub use client::HttpClient;
-pub use client::HttpFetch;
-pub use client::HttpFetcher;
-
-mod body;
-pub use body::HttpBody;
-
 mod header;
 pub use header::build_header_value;
 pub use header::format_authorization_by_basic;
@@ -53,6 +41,7 @@ pub use header::parse_last_modified;
 pub use header::parse_location;
 pub use header::parse_multipart_boundary;
 pub use header::parse_prefixed_headers;
+pub use header::parse_retry_after;
 
 mod uri;
 pub use uri::QueryPairsWriter;
@@ -61,13 +50,12 @@ pub use uri::percent_decode_path;
 pub use uri::percent_encode_path;
 
 mod error;
+#[cfg(feature = "reqsign")]
+pub use error::new_crypto_provider_missing_error;
 pub use error::new_request_build_error;
 pub use error::new_request_credential_error;
 pub use error::new_request_sign_error;
 pub use error::with_error_response_context;
-
-mod bytes_range;
-pub use bytes_range::BytesRange;
 
 mod bytes_content_range;
 pub use bytes_content_range::BytesContentRange;

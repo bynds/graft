@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use asyncband::mutex::Mutex;
 use futures::FutureExt;
 
 use crate::*;
@@ -63,51 +64,21 @@ impl<T: Send> MaybeSend for T {}
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl<T> MaybeSend for T {}
 
-/// ConcurrentTasks is used to execute tasks concurrently.
+/// ConcurrentTasks executes tasks concurrently and collects outputs in submission order.
+///
+/// Submit inputs with [`Self::execute`] and collect outputs with [`Self::next`].
+/// The queue owns the task handles and tracks their completion for concurrency control.
 ///
 /// ConcurrentTasks has two generic types:
 ///
 /// - `I` represents the input type of the task.
 /// - `O` represents the output type of the task.
 ///
-/// # Implementation Notes
-///
-/// The code patterns below are intentional; please do not modify them unless you fully understand these notes.
-///
-/// ```skip
-///  let (i, o) = self
-///     .tasks
-///     .front_mut()                                        // Use `front_mut` instead of `pop_front`
-///     .expect("tasks must be available")
-///     .await;
-/// ...
-/// match o {
-///     Ok(o) => {
-///         let _ = self.tasks.pop_front();                 // `pop_front` after got `Ok(o)`
-///         self.results.push_back(o)
-///     }
-///     Err(err) => {
-///         if err.is_temporary() {
-///             let task = self.create_task(i);
-///             self.tasks
-///                 .front_mut()
-///                 .expect("tasks must be available")
-///                 .replace(task)                          // Use replace here to instead of `push_front`
-///         } else {
-///             self.clear();
-///             self.errored = true;
-///         }
-///         return Err(err);
-///     }
-/// }
-/// ```
-///
-/// Please keep in mind that there is no guarantee the task will be `await`ed until completion. It's possible
-/// the task may be dropped before it resolves. Therefore, we should keep the `Task` in the `tasks` queue until
-/// it is resolved.
-///
-/// For example, users may have a timeout for the task, and the task will be dropped if it exceeds the timeout.
-/// If we `pop_front` the task before it resolves, the task will be canceled and the result will be lost.
+/// The queue leaves the front task in place while awaiting it. If the caller
+/// stops polling before the task completes, the next call can resume waiting
+/// without canceling the task. On a temporary error, the queue retains the
+/// failed input at the front. It resubmits that input when the caller next
+/// tries to collect the front.
 pub struct ConcurrentTasks<I, O> {
     /// The executor to execute the tasks.
     ///
@@ -118,8 +89,8 @@ pub struct ConcurrentTasks<I, O> {
     /// Caller of ConcurrentTasks must provide a factory to create the task for executing.
     ///
     /// The factory must accept an input and return a future that resolves to a tuple of input and
-    /// output result. If the given result is error, the error will be returned to users and the
-    /// task will be retried.
+    /// output result. The queue returns temporary errors to the caller and retains the input
+    /// for a later collection attempt.
     factory: fn(I) -> BoxedStaticFuture<(I, Result<O>)>,
 
     /// `tasks` holds the ongoing tasks.
@@ -128,7 +99,11 @@ pub struct ConcurrentTasks<I, O> {
     /// to poll the tasks to see if they are ready.
     ///
     /// Dropping task without `await` it will cancel the task.
-    tasks: VecDeque<Task<(I, Result<O>)>>,
+    tasks: VecDeque<Task<Result<O, (I, Error)>>>,
+    /// A failed input awaiting retry. It still occupies the front queue slot.
+    /// The box keeps the queue `Unpin` and the mutex keeps it `Sync` for `Send`
+    /// inputs. The queue takes ownership of the input without locking.
+    retry_input: Option<Box<Mutex<I>>>,
     /// `results` stores the successful results.
     results: VecDeque<O>,
 
@@ -136,13 +111,8 @@ pub struct ConcurrentTasks<I, O> {
     concurrent: usize,
     /// The maximum number of completed tasks that can be buffered.
     prefetch: usize,
-    /// Tracks the number of tasks that have finished execution but have not yet been collected.
-    /// This count is subtracted from the total concurrency capacity, ensuring that the system
-    /// always schedules new tasks to maintain the user's desired concurrency level.
-    ///
-    /// Example: If `concurrency = 10` and `completed_but_unretrieved = 3`,
-    ///          the system can still spawn 7 new tasks (since 3 slots are "logically occupied"
-    ///          by uncollected results).
+    /// Tracks completed task handles whose outputs have yet to be collected.
+    /// Up to `prefetch` such handles allow extra inputs to be queued.
     completed_but_unretrieved: Arc<AtomicUsize>,
     /// hitting the last unrecoverable error.
     ///
@@ -153,6 +123,11 @@ pub struct ConcurrentTasks<I, O> {
 
 impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
     /// Create a new concurrent tasks with given executor, concurrent, prefetch and factory.
+    ///
+    /// `prefetch` is extra completed tasks allowed in the queue before
+    /// [`Self::execute`] waits to collect the head. Pass `0` when the caller
+    /// does not collect results while still submitting work; otherwise failed
+    /// tasks keep their inputs until collection.
     ///
     /// The factory is a function pointer that shouldn't capture any context.
     pub fn new(
@@ -166,6 +141,7 @@ impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
             factory,
 
             tasks: VecDeque::with_capacity(concurrent),
+            retry_input: None,
             results: VecDeque::with_capacity(concurrent),
             concurrent,
             prefetch,
@@ -182,18 +158,21 @@ impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
 
     /// Clear all tasks and results.
     ///
-    /// All ongoing tasks will be canceled.
+    /// All ongoing tasks will be canceled and any pending retry discarded.
     pub fn clear(&mut self) {
         self.tasks.clear();
+        self.retry_input = None;
         self.results.clear();
+        self.completed_but_unretrieved = Arc::default();
     }
 
     /// Check if there are remaining space to push new tasks.
     #[inline]
     pub fn has_remaining(&self) -> bool {
+        let queued = self.tasks.len() + usize::from(self.retry_input.is_some());
         let completed = self.completed_but_unretrieved.load(Ordering::Relaxed);
         // Allow up to `prefetch` completed tasks to be buffered
-        self.tasks.len() < self.concurrent + completed.min(self.prefetch)
+        queued < self.concurrent + completed.min(self.prefetch)
     }
 
     /// Chunk if there are remaining results to fetch.
@@ -202,13 +181,21 @@ impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
         !self.results.is_empty()
     }
 
-    /// Create a task with given input.
-    pub fn create_task(&self, input: I) -> Task<(I, Result<O>)> {
-        let completed = self.completed_but_unretrieved.clone();
+    /// Check if concurrent tasks hit an unrecoverable error.
+    #[inline]
+    pub(crate) fn is_errored(&self) -> bool {
+        self.errored
+    }
 
-        let fut = (self.factory)(input).inspect(move |_| {
-            completed.fetch_add(1, Ordering::Relaxed);
-        });
+    fn spawn_task(&self, input: I) -> Result<Task<Result<O, (I, Error)>>> {
+        let completed = self.completed_but_unretrieved.clone();
+        let fut = (self.factory)(input)
+            // Completed tasks can remain queued while the caller produces more work.
+            // Only failures need to retain their input for a retry.
+            .map(|(input, result)| result.map_err(|err| (input, err)))
+            .inspect(move |_| {
+                completed.fetch_add(1, Ordering::Relaxed);
+            });
 
         self.executor.execute(fut)
     }
@@ -240,36 +227,15 @@ impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
         }
 
         if !self.has_remaining() {
-            let (i, o) = self
-                .tasks
-                .front_mut()
-                .expect("tasks must be available")
-                .await;
-            self.completed_but_unretrieved
-                .fetch_sub(1, Ordering::Relaxed);
-            match o {
-                Ok(o) => {
-                    let _ = self.tasks.pop_front();
-                    self.results.push_back(o)
-                }
-                Err(err) => {
-                    // Retry this task if the error is temporary
-                    if err.is_temporary() {
-                        let task = self.create_task(i);
-                        self.tasks
-                            .front_mut()
-                            .expect("tasks must be available")
-                            .replace(task)
-                    } else {
-                        self.clear();
-                        self.errored = true;
-                    }
-                    return Err(err);
-                }
-            }
+            let output = self
+                .collect_task()
+                .await
+                .expect("tasks must be available")?;
+            self.results.push_back(output);
         }
 
-        self.tasks.push_back(self.create_task(input));
+        let task = self.spawn_task(input).inspect_err(|_| self.fail())?;
+        self.tasks.push_back(task);
         Ok(())
     }
 
@@ -286,40 +252,54 @@ impl<I: Send + 'static, O: Send + 'static> ConcurrentTasks<I, O> {
             return Some(Ok(result));
         }
 
-        if let Some(task) = self.tasks.front_mut() {
-            let (i, o) = task.await;
-            self.completed_but_unretrieved
-                .fetch_sub(1, Ordering::Relaxed);
-            return match o {
-                Ok(o) => {
-                    let _ = self.tasks.pop_front();
-                    Some(Ok(o))
-                }
+        self.collect_task().await
+    }
+
+    async fn collect_task(&mut self) -> Option<Result<O>> {
+        if let Some(input) = self.retry_input.take() {
+            match self.spawn_task(input.into_inner()) {
+                Ok(task) => self.tasks.push_front(task),
                 Err(err) => {
-                    // Retry this task if the error is temporary
-                    if err.is_temporary() {
-                        let task = self.create_task(i);
-                        self.tasks
-                            .front_mut()
-                            .expect("tasks must be available")
-                            .replace(task)
-                    } else {
-                        self.clear();
-                        self.errored = true;
-                    }
-                    Some(Err(err))
+                    self.fail();
+                    return Some(Err(err));
                 }
-            };
+            }
         }
 
-        None
+        let task = self.tasks.front_mut()?;
+        let result = match task.await {
+            Ok(result) => result,
+            Err(err) => {
+                self.fail();
+                return Some(Err(err));
+            }
+        };
+        self.tasks.pop_front();
+        self.completed_but_unretrieved
+            .fetch_sub(1, Ordering::Relaxed);
+        match result {
+            Ok(output) => Some(Ok(output)),
+            Err((input, err)) if err.is_temporary() => {
+                self.retry_input = Some(Box::new(Mutex::new(input)));
+                Some(Err(err))
+            }
+            Err((_, err)) => {
+                self.fail();
+                Some(Err(err))
+            }
+        }
+    }
+
+    fn fail(&mut self) {
+        self.clear();
+        self.errored = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use rand::Rng;
+    use rand::RngExt;
     use tokio::time::sleep;
 
     use super::*;
@@ -327,14 +307,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_tasks() {
-        let executor = Executor::new();
+        let executor = crate::test_executor();
 
         let mut tasks = ConcurrentTasks::new(executor, 16, 8, |(i, dur)| {
             Box::pin(async move {
                 sleep(dur).await;
 
                 // 5% rate to fail.
-                if rand::thread_rng().gen_range(0..100) > 90 {
+                if rand::rng().random_range(0..100) > 90 {
                     return (
                         (i, dur),
                         Err(Error::new(ErrorKind::Unexpected, "I'm lucky").set_temporary()),
@@ -348,7 +328,7 @@ mod tests {
 
         for i in 0..10240 {
             // Sleep up to 10ms
-            let dur = Duration::from_millis(rand::thread_rng().gen_range(0..10));
+            let dur = Duration::from_millis(rand::rng().random_range(0..10));
             loop {
                 let res = tasks.execute((i, dur)).await;
                 if res.is_ok() {
@@ -369,8 +349,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_retry_waits_for_collection() {
+        struct EagerExecutor(Arc<AtomicUsize>);
+
+        impl Execute for EagerExecutor {
+            fn execute(&self, future: BoxedStaticFuture<()>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                assert!(future.now_or_never().is_some());
+            }
+        }
+
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let executor = Executor::with(EagerExecutor(submissions.clone()));
+        let mut tasks = ConcurrentTasks::new(executor, 2, 1, |(id, fail_once)| {
+            Box::pin(async move {
+                let result = if fail_once {
+                    Err(Error::new(ErrorKind::Unexpected, "temporary failure").set_temporary())
+                } else {
+                    Ok(id)
+                };
+                ((id, false), result)
+            })
+        });
+
+        tasks.execute((0, true)).await.unwrap();
+        tasks.execute((1, false)).await.unwrap();
+        assert!(tasks.has_remaining());
+        tasks.execute((2, false)).await.unwrap();
+
+        let error = tasks.next().await.unwrap().unwrap_err();
+        assert!(error.is_temporary());
+        assert_eq!(submissions.load(Ordering::Relaxed), 3);
+        assert!(!tasks.has_remaining());
+
+        // At capacity, execute must collect the retained front task first.
+        tasks.execute((3, false)).await.unwrap();
+        assert_eq!(submissions.load(Ordering::Relaxed), 5);
+        for id in 0..4 {
+            assert_eq!(tasks.next().await.unwrap().unwrap(), id);
+        }
+        assert!(tasks.next().await.is_none());
+    }
+
+    #[tokio::test]
     async fn test_prefetch_backpressure() {
-        let executor = Executor::new();
+        let executor = crate::test_executor();
         let concurrent = 4;
         let prefetch = 2;
 
@@ -428,7 +451,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_prefetch_zero() {
-        let executor = Executor::new();
+        let executor = crate::test_executor();
         let concurrent = 4;
         let prefetch = 0; // No prefetching allowed
 
@@ -465,5 +488,55 @@ mod tests {
 
         // Should be full again
         assert!(!tasks.has_remaining(), "Should be full again");
+    }
+
+    #[tokio::test]
+    async fn test_clear_resets_and_detaches_completed_counter() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let executor = crate::test_executor();
+            let mut tasks = ConcurrentTasks::new(
+                executor,
+                2,
+                2,
+                |(id, gate): (usize, Option<futures::channel::oneshot::Receiver<()>>)| {
+                    Box::pin(async move {
+                        if let Some(rx) = gate {
+                            let _ = rx.await;
+                        }
+                        ((id, None), Ok(id))
+                    })
+                },
+            );
+
+            // Submit two fast tasks and wait until both record completion.
+            tasks.execute((0, None)).await.unwrap();
+            tasks.execute((1, None)).await.unwrap();
+            while tasks.completed_but_unretrieved.load(Ordering::Relaxed) < 2 {
+                tokio::task::yield_now().await;
+            }
+
+            let old_counter = tasks.completed_but_unretrieved.clone();
+            tasks.clear();
+
+            // A late completion on a canceled task from before `clear()` must not
+            // create space for more prefetch tasks.
+            old_counter.fetch_add(1, Ordering::Relaxed);
+
+            // Submitting `concurrent` blocked tasks must fill all slots without
+            // leaking prefetch capacity from cleared tasks.
+            let (tx1, rx1) = futures::channel::oneshot::channel();
+            let (tx2, rx2) = futures::channel::oneshot::channel();
+            tasks.execute((2, Some(rx1))).await.unwrap();
+            tasks.execute((3, Some(rx2))).await.unwrap();
+            assert!(!tasks.has_remaining());
+
+            let _ = tx1.send(());
+            let _ = tx2.send(());
+            assert_eq!(tasks.next().await.unwrap().unwrap(), 2);
+            assert_eq!(tasks.next().await.unwrap().unwrap(), 3);
+            assert!(tasks.next().await.is_none());
+        })
+        .await
+        .expect("test_clear_resets_and_detaches_completed_counter timed out");
     }
 }

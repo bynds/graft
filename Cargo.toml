@@ -9,7 +9,7 @@ authors = ["orbitinghail <hello@orbitinghail.dev>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/orbitinghail/graft"
 homepage = "https://github.com/orbitinghail/graft"
-rust-version = "1.91"
+rust-version = "1.95"
 
 [profile.release]
 opt-level = 3
@@ -47,10 +47,11 @@ platform-dirs = "0.3.0"
 precept = "0.3.0"
 rand = "0.10.0"
 range-set-blaze = "0.4.1"
-reqwest = { version = "0.12.26", default-features = false, features = ["hickory-dns"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["hickory-dns", "rustls-no-provider"] }
 rs_merkle = "1.4"
 toml = "0.8"
 rusqlite = "0.38.0"
+rustls = { version = "0.23.36", default-features = false, features = ["ring", "std", "tls12"] }
 serde = "1.0.228"
 serde_json = "1.0.149"
 sha2 = "0.10.9"
@@ -67,17 +68,41 @@ tokio-stream = "0.1.17"
 tracing = "0.1.41"
 tracing-subscriber = "0.3.20"
 tryiter = "0.6.0"
+webpki-roots = "1.0.5"
 xxhash-rust = "0.8.15"
 zerocopy = { version = "0.8.27", features = ["derive"] }
 zstd = "0.13.3"
 
 [workspace.dependencies.opendal]
-# version = "0.55.0"
-features = ["services-s3", "services-fs"]
+# version = "0.60.0"
+# Without the default features, which would install a process-wide HTTP client
+# and executor before `main` runs, also in a program that only loads the SQLite
+# extension. `graft::remote` gives each operator its own.
+default-features = false
+features = ["services-s3", "services-fs", "layers-retry"]
 git = "https://github.com/apache/opendal"
 # Pinned: vendor/opendal-core is a frozen copy of this revision's
 # `opendal-core`, and must match the sibling crates taken from git.
-rev = "06f088d93e38e1150a3f1558f327ec0252446302"
+rev = "5680570a88347660c075d9d190c880e78adab4b4"
+
+# Only for its feature, which gives the S3 service the hash functions that it
+# signs requests with. The feature of `opendal` for this adds RSA, elliptic
+# curves and AES.
+[workspace.dependencies.opendal-core]
+default-features = false
+features = ["reqsign-default-crypto"]
+git = "https://github.com/apache/opendal"
+rev = "5680570a88347660c075d9d190c880e78adab4b4"
+
+[workspace.dependencies.opendal-executor-tokio]
+git = "https://github.com/apache/opendal"
+rev = "5680570a88347660c075d9d190c880e78adab4b4"
+
+[workspace.dependencies.opendal-http-transport-reqwest]
+default-features = false
+features = ["rustls-no-provider"]
+git = "https://github.com/apache/opendal"
+rev = "5680570a88347660c075d9d190c880e78adab4b4"
 
 [workspace.lints.clippy]
 disallowed_methods = "deny"

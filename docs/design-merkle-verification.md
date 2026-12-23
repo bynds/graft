@@ -308,11 +308,8 @@ chunks, and a checkpoint fetched again from below the start of the fetch
 is already stored locally, with its boundary already recorded.
 
 A frame is read as a byte range of its segment. If the store returns fewer
-bytes than the frame index says, the read fails with `InvalidSegment` (on
-the filesystem backend OpenDAL reports the short read first, as an object
-store error). The in-memory backend's length is checked before the read,
-because OpenDAL's memory service panics on a range past the end of an
-object. A read is refused before any request when it spans more than 8 MiB
+bytes than the frame index says, the read fails with `InvalidSegment`, on
+every backend. A read is refused before any request when it spans more than 8 MiB
 (`SEGMENT_READ_MAX_BYTES`, 16 frames at the size bound; this also covers a
 frame index stored by an older build), hydration stops coalescing adjacent
 frames at that size, and the response is consumed as it arrives and
