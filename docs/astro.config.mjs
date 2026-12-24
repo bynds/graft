@@ -30,6 +30,12 @@ const editRepo = process.env.DOCS_EDIT_REPO || "orbitinghail/graft";
 // https://astro.build/config
 export default defineConfig({
   site: "https://graft.rs/",
+  markdown: {
+    // On by default, but Astro 6.4 no longer fills the default in here, where
+    // the MDX integration that Starlight 0.39 brings (@astrojs/mdx 5) reads it.
+    // Without this, tables and footnotes in .mdx pages are shown as plain text.
+    gfm: true,
+  },
   integrations: [
     starlight({
       plugins: [
