@@ -796,9 +796,15 @@ jobs:
           retention-days: 14
 
   # The one check that the protection of main requires. It passes if every
-  # job above passed, or was skipped as a duplicate by skip-check. A macOS or
-  # iOS job that never got a runner fails it: ci-retry.yml runs such jobs
-  # again, a few times, and until they have run nothing is merged.
+  # job above passed, or was skipped as a duplicate by skip-check.
+  #
+  # macOS runners are often not available to this repository: a macOS or iOS
+  # job then waits in the queue and is cancelled without a step having run.
+  # That fails this check, and ci-retry.yml runs such jobs again, three times.
+  # If one still has not been given a runner on the fourth attempt, this check
+  # accepts that, so that a change is not held back for good by runners that
+  # do not come: it is then merged without having been built on that platform.
+  # A macOS or iOS job that did run and did not pass always fails this check.
   required:
     name: CI result
     if: always()
@@ -817,11 +823,49 @@ jobs:
       - coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      actions: read # the jobs of this run, to see which got no runner
     steps:
       - name: Every job passed
         env:
+          GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          # The attempt from which a job without a runner is accepted: the
+          # first run and the three retries of ci-retry.yml have passed.
+          ACCEPT_FROM_ATTEMPT: "4"
         run: |
+          set -euo pipefail
           echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "$RESULTS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null
+          ok='.result == "success" or .result == "skipped"'
+          # Everything but macOS and iOS has no exception.
+          if ! jq -e "del(.macos, .ios) | all(.[]; $ok)" <<<"$RESULTS" >/dev/null; then
+            echo "::error::a job did not pass"
+            exit 1
+          fi
+          if jq -e "[.macos, .ios] | all(.[]; $ok)" <<<"$RESULTS" >/dev/null; then
+            exit 0
+          fi
+          # A macOS or iOS job did not pass. Look at each one of this attempt.
+          # Jobs for Apple silicon, "(macos-15)", are allowed to fail anyway.
+          jobs="$(gh api --paginate "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select((.name | startswith("macOS build") or startswith("iOS build")) and (.name | endswith("(macos-15)") | not))')"
+          ran_and_failed="$(jq -rs '[.[] | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != null
+            and (((.runner_name // "") != "") or ((.steps // []) | length > 0))) | .name] | join(", ")' <<<"$jobs")"
+          no_runner="$(jq -rs '[.[] | select(.conclusion == "cancelled" and ((.runner_name // "") == "")
+            and ((.steps // []) | length == 0)) | .name] | join(", ")' <<<"$jobs")"
+          if [ -n "$ran_and_failed" ]; then
+            echo "::error::ran and did not pass: $ran_and_failed"
+            exit 1
+          fi
+          if [ -z "$no_runner" ]; then
+            echo "::error::a macOS or iOS job did not pass, and none of them is one that got no runner"
+            exit 1
+          fi
+          if [ "$ATTEMPT" -lt "$ACCEPT_FROM_ATTEMPT" ]; then
+            echo "::error::no runner took: $no_runner (attempt $ATTEMPT; accepted from attempt $ACCEPT_FROM_ATTEMPT on)"
+            exit 1
+          fi
+          echo "::warning::accepted without a runner after $ATTEMPT attempts, NOT built or tested on that platform: $no_runner"
