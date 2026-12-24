@@ -15,7 +15,11 @@ like an ordinary patch release.
 
 Merging is always done by GitHub's auto-merge, once the required check of
 `main`, **CI result**, has passed. `ci-retry.yml` runs jobs again that failed
-only because no runner took them.
+only because no runner took them, three times. macOS runners are often not
+available here: if a macOS or iOS job still has no runner on the fourth
+attempt, **CI result** passes without it, with a warning on the run, and the
+change is merged without having been built on that platform. A job that did
+run and did not pass always blocks.
 
 `advisories.yml` checks the locked Rust dependencies against the RustSec
 advisory database every day. It is not part of the required check; a failed

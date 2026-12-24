@@ -5,7 +5,8 @@ name: CI retry
 # such a job is cancelled without a single step having run. Without this, a
 # pull request waits for someone to press "Re-run".
 #
-# Bounded: a run is retried at most three times (four attempts in all), after
+# Bounded: a run is retried at most three times (four attempts in all; on the
+# fourth, the "CI result" job of ci.yml accepts a job without a runner), after
 # a pause, and only if no job that did run failed. A run that was cancelled as
 # a whole, by a newer push or by a person, is left alone, and so is a run
 # that a newer commit of the same branch has overtaken.
