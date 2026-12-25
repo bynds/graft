@@ -21,8 +21,12 @@ attempt, **CI result** passes without it, with a warning on the run, and the
 change is merged without having been built on that platform. A job that did
 run and did not pass always blocks.
 
-`advisories.yml` checks the locked Rust dependencies against the RustSec
-advisory database every day. It is not part of the required check; a failed
+`advisories.yml` checks the locked dependencies against the advisory
+databases every day: Rust against RustSec, and npm (the browser package and
+the documentation site) for advisories of high or critical severity. GitHub's
+Dependabot alerts and security updates are on as well, so a fix for a known
+problem arrives as a pull request of Dependabot and is reviewed like any
+other. It is not part of the required check; a failed
 run is the signal that a dependency has a known problem.
 
 ## The label `needs-agent`
