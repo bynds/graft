@@ -1,9 +1,11 @@
 name: Advisories
 
-# Checks the locked Rust dependencies against the RustSec advisory database:
-# known vulnerabilities, unsound code, and crates that were yanked or are no
-# longer maintained. Daily, because an advisory appears without anything
-# changing here, and for every pull request that changes a lockfile.
+# Checks the locked dependencies against the advisory databases. Rust, against
+# RustSec: known vulnerabilities, unsound code, and crates that were yanked or
+# are no longer maintained. npm (the browser package and the documentation
+# site), against the registry's advisories of high or critical severity.
+# Daily, because an advisory appears without anything changing here, and for
+# every pull request that changes a lockfile.
 #
 # Not part of the required check: a new advisory would otherwise block every
 # pull request, the one that fixes it included. A failed run here is the
@@ -18,6 +20,9 @@ on:
     paths:
       - "**/Cargo.lock"
       - "**/Cargo.toml"
+      - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
+      - "**/package.json"
       - deny.toml
       - .github/workflows/advisories.yml
 
@@ -57,3 +62,42 @@ jobs:
         env:
           MANIFEST: ${{ matrix.manifest }}
         run: cargo deny --manifest-path "$MANIFEST" check --config deny.toml advisories
+
+  # Reads the lockfile only: nothing is installed and no package code runs.
+  npm:
+    name: known advisories (${{ matrix.directory }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - directory: packages/graft-web
+            tool: npm
+          - directory: docs
+            tool: pnpm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+        if: matrix.tool == 'pnpm'
+        with:
+          version: 10.27
+
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6
+        with:
+          node-version: "24.24.0"
+
+      - name: Check the advisories (npm)
+        if: matrix.tool == 'npm'
+        working-directory: ${{ matrix.directory }}
+        run: npm audit --package-lock-only --audit-level=high
+
+      - name: Check the advisories (pnpm)
+        if: matrix.tool == 'pnpm'
+        working-directory: ${{ matrix.directory }}
+        run: pnpm audit --audit-level high
