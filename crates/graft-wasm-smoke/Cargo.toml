@@ -10,7 +10,7 @@ publish = false
 description = "Smoke test for the wasm32-wasip1 build of graft: a native writer and a read-only reader that runs under WASI"
 
 [dependencies]
-graft = { path = "../graft" }
+graft = { path = "../graft", features = ["signer-software"] }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 # To give corrupted page sets a valid checksum; splinter-rs already uses it.

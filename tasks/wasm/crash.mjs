@@ -10,7 +10,8 @@
 //   last acknowledged write, or after the one that was in progress.
 // - `push` runs `pusher` of `graft-wasm-smoke` on a store and a filesystem
 //   remote: no acknowledged commit or push may be lost, the volume must sync,
-//   and a new client must read what the store holds.
+//   and a new client must read what the store holds. It does so twice, with an
+//   unsigned log and with one that the first push makes a signed one.
 //
 // `points` is a number, or a range of calls such as 0-40 to stop at every one
 // of them in every way. A number spreads the points over every kind of call
@@ -22,7 +23,14 @@
 // Everything the dead program handed to the host counts as written: this is
 // the crash of a process, not of the machine.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,6 +82,15 @@ const WORKLOADS = {
       `${last(output, "pushed")}`,
     ],
   },
+};
+
+/** The same with a signer. The host provides the key. */
+WORKLOADS["signed push"] = {
+  signed: true,
+  run: (root) => [...WORKLOADS.push.run(root), `${root}/key`],
+  ranAsIntended: WORKLOADS.push.ranAsIntended,
+  recover: (root, output) => WORKLOADS["signed push"].verify(root, output),
+  verify: (root, output) => [...WORKLOADS.push.verify(root, output), `${root}/key`],
 };
 
 class Killed extends Error {}
@@ -158,6 +175,7 @@ function makeWorkDir(work, name) {
   const dir = mkdtempSync(join(work, name));
   mkdirSync(join(dir, "tmp"));
   mkdirSync(join(dir, "remote"));
+  if (existsSync(join(work, "key"))) copyFileSync(join(work, "key"), join(dir, "key"));
   return dir;
 }
 
@@ -233,8 +251,8 @@ function choosePoints(calls, wanted) {
   return points;
 }
 
-async function main() {
-  const [, , name, wasmPath, native, wanted = "160", part] = process.argv;
+async function main(name) {
+  const [, , , wasmPath, native, wanted = "160", part] = process.argv;
   const workload = WORKLOADS[name];
   const module = await WebAssembly.compile(readFileSync(wasmPath));
   if (part) {
@@ -251,6 +269,10 @@ async function main() {
   }
 
   const work = mkdtempSync(join(tmpdir(), "store-crash-"));
+  if (workload.signed) {
+    const { status, stderr } = spawnSync(native, ["key", join(work, "key")], { encoding: "utf8" });
+    if (status !== 0) throw new Error(`no key: ${stderr}`);
+  }
   const calls = [];
   const full = await run(module, makeWorkDir(work, "clean-"), workload.run("/work"), (call) => {
     calls.push(call);
@@ -292,4 +314,6 @@ async function main() {
   console.log(`crash consistency of ${name}: ok (${total} crash points)`);
 }
 
-await main();
+const [, , name, , , , part] = process.argv;
+await main(name);
+if (name === "push" && !part) await main("signed push");

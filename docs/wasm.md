@@ -314,7 +314,7 @@ CI runs all of these. Everything needs the C toolchain above.
 | `tasks/wasm/test` | The unit and integration tests of `graft`, `graft-sqlite` and `graft-test` on wasm, one instance per test, on real files, under wasmtime or, with `WASI_RUNTIME=node`, Node.js. |
 | `just run sqlite test` with `GRAFT_SHELL` | The SQL tests in SQLite's shell on wasm. `just run sqlite build-wasm` builds the shell, see `tasks/sqlite/run-wasm`. |
 | `tasks/wasm/store-diff` | Random operations on the store natively and on wasm, with equal contents at every checkpoint; each build continues the store of the other. |
-| `tasks/wasm/crash.mjs` | Stops a wasm program at chosen file system calls, before, after or half way through, and checks that nothing that was acknowledged is lost: `store` for the store, `push` for commits and pushes. |
+| `tasks/wasm/crash.mjs` | Stops a wasm program at chosen file system calls, before, after or half way through, and checks that nothing that was acknowledged is lost: `store` for the store, `push` for commits and pushes, to an unsigned log and to a signed one. |
 | `crates/graft-wasm-smoke/run-smoke.sh` | Native and wasm writers and readers on one filesystem remote, the page set encodings of both, and the corruption harness: forged, cut, missing and swapped objects, single bit flips, and what once made decoding panic. |
 | `npm test` in `packages/graft-web` | The parts of the package in Node.js: the shim against `node:wasi`, the file system with simulated power loss, the client against a fake S3, a native and a wasm client on one remote, the SQL tests over the shim. |
 | `npm run e2e` there | The package in Chromium, Firefox and WebKit against MinIO. |
