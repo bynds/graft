@@ -119,6 +119,8 @@ pragma graft_status;
 
 Indicates whether the local Log is ahead, behind, or up-to-date with the remote Log. Suggests actions like `pragma graft_pull` or `pragma graft_push` when appropriate.
 
+Also says if the remote Log is blocked. This happens if the Log is signed and the object store holds something that is not a valid commit where the next one belongs. The database can still be read and changed, but `pragma graft_pull` and `pragma graft_push` fail with `SQLITE_BUSY` until someone removes that object from the store.
+
 ### `pragma graft_snapshot`
 
 Returns a compressed description of the current connection's snapshot.
