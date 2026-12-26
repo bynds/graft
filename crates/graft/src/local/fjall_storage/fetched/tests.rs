@@ -320,7 +320,6 @@ fn the_first_failed_check_of_a_signed_commit_decides_the_error() {
             check_invariants(&storage, &log.log);
             return;
         };
-        // A valid commit before it in the same step is not stored either.
         let err = logical(store_commits(&storage, &log.log, vec![commit]));
         assert_same(&err, ERRORS[first], faults);
         assert_eq!(storage.read().latest_lsn(&log.log).unwrap(), Some(lsn!(3)));
