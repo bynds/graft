@@ -22,7 +22,7 @@ use crate::{
         action::{Action, Result},
         ctx::RtCtx,
     },
-    trust::{blocked::BlockedSlot, mode::LogMode},
+    trust::{blocked::BlockedSlot, head::HeadFinding, mode::LogMode},
 };
 
 /// The most commits one fetch chunk holds before it is verified and stored,
@@ -51,6 +51,11 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 /// Once the log is known to be signed, the valid commits before an invalid one
 /// are stored too, and the fetch fails with [`LogicalErr::SlotBlocked`]. Later
 /// fetches read the object at that LSN again until it is gone or another one.
+///
+/// If a head of the log is pinned and the fetch is to go that far, the log does
+/// not end before it: the fetch fails with [`RemoteErr::HeadWithheld`] once it
+/// has stored what there is. A valid commit in its place is
+/// [`LogicalErr::HeadConflict`]. It is not stored, but does not block the log.
 ///
 /// If the anchor of the log is pinned but its genesis has not been verified,
 /// the unsigned commits before the genesis are kept in memory and stored with
@@ -231,10 +236,19 @@ impl FetchLog {
                 },
                 rejection,
                 self.leaf_hash_min_lsn,
-            )?;
+            );
+            let outcome = match outcome.map_err(GraftErr::from) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.note_conflict(ctx, &err)?;
+                    return Err(err);
+                }
+            };
             if let Some(rejection) = outcome.rejected {
                 let digest = chunk.digests.get(&rejection.lsn).copied();
-                return Err(storage.record_blocked(&self.log, rejection, digest)?);
+                let err = storage.record_blocked(&self.log, rejection, digest)?;
+                self.note_conflict(ctx, &err)?;
+                return Err(err);
             }
             stored += outcome.stored;
             held = outcome.held;
@@ -255,6 +269,7 @@ impl FetchLog {
                 }
                 _ => {
                     self.check_genesis_found(ctx, held.last(), outcome.head)?;
+                    self.check_pin_reached(ctx)?;
                     return Ok(FetchOutcome { stored, head: outcome.head });
                 }
             }
@@ -281,6 +296,35 @@ impl FetchLog {
         }
         let scanned_through = last_held.map(|commit| commit.lsn).or(head);
         Err(LogicalErr::GenesisNotFound { log, scanned_through }.into())
+    }
+
+    /// At the end of the log, or of what was to be fetched of it, the pinned
+    /// head must be stored if it comes before that end.
+    fn check_pin_reached(&self, ctx: &RtCtx) -> Result<()> {
+        let (pin, local) = {
+            let reader = ctx.storage.read();
+            let pin = reader.log_status(&self.log)?.pin;
+            (pin, reader.latest_lsn(&self.log)?)
+        };
+        let Some(pin) = pin.filter(|pin| self.max_lsn.is_none_or(|max| max >= pin.lsn)) else {
+            return Ok(());
+        };
+        let pinned = pin.lsn;
+        ctx.storage
+            .note_head_finding(&self.log, pin, HeadFinding::Withheld);
+        Err(RemoteErr::HeadWithheld { log: self.log.clone(), local, pinned }.into())
+    }
+
+    /// Remembers that the remote has another commit than the pinned one, if
+    /// `err` says so.
+    fn note_conflict(&self, ctx: &RtCtx, err: &GraftErr) -> Result<()> {
+        if matches!(err, GraftErr::Logical(LogicalErr::HeadConflict { .. }))
+            && let Some(pin) = ctx.storage.read().log_status(&self.log)?.pin
+        {
+            ctx.storage
+                .note_head_finding(&self.log, pin, HeadFinding::Conflict);
+        }
+        Ok(())
     }
 
     /// Fetches the commits from `start` to at most `range_end` into `chunk`,

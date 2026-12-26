@@ -1,8 +1,8 @@
 use crate::core::commit_hash::CommitHash;
 use crate::core::lsn::LSN;
 use crate::core::{LogId, PageIdx, SegmentId, VolumeId};
-use crate::trust::locator::format_anchor;
 use crate::trust::{blocked::BlockCause, request::RequestId, signer::SignErr};
+use crate::trust::{head::HeadMark, locator::format_anchor};
 use crate::{local::fjall_storage::FjallStorageErr, remote::RemoteErr};
 
 #[derive(Debug, thiserror::Error)]
@@ -186,8 +186,8 @@ pub enum LogicalErr {
     BootstrapTooLarge { log: LogId, held_bytes: u64 },
 
     #[error(
-        "Log {log} has no configured anchor, and this client is set to use signed logs only. \
-         Pin the anchor of the log first"
+        "Log {log} has no configured anchor. That is needed to use it if this client is set to \
+         use signed logs only, and to pin a head of it. Pin the anchor of the log first"
     )]
     AnchorRequired { log: LogId },
 
@@ -197,7 +197,7 @@ pub enum LogicalErr {
     )]
     AnchorPending { log: LogId },
 
-    #[error("Log {log} has a push or a new genesis record that is not finished. Finish it first")]
+    #[error("Log {log} has a push or a change of its keys that is not finished. Finish it first")]
     PushPending { log: LogId },
 
     #[error(
@@ -252,6 +252,41 @@ pub enum LogicalErr {
         cause: BlockCause,
     },
 
+    #[error("The head cannot be pinned or unpinned on log {log}: {reason}")]
+    InvalidHeadMark { log: LogId, reason: &'static str },
+
+    /// The log has another commit than it should. It cannot be told from here
+    /// which of the two is wrong.
+    #[error(
+        "Log {log} was expected to have the commit {}, but the one there is {}",
+        HeadMark { lsn: *lsn, hash: claimed.clone() },
+        stored.clone().map_or_else(
+            || "an old one without a hash".into(),
+            |hash| HeadMark { lsn: *lsn, hash }.to_string()
+        )
+    )]
+    HeadConflict {
+        log: LogId,
+        lsn: LSN,
+        /// The hash of the commit that is stored or was fetched, if it has one.
+        stored: Option<CommitHash>,
+        /// The hash that the pinned commit has.
+        claimed: CommitHash,
+    },
+
+    #[error(
+        "Log {log} is known to have a commit at LSN {pinned}, and what is here ends {}. Pull the \
+         log first",
+        ends_at(*local)
+    )]
+    HeadPending {
+        log: LogId,
+        /// How far the log is stored or, if that is far enough, how far the
+        /// volume or the snapshot goes.
+        local: Option<LSN>,
+        pinned: LSN,
+    },
+
     #[error("Volume {vid} changed while a push of it was being prepared")]
     PlanStale { vid: VolumeId },
 
@@ -274,6 +309,10 @@ pub enum LogicalErr {
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
+}
+
+pub(crate) fn ends_at(local: Option<LSN>) -> String {
+    local.map_or_else(|| "before the first".into(), |lsn| format!("at LSN {lsn}"))
 }
 
 fn scanned(through: Option<LSN>) -> String {

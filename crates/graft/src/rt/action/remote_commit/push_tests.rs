@@ -380,12 +380,13 @@ fn a_pull_waits_for_a_push_in_flight() {
 }
 
 /// The modes in which a log takes no unsigned commit.
-fn closed_modes() -> [WriteMode; 4] {
+fn closed_modes() -> [WriteMode; 5] {
     let successor = LogId::random();
     [
         WriteMode::AnchorRequired,
         WriteMode::Expecting,
         WriteMode::Signed,
+        WriteMode::BehindPin { local: None, pinned: LSN::FIRST },
         WriteMode::Retired { successor },
     ]
 }
@@ -404,6 +405,7 @@ fn explains(err: &GraftErr, mode: &WriteMode) -> bool {
             err,
             LogicalErr::SignerRequired { .. } | LogicalErr::MissingSignature { .. }
         ),
+        WriteMode::BehindPin { .. } => matches!(err, LogicalErr::HeadPending { .. }),
         WriteMode::Retired { successor } => {
             matches!(err, LogicalErr::LogRetired { successor: named, .. } if named == successor)
         }

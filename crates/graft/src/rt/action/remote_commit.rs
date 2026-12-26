@@ -460,6 +460,10 @@ async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(),
         WriteMode::Signed if ctx.signer.is_none() => Err(LogicalErr::SignerRequired { log }.into()),
         WriteMode::Signed => Ok(()),
         WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }.into()),
+        // Only a fetch can get what is missing, and a push does not make one.
+        WriteMode::BehindPin { local, pinned } => {
+            Err(LogicalErr::HeadPending { log, local, pinned }.into())
+        }
         WriteMode::Retired { successor } => Err(LogicalErr::LogRetired { log, successor }.into()),
         // Not after it was made a signed one.
         WriteMode::Unpinned | WriteMode::AnchorRequired => {

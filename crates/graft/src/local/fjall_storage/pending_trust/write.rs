@@ -178,8 +178,9 @@ impl ReadGuard<'_> {
             .into());
         }
         let lsn = next_lsn(previous.as_ref());
-        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
         let commit = LogRef::new(log.clone(), lsn);
+        self.log_write_fence(log)?.check(&commit, true)?;
+        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
         let signer = signer
             .key_id()
             .ok()

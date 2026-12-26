@@ -30,7 +30,12 @@ use crate::{
     LogicalErr,
     local::fjall_storage::keys::PageKey,
     snapshot::Snapshot,
-    trust::{blocked::LogEvent, mode::LogMode, verify::TrustHead},
+    trust::{
+        blocked::LogEvent,
+        head::{HeadFinding, HeadMark},
+        mode::LogMode,
+        verify::TrustHead,
+    },
     volume::{SyncPoint, Volume},
 };
 
@@ -195,6 +200,10 @@ pub struct FjallStorage {
     /// The hash of the object that was last refused in each blocked log.
     refused_objects: Mutex<std::collections::HashMap<LogId, [u8; 32]>>,
 
+    /// Why the last fetch of a log did not reach its pinned head, and which
+    /// head that was.
+    head_findings: Mutex<std::collections::HashMap<LogId, (HeadMark, HeadFinding)>>,
+
     /// Where batches announce changes that applications may want to know.
     log_events: tokio::sync::broadcast::Sender<LogEvent>,
 
@@ -335,6 +344,7 @@ impl FjallStorage {
             signed_only: Default::default(),
             forgotten: Default::default(),
             refused_objects: Default::default(),
+            head_findings: Default::default(),
             log_events: tokio::sync::broadcast::Sender::new(blocked::EVENT_CAPACITY),
             #[cfg(feature = "testutil")]
             fetch_test_hooks: Default::default(),
@@ -576,22 +586,22 @@ impl FjallStorage {
         logref: LogRef,
         require_leaf_hashes: bool,
     ) -> Result<Option<Volume>, FjallStorageErr> {
+        let reader = self.read();
         // The answer that a commit is not there is one about the log as well.
-        self.read().check_serve(Serve::Log(&logref.log))?;
-        let Some(page_count) = self.read().page_count(&logref.log, logref.lsn)? else {
+        reader.check_serve(Serve::Log(&logref.log))?;
+        let Some(page_count) = reader.page_count(&logref.log, logref.lsn)? else {
             return Ok(None);
         };
         // A volume's own local log holds unpushed writes, which have no
         // remote binding to require.
-        let is_local = self.read().is_local_log(&logref.log)?;
+        let is_local = reader.is_local_log(&logref.log)?;
         let lsns = LSN::FIRST..=logref.lsn;
         let snapshot = if is_local {
             Snapshot::new_local(logref.log, lsns, page_count)
         } else {
             Snapshot::new(logref.log, lsns, page_count)
         };
-        self.volume_from_snapshot(&snapshot, require_leaf_hashes)
-            .map(Some)
+        self.fork(&reader, &snapshot, require_leaf_hashes).map(Some)
     }
 
     /// Forks a snapshot into a new volume.
@@ -604,9 +614,38 @@ impl FjallStorage {
         snapshot: &Snapshot,
         require_leaf_hashes: bool,
     ) -> Result<Volume, FjallStorageErr> {
-        let volume = Volume::new_random();
         let reader = self.read();
         reader.check_serve_snapshot(snapshot)?;
+        self.fork(&reader, snapshot, require_leaf_hashes)
+    }
+
+    /// Makes a new volume that contains what this one does, also what was only
+    /// written here, and shares no log with it.
+    ///
+    /// This is a fork, except that it also works for a volume with local
+    /// changes that was not pulled as far as the pinned head of its log. No pull
+    /// can do that, so nothing else gets those changes out.
+    pub(crate) fn volume_salvage(
+        &self,
+        vid: &VolumeId,
+        require_leaf_hashes: bool,
+    ) -> Result<Volume, FjallStorageErr> {
+        let reader = self.read();
+        let volume = reader.volume(vid)?;
+        reader.check_serve(Serve::Salvage(&volume))?;
+        let snapshot = reader.snapshot_of(volume)?;
+        self.fork(&reader, &snapshot, require_leaf_hashes)
+    }
+
+    /// Copies the commits of a snapshot into a new volume. The caller has
+    /// checked that they may be served.
+    fn fork(
+        &self,
+        reader: &ReadGuard<'_>,
+        snapshot: &Snapshot,
+        require_leaf_hashes: bool,
+    ) -> Result<Volume, FjallStorageErr> {
+        let volume = Volume::new_random();
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
@@ -831,7 +870,11 @@ impl<'a> ReadGuard<'a> {
     pub fn snapshot(&self, vid: &VolumeId) -> Result<Snapshot, FjallStorageErr> {
         let volume = self.volume(vid)?;
         self.check_serve(Serve::Volume(&volume))?;
+        self.snapshot_of(volume)
+    }
 
+    /// The most recent snapshot for a volume that may be served.
+    fn snapshot_of(&self, volume: Volume) -> Result<Snapshot, FjallStorageErr> {
         let remote_lsn = volume.sync().map(|s| s.remote);
         let local_watermark = volume.sync().and_then(|s| s.local_watermark);
 
@@ -1534,7 +1577,7 @@ impl<'a> ReadWriteGuard<'a> {
 
     pub fn sync_remote_to_local(self, vid: VolumeId) -> Result<(), FjallStorageErr> {
         let volume = self.read.volume(&vid)?;
-        self.read.check_serve(Serve::Volume(&volume))?;
+        self.read.check_serve(Serve::Pull(&volume))?;
 
         // check to see if we have any changes to sync
         let latest_remote = self.read.latest_lsn(&volume.remote)?;

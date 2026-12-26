@@ -498,6 +498,7 @@ fn a_new_volume_is_only_served_if_its_log_is_unknown() {
     let locator = LogLocator {
         log: fixture.id().clone(),
         anchor: Some(fixture.log.anchor()),
+        head: None,
     };
     client.write(1).unwrap();
     client.runtime.pin_locator(&locator).unwrap();

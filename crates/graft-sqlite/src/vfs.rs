@@ -132,6 +132,7 @@ impl ErrCtx {
                 | LogicalErr::LogRetired { .. }
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
+                | LogicalErr::HeadPending { .. }
                 | LogicalErr::UnsignedPushPending { .. }
                 | LogicalErr::UnsignedLog { .. }
                 | LogicalErr::SignerRequired { .. } => vars::SQLITE_AUTH,
@@ -149,6 +150,7 @@ impl ErrCtx {
                 | LogicalErr::InvalidSignedCommit { .. }
                 | LogicalErr::MissingSignature { .. }
                 | LogicalErr::NonContiguousFetch { .. }
+                | LogicalErr::HeadConflict { .. }
                 | LogicalErr::GenesisNotFound { .. }
                 | LogicalErr::BootstrapTooLarge { .. }
                 | LogicalErr::BrokenChain { .. }
@@ -160,6 +162,7 @@ impl ErrCtx {
                 LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
                 // The embedder called Graft from inside the runtime it runs on.
                 LogicalErr::BlockingCallInsideRuntime
+                | LogicalErr::InvalidHeadMark { .. }
                 // Its signer does not suit this operation.
                 | LogicalErr::SignerCannotWait { .. } => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,

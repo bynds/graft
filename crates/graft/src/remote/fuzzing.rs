@@ -27,6 +27,8 @@ use crate::trust::{
     alg::SigAlg,
     fixtures::{TestLog, key_without_secret, seal},
     genesis::{hist, verify_genesis},
+    head::HeadMark,
+    locator::LogLocator,
     payload::{DecodedPayload, Op, Succession, TrustPayload, TrustPolicy},
     state::TrustState,
 };
@@ -102,6 +104,37 @@ fn exercise_signed(commit: &Commit) {
         repaired.verify_v2_hash().expect("the hash was repaired");
         verify(&repaired);
     }
+}
+
+/// Parses the text form of a log locator, and of the head in it on its own, and
+/// checks that what is accepted has no other text form. Panics if it has.
+pub fn exercise_locator(bytes: &[u8]) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    if let Ok(head) = text.parse::<HeadMark>() {
+        assert_eq!(head.to_string(), text);
+        assert!(head.hash.is_v2());
+    }
+    let Ok(locator) = text.parse::<LogLocator>() else {
+        return;
+    };
+    assert_eq!(locator.to_string(), text);
+    assert!(locator.head.is_none() || locator.anchor.is_some());
+}
+
+/// Seeds for [`exercise_locator`], by name: a log, one with an anchor, one with
+/// a head as well, and only a head.
+pub fn locator_seeds() -> Vec<(&'static str, String)> {
+    let log = "74ghU7TrEw-3PATvX3s3j3ZU";
+    let anchor = "0f".repeat(32);
+    let head = format!("1024-44{}", "a5".repeat(31));
+    vec![
+        ("log", log.to_string()),
+        ("anchor", format!("{log}#{anchor}")),
+        ("head", format!("{log}#{anchor}@{head}")),
+        ("mark", head),
+    ]
 }
 
 /// The log and the state that `exercise_trust` applies operations to.

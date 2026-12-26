@@ -92,6 +92,7 @@ impl Cause {
                 | LogicalErr::GenesisConflict { .. }
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
+                | LogicalErr::HeadPending { .. }
                 | LogicalErr::UnsignedPushPending { .. }
                 | LogicalErr::LogRetired { .. }),
             ) => Some(Self::Logical(discriminant(err))),

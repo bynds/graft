@@ -152,6 +152,19 @@ pub enum RemoteErr {
     )]
     CreateOnlyNotEnforced,
 
+    /// Every commit that the remote has was verified and stored.
+    #[error(
+        "Log {log} is known to have a commit at LSN {pinned}, but what the object store has of \
+         it ends {}. The store is missing commits or withholds them",
+        crate::err::ends_at(*local)
+    )]
+    HeadWithheld {
+        log: LogId,
+        /// The newest stored commit.
+        local: Option<LSN>,
+        pinned: LSN,
+    },
+
     #[error("Failed to decode file: {0}")]
     Decode(#[from] bilrost::DecodeError),
 
@@ -516,7 +529,8 @@ impl RemoteErr {
     }
 
     /// True when the remote returned data that is malformed or is not what
-    /// was asked for, as opposed to a transport or availability failure.
+    /// was asked for, or that commits are missing, as opposed to a transport or
+    /// availability failure.
     pub fn is_invalid_data(&self) -> bool {
         matches!(
             self,
@@ -524,6 +538,7 @@ impl RemoteErr {
                 | RemoteErr::InvalidSegment { .. }
                 | RemoteErr::CommitIdentityMismatch { .. }
                 | RemoteErr::CommitTooLarge { .. }
+                | RemoteErr::HeadWithheld { .. }
                 | RemoteErr::Decode(_)
         )
     }

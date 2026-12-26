@@ -117,6 +117,7 @@ fn logical_code(err: &LogicalErr) -> Code {
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
+        | LogicalErr::InvalidHeadMark { .. }
         | LogicalErr::LogRoleConflict { .. } => Code::Invalid,
         LogicalErr::PageIntegrity { .. }
         | LogicalErr::MissingLeafHashes { .. }
@@ -128,6 +129,7 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::CommitHashMismatch { .. }
         | LogicalErr::MissingSignature { .. }
         | LogicalErr::NonContiguousFetch { .. }
+        | LogicalErr::HeadConflict { .. }
         | LogicalErr::GenesisNotFound { .. }
         | LogicalErr::BootstrapTooLarge { .. }
         | LogicalErr::InvalidSignedCommit { .. }

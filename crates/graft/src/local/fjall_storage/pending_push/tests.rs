@@ -422,6 +422,7 @@ fn a_pending_push_is_settled_by_its_stage() {
         WriteMode::AnchorRequired,
         WriteMode::Expecting,
         WriteMode::Signed,
+        WriteMode::BehindPin { local: None, pinned: lsn!(9) },
         WriteMode::Retired { successor },
     ] {
         f.storage.set_write_fence_for_test(&f.remote, mode, 1);
@@ -432,6 +433,7 @@ fn a_pending_push_is_settled_by_its_stage() {
                 LogicalErr::AnchorRequired { .. }
                     | LogicalErr::AnchorPending { .. }
                     | LogicalErr::MissingSignature { .. }
+                    | LogicalErr::HeadPending { .. }
                     | LogicalErr::LogRetired { .. }
             ),
             "{err:?}"

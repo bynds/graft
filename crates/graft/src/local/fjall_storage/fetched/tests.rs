@@ -17,10 +17,11 @@ use crate::{
         fixtures::{
             TestLog, key_record, key_without_secret, sign, software_key, unsigned, with_pages,
         },
+        head::HeadMark,
         key::{KeyId, ROLE_ROOT, ROLE_WRITER},
         payload::{Op, Succession},
     },
-    volume::PendingCommit,
+    volume::{PendingCommit, Volume},
 };
 
 const STRANGER: u8 = 9;
@@ -71,6 +72,13 @@ fn store_commits(storage: &FjallStorage, log: &LogId, commits: Vec<Commit>) -> R
     Ok(storage.store_fetched_commits(log, fetched, None)?.stored)
 }
 
+fn mark(commit: &Commit) -> HeadMark {
+    HeadMark {
+        lsn: commit.lsn,
+        hash: commit.commit_hash.clone().unwrap(),
+    }
+}
+
 fn pin(storage: &FjallStorage, log: &LogId, anchor: [u8; 32]) -> Result<()> {
     storage.read_write().pin_anchor(log, anchor)
 }
@@ -98,7 +106,16 @@ fn check_invariants(storage: &FjallStorage, log: &LogId) {
     let head = reader.latest_commit(log).unwrap();
     let trust = reader.trust_head(log).unwrap();
     let blocked = reader.blocked_slot(log).unwrap();
-    let LogMode::Signed { anchor, genesis_lsn, .. } = reader.log_mode(log).unwrap() else {
+    let record = reader.stored_integrity(log).unwrap().unwrap_or_default();
+    let head_lsn = head.as_ref().map(|head| head.lsn);
+    if let Some(pin) = &record.pin {
+        assert!(record.mode.anchor().is_some());
+        assert!(pin.hash.is_v2());
+        assert!(Some(pin.lsn) > head_lsn);
+    }
+    assert!(record.floor <= head_lsn);
+    let LogMode::Signed { anchor, genesis_lsn, .. } = record.mode else {
+        assert_eq!(record.floor, None);
         assert_eq!(trust, None);
         assert_eq!(blocked, None);
         return;
@@ -741,6 +758,13 @@ fn a_forgotten_log_leaves_nothing_behind() {
         let err = logical(storage.read_write().log_forget(used));
         assert_same(&err, "LogInUse", ());
     }
+    // One that is reached and one that is not.
+    for commit in [&log.commits[2], &data(&log)] {
+        let head = mark(commit);
+        storage.read_write().pin_head(id, &head).unwrap();
+    }
+    let record = storage.read().stored_integrity(id).unwrap().unwrap();
+    assert!(record.pin.is_some() && record.floor.is_some());
     storage.volume_delete(&volume.vid).unwrap();
     storage.read_write().log_forget(id).unwrap();
 
@@ -851,6 +875,8 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
                 object_digest: Some([5; 32]),
                 first_seen_ms: 6,
             }),
+            pin: mode.anchor().map(|_| mark(log.last().unwrap())),
+            floor: mode.is_signed().then_some(lsn!(8)),
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);
@@ -878,6 +904,29 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
     }
     let signed = [&[2 << 2, 2][..], &anchor, &[1 << 2, 1, 1 << 2, 1]].concat();
     assert!(decode(&signed).unwrap().mode.is_signed());
+    // From tag 5 on, or from tag 3 on if the genesis is not known.
+    let expecting = [&[2 << 2, 1][..], &anchor].concat();
+    let hash = |first: u8, len: u8| {
+        let mut hash = vec![1 << 2 | 1, len, first];
+        hash.resize(2 + usize::from(len), 6);
+        hash
+    };
+    let pinned = [&signed[..], &[4 << 2, 7], &hash(b'D', 32), &[3 << 2, 1]].concat();
+    let record = decode(&pinned).unwrap();
+    assert_eq!(record.pin.unwrap().lsn, lsn!(7));
+    assert_eq!(record.floor, Some(lsn!(1)));
+    for bytes in [
+        [&signed[..], &[4 << 2, 7]].concat(), // no hash
+        [&signed[..], &[5 << 2 | 1, 32, b'D'], &[6; 31]].concat(), // no LSN
+        [&signed[..], &[4 << 2, 7], &hash(b'D', 31)].concat(), // a short hash
+        [&signed[..], &[4 << 2, 7], &hash(b'C', 32)].concat(), // of an unsigned commit
+        [&signed[..], &[4 << 2, 7], &hash(b'x', 32)].concat(), // of no commit
+        [&[9 << 2, 7][..], &hash(b'D', 32)].concat(), // in a log without an anchor
+        vec![13 << 2, 1],                     // the same, reached
+        [&expecting[..], &[10 << 2, 1]].concat(), // reached before the genesis
+    ] {
+        assert!(decode(&bytes).is_err(), "{bytes:?}");
+    }
 }
 
 #[test]
@@ -891,10 +940,12 @@ fn the_record_of_a_log_stays_consistent() {
         for _ in 0..25 {
             let before = storage.read().stored_integrity(id).unwrap();
             let mut forgot = false;
-            match rng.random_range(0..10) {
+            match rng.random_range(0..13) {
                 0 => {
                     let anchors = [anchor(&log), [1; 32]];
-                    let anchor = anchors.choose_weighted(&mut rng, |a| a[0].max(1)).unwrap();
+                    let anchor = anchors
+                        .choose_weighted(&mut rng, |a| u32::from(a[0].max(1)))
+                        .unwrap();
                     let _ = pin(&storage, id, *anchor);
                 }
                 1 => {
@@ -918,6 +969,20 @@ fn the_record_of_a_log_stays_consistent() {
                     };
                     let digest = [rng.random_range(0..2); 32];
                     storage.record_blocked(id, rejection, Some(digest)).unwrap();
+                }
+                10 | 11 => {
+                    let commit = log.commits.choose(&mut rng).unwrap();
+                    let mut head = mark(commit);
+                    if rng.random_range(0..4) == 0 {
+                        head.lsn = LSN::new(rng.random_range(1..14));
+                    }
+                    let _ = storage.read_write().pin_head(id, &head);
+                }
+                12 => {
+                    let record = storage.read().stored_integrity(id).unwrap();
+                    if let Some(pin) = record.and_then(|record| record.pin) {
+                        storage.read_write().unpin_head(id, &pin).unwrap();
+                    }
                 }
                 // A step of a fetch, which may be damaged.
                 _ => {
@@ -961,6 +1026,8 @@ fn the_record_of_a_log_stays_consistent() {
             if let Some(lsn) = before.leaf_hash_min_lsn {
                 assert!(after.leaf_hash_min_lsn.is_some_and(|after| after <= lsn));
             }
+            // A pinned head is reached, replaced by a later one or taken back.
+            assert!(after.floor >= before.floor);
             if let Some(anchor) = before.mode.anchor() {
                 assert_eq!(after.mode.anchor(), Some(anchor));
             }
@@ -1312,3 +1379,5 @@ fn the_record_of_a_blocked_log_follows_its_head() {
         Some(&LogEvent::Unblocked { log: id.clone(), lsn: lsn!(4) })
     );
 }
+
+mod head;

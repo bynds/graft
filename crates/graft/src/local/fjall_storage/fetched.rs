@@ -440,6 +440,7 @@ impl ReadGuard<'_> {
             previous: head,
             trust: None,
         };
+        let pin = integrity.pin.as_ref();
         let mut end = run.len();
         let mut stop = step.stop_at.map(|_| Stop::AsTold);
         for (index, commit) in run.iter().enumerate() {
@@ -447,8 +448,11 @@ impl ReadGuard<'_> {
                 end = index;
                 break;
             }
-            // Not part of what is stored if the caller rejects this commit.
-            let trust_before = (step.stop_at == Some(commit.lsn)).then(|| verifier.trust.clone());
+            // This commit is not part of what is stored if the caller rejects
+            // it, or if another one is pinned.
+            let pinned = pin.filter(|pin| pin.lsn == commit.lsn);
+            let is_told = step.stop_at == Some(commit.lsn);
+            let trust_before = (is_told || pinned.is_some()).then(|| verifier.trust.clone());
             if Some(commit.lsn) <= head_lsn {
                 let stored = self
                     .get_commit(log, commit.lsn)?
@@ -472,7 +476,23 @@ impl ReadGuard<'_> {
                     break;
                 }
             }
-            if let Some(trust) = trust_before {
+            // It is valid, but whoever pinned a head has seen another one.
+            if let Some(pin) = pinned.filter(|pin| commit.commit_hash() != Some(&pin.hash)) {
+                let err = LogicalErr::HeadConflict {
+                    log: log.clone(),
+                    lsn: commit.lsn,
+                    stored: commit.commit_hash.clone(),
+                    claimed: pin.hash.clone(),
+                };
+                if !is_signed {
+                    return Err(err.into());
+                }
+                verifier.trust = trust_before.flatten();
+                end = index;
+                stop = Some(Stop::Refused(commit.lsn, err));
+                break;
+            }
+            if let Some(trust) = trust_before.filter(|_| is_told) {
                 verifier.trust = trust;
                 end = index;
                 break;

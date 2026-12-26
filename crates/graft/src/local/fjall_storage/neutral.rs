@@ -6,7 +6,7 @@
 
 use super::{FjallStorageErr, ReadGuard, ReadWriteGuard, fjall_typed::ReadableExt};
 use crate::{
-    core::{VolumeId, logref::LogRef, lsn::LSN},
+    core::{LogId, VolumeId, logref::LogRef, lsn::LSN},
     volume::{SyncPoint, Volume},
 };
 
@@ -32,20 +32,41 @@ impl ReadGuard<'_> {
             Some(synced) => synced.saturating_next(),
             None => LSN::FIRST,
         };
-        // Newest first, so this ends soon if someone writes to the volume.
-        let range =
-            LogRef::new(volume.remote.clone(), head)..=LogRef::new(volume.remote.clone(), first);
-        for stored in self.snapshot.range(&self.ks().log, range).values() {
-            let header = stored?.header;
-            // Signed commits are stored only once they are verified.
-            if !header.is_v2() || header.trust.is_empty() {
-                return Ok(None);
-            }
+        if !self.are_trust_commits(&volume.remote, first, head)? {
+            return Ok(None);
         }
         Ok(Some(SyncPoint {
             remote: head,
             local_watermark: volume.local_watermark(),
         }))
+    }
+
+    /// Whether every commit of `log` from `first` to `last` is stored and is a
+    /// trust commit.
+    fn are_trust_commits(&self, log: &LogId, first: LSN, last: LSN) -> Result<bool> {
+        // Newest first, so this ends soon if someone writes to the volume.
+        let range = LogRef::new(log.clone(), last)..=LogRef::new(log.clone(), first);
+        let mut expected = Some(last);
+        for stored in self.snapshot.range(&self.ks().log, range).values() {
+            let header = stored?.header;
+            // Signed commits are stored only once they are verified.
+            if Some(header.lsn) != expected || !header.is_v2() || header.trust.is_empty() {
+                return Ok(false);
+            }
+            expected = header.lsn.checked_prev();
+        }
+        Ok(expected == first.checked_prev())
+    }
+
+    /// Whether something that has the commits of `log` up to `applied` contains
+    /// what the log does at `lsn`. That is so as well if only trust commits are
+    /// in between.
+    pub(super) fn has_applied(&self, log: &LogId, applied: Option<LSN>, lsn: LSN) -> Result<bool> {
+        if applied >= Some(lsn) {
+            return Ok(true);
+        }
+        let first = applied.map_or(LSN::FIRST, |applied| applied.saturating_next());
+        self.are_trust_commits(log, first, lsn)
     }
 }
 

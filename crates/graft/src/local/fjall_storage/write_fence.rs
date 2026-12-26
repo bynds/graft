@@ -2,7 +2,7 @@
 
 use crate::{
     LogicalErr,
-    core::{LogId, logref::LogRef},
+    core::{LogId, logref::LogRef, lsn::LSN},
 };
 
 use super::{FjallStorageErr, ReadGuard};
@@ -21,6 +21,9 @@ pub(crate) enum WriteMode {
     Expecting,
     /// Every further commit must be signed.
     Signed,
+    /// The log is known to have a commit that is not stored here. One that
+    /// is written after the stored ones would take the place of another.
+    BehindPin { local: Option<LSN>, pinned: LSN },
     /// The log takes no further commit.
     Retired { successor: LogId },
 }
@@ -53,6 +56,9 @@ impl LogWriteFence {
             WriteMode::Signed => Err(LogicalErr::MissingSignature { log, lsn: commit.lsn }),
             WriteMode::AnchorRequired => Err(LogicalErr::AnchorRequired { log }),
             WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }),
+            WriteMode::BehindPin { local, pinned } => {
+                Err(LogicalErr::HeadPending { log, local: *local, pinned: *pinned })
+            }
             WriteMode::Retired { successor } => {
                 Err(LogicalErr::LogRetired { log, successor: successor.clone() })
             }
@@ -72,7 +78,13 @@ impl ReadGuard<'_> {
         let status = self.log_status(log)?;
         let mode = match (status.mode, status.retired) {
             (_, Some(successor)) => WriteMode::Retired { successor },
-            (LogMode::Signed { .. }, None) => WriteMode::Signed,
+            (LogMode::Signed { .. }, None) => match status.pin {
+                Some(pin) => WriteMode::BehindPin {
+                    local: self.latest_lsn(log)?,
+                    pinned: pin.lsn,
+                },
+                None => WriteMode::Signed,
+            },
             (LogMode::Expecting { .. }, None) => WriteMode::Expecting,
             (LogMode::Unpinned, None) if self.storage.requires_signed() => {
                 WriteMode::AnchorRequired

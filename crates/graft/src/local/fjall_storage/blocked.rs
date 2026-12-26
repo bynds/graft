@@ -120,6 +120,9 @@ impl FjallStorage {
     ) -> Result<GraftErr> {
         let Rejection { lsn, err } = rejection;
         let Some(cause) = BlockCause::of(&err) else {
+            if matches!(err, GraftErr::Logical(LogicalErr::HeadConflict { .. })) {
+                self.forget_blocked_at(log, lsn)?;
+            }
             return Ok(err);
         };
         let writer = self.read_write();
@@ -147,6 +150,23 @@ impl FjallStorage {
             self.refused_objects.lock().insert(log.clone(), digest);
         }
         Ok(LogicalErr::SlotBlocked { log: log.clone(), lsn, cause }.into())
+    }
+
+    /// Notes that the object at `lsn` is a valid commit now, although it is not
+    /// stored. Whoever removes the objects that block logs must not be led to
+    /// it.
+    fn forget_blocked_at(&self, log: &LogId, lsn: LSN) -> Result<()> {
+        let writer = self.read_write();
+        if writer
+            .read
+            .blocked_slot(log)?
+            .is_none_or(|slot| slot.lsn != lsn)
+        {
+            return Ok(());
+        }
+        let mut batch = self.batch();
+        writer.update_log_integrity(&mut batch, log, |record| record.blocked = None)?;
+        batch.commit()
     }
 
     /// Whether the object that hashes to `digest` was refused in `slot` since

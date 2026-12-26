@@ -13,6 +13,8 @@
 //! - [`mode`]: what a client knows about a log and its anchor.
 //! - [`blocked`]: what it knows about a log that nobody can add to.
 //! - [`locator`]: the text that names a log and its anchor.
+//! - [`head`]: names a commit that a log has, so that an old state of the log is
+//!   not taken for the current one.
 //! - [`signer`]: the interface to whatever holds the key of this client.
 //! - [`signing`]: the settings of a client that signs.
 //! - [`request`]: identifies a request to change the keys of a log.
@@ -28,6 +30,7 @@
 pub mod alg;
 pub mod blocked;
 pub mod genesis;
+pub mod head;
 pub mod head_source;
 pub mod key;
 #[cfg(feature = "signer-software")]

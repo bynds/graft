@@ -12,6 +12,7 @@ use crate::{
     trust::{
         alg::SigAlg,
         fixtures::{TestLog, key_record, sign, software_key},
+        head::HeadMark,
         key::{KeyId, KeyRecord, ROLE_ROOT, ROLE_WRITER},
         mode::{AnchorSource, LogMode},
         payload::Op,
@@ -944,4 +945,141 @@ fn a_commit_that_readers_would_refuse_is_not_recorded() {
         .storage
         .prepare_push(&built.plan, commit, built.pages)
         .unwrap();
+}
+
+/// A writer that does not have the newest commit of the log, and the mark of
+/// that commit.
+fn behind(store: &Store) -> (Writer, Writer, HeadMark) {
+    let (client, other) = two_writers(store);
+    other.write(1, 1);
+    other.push().unwrap();
+    let head = other.runtime.head_mark(&other.log).unwrap().unwrap();
+    assert_eq!(head.lsn, LSN::new(3));
+    (client, other, head)
+}
+
+fn is_head_pending(err: &LogicalErr) -> bool {
+    matches!(err, LogicalErr::HeadPending { .. })
+}
+
+/// Someone learns of a later commit while a push is being prepared. Written
+/// after what is stored, the push would take the place of that commit.
+#[test]
+fn a_head_that_is_pinned_during_a_push_stops_it() {
+    let store = Store::new();
+    let (client, _other, head) = behind(&store);
+    client.write(2, 2);
+    let (storage, log) = (client.storage.clone(), client.log.clone());
+    let pinned = head.clone();
+    change_before_prepare(&client, 1, move |_| {
+        storage.read_write().pin_head(&log, &pinned).unwrap();
+    });
+    let before = (store.commits_sent().len(), store.segments_sent());
+    assert!(is_logical(client.push(), is_head_pending));
+    assert_eq!(client.pending(), None);
+    assert_eq!((store.commits_sent().len(), store.segments_sent()), before);
+
+    // The fetch of a pull finds the commit. The volume has diverged then, as
+    // it would have without the mark.
+    assert!(is_diverged(&client.pull()));
+    assert_eq!(client.stored(3).and_then(|commit| commit.commit_hash), Some(head.hash));
+}
+
+/// Nothing at all is written to a log that lacks its pinned head, by no caller,
+/// if the store does not have that commit any more.
+#[test]
+fn nothing_is_written_to_a_log_that_lacks_its_pinned_head() {
+    let store = Store::new();
+    let (client, other, head) = behind(&store);
+    let path = Remote::testonly_commit_path(&client.log, head.lsn);
+    let withhold = || {
+        let mut objects = store.0.objects.lock();
+        let key = objects.keys().find(|key| key.ends_with(&path)).unwrap().clone();
+        let object = objects.remove(&key).unwrap();
+        (key, object)
+    };
+    let (key, object) = withhold();
+    client.write(2, 2);
+    client.runtime.pin_head(&client.log, &head).unwrap();
+    client.asked();
+    let sent = store.requests(Method::PUT, "").len();
+    for (name, caller) in CALLERS {
+        let err = caller(&client.runtime, &client.vid).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GraftErr::Logical(LogicalErr::HeadPending { .. })
+                    | GraftErr::Remote(RemoteErr::HeadWithheld { .. })
+            ),
+            "{name}: {err:?}"
+        );
+    }
+    let revoke = vec![Op::RevokeKey(other.id())];
+    let err = client.runtime.trust_commit(&client.log, revoke.clone(), None);
+    assert!(matches!(
+        err.unwrap_err(),
+        GraftErr::Remote(RemoteErr::HeadWithheld { .. })
+    ));
+    assert_eq!(store.requests(Method::PUT, "").len(), sent);
+    assert_eq!((client.asked(), client.pending()), (0, None));
+
+    // Everything works once the commit is back.
+    store.0.objects.lock().insert(key, object);
+    client.runtime.trust_commit(&client.log, revoke, None).unwrap();
+    assert!(is_diverged(&client.pull()));
+}
+
+/// The host of a client applies the same locator at every start, also when a
+/// push was interrupted. A newer one has to wait until that push is settled.
+#[test]
+fn a_locator_can_be_applied_again_while_a_push_is_pending() {
+    let store = Store::new();
+    let (client, _) = two_writers(&store);
+    let runtime = &client.runtime;
+    let mut locator = runtime.log_locator(&client.log).unwrap();
+    locator.head = runtime.head_mark(&client.log).unwrap();
+    runtime.pin_locator(&locator).unwrap();
+
+    client.write(1, 1);
+    store.fail_commits([Fault::AnswerLost]);
+    client.push().unwrap_err();
+    let pending = client.pending().unwrap();
+    runtime.pin_locator(&locator).unwrap();
+    let mut newer = locator.clone();
+    newer.head = Some(HeadMark {
+        lsn: pending.commit,
+        hash: pending.commit_hash,
+    });
+    let is_pending = |err: &LogicalErr| matches!(err, LogicalErr::PushPending { .. });
+    assert!(is_logical(runtime.pin_locator(&newer), is_pending));
+    assert_eq!(runtime.log_trust(&client.log).unwrap().pin, None);
+
+    client.push().unwrap();
+    runtime.pin_locator(&newer).unwrap();
+    assert_eq!(client.status(), "1 r3");
+    assert_eq!(client.read(1), Page::test_filled(1));
+}
+
+/// The mark names an LSN that did not exist, and then another client writes
+/// there.
+#[test]
+fn a_push_of_someone_else_is_not_taken_for_the_pinned_commit() {
+    let store = Store::new();
+    let (client, other, _) = behind(&store);
+    // A client that knows of a commit that was never made.
+    let forged = HeadMark {
+        lsn: LSN::new(4),
+        hash: other.runtime.head_mark(&other.log).unwrap().unwrap().hash,
+    };
+    client.pull().unwrap();
+    client.runtime.pin_head(&client.log, &forged).unwrap();
+    other.write(1, 4);
+    other.push().unwrap();
+    let conflict = |err: &LogicalErr| matches!(err, LogicalErr::HeadConflict { .. });
+    assert!(is_logical(client.pull(), conflict));
+    assert!(client.stored(4).is_none());
+    client.check_log();
+    client.runtime.unpin_head(&client.log, &forged).unwrap();
+    client.pull().unwrap();
+    assert_eq!(client.read(1), Page::test_filled(4));
 }

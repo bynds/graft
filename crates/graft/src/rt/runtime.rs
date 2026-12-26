@@ -35,6 +35,7 @@ use crate::{
     snapshot::Snapshot,
     trust::{
         blocked::LogEvent,
+        head::HeadMark,
         head_source::HeadSource,
         locator::LogLocator,
         mode::{LogTrustInfo, TrustAudit},
@@ -46,7 +47,7 @@ use crate::{
     volume_writer::VolumeWriter,
 };
 
-use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
+use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
 use crate::{
@@ -631,6 +632,25 @@ impl Runtime {
         Ok(reader.with_log_boundary(reader.volume(vid)?)?)
     }
 
+    /// Makes a new volume, with logs of its own, that contains what this one
+    /// does, also what was only written here.
+    ///
+    /// This works like [`Self::volume_from_snapshot`], and also where nothing
+    /// else does: when the volume has diverged, and its remote log has reached a
+    /// pinned head ([`Self::pin_head`]) that the volume cannot be pulled to.
+    /// Reading and writing it is [`LogicalErr::VolumeDiverged`] from then on.
+    /// Apply what is needed of the copy to a new volume on the log.
+    ///
+    /// Pages that are not cached are fetched when the copy is read, so hydrate it
+    /// if the remote may lose them. Fails with [`LogicalErr::HeadPending`] while
+    /// a pinned head of the log is not fetched, and for a volume that only needs
+    /// a pull.
+    pub fn volume_salvage(&self, vid: &VolumeId) -> Result<Volume> {
+        Ok(self
+            .storage()
+            .volume_salvage(vid, self.require_leaf_hashes())?)
+    }
+
     /// removes a volume but leaves the underlying logs in place
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<()> {
         Ok(self.storage().volume_delete(vid)?)
@@ -639,7 +659,8 @@ impl Runtime {
     /// fetches the latest changes to the remote and then pulls them into the volume
     ///
     /// If the log is blocked ([`LogicalErr::SlotBlocked`]), that is the error,
-    /// but the volume has the commits before the blocked LSN then.
+    /// but the volume has the commits before the blocked LSN then, unless a
+    /// pinned head is missing.
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
@@ -656,7 +677,15 @@ impl Runtime {
             ) {
                 return fetched;
             }
-            ctx.storage.read_write().sync_remote_to_local(vid)?;
+            let pulled = ctx.storage.read_write().sync_remote_to_local(vid);
+            // Below a pinned head nothing is pulled, and the block is why the
+            // log does not get there.
+            if fetched.is_err()
+                && let Err(FjallStorageErr::LogicalErr(LogicalErr::HeadPending { .. })) = pulled
+            {
+                return fetched;
+            }
+            pulled?;
             fetched
         })?
     }
@@ -721,7 +750,9 @@ impl Runtime {
     /// yet.
     ///
     /// If the anchor of the log is pinned, its genesis must be found the first
-    /// time, and `max_lsn` must be `None` until then.
+    /// time, and `max_lsn` must be `None` until then. If a head is pinned, it
+    /// must be found if `max_lsn` does not come before it, see
+    /// [`Self::pin_head`].
     pub fn fetch_log(
         &self,
         log: LogId,
@@ -768,18 +799,80 @@ impl Runtime {
         Ok(self.storage().read_write().pin_anchor(log, anchor)?)
     }
 
-    /// Pins the anchor of the locator, if it has one. Do this before the log
-    /// is used in any other way.
+    /// Pins the anchor of the locator, and its head, if it has them. If either
+    /// cannot be pinned, neither is. Do this before the log is used in any other
+    /// way.
+    ///
+    /// Can be repeated with the same locator, for example at every start, also
+    /// while a push is not finished.
     pub fn pin_locator(&self, locator: &LogLocator) -> Result<()> {
-        match locator.anchor {
-            Some(anchor) => self.pin_anchor(&locator.log, anchor),
-            None => Ok(()),
+        let LogLocator { log, anchor, head } = locator;
+        let writer = self.storage().read_write();
+        match (anchor, head) {
+            (Some(anchor), Some(head)) => writer.pin_anchor_and_head(log, *anchor, head)?,
+            (Some(anchor), None) => writer.pin_anchor(log, *anchor)?,
+            // Has no text form.
+            (None, Some(_)) => return Err(LogicalErr::AnchorRequired { log: log.clone() }.into()),
+            (None, None) => {}
         }
+        Ok(())
+    }
+
+    /// Requires a signed log to have this commit, which another client has seen
+    /// in it. That client got it from [`Self::head_mark`].
+    ///
+    /// A store that leaves out the newest commits of a log is otherwise taken
+    /// for one that never had them. With this, nothing of the log is served,
+    /// and volumes on it cannot be written to or pushed, until the commit has
+    /// been fetched. Then each volume can be used once it is pulled that far,
+    /// also a snapshot of it that was made before. Not covered are pages that are
+    /// cached and read through such a snapshot, and commits that are read by
+    /// their LSN. The log may have further commits.
+    ///
+    /// A fetch fails with [`RemoteErr::HeadWithheld`] if the remote has less,
+    /// and with [`LogicalErr::HeadConflict`] if it has another commit at this
+    /// LSN.
+    ///
+    /// A mark with a higher LSN replaces one that was not reached, which is then
+    /// never compared with anything. This fails with
+    /// - [`LogicalErr::AnchorRequired`] if no anchor of the log is known,
+    /// - [`LogicalErr::InvalidHeadMark`] if the LSN is below that of a head that
+    ///   is pinned already or of the genesis,
+    /// - [`LogicalErr::HeadConflict`] if another commit is stored or pinned at
+    ///   the LSN. If the stored one is wrong, delete the volumes on the log and
+    ///   call [`Self::log_forget`],
+    /// - [`LogicalErr::PushPending`] while a push or a change of the keys is not
+    ///   finished, unless the mark changes nothing.
+    ///
+    /// [`RemoteErr::HeadWithheld`]: crate::remote::RemoteErr::HeadWithheld
+    pub fn pin_head(&self, log: &LogId, head: &HeadMark) -> Result<()> {
+        Ok(self.storage().read_write().pin_head(log, head)?)
+    }
+
+    /// Takes back [`Self::pin_head`], for a mark that was wrong. The log is
+    /// served again as it is stored.
+    ///
+    /// Fails with [`LogicalErr::InvalidHeadMark`] unless `head` is exactly the
+    /// one that is pinned and was not fetched yet. What was fetched stays
+    /// required of the volumes.
+    pub fn unpin_head(&self, log: &LogId, head: &HeadMark) -> Result<()> {
+        Ok(self.storage().read_write().unpin_head(log, head)?)
+    }
+
+    /// Returns the newest commit that is stored of a signed log, for another
+    /// client to pin. `None` if the log is not known to be signed.
+    ///
+    /// Take it after the last push. What was not pushed is not in it.
+    ///
+    /// Fails with [`LogicalErr::HeadPending`] while a head is pinned here that
+    /// was not fetched yet: what is stored is known to be old then.
+    pub fn head_mark(&self, log: &LogId) -> Result<Option<HeadMark>> {
+        Ok(self.storage().read().head_mark(log)?)
     }
 
     /// Makes this store forget a remote log: the commits it holds of it, and
-    /// what it knows of its anchor and keys. An anchor cannot be removed in any
-    /// other way.
+    /// what it knows of its anchor, its keys and its pinned head. An anchor
+    /// cannot be removed in any other way.
     ///
     /// Fails with [`LogicalErr::LogInUse`] if a volume uses the log. Snapshots
     /// of deleted volumes that are still around must not be read any more.
@@ -788,7 +881,7 @@ impl Runtime {
     }
 
     /// Returns the anchor of a log, who may sign its next commit, and whether
-    /// the log is blocked.
+    /// the log is blocked or lacks a pinned head.
     pub fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
         Ok(self.storage().read().log_trust(log)?)
     }
@@ -796,9 +889,12 @@ impl Runtime {
     /// Returns what another client needs to use the log: its id, and its anchor
     /// if one is known. Pass it on over a channel that nobody can tamper with,
     /// or compare the fingerprint of the anchor on both sides.
+    ///
+    /// The receiver cannot tell whether it is shown an old state of the log.
+    /// To prevent that, set `head` to the [`Self::head_mark`].
     pub fn log_locator(&self, log: &LogId) -> Result<LogLocator> {
         let anchor = self.storage().read().log_mode(log)?.anchor().copied();
-        Ok(LogLocator { log: log.clone(), anchor })
+        Ok(LogLocator { log: log.clone(), anchor, head: None })
     }
 
     /// Receives what happens to logs from now on, whichever call or background

@@ -1,6 +1,11 @@
 //! What a client knows about who may write to a log.
 
-use super::{blocked::BlockedSlot, key::fingerprint, state::TrustState};
+use super::{
+    blocked::BlockedSlot,
+    head::{HeadFinding, HeadMark},
+    key::fingerprint,
+    state::TrustState,
+};
 use crate::core::lsn::LSN;
 
 /// Whether a log is known to be signed. Every remote log is in one of these
@@ -48,7 +53,7 @@ impl LogMode {
     }
 }
 
-/// What is known about the keys of a log.
+/// What is known about the keys of a log, and about how long it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogTrustInfo {
     pub mode: LogMode,
@@ -57,6 +62,14 @@ pub struct LogTrustInfo {
     pub state: Option<TrustState>,
     /// Where the log was blocked when it was last fetched, if it was.
     pub blocked: Option<BlockedSlot>,
+    /// The commit that the log must turn out to have before anything of it is
+    /// shown. Gone once that commit is stored.
+    pub pin: Option<HeadMark>,
+    /// The newest pinned commit that the log turned out to have. A volume is
+    /// not shown until it has been pulled at least that far.
+    pub floor: Option<LSN>,
+    /// Why the last fetch since the store was opened did not reach `pin`.
+    pub finding: Option<HeadFinding>,
 }
 
 impl LogTrustInfo {
@@ -64,6 +77,17 @@ impl LogTrustInfo {
     /// other access to a log.
     pub fn anchor_fingerprint(&self) -> Option<String> {
         self.mode.anchor().map(fingerprint)
+    }
+
+    /// Whether the log is known to have a commit that is not stored yet.
+    pub fn is_behind(&self) -> bool {
+        self.pin.is_some()
+    }
+
+    /// Whether the remote was found to have another commit where the pinned
+    /// one belongs. One of the two is wrong, and this client cannot tell which.
+    pub fn is_disputed(&self) -> bool {
+        self.finding == Some(HeadFinding::Conflict)
     }
 }
 
