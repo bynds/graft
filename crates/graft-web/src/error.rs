@@ -111,7 +111,8 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::PushPending { .. }
         | LogicalErr::PlanStale { .. }
         | LogicalErr::LogInUse { .. }
-        | LogicalErr::StoreContention { .. } => Code::Busy,
+        | LogicalErr::StoreContention { .. }
+        | LogicalErr::TrustCommitConflict { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
@@ -167,6 +168,7 @@ impl From<GraftErr> for WebError {
             GraftErr::Storage(err) => storage_code(err),
             GraftErr::Remote(err) => remote_code(err),
             GraftErr::Logical(err) => logical_code(err),
+            GraftErr::Sign(_) => Code::Failed,
         };
         Self::new(code, err.to_string())
     }

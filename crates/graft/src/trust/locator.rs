@@ -31,21 +31,7 @@ pub enum LocatorErr {
 
 /// Parses the text form of an anchor.
 pub fn parse_anchor(text: &str) -> Result<[u8; 32], LocatorErr> {
-    let digit = |byte: &u8| match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        _ => Err(LocatorErr::InvalidAnchor),
-    };
-    let mut anchor = [0; 32];
-    if text.len() != 2 * anchor.len() {
-        return Err(LocatorErr::InvalidAnchor);
-    }
-    for (byte, digits) in anchor.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        for value in digits {
-            *byte = *byte << 4 | digit(value)?;
-        }
-    }
-    Ok(anchor)
+    super::parse_hex32(text).ok_or(LocatorErr::InvalidAnchor)
 }
 
 /// Returns the text form of an anchor.

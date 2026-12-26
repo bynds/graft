@@ -503,6 +503,15 @@ impl ReadWriteGuard<'_> {
             self.read.check_finish_push(log)?;
             return Err(LogicalErr::PushPending { log: log.clone() }.into());
         }
+        // The same goes for a genesis that this client wrote. The log may have
+        // been created with it.
+        if self
+            .read
+            .pending_trust(log)?
+            .is_some_and(|pending| pending.is_genesis())
+        {
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        }
         // Nor is the mode changed under a push or pull that is running. Its
         // lock also outlives a cancelled one until its last write is done.
         let mut idle = Vec::new();
@@ -532,6 +541,12 @@ impl ReadWriteGuard<'_> {
                 return Err(LogicalErr::LogInUse { log: log.clone() }.into());
             }
         }
+        // A trust commit that is being written would come back as one of a log
+        // that nobody knows.
+        let trust_lock = self.read.storage.log_trust_lock(log);
+        let Ok(_idle) = trust_lock.try_lock() else {
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        };
         let ks = self.ks();
         let snapshot = &self.read.snapshot;
         let mut batch = self.read.storage.batch();
@@ -546,6 +561,7 @@ impl ReadWriteGuard<'_> {
         }
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());
+        self.stage_forget_trust(&mut batch, log)?;
         batch.commit()?;
         // The generation starts over, so a fetch could take a new record for
         // the one it knew.

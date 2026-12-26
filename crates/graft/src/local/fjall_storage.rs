@@ -12,8 +12,9 @@ use crate::{
     },
     local::fjall_storage::{
         fjall_typed::{ReadableExt, TypedIter, TypedKeyspace, TypedValIter, WriteBatchExt},
-        keys::PageVersion,
+        keys::{PageVersion, TrustRequestKey},
         log_trust::{LogIntegrity, Serve},
+        pending_trust::{PendingTrust, TrustRequestRecord},
         values::{PageLeaf, StoredCommit},
     },
 };
@@ -40,11 +41,14 @@ mod keys;
 pub(crate) mod log_trust;
 mod neutral;
 mod pending_push;
+mod pending_trust;
 mod values;
 mod write_fence;
 
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
+#[cfg(feature = "unstable-trust-commits")]
+pub(crate) use pending_trust::{Planned, TrustPlan};
 pub(crate) use write_fence::LogWriteFence;
 #[cfg(test)]
 pub(crate) use write_fence::WriteMode;
@@ -108,6 +112,14 @@ struct Keyspaces {
     /// while it has a pending commit past `PendingCommit::STAGE_LEGACY`.
     pending_push: TypedKeyspace<VolumeId, Bytes>,
 
+    /// This keyspace holds the trust commit that this client is writing to a
+    /// log, until it is known what became of it.
+    pending_trust: TypedKeyspace<LogId, PendingTrust>,
+
+    /// This keyspace remembers the latest requests to change who may write to
+    /// a log, and what they came to.
+    trust_requests: TypedKeyspace<TrustRequestKey, TrustRequestRecord>,
+
     /// Markers for one-time migrations that have completed.
     meta: TypedKeyspace<ByteString, ()>,
 }
@@ -147,6 +159,8 @@ impl Keyspaces {
                 keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
             pending_push: TypedKeyspace::open(db, "pending_push", keyspace_options)?,
+            pending_trust: TypedKeyspace::open(db, "pending_trust", keyspace_options)?,
+            trust_requests: TypedKeyspace::open(db, "trust_requests", keyspace_options)?,
             meta: TypedKeyspace::open(db, "meta", keyspace_options)?,
         })
     }
@@ -167,7 +181,12 @@ pub struct FjallStorage {
     /// network I/O and act on the volume's pending commit, so they must not
     /// interleave: a pull could otherwise treat a push that is still in
     /// flight as failed and clear its pending record.
-    sync_locks: Mutex<std::collections::HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+    sync_locks: LockRegistry<VolumeId>,
+
+    /// One lock per log, held across a whole request to change who may write
+    /// to it. It protects the pending trust commit of the log. Whoever takes
+    /// it together with a volume's sync lock takes the sync lock first.
+    trust_locks: LockRegistry<LogId>,
 
     /// Whether only signed logs with a known anchor may be used.
     signed_only: std::sync::atomic::AtomicBool,
@@ -189,6 +208,26 @@ pub struct FjallStorage {
 
     #[cfg(test)]
     push_test_hooks: PushTestHooks,
+}
+
+/// Locks that are held while waiting for the network, by what they protect.
+struct LockRegistry<K>(Mutex<std::collections::HashMap<K, Arc<tokio::sync::Mutex<()>>>>);
+
+impl<K> Default for LockRegistry<K> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> LockRegistry<K> {
+    fn get(&self, key: &K) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock();
+        // Drop locks nobody holds or waits on, so the map does not grow with
+        // every key ever used. This runs under the registry lock, so two
+        // operations on one key still share one mutex.
+        locks.retain(|other, lock| other == key || Arc::strong_count(lock) > 1);
+        locks.entry(key.clone()).or_default().clone()
+    }
 }
 
 /// Test-only: what tests of a push replace or run in one store.
@@ -288,6 +327,7 @@ impl FjallStorage {
             ks,
             lock: Default::default(),
             sync_locks: Default::default(),
+            trust_locks: Default::default(),
             signed_only: Default::default(),
             forgotten: Default::default(),
             #[cfg(feature = "testutil")]
@@ -427,12 +467,12 @@ impl FjallStorage {
 
     /// The lock serialising push and pull for one volume.
     pub(crate) fn volume_sync_lock(&self, vid: &VolumeId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.sync_locks.lock();
-        // Drop locks nobody holds or waits on, so the map does not grow with
-        // every volume ever synced. This runs under the registry lock, so two
-        // operations on one volume still share one mutex.
-        locks.retain(|other, lock| other == vid || Arc::strong_count(lock) > 1);
-        locks.entry(vid.clone()).or_default().clone()
+        self.sync_locks.get(vid)
+    }
+
+    /// The lock serialising the requests to change who may write to a log.
+    pub(crate) fn log_trust_lock(&self, log: &LogId) -> Arc<tokio::sync::Mutex<()>> {
+        self.trust_locks.get(log)
     }
 
     pub(crate) fn read(&self) -> ReadGuard<'_> {
@@ -1378,7 +1418,8 @@ impl<'a> ReadWriteGuard<'a> {
         if let Some(local) = &local
             && !local_elsewhere
             && (self.read.latest_lsn(local)?.is_some()
-                || self.read.log_mode(local)? != LogMode::Unpinned)
+                || self.read.log_mode(local)? != LogMode::Unpinned
+                || self.read.pending_trust(local)?.is_some())
         {
             return Err(conflict(local, "remote", "local"));
         }
@@ -2078,14 +2119,14 @@ mod tests {
         }
         let last = VolumeId::random();
         drop(storage.volume_sync_lock(&last));
-        assert_eq!(storage.sync_locks.lock().len(), 1);
+        assert_eq!(storage.sync_locks.0.lock().len(), 1);
 
         // A lock still referenced is kept, and shared by the next caller.
         let held_vid = VolumeId::random();
         let held = storage.volume_sync_lock(&held_vid);
         drop(storage.volume_sync_lock(&VolumeId::random()));
         {
-            let locks = storage.sync_locks.lock();
+            let locks = storage.sync_locks.0.lock();
             assert!(locks.contains_key(&held_vid));
             assert!(!locks.contains_key(&last));
         }

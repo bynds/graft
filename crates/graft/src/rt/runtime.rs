@@ -38,6 +38,7 @@ use crate::{
         locator::LogLocator,
         mode::{LogTrustInfo, TrustAudit},
         signer::CommitSigner,
+        signing::SigningConfig,
     },
     volume::{Volume, VolumeStatus},
     volume_reader::VolumeReader,
@@ -47,6 +48,14 @@ use crate::{
 use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
+#[cfg(feature = "unstable-trust-commits")]
+use crate::{
+    rt::trust_commit::{TrustChange, TrustRequest},
+    trust::{
+        payload::Op,
+        request::{RequestId, TrustOutcome},
+    },
+};
 
 type Result<T> = std::result::Result<T, GraftErr>;
 
@@ -226,9 +235,18 @@ impl RuntimeBuilder {
         self
     }
 
-    /// **Has no effect yet:** commits are not signed.
+    /// Signs trust commits with this key, in builds that can write them (the
+    /// cargo feature `unstable-trust-commits`). Pages cannot be written to a
+    /// signed log yet.
     pub fn signer(mut self, signer: Arc<dyn CommitSigner>) -> Self {
         self.signer = Some(signer);
+        self
+    }
+
+    /// Sets whether and how this client creates signed logs. `key_file` is not
+    /// read: pass its key to [`Self::signer`].
+    pub fn signing(mut self, signing: SigningConfig) -> Self {
+        self.config.signing = signing;
         self
     }
 
@@ -247,9 +265,15 @@ impl RuntimeBuilder {
     /// Starts the runtime and its background tasks.
     ///
     /// Returns an error if the Tokio runtime or its thread cannot be created,
-    /// and an `Unsupported` error for autosync on wasm (see [`Runtime::new`]).
+    /// an `Unsupported` error for autosync on wasm (see [`Runtime::new`]), and
+    /// an `InvalidInput` error if the signing settings contradict each other or
+    /// need a signer that was not given.
     pub fn build(self) -> std::io::Result<Runtime> {
         check_autosync_supported(self.autosync)?;
+        self.config
+            .signing
+            .validate(self.signer.as_deref(), self.config.require_signed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let (tokio_rt, driver) = match self.tokio_rt {
             Some(handle) => (handle, None),
             None => {
@@ -737,6 +761,78 @@ impl Runtime {
     /// Returns the anchor of a log and who may sign its next commit.
     pub fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
         Ok(self.storage().read().log_trust(log)?)
+    }
+
+    /// Returns what another client needs to use the log: its id, and its anchor
+    /// if one is known. Pass it on over a channel that nobody can tamper with,
+    /// or compare the fingerprint of the anchor on both sides.
+    pub fn log_locator(&self, log: &LogId) -> Result<LogLocator> {
+        let anchor = self.storage().read().log_mode(log)?.anchor().copied();
+        Ok(LogLocator { log: log.clone(), anchor })
+    }
+}
+
+/// Changing who may write to a log.
+///
+/// These calls commit to the log on the remote. They need a signer, see
+/// [`RuntimeBuilder::signer`]. If one fails, its commit may still be written
+/// later: call again, with the same request id to learn what became of it. The
+/// next call for the log, whatever it is for, settles it.
+#[cfg(feature = "unstable-trust-commits")]
+impl Runtime {
+    /// Makes `log` a signed log, with the key of this client and those in the
+    /// signing settings, and returns its anchor.
+    ///
+    /// Does nothing if this client has already done so. Fails with
+    /// [`LogicalErr::GenesisConflict`] if someone else has, and with
+    /// [`LogicalErr::UnsignedLog`] if the log has commits and
+    /// `signing.upgrade_existing` is not set. With
+    /// [`RuntimeBuilder::require_signed`] the log must not exist, or this fails
+    /// with [`LogicalErr::AnchorRequired`]. A push to the log that is not
+    /// finished has to be finished first.
+    pub fn trust_init(
+        &self,
+        log: &LogId,
+        request_id: Option<RequestId>,
+    ) -> Result<([u8; 32], TrustOutcome)> {
+        let outcome = self.change_trust(log, request_id, TrustChange::Init)?;
+        match self.log_trust(log)?.mode.anchor() {
+            Some(anchor) => Ok((*anchor, outcome)),
+            // Forgotten meanwhile.
+            None => Err(LogicalErr::UnsignedLog { log: log.clone() }.into()),
+        }
+    }
+
+    /// Carries out `ops`, in order and all together, on the keys and the policy
+    /// of a signed log. The key of this client must have the root role.
+    ///
+    /// Operations whose effect the log already has are left out, so a call can
+    /// be repeated. If none remains, nothing is written. Use a request id to
+    /// tell apart a change made by an earlier call from one made by others.
+    ///
+    /// A key that is added can sign from the next commit on, and one that is
+    /// revoked cannot. Revoking a key does not take away its holder's access to
+    /// the remote.
+    pub fn trust_commit(
+        &self,
+        log: &LogId,
+        ops: Vec<Op>,
+        request_id: Option<RequestId>,
+    ) -> Result<TrustOutcome> {
+        self.change_trust(log, request_id, TrustChange::Ops(ops))
+    }
+
+    fn change_trust(
+        &self,
+        log: &LogId,
+        request_id: Option<RequestId>,
+        change: TrustChange,
+    ) -> Result<TrustOutcome> {
+        let id = request_id.unwrap_or_else(RequestId::random);
+        let span = tracing::debug_span!("Runtime::change_trust", %log, request = %id);
+        let request = TrustRequest::new(log.clone(), id, change);
+        let ctx = self.inner.ctx.clone();
+        self.block_on(async move { request.run(&ctx).await }.instrument(span))?
     }
 }
 
@@ -1732,7 +1828,26 @@ mod tests {
     fn builder_fills_the_context() {
         #[derive(Debug)]
         struct Host;
-        impl crate::trust::signer::CommitSigner for Host {}
+        impl crate::trust::signer::CommitSigner for Host {
+            fn public_key(&self) -> crate::trust::key::PublicKeyRecord {
+                let key = crate::trust::fixtures::key_without_secret(1);
+                crate::trust::key::PublicKeyRecord {
+                    alg: key.alg,
+                    public_key: key.public_key,
+                    label: key.label,
+                }
+            }
+
+            fn sign<'a>(
+                &'a self,
+                _message: &'a [u8],
+            ) -> futures::future::BoxFuture<
+                'a,
+                std::result::Result<bytes::Bytes, crate::trust::signer::SignErr>,
+            > {
+                unreachable!("nothing is signed")
+            }
+        }
         impl crate::trust::head_source::HeadSource for Host {}
         impl crate::rt::notify::SyncNotifier for Host {}
 

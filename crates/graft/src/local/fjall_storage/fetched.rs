@@ -180,7 +180,7 @@ impl ReadGuard<'_> {
     }
 
     /// The record of the log, or what it will be once it is written.
-    fn integrity_or_legacy(&self, log: &LogId) -> Result<LogIntegrity> {
+    pub(super) fn integrity_or_legacy(&self, log: &LogId) -> Result<LogIntegrity> {
         match self.stored_integrity(log)? {
             Some(record) => Ok(record),
             None => Ok(LogIntegrity {
@@ -192,7 +192,7 @@ impl ReadGuard<'_> {
 
     /// The stored commits up to `last`, oldest first. The content of each is
     /// checked against its hash: a row of an older version may never have been.
-    fn checked_history(
+    pub(super) fn checked_history(
         &self,
         log: &LogId,
         last: Option<LSN>,
@@ -211,7 +211,7 @@ impl ReadGuard<'_> {
     }
 
     /// The trust head of a signed log, which must belong to its newest commit.
-    fn trust_head_at(&self, log: &LogId, head: Option<&Commit>) -> Result<TrustHead> {
+    pub(super) fn trust_head_at(&self, log: &LogId, head: Option<&Commit>) -> Result<TrustHead> {
         let trust = self.trust_head(log)?;
         trust
             .filter(|trust| {
@@ -260,7 +260,11 @@ impl ReadGuard<'_> {
         forgotten: u64,
         verified_from: &mut Option<LSN>,
     ) -> Result<Verified> {
-        self.check_fetch(log)?;
+        // The commit that this client wrote was allowed when it was recorded. It
+        // may be the one that makes the log a signed one.
+        if !self.is_own_trust_commit(log, run)? {
+            self.check_fetch(log)?;
+        }
         let basis = self.basis(log, forgotten)?;
         let integrity = self.integrity_or_legacy(log)?;
         let observed = run
@@ -442,7 +446,7 @@ impl ReadGuard<'_> {
         })
     }
 
-    fn commit_hash_at(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
+    pub(super) fn commit_hash_at(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
         Ok(self
             .snapshot
             .get(&self.ks().log, &LogRef::new(log.clone(), lsn))?
@@ -561,9 +565,11 @@ impl ReadWriteGuard<'_> {
             known,
             observed,
             required_from,
-            mode,
+            mut mode,
             trust,
         } = verified;
+        let mut batch = self.read.storage.batch();
+        self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;
         let new = run.split_off(known.min(run.len()));
         let head = basis.head.map(|(lsn, _)| lsn);
         if matches!(mode, LogMode::Expecting { .. }) {
@@ -571,7 +577,6 @@ impl ReadWriteGuard<'_> {
         }
         let stored = new.len();
         let head = new.last().map(|commit| commit.lsn).or(head);
-        let mut batch = self.read.storage.batch();
         self.update_log_integrity(&mut batch, log, |record| {
             record.observe_boundary(observed);
             record.mode = mode;

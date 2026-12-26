@@ -1,6 +1,6 @@
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Debug, sync::Arc};
 
-use graft::{GraftErr, LogicalErr, rt::runtime::Runtime};
+use graft::{GraftErr, LogicalErr, rt::runtime::Runtime, trust::signer::SignErr};
 use parking_lot::Mutex;
 use sqlite_plugin::{
     flags::{AccessFlags, CreateMode, LockLevel, OpenKind, OpenMode, OpenOpts},
@@ -103,6 +103,9 @@ impl ErrCtx {
             GraftErr::Storage(_) => SQLITE_IOERR,
             GraftErr::Remote(err) if err.is_invalid_data() => vars::SQLITE_IOERR_DATA,
             GraftErr::Remote(_) => SQLITE_IOERR,
+            GraftErr::Sign(SignErr::Unavailable(_)) => vars::SQLITE_AUTH,
+            GraftErr::Sign(SignErr::Failed(_)) => SQLITE_INTERNAL,
+            GraftErr::Sign(SignErr::Pending) => SQLITE_BUSY,
             GraftErr::Logical(err) => match err {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
@@ -111,7 +114,11 @@ impl ErrCtx {
                 | LogicalErr::PushPending { .. }
                 | LogicalErr::PlanStale { .. }
                 | LogicalErr::LogInUse { .. }
-                | LogicalErr::StoreContention { .. } => SQLITE_BUSY,
+                | LogicalErr::StoreContention { .. }
+                | LogicalErr::TrustCommitConflict { .. } => SQLITE_BUSY,
+                LogicalErr::GenesisConflict { .. } | LogicalErr::TrustRequestMismatch { .. } => {
+                    vars::SQLITE_CONSTRAINT
+                }
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
@@ -124,7 +131,9 @@ impl ErrCtx {
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
                 | LogicalErr::SignedPushUnsupported { .. }
-                | LogicalErr::UnsignedPushPending { .. } => vars::SQLITE_AUTH,
+                | LogicalErr::UnsignedPushPending { .. }
+                | LogicalErr::UnsignedLog { .. }
+                | LogicalErr::SignerRequired { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
                 LogicalErr::PageIntegrity { .. }
@@ -149,7 +158,9 @@ impl ErrCtx {
                 | LogicalErr::BadSignature { .. } => vars::SQLITE_IOERR_DATA,
                 LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
                 // The embedder called Graft from inside the runtime it runs on.
-                LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
+                LogicalErr::BlockingCallInsideRuntime
+                // Its signer does not suit this operation.
+                | LogicalErr::SignerCannotWait { .. } => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,
             },
         }

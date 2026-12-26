@@ -12,11 +12,13 @@ use std::{
 
 use bilrost::Message;
 use bytes::Bytes;
+use futures::future::{self, BoxFuture};
 use thiserror::Error;
 
 use super::{
     alg::{AlgErr, Component, SECRET_LEN, SigAlg, SoftwareKey},
     key::{self, KeyErr, PublicKeyRecord},
+    signer::{CommitSigner, SignErr},
 };
 
 const SECRET_KEY_PREFIX: &str = "gs1:";
@@ -144,6 +146,20 @@ impl SecretKeyFile {
             secret(&message.classical, classical)?,
         )?;
         Self::new(key, message.label)
+    }
+}
+
+/// Signs at once, in the caller's thread.
+impl CommitSigner for SecretKeyFile {
+    fn public_key(&self) -> PublicKeyRecord {
+        self.public_key()
+    }
+
+    fn sign<'a>(&'a self, message: &'a [u8]) -> BoxFuture<'a, Result<Bytes, SignErr>> {
+        let signature = self.key.sign(message);
+        Box::pin(future::ready(
+            signature.map_err(|err| SignErr::Failed(err.to_string())),
+        ))
     }
 }
 

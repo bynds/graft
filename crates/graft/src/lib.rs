@@ -14,6 +14,8 @@ pub mod rt {
     // Uses the native S3 service.
     #[cfg(all(test, not(target_family = "wasm")))]
     mod test_store;
+    #[cfg(feature = "unstable-trust-commits")]
+    mod trust_commit;
 }
 
 pub mod core;

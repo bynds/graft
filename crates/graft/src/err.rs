@@ -1,6 +1,8 @@
 use crate::core::commit_hash::CommitHash;
 use crate::core::lsn::LSN;
 use crate::core::{LogId, PageIdx, SegmentId, VolumeId};
+use crate::trust::locator::format_anchor;
+use crate::trust::{request::RequestId, signer::SignErr};
 use crate::{local::fjall_storage::FjallStorageErr, remote::RemoteErr};
 
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +15,9 @@ pub enum GraftErr {
 
     #[error(transparent)]
     Logical(#[from] LogicalErr),
+
+    #[error(transparent)]
+    Sign(#[from] SignErr),
 }
 
 impl From<FjallStorageErr> for GraftErr {
@@ -193,7 +198,7 @@ pub enum LogicalErr {
     #[error("Log {log} is signed. This version of Graft cannot write to it")]
     SignedPushUnsupported { log: LogId },
 
-    #[error("Log {log} has a push that is not finished. Finish it before pinning an anchor")]
+    #[error("Log {log} has a push or a new genesis record that is not finished. Finish it first")]
     PushPending { log: LogId },
 
     #[error(
@@ -202,6 +207,33 @@ pub enum LogicalErr {
          push or pull the volume. Then the anchor of the log can be pinned"
     )]
     UnsignedPushPending { log: LogId },
+
+    #[error(
+        "Log {log} was created by someone else, whose anchor is {}",
+        format_anchor(anchor)
+    )]
+    GenesisConflict { log: LogId, anchor: [u8; 32] },
+
+    #[error("Others kept writing to log {log} while its keys were to be changed. Try again")]
+    TrustCommitConflict { log: LogId },
+
+    #[error("The request id {request_id} was used for another request to change log {log}")]
+    TrustRequestMismatch { log: LogId, request_id: RequestId },
+
+    #[error(
+        "Log {log} is not signed. A log that has commits is made a signed one only with the \
+         setting signing.upgrade_existing"
+    )]
+    UnsignedLog { log: LogId },
+
+    #[error("Writing to log {log} needs a key to sign with, and this client has none")]
+    SignerRequired { log: LogId },
+
+    #[error(
+        "The signer of this client cannot answer at once, which it must to create log {log} or \
+         to change its keys"
+    )]
+    SignerCannotWait { log: LogId },
 
     #[error("Log {log} is in use by a volume")]
     LogInUse { log: LogId },

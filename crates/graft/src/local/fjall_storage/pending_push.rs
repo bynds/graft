@@ -27,8 +27,8 @@ use super::{
 /// A commit that may be written to its remote log.
 ///
 /// There is one only for a commit that is recorded in the local store as the
-/// pending push of a volume, and whose log was found to accept it in the same
-/// transaction. [`Remote::put_commit`](crate::remote::Remote::put_commit)
+/// pending push of a volume or the pending trust commit of a log, and whose log
+/// was found to accept it in the same transaction. [`Remote::put_commit`](crate::remote::Remote::put_commit)
 /// takes nothing else, so no code path can skip either.
 ///
 /// It cannot be made from a commit:
@@ -59,12 +59,18 @@ use super::{
 /// ```
 #[derive(Debug, Clone)]
 pub struct FencedCommit {
-    // Private, also to the rest of the crate: only this module makes one.
+    // Private, also to the rest of the crate: only the store makes one.
     commit: Commit,
     bytes: Bytes,
 }
 
 impl FencedCommit {
+    /// `bytes` is the recorded encoding of `commit`.
+    #[cfg(feature = "unstable-trust-commits")]
+    pub(super) fn recorded(commit: Commit, bytes: Bytes) -> Self {
+        Self { commit, bytes }
+    }
+
     pub fn commit(&self) -> &Commit {
         &self.commit
     }

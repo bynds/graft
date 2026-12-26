@@ -12,13 +12,17 @@
 //! - [`verify`]: accepts the signed commits after it.
 //! - [`mode`]: what a client knows about a log and its anchor.
 //! - [`locator`]: the text that names a log and its anchor.
+//! - [`signer`]: the interface to whatever holds the key of this client.
+//! - [`signing`]: the settings of a client that signs.
+//! - [`request`]: identifies a request to change the keys of a log.
 //! - `key_file`, with the feature `signer-software`: the secret key file of
 //!   the software signer.
 //!
 //! The fields of a signed commit, its hash and the checks that need nothing
 //! else are methods of [`Commit`](crate::core::commit::Commit). The storage
 //! engine verifies the signed commits it fetches and keeps the state of each
-//! signed log. It cannot write to a signed log yet.
+//! signed log. With the feature `unstable-trust-commits` a client can also create
+//! a signed log and change its keys. It cannot write pages to one yet.
 
 pub mod alg;
 pub mod genesis;
@@ -29,7 +33,9 @@ pub mod key_file;
 pub mod locator;
 pub mod mode;
 pub mod payload;
+pub mod request;
 pub mod signer;
+pub mod signing;
 pub mod state;
 pub mod verify;
 
@@ -51,6 +57,25 @@ pub const CTX_KEY_ID: &str = "graft 2026-12 key id v1";
 
 /// The length of the message that a commit signature covers.
 pub const COMMIT_MESSAGE_LEN: usize = SIG_DOMAIN.len() + 32;
+
+/// Parses 32 bytes in lowercase hex.
+pub(crate) fn parse_hex32(text: &str) -> Option<[u8; 32]> {
+    let digit = |byte: &u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0; 32];
+    if text.len() != 2 * bytes.len() {
+        return None;
+    }
+    for (byte, digits) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        for value in digits {
+            *byte = *byte << 4 | digit(value)?;
+        }
+    }
+    Some(bytes)
+}
 
 /// Returns the message that is signed for a commit: [`SIG_DOMAIN`] followed by
 /// the commit hash, including its prefix byte.
