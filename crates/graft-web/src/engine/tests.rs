@@ -135,6 +135,11 @@ fn wrong_requests_are_invalid() {
         json!({ "op": "read", "vid": vid, "pages": [0] }),
         json!({ "op": "read", "vid": vid, "pages": vec![1; MAX_PAGES + 1] }),
         json!({ "op": "write", "vid": vid, "pages": [1] }),
+        json!({ "op": "log-trust", "log": "x" }),
+        json!({ "op": "pin-locator", "locator": "x" }),
+        json!({ "op": "pin-locator", "locator": "x", "head": "x" }),
+        json!({ "op": "pin-head", "log": LogId::random().serialize(), "head": "7-44" }),
+        json!({ "op": "unpin-head", "log": "x", "head": format!("7-{}", "44".repeat(32)) }),
         json!({ "op": "write", "vid": vid, "pages": vec![1; MAX_PAGES + 1] }),
     ] {
         assert_eq!(code(&mut engine, request.clone()), "invalid", "{request}");
@@ -149,6 +154,49 @@ fn wrong_requests_are_invalid() {
         code(&mut engine, json!({ "op": "pull", "vid": unknown })),
         "not-found"
     );
+}
+
+/// A page resumes from a locator with a head, and sees what is missing.
+#[test]
+fn a_head_is_pinned_and_shown() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    let log = LogId::random().serialize();
+    let (anchor, head) = ("0f".repeat(32), format!("7-{}", "44".repeat(32)));
+    let trust = json!({ "op": "log-trust", "log": log });
+    let mut expected = json!({
+        "mode": "unpinned", "anchor": null, "head": null,
+        "pinnedHead": null, "reachedHead": null, "finding": null,
+    });
+    assert_eq!(ok(&mut engine, trust.clone()), expected);
+    let pin = json!({ "op": "pin-head", "log": log, "head": head });
+    assert_eq!(code(&mut engine, pin.clone()), "failed");
+
+    let locator = format!("{log}#{anchor}@{head}");
+    ok(
+        &mut engine,
+        json!({ "op": "pin-locator", "locator": locator }),
+    );
+    expected["mode"] = "expecting".into();
+    expected["anchor"] = anchor.into();
+    expected["pinnedHead"] = head.clone().into();
+    assert_eq!(ok(&mut engine, trust.clone()), expected);
+    ok(&mut engine, pin);
+    let volume = ok(&mut engine, json!({ "op": "volume-open", "log": log }));
+    let vid = &volume["vid"];
+    let read = json!({ "op": "read", "vid": vid, "pages": [1] });
+    assert_eq!(code(&mut engine, read), "failed");
+    assert_eq!(
+        code(&mut engine, json!({ "op": "pull", "vid": vid })),
+        "integrity"
+    );
+
+    let unpin = json!({ "op": "unpin-head", "log": log, "head": head });
+    ok(&mut engine, unpin.clone());
+    assert_eq!(code(&mut engine, unpin), "invalid");
+    expected["pinnedHead"] = Value::Null;
+    assert_eq!(ok(&mut engine, trust), expected);
 }
 
 /// An S3 remote that cannot be reached: local work goes on, and the errors

@@ -14,6 +14,11 @@ use graft::{
         s3::{S3Config, S3Host, credentials::CredentialProvider},
     },
     rt::runtime::{Runtime, SyncFailure},
+    trust::{
+        head::{HeadFinding, HeadMark},
+        locator::{LogLocator, format_anchor},
+        mode::LogMode,
+    },
     volume::Volume,
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
@@ -112,6 +117,25 @@ enum Request {
     /// Checks the cached pages of the current snapshot against its commits.
     Verify {
         vid: String,
+    },
+    /// Pins the anchor of a log, and the commit it must have, if the locator
+    /// has them. To be sent before a volume is opened on the log.
+    PinLocator {
+        locator: String,
+    },
+    /// Requires a signed log to have a commit.
+    PinHead {
+        log: String,
+        head: String,
+    },
+    /// Takes that back.
+    UnpinHead {
+        log: String,
+        head: String,
+    },
+    /// Tells what is known of who writes to a log and of how long it is.
+    LogTrust {
+        log: String,
     },
     /// Opens an `SQLite` database. The worker chooses its number.
     DatabaseOpen {
@@ -262,6 +286,22 @@ impl Engine {
                 runtime.verify_snapshot_commit_hashes(&snapshot)?;
                 Ok(Answer::default())
             }
+            Request::PinLocator { locator } => {
+                let locator: LogLocator = parse_text(&locator)?;
+                self.runtime()?.pin_locator(&locator)?;
+                Ok(Answer::default())
+            }
+            Request::PinHead { log, head } => {
+                let head: HeadMark = parse_text(&head)?;
+                self.runtime()?.pin_head(&parse_log(&log)?, &head)?;
+                Ok(Answer::default())
+            }
+            Request::UnpinHead { log, head } => {
+                let head: HeadMark = parse_text(&head)?;
+                self.runtime()?.unpin_head(&parse_log(&log)?, &head)?;
+                Ok(Answer::default())
+            }
+            Request::LogTrust { log } => log_trust(self.runtime()?, &parse_log(&log)?),
             Request::DatabaseOpen { db, name } => {
                 if self.databases.is_none() {
                     self.databases = Some(Databases::new(self.runtime()?.clone())?);
@@ -338,6 +378,16 @@ fn parse_vid(vid: &str) -> Result<VolumeId> {
         .map_err(|_| WebError::invalid(format!("not a volume ID: {vid:?}")))
 }
 
+fn parse_log(log: &str) -> Result<LogId> {
+    log.parse()
+        .map_err(|_| WebError::invalid(format!("not a log ID: {log:?}")))
+}
+
+fn parse_text<T: std::str::FromStr<Err: std::fmt::Display>>(text: &str) -> Result<T> {
+    text.parse()
+        .map_err(|err: T::Err| WebError::invalid(err.to_string()))
+}
+
 fn parse_page(page: u32) -> Result<PageIdx> {
     PageIdx::try_new(page).ok_or_else(|| WebError::invalid("page 0 does not exist"))
 }
@@ -349,12 +399,7 @@ fn open_volume(
     tag: Option<&str>,
 ) -> Result<Answer> {
     let vid = vid.map(parse_vid).transpose()?;
-    let log: Option<LogId> = log
-        .map(|log| {
-            log.parse()
-                .map_err(|_| WebError::invalid(format!("not a log ID: {log:?}")))
-        })
-        .transpose()?;
+    let log = log.map(parse_log).transpose()?;
     let tagged = match tag {
         Some(tag) => runtime.tag_get(tag)?,
         None => None,
@@ -384,6 +429,32 @@ fn status(runtime: &Runtime, vid: &VolumeId) -> Result<Answer> {
         "remoteChanges": status.remote_status.changes().is_some(),
         "diverged": status.has_diverged(),
         "pushPending": volume.pending_commit().is_some(),
+    })
+    .into())
+}
+
+fn log_trust(runtime: &Runtime, log: &LogId) -> Result<Answer> {
+    let info = runtime.log_trust(log)?;
+    // What is stored is known to be old if a later commit is pinned.
+    let head = if info.is_behind() {
+        None
+    } else {
+        runtime.head_mark(log)?
+    };
+    Ok(json!({
+        "mode": match info.mode {
+            LogMode::Unpinned => "unpinned",
+            LogMode::Expecting { .. } => "expecting",
+            LogMode::Signed { .. } => "signed",
+        },
+        "anchor": info.mode.anchor().map(format_anchor),
+        "head": head.map(|head| head.to_string()),
+        "pinnedHead": info.pin.map(|pin| pin.to_string()),
+        "reachedHead": info.floor.map(|lsn| lsn.to_string()),
+        "finding": info.finding.map(|finding| match finding {
+            HeadFinding::Withheld => "withheld",
+            HeadFinding::Conflict => "conflict",
+        }),
     })
     .into())
 }

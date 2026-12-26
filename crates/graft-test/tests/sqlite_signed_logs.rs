@@ -440,3 +440,323 @@ fn databases_are_pushed_to_a_signed_log() {
     creator.shutdown().unwrap();
     other.shutdown().unwrap();
 }
+
+/// A host that writes to signed logs with its key.
+fn host(
+    remote: &Arc<Remote>,
+    storage: &Arc<FjallStorage>,
+    key: &Arc<SecretKeyFile>,
+) -> (GraftTestRuntime, GraftSqliteConn) {
+    let signing = SigningConfig {
+        mode: SigningMode::Sign,
+        ..SigningConfig::default()
+    };
+    let mut runtime = GraftTestRuntime::configured(remote.clone(), storage.clone(), |builder| {
+        builder
+            .signer(key.clone())
+            .signing(signing)
+            .require_signed(true)
+    });
+    let conn = runtime.open_sqlite("main", None);
+    (runtime, conn)
+}
+
+/// A store that holds the commits of `log` up to `last`, and their segments.
+fn copy_log(from: &Remote, log: &LogId, last: u64) -> Arc<Remote> {
+    let to = RemoteConfig::Memory.build().unwrap();
+    let copy = async {
+        for lsn in 1..=last {
+            let commit = from.get_commit(log, LSN::new(lsn)).await.unwrap().unwrap();
+            if let Some(idx) = commit.segment_idx() {
+                let end = idx.iter_frames(|_| true).map(|frame| frame.bytes.end).max();
+                let bytes = from.get_segment_range(idx.sid(), 0..end.unwrap()).await;
+                to.put_segment(idx.sid(), [bytes.unwrap()]).await.unwrap();
+            }
+            to.testonly_replace_commit(&commit).await.unwrap();
+        }
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(copy);
+    Arc::new(to)
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap().to_owned()
+}
+
+/// A host stops after a push, and another machine goes on with the locator that
+/// it left. The new machine has nothing, and trusts the object store with
+/// nothing but keeping the objects.
+#[test]
+fn a_host_resumes_on_another_machine() {
+    ensure_test_env();
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    pragma(&conn, "locator = 'head'").unwrap_err();
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);")
+        .unwrap();
+    pragma(&conn, "push").unwrap();
+    conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    // Two pushes and the genesis.
+    assert!(ticket.contains("@3-44"), "{ticket}");
+    let log: LogId = ticket.split('#').next().unwrap().parse().unwrap();
+
+    // The store that the new machine sees: with the log to its end, with more
+    // of it, with less, and with another commit by the same key in its place.
+    let complete = copy_log(&remote, &log, 3);
+    conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let longer = copy_log(&remote, &log, 4);
+    let forked = copy_log(&remote, &log, 2);
+    {
+        let (runtime, conn) = host(&forked, &storage(), &key);
+        let locator = ticket.split('@').next().unwrap();
+        pragma(&conn, &format!("clone = '{locator}'")).unwrap();
+        pragma(&conn, "pull").unwrap();
+        for id in [30, 40] {
+            conn.execute_batch(&format!("INSERT INTO t VALUES ({id})"))
+                .unwrap();
+            pragma(&conn, "push").unwrap();
+        }
+        drop(conn);
+        runtime.shutdown().unwrap();
+    }
+    drop(conn);
+    first.shutdown().unwrap();
+
+    let assert_unusable = |conn: &Connection| {
+        assert_denied(count(conn));
+        assert_denied(
+            conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+                row.get::<_, u32>(0)
+            }),
+        );
+        assert_denied(conn.execute_batch("CREATE TABLE other (id)"));
+        assert_denied(pragma(conn, "snapshot"));
+        assert_denied(pragma(conn, "audit"));
+        // There is nothing to push, as nothing was written.
+        pragma(conn, "push").unwrap();
+    };
+    let assert_refused = |conn: &Connection, sql: &str| {
+        let err = pragma(conn, sql).unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::SystemIoFailure),
+            "{err}"
+        );
+    };
+
+    for (name, bad, finding) in [
+        ("empty", copy_log(&remote, &log, 0), None),
+        (
+            "genesis only",
+            copy_log(&remote, &log, 1),
+            Some("did not have"),
+        ),
+        (
+            "one missing",
+            copy_log(&remote, &log, 2),
+            Some("did not have"),
+        ),
+        ("forked", forked, Some("another commit")),
+    ] {
+        println!("{name}");
+        let storage = storage();
+        let (runtime, conn) = host(&bad, &storage, &key);
+        pragma(&conn, &format!("clone = '{ticket}'")).unwrap();
+        assert_unusable(&conn);
+        for sql in ["fetch", "pull", "pull"] {
+            assert_refused(&conn, sql);
+            assert_unusable(&conn);
+        }
+        let status = pragma(&conn, "status").unwrap();
+        assert!(status.contains("pinned at LSN 3"), "{status}");
+        assert!(
+            status.contains(finding.unwrap_or("not fetched")),
+            "{status}"
+        );
+        if finding.is_some() {
+            // What is here is known to be old.
+            assert_denied(pragma(&conn, "locator = 'head'"));
+        }
+        drop(conn);
+        runtime.shutdown().unwrap();
+
+        // The process starts again, with the same locator. The database can be
+        // opened, but not used, until the store shows what it should.
+        let (runtime, conn) = host(&bad, &storage, &key);
+        assert_unusable(&conn);
+        assert_refused(&conn, "pull");
+        drop(conn);
+        runtime.shutdown().unwrap();
+        let (runtime, conn) = host(&complete, &storage, &key);
+        assert_unusable(&conn);
+        pragma(&conn, "pull").unwrap();
+        assert_eq!(count(&conn).unwrap(), 3, "{name}");
+        drop(conn);
+        runtime.shutdown().unwrap();
+    }
+
+    for (good, rows) in [(complete, 3), (longer, 4)] {
+        let (runtime, conn) = host(&good, &storage(), &key);
+        pragma(&conn, &format!("clone = '{ticket}'")).unwrap();
+        assert_unusable(&conn);
+        // The log is there. The database is not yet.
+        pragma(&conn, "fetch").unwrap();
+        assert_unusable(&conn);
+        pragma(&conn, "pull").unwrap();
+        assert_eq!(count(&conn).unwrap(), rows);
+        let status = pragma(&conn, "status").unwrap();
+        assert!(!status.contains("pinned"), "{status}");
+
+        // It goes on where the other one stopped, and can be moved again.
+        conn.execute_batch("INSERT INTO t VALUES (100)").unwrap();
+        pragma(&conn, "push").unwrap();
+        let next = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+        assert!(next.contains(&format!("@{}-44", rows + 1)), "{next}");
+        drop(conn);
+        runtime.shutdown().unwrap();
+        let (runtime, conn) = host(&good, &storage(), &key);
+        let volume = graft::core::VolumeId::random();
+        let local = LogId::random();
+        pragma(&conn, &format!("switch = '{volume}:{local}:{next}'")).unwrap();
+        assert_unusable(&conn);
+        pragma(&conn, "pull").unwrap();
+        assert_eq!(count(&conn).unwrap(), rows + 1);
+        drop(conn);
+        runtime.shutdown().unwrap();
+    }
+}
+
+/// A database that is in use learns of a later commit, by a pragma.
+#[test]
+fn a_head_is_pinned_and_unpinned_by_pragmas() {
+    let fixture = Fixture::new(true);
+    let storage = storage();
+    let (runtime, conn) = fixture.open(&storage, false);
+    let hash = "44".repeat(32);
+    // Nobody knows whether the log is signed.
+    assert_denied(pragma(&conn, &format!("pin_head = '3-{hash}'")));
+    pragma(&conn, &format!("clone = '{}'", fixture.locator())).unwrap();
+    pragma(&conn, "pull").unwrap();
+    assert_eq!(count(&conn).unwrap(), 3);
+    let locator = pragma(&conn, "locator = 'head'").unwrap();
+    let head = first_line(&locator)
+        .split('@')
+        .next_back()
+        .unwrap()
+        .to_owned();
+    assert!(head.starts_with("2-44"), "{head}");
+    assert!(locator.contains("\nAnchor fingerprint: "), "{locator}");
+
+    for sql in [
+        "pin_head".to_owned(),
+        "unpin_head".into(),
+        "pin_head = ''".into(),
+        format!("pin_head = '{hash}'"),
+        format!("pin_head = '03-{hash}'"),
+        format!("pin_head = '0-{hash}'"),
+        format!("pin_head = '3-43{}'", &hash[2..]),
+        "locator = 'tail'".into(),
+        format!("clone = '{}@{head}'", fixture.log),
+        format!("clone = '{}@{head}x'", fixture.locator()),
+    ] {
+        pragma(&conn, &sql).unwrap_err();
+    }
+
+    // This one is here. Pinning it changes nothing for this database.
+    pragma(&conn, &format!("pin_head = '{head}'")).unwrap();
+    assert_eq!(count(&conn).unwrap(), 3);
+    let err = pragma(&conn, &format!("pin_head = '2-{hash}'")).unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::SystemIoFailure));
+
+    let later = format!("'9-{hash}'");
+    conn.execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    for sql in ["pin_head", "unpin_head"] {
+        pragma(&conn, &format!("{sql} = {later}")).unwrap_err();
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    let out = pragma(&conn, &format!("pin_head = {later}")).unwrap();
+    assert!(out.contains("graft_pull"), "{out}");
+    // Although SQLite has read it before.
+    assert_denied(count(&conn));
+    assert_denied(conn.execute_batch("INSERT INTO t VALUES (9)"));
+    let err = pragma(&conn, "pull").unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::SystemIoFailure));
+
+    let misused = |sql: String| {
+        let err = pragma(&conn, &sql).unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ApiMisuse), "{err}");
+    };
+    misused(format!("pin_head = '8-{hash}'"));
+    misused(format!("unpin_head = '{head}'"));
+    pragma(&conn, &format!("unpin_head = {later}")).unwrap();
+    assert_eq!(count(&conn).unwrap(), 3);
+    pragma(&conn, "pull").unwrap();
+    drop(conn);
+    runtime.shutdown().unwrap();
+}
+
+/// A database has local changes when its log gets to a pinned commit that it
+/// does not have. It can still be opened, says why it cannot be used, and can
+/// be left.
+#[test]
+fn a_database_that_cannot_get_to_the_pinned_head_says_so() {
+    ensure_test_env();
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+
+    let storage = storage();
+    let (other, conn2) = host(&remote, &storage, &key);
+    pragma(&conn2, &format!("clone = '{ticket}'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+
+    conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let head = ticket.split('@').next_back().unwrap();
+    pragma(&conn2, &format!("pin_head = '{head}'")).unwrap();
+    pragma(&conn2, "pull").unwrap_err();
+    drop(conn2);
+    other.shutdown().unwrap();
+
+    let (other, conn2) = host(&remote, &storage, &key);
+    count(&conn2).unwrap_err();
+    let status = pragma(&conn2, "status").unwrap();
+    assert!(
+        status.contains("have diverged") && status.contains("cannot be used"),
+        "{status}"
+    );
+    // Its changes are still there for the host.
+    let vid = other.tag_get("main").unwrap().unwrap();
+    let copy = other.volume_salvage(&vid).unwrap();
+    other.tag_replace("salvaged", copy.vid).unwrap();
+    pragma(&conn2, &format!("clone = '{ticket}'")).unwrap();
+    assert_eq!(count(&conn2).unwrap(), 2);
+    drop(conn2);
+    let mut other = other;
+    let salvaged = other.open_sqlite("salvaged", None);
+    let ids: Vec<u32> = salvaged
+        .prepare("SELECT id FROM t ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids, [1, 2]);
+    drop((conn, salvaged));
+    first.shutdown().unwrap();
+    other.shutdown().unwrap();
+}

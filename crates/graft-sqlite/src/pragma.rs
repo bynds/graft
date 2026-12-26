@@ -18,6 +18,7 @@ use graft::{
     snapshot::Snapshot,
     trust::{
         alg::SigAlg,
+        head::{HeadFinding, HeadMark},
         key::{KeyId, PublicKeyRecord, Roles},
         locator::{LogLocator, format_anchor, parse_anchor},
         mode::{AnchorSource, LogMode},
@@ -76,14 +77,14 @@ pub enum GraftPragma {
     /// `pragma graft_tags;`
     Tags,
 
-    /// `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]";`
+    /// `pragma graft_switch = "local_vid[:local[:remote[#anchor[@head]]]]";`
     Switch {
         vid: VolumeId,
         local: Option<LogId>,
         remote: Option<LogLocator>,
     },
 
-    /// `pragma graft_clone [= "remote[#anchor]"];`
+    /// `pragma graft_clone [= "remote[#anchor[@head]]"];`
     Clone { remote: Option<LogLocator> },
 
     /// `pragma graft_fork;`
@@ -95,8 +96,14 @@ pub enum GraftPragma {
     /// `pragma graft_pin = "anchor";`
     Pin { anchor: [u8; 32] },
 
-    /// `pragma graft_locator;`
-    Locator,
+    /// `pragma graft_pin_head = "head";`
+    PinHead { head: HeadMark },
+
+    /// `pragma graft_unpin_head = "head";`
+    UnpinHead { head: HeadMark },
+
+    /// `pragma graft_locator [= "head"];`
+    Locator { with_head: bool },
 
     /// `pragma graft_keys;`
     Keys,
@@ -180,7 +187,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                     let parts: Vec<&str> = p.require_arg()?.split(':').collect();
                     if parts.is_empty() || parts.len() > 3 {
                         return Err(pragma_fail(
-                            "argument must be in the form: `local_vid[:local[:remote[#anchor]]]`",
+                            "argument must be in the form: `local_vid[:local[:remote[#anchor[@head]]]]`",
                         ));
                     }
                     Ok(GraftPragma::Switch {
@@ -192,7 +199,15 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 "pin" => Ok(GraftPragma::Pin {
                     anchor: parse_anchor(p.require_arg()?).map_err(pragma_fail)?,
                 }),
-                "locator" => Ok(GraftPragma::Locator),
+                "pin_head" => Ok(GraftPragma::PinHead { head: parse_or_fail(p.require_arg()?)? }),
+                "unpin_head" => {
+                    Ok(GraftPragma::UnpinHead { head: parse_or_fail(p.require_arg()?)? })
+                }
+                "locator" => match p.arg {
+                    None => Ok(GraftPragma::Locator { with_head: false }),
+                    Some("head") => Ok(GraftPragma::Locator { with_head: true }),
+                    Some(_) => Err(pragma_fail("the only argument is `head`")),
+                },
                 "keys" => Ok(GraftPragma::Keys),
                 "key_add" => {
                     let (key, roles) =
@@ -374,7 +389,36 @@ impl GraftPragma {
                 Ok(Some(out))
             }
 
-            GraftPragma::Locator => Ok(Some(format_locator(runtime, file)?)),
+            GraftPragma::PinHead { head } => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot pin a head while there is an open transaction");
+                }
+
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                runtime.pin_head(&remote, &head)?;
+
+                let mut out = format!("Pinned LSN {} of remote Log {remote}", head.lsn);
+                if runtime.log_trust(&remote)?.is_behind() {
+                    write!(&mut out, "\n  (use 'pragma graft_pull' to get there)")?;
+                }
+                Ok(Some(out))
+            }
+            GraftPragma::UnpinHead { head } => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot unpin a head while there is an open transaction");
+                }
+
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                runtime.unpin_head(&remote, &head)?;
+                Ok(Some(format!(
+                    "Unpinned LSN {} of remote Log {remote}",
+                    head.lsn
+                )))
+            }
+
+            GraftPragma::Locator { with_head } => {
+                Ok(Some(format_locator(runtime, file, with_head)?))
+            }
             GraftPragma::Keys => Ok(Some(format_keys(runtime, file)?)),
             GraftPragma::KeyAdd { key, roles } => {
                 let id = key
@@ -551,9 +595,15 @@ fn change_key(runtime: &Runtime, file: &VolFile, op: Op) -> Result<(LogId, Optio
     Ok((log, outcome.committed))
 }
 
-fn format_locator(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {
+fn format_locator(runtime: &Runtime, file: &VolFile, with_head: bool) -> Result<String, ErrCtx> {
     let remote = runtime.volume_get(&file.vid)?.remote;
-    let locator = runtime.log_locator(&remote)?;
+    let mut locator = runtime.log_locator(&remote)?;
+    if with_head {
+        locator.head = runtime.head_mark(&remote)?;
+        if locator.head.is_none() {
+            return pragma_err!("nothing is known of the remote Log that is signed");
+        }
+    }
     let info = runtime.log_trust(&remote)?;
     let Some(fingerprint) = info.anchor_fingerprint() else {
         return Ok(formatdoc!(
@@ -669,7 +719,8 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
         }
     }
 
-    if let Some(blocked) = runtime.log_trust(&status.remote)?.blocked {
+    let info = runtime.log_trust(&status.remote)?;
+    if let Some(blocked) = info.blocked {
         if !f.ends_with('\n') {
             writeln!(&mut f)?;
         }
@@ -683,6 +734,39 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
             blocked.lsn,
             blocked.age().as_secs(),
             blocked.cause,
+        )?;
+    }
+    if let Some(pin) = info.pin {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        let finding = match info.finding {
+            None => "It was not fetched yet.",
+            Some(HeadFinding::Withheld) => {
+                "The object store did not have that much when it was last asked."
+            }
+            Some(HeadFinding::Conflict) => {
+                "The object store has another commit there. One of the two is wrong."
+            }
+        };
+        write!(
+            &mut f,
+            indoc! {"
+                The remote Log is pinned at LSN {}. Nothing of it can be used before that.
+                {}
+                  (use 'pragma graft_pull' to get there)
+            "},
+            pin.lsn, finding,
+        )?;
+    } else if let Some(floor) = info.floor
+        && let Err(err) = runtime.volume_snapshot(&file.vid)
+    {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        writeln!(
+            &mut f,
+            "The remote Log was pinned at LSN {floor}. The Volume cannot be used: {err}."
         )?;
     }
 
