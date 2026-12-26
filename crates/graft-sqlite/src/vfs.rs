@@ -107,16 +107,20 @@ impl ErrCtx {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
-                LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
+                LogicalErr::VolumeBusy(_)
+                | LogicalErr::PushPending { .. }
+                | LogicalErr::PlanStale { .. } => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. }
                 | LogicalErr::LogRoleConflict { .. }
+                | LogicalErr::PendingSuperseded { .. }
                 | LogicalErr::UnsupportedSignedCommit { .. } => SQLITE_INTERNAL,
-                LogicalErr::SignerNotAuthorised { .. } | LogicalErr::LogRetired { .. } => {
-                    vars::SQLITE_AUTH
-                }
+                LogicalErr::SignerNotAuthorised { .. }
+                | LogicalErr::AnchorPending { .. }
+                | LogicalErr::SignedPushUnsupported { .. }
+                | LogicalErr::LogRetired { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
                 LogicalErr::PageIntegrity { .. }

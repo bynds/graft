@@ -162,6 +162,24 @@ pub enum LogicalErr {
     #[error("The signature of the commit at LSN {lsn} of log {log} is not valid")]
     BadSignature { log: LogId, lsn: LSN },
 
+    #[error(
+        "The anchor of log {log} is pinned, but its genesis record has not been verified yet. \
+         Pull the log first"
+    )]
+    AnchorPending { log: LogId },
+
+    #[error("Log {log} is signed. This version of Graft cannot write to it")]
+    SignedPushUnsupported { log: LogId },
+
+    #[error("Log {log} has a push that is not finished. Finish it before pinning an anchor")]
+    PushPending { log: LogId },
+
+    #[error("Volume {vid} changed while a push of it was being prepared")]
+    PlanStale { vid: VolumeId },
+
+    #[error("The pending push of volume {vid} is not the one that was to be completed")]
+    PendingSuperseded { vid: VolumeId },
+
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 

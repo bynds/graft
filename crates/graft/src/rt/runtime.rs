@@ -20,7 +20,10 @@ use crate::{
     GraftErr, LogicalErr,
     remote::Remote,
     rt::{
-        action::{Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit},
+        action::{
+            Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit, fetch_whole_log,
+            resolve_pending,
+        },
         ctx::{RtCtx, RuntimeConfig},
         notify::{HINT_CAPACITY, SyncHint, SyncNotifier},
         task::{
@@ -572,28 +575,17 @@ impl Runtime {
 
     /// fetches the latest changes to the remote and then pulls them into the volume
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
-        // One push or pull at a time per volume, so a pull never recovers a
+        // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
         let sync_lock = self.storage().volume_sync_lock(&vid);
-        let _sync_guard = self.block_on(sync_lock.lock_owned())?;
-        let volume = self.storage().read().volume(&vid)?;
-        if let Err(err) = self.fetch_log(volume.remote.clone(), None, None) {
-            if volume.pending_commit.is_none() {
-                return Err(err);
-            }
-            let ctx = self.inner.ctx.clone();
-            return Err(self.block_on(async move {
-                RemoteCommit::diagnose_failed_recovery_fetch(&ctx, &vid, err).await
-            })?);
-        }
-
-        if volume.pending_commit.is_some() {
-            self.storage().read_write().recover_pending_commit(&vid)?;
-        }
-        Ok(self
-            .storage()
-            .read_write()
-            .sync_remote_to_local(volume.vid)?)
+        let sync_guard = Arc::new(self.block_on(sync_lock.lock_owned())?);
+        let ctx = self.inner.ctx.clone();
+        self.block_on(async move {
+            resolve_pending(&ctx, &vid, &sync_guard).await?;
+            let log = ctx.storage.read().volume(&vid)?.remote;
+            fetch_whole_log(&ctx, log).await?;
+            Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
+        })?
     }
 
     /// Pushes the volume's local commits to the remote.
