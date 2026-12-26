@@ -1032,11 +1032,11 @@ fn a_blocked_log_keeps_its_valid_prefix() {
     }
 }
 
-/// While the genesis is not stored, a bad commit in its chunk leaves nothing.
+/// A bad commit up to the genesis leaves nothing.
 #[test]
 fn a_log_that_is_not_known_to_be_signed_is_not_blocked() {
     let fixture = Fixture::with_commits(2, Some(3));
-    for lsn in [2, 3, 5] {
+    for lsn in [2, 3] {
         let genuine = &fixture.log.content.commits[lsn - 1];
         fixture.put_raw(LSN::new(lsn as u64), b"junk".to_vec());
         for client in [fixture.client(), fixture.pinned_client()] {
@@ -1049,5 +1049,49 @@ fn a_log_that_is_not_known_to_be_signed_is_not_blocked() {
             }
         }
         fixture.publish(genuine);
+    }
+}
+
+/// A client that has nothing of a short log stores what is good of it, although
+/// all of it would fit into one chunk.
+#[test]
+fn a_new_client_keeps_the_valid_prefix_of_a_short_blocked_log() {
+    // How many unsigned commits come before the genesis.
+    for prefix in [0, 2] {
+        let fixture = Fixture::with_commits(prefix, Some(3));
+        let genesis_lsn = prefix as u64 + 1;
+        // Right after the genesis, and later.
+        for bad in [genesis_lsn + 1, genesis_lsn + 3] {
+            fixture.put_raw(LSN::new(bad), b"junk".to_vec());
+            for (client, source) in [
+                (fixture.client(), AnchorSource::FirstUse),
+                (fixture.pinned_client(), AnchorSource::Configured),
+            ] {
+                assert_blocked(client.pull(), bad, BlockCause::Malformed);
+                assert_eq!(client.stored(), bad - 1);
+                assert_eq!(client.mode(), fixture.signed(source, genesis_lsn));
+                if bad > 2 {
+                    assert_eq!(client.read(2).unwrap(), Page::test_filled(0x22));
+                }
+                let audit = client.runtime.log_trust(fixture.id()).unwrap();
+                assert_eq!(audit.blocked.unwrap().lsn, LSN::new(bad));
+            }
+            fixture.publish(&fixture.log.content.commits[bad as usize - 1]);
+        }
+    }
+}
+
+/// The genesis ends its chunk, but what is held is still stored with it, and
+/// the fetch goes on.
+#[test]
+fn a_chunk_ends_with_the_genesis_and_the_fetch_does_not() {
+    let fixture = Fixture::with_commits(5, Some(4));
+    for client in [fixture.client(), fixture.pinned_client()] {
+        let outcome = client
+            .runtime
+            .fetch_log(fixture.id().clone(), None, None)
+            .unwrap();
+        assert_eq!((outcome.stored, outcome.head), (10, Some(LSN::new(10))));
+        assert_eq!(client.storage.largest_fetch_store_for_test(), 6);
     }
 }

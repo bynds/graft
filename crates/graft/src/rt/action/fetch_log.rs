@@ -45,7 +45,8 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 /// with the older checkpoints it refers to, is verified and stored as one
 /// batch before the next is fetched. If a commit is invalid, the chunks
 /// before it stay stored and nothing from its own chunk is. The fetch only
-/// returns `Ok` once the remote has no further commit up to `max_lsn`.
+/// returns `Ok` once the remote has no further commit up to `max_lsn`. A chunk
+/// also ends with the genesis of a signed log.
 ///
 /// Once the log is known to be signed, the valid commits before an invalid one
 /// are stored too, and the fetch fails with [`LogicalErr::SlotBlocked`]. Later
@@ -284,7 +285,8 @@ impl FetchLog {
 
     /// Fetches the commits from `start` to at most `range_end` into `chunk`,
     /// with every older checkpoint they refer to. Returns whether the chunk
-    /// was closed by a limit rather than by the end of the range or the log.
+    /// was closed by a limit or after a genesis rather than by the end of the
+    /// range or the log.
     /// On error, `chunk` holds what was fetched before it.
     ///
     /// While the genesis is looked for, the commits before the first signed one
@@ -313,7 +315,6 @@ impl FetchLog {
             checkpoint: LogRef::new(self.log.clone(), lsn),
         };
         let mut targets = BTreeSet::new();
-        let mut signed = false;
         let mut next = carried.take();
         debug_assert!(next.as_ref().is_none_or(|(commit, ..)| commit.lsn == start));
         let first = match &next {
@@ -346,9 +347,7 @@ impl FetchLog {
                         }
                         .into());
                     }
-                    if let Some(bootstrap) = state.bootstrap
-                        && !signed
-                    {
+                    if let Some(bootstrap) = state.bootstrap {
                         bootstrap.check(&self.log, chunk.commit_bytes.saturating_add(size))?;
                     }
                     chunk.digests.insert(expected, digest);
@@ -359,7 +358,9 @@ impl FetchLog {
                 }
             };
             chunk.digests.insert(commit.lsn, digest);
-            signed |= commit.is_v2();
+            // The first signed commit has to be the genesis. The chunk ends with
+            // it, so that what follows is judged as part of a signed log.
+            let starts_signing = commit.is_v2() && !state.is_signed;
             let mut new_targets = Vec::new();
             // A commit after the genesis can only name itself. One that names
             // another is refused when it is verified, whatever is there.
@@ -395,7 +396,7 @@ impl FetchLog {
                 chunk.refetched.push(target.decode()?);
             }
 
-            if chunk.len() >= max_commits || chunk.bytes >= max_bytes as u64 {
+            if starts_signing || chunk.len() >= max_commits || chunk.bytes >= max_bytes as u64 {
                 return Ok(true);
             }
         }
