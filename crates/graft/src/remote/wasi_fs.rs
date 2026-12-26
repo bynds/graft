@@ -748,6 +748,8 @@ mod tests {
             store: fx.operator(),
             fs_root: None,
             commit_size_limit: limit,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         };
         let err = remote.get_commit(&log, lsn).await.unwrap_err();
         assert!(

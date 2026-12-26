@@ -132,12 +132,6 @@ pub enum LogicalErr {
         actual: CommitHash,
     },
 
-    #[error(
-        "The commit at LSN {lsn} of log {log} is signed. This version of Graft cannot verify \
-         signed commits and does not read or write logs that have them"
-    )]
-    UnsupportedSignedCommit { log: LogId, lsn: LSN },
-
     #[error("Signed commit {commit} is malformed")]
     InvalidSignedCommit { commit: crate::core::logref::LogRef },
 
@@ -162,6 +156,52 @@ pub enum LogicalErr {
     #[error("The signature of the commit at LSN {lsn} of log {log} is not valid")]
     BadSignature { log: LogId, lsn: LSN },
 
+    #[error("Log {log} is signed, but its commit at LSN {lsn} is not")]
+    MissingSignature { log: LogId, lsn: LSN },
+
+    #[error("Fetched the commit at LSN {got} of log {log} where LSN {expected} comes next")]
+    NonContiguousFetch { log: LogId, expected: LSN, got: LSN },
+
+    #[error(
+        "Log {log} is expected to be signed, but no genesis record was found{}",
+        scanned(*scanned_through)
+    )]
+    GenesisNotFound {
+        log: LogId,
+        /// The last commit that was looked at, if there is any.
+        scanned_through: Option<LSN>,
+    },
+
+    #[error(
+        "Log {log} has {held_bytes} or more bytes of unsigned commits before its genesis record, \
+         too many for a client that has pinned the anchor and stored none of them"
+    )]
+    BootstrapTooLarge { log: LogId, held_bytes: u64 },
+
+    #[error(
+        "Log {log} has no configured anchor, and this client is set to use signed logs only. \
+         Pin the anchor of the log first"
+    )]
+    AnchorRequired { log: LogId },
+
+    #[error(
+        "The anchor of log {log} is pinned, but its genesis record has not been verified yet. \
+         Pull the log first"
+    )]
+    AnchorPending { log: LogId },
+
+    #[error("Log {log} is signed. This version of Graft cannot write to it")]
+    SignedPushUnsupported { log: LogId },
+
+    #[error("Log {log} has a push that is not finished. Finish it before pinning an anchor")]
+    PushPending { log: LogId },
+
+    #[error("Log {log} is in use by a volume")]
+    LogInUse { log: LogId },
+
+    #[error("Log {log} kept changing while fetched commits were stored. Try again")]
+    StoreContention { log: LogId },
+
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
@@ -178,4 +218,11 @@ pub enum LogicalErr {
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
+}
+
+fn scanned(through: Option<LSN>) -> String {
+    through.map_or_else(
+        || " because it is empty".into(),
+        |lsn| format!(" through LSN {lsn}"),
+    )
 }

@@ -167,9 +167,12 @@ collision and (second-)preimage resistance, and no claim here exceeds it.
 A `CommitHash` that starts with `'D'` (`0x44`) belongs to a signed commit,
 which has fields for its parent, its signature and the keys of the log. Its
 hash is made from other bytes than the ones above
-(`crates/graft/src/core/commit/signed.rs`). This version decodes such a commit
-but does not verify or write any: a fetch that meets one fails with
-`UnsupportedSignedCommit`, and a push cannot take its place.
+(`crates/graft/src/core/commit/signed.rs`). A log
+has unsigned commits up to its genesis, and signed ones from there on. A fetch
+verifies each signed commit: its structure, that it follows the commit before
+it, its hash, that its key may sign, and the signature
+(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot write
+signed commits, so it refuses to push to a log that is signed.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -408,9 +411,14 @@ same policy: a commit with leaf hashes must match its root and metadata, and
 a page-bearing commit without a leaf index fails if the policy requires one
 (it is no longer skipped). For commits with leaf hashes it checks every
 visible cached page. Overwritten and truncated page bytes can be absent from
-the cache.
+the cache. For a signed log it also replays the signed commits from the genesis
+on and compares the resulting keys with those that are stored, which needs no
+pages.
 
 ### Forks
+
+A fork is never signed: the copy of a signed commit gets an ordinary commit hash
+for its new identity, after its own hash has been checked.
 
 Forking a snapshot copies its commits into a new local log with new LSNs.
 Each source commit is first checked under its own identity and the policy of

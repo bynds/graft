@@ -14,7 +14,8 @@ use crate::{
     local::fjall_storage::{
         fjall_typed::{ReadableExt, TypedIter, TypedKeyspace, TypedValIter, WriteBatchExt},
         keys::PageVersion,
-        values::{LogIntegrity, PageLeaf, StoredCommit},
+        log_trust::{LogIntegrity, Serve},
+        values::{PageLeaf, StoredCommit},
     },
 };
 use bytestring::ByteString;
@@ -28,12 +29,15 @@ use crate::{
     LogicalErr,
     local::fjall_storage::keys::PageKey,
     snapshot::Snapshot,
+    trust::{mode::LogMode, verify::TrustHead},
     volume::{PendingCommit, SyncPoint, Volume},
 };
 
+pub(crate) mod fetched;
 mod fjall_repr;
 mod fjall_typed;
 mod keys;
+pub(crate) mod log_trust;
 mod values;
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +81,9 @@ struct Keyspaces {
 
     log_integrity: TypedKeyspace<LogId, LogIntegrity>,
 
+    /// This keyspace stores who may sign the next commit of each signed log.
+    log_trust: TypedKeyspace<LogId, TrustHead>,
+
     /// This keyspace stores commits
     log: TypedKeyspace<LogRef, StoredCommit>,
 
@@ -119,6 +126,7 @@ impl Keyspaces {
             volumes: TypedKeyspace::open(db, "volumes", keyspace_options)?,
             checkpoints: TypedKeyspace::open(db, "checkpoints", keyspace_options)?,
             log_integrity: TypedKeyspace::open(db, "log_integrity", keyspace_options)?,
+            log_trust: TypedKeyspace::open(db, "log_trust", keyspace_options)?,
             log: TypedKeyspace::open(db, "log", keyspace_options)?,
             page_versions: TypedKeyspace::open(db, "page_versions", keyspace_options)?,
             pages: TypedKeyspace::open(db, "pages", || {
@@ -146,13 +154,27 @@ pub struct FjallStorage {
     /// flight as failed and clear its pending record.
     sync_locks: Mutex<std::collections::HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
 
+    /// Whether only signed logs with a known anchor may be used.
+    signed_only: std::sync::atomic::AtomicBool,
+
+    /// How many logs were forgotten since the store was opened.
+    forgotten: std::sync::atomic::AtomicU64,
+
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
+
+    /// Test-only: runs each time fetched commits have been verified, before
+    /// the store is locked to write them.
+    #[cfg(test)]
+    before_store: Mutex<Option<BeforeStoreHook>>,
 
     /// Test-only: how many batches were committed with synced durability.
     #[cfg(test)]
     synced_batches: std::sync::atomic::AtomicUsize,
 }
+
+#[cfg(test)]
+type BeforeStoreHook = Box<dyn FnMut(&FjallStorage) + Send>;
 
 /// Test-only: lower the fetch chunk limits for one store, and observe how
 /// many commits a single `store_fetched_commits` call received.
@@ -163,6 +185,8 @@ struct FetchTestHooks {
     chunk_commits: std::sync::atomic::AtomicUsize,
     /// Zero keeps the production limit.
     chunk_bytes: std::sync::atomic::AtomicUsize,
+    /// Zero keeps the production limit.
+    bootstrap_bytes: std::sync::atomic::AtomicU64,
     largest_store: std::sync::atomic::AtomicUsize,
 }
 
@@ -236,8 +260,12 @@ impl FjallStorage {
             ks,
             lock: Default::default(),
             sync_locks: Default::default(),
+            signed_only: Default::default(),
+            forgotten: Default::default(),
             #[cfg(feature = "testutil")]
             fetch_test_hooks: Default::default(),
+            #[cfg(test)]
+            before_store: Default::default(),
             #[cfg(test)]
             synced_batches: Default::default(),
         };
@@ -330,6 +358,32 @@ impl FjallStorage {
         use std::sync::atomic::Ordering::Relaxed;
         self.fetch_test_hooks.chunk_commits.store(commits, Relaxed);
         self.fetch_test_hooks.chunk_bytes.store(bytes, Relaxed);
+    }
+
+    /// Test-only: the limit on unsigned commits before a genesis set for this
+    /// store. Zero means the production limit.
+    #[cfg(feature = "testutil")]
+    pub(crate) fn bootstrap_limit_for_test(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.fetch_test_hooks.bootstrap_bytes.load(Relaxed)
+    }
+
+    /// Test-only: lower how many bytes of unsigned commits a fetch of a log
+    /// with a pinned anchor holds. Zero keeps the production limit.
+    #[cfg(feature = "testutil")]
+    pub fn set_bootstrap_limit_for_test(&self, bytes: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.fetch_test_hooks.bootstrap_bytes.store(bytes, Relaxed);
+    }
+
+    #[cfg(test)]
+    fn run_before_store_hook(&self) {
+        // The hook may store fetched commits itself.
+        let hook = self.before_store.lock().take();
+        if let Some(mut hook) = hook {
+            hook(self);
+            self.before_store.lock().get_or_insert(hook);
+        }
     }
 
     /// Test-only: the most commits any single `store_fetched_commits` call
@@ -445,17 +499,14 @@ impl FjallStorage {
         logref: LogRef,
         require_leaf_hashes: bool,
     ) -> Result<Option<Volume>, FjallStorageErr> {
+        // The answer that a commit is not there is one about the log as well.
+        self.read().check_serve(Serve::Log(&logref.log))?;
         let Some(page_count) = self.read().page_count(&logref.log, logref.lsn)? else {
             return Ok(None);
         };
         // A volume's own local log holds unpushed writes, which have no
         // remote binding to require.
-        let reader = self.read();
-        let mut is_local = false;
-        for volume in reader.iter_volumes() {
-            is_local |= volume?.local == logref.log;
-        }
-        drop(reader);
+        let is_local = self.read().is_local_log(&logref.log)?;
         let lsns = LSN::FIRST..=logref.lsn;
         let snapshot = if is_local {
             Snapshot::new_local(logref.log, lsns, page_count)
@@ -478,18 +529,19 @@ impl FjallStorage {
     ) -> Result<Volume, FjallStorageErr> {
         let volume = Volume::new_random();
         let reader = self.read();
+        reader.check_serve_snapshot(snapshot)?;
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
         for commit in commits {
             lsn = lsn.checked_prev().unwrap();
-            commit.verify_leaf_index(reader.required_from(
+            commit.verify_binding(reader.required_from(
                 snapshot,
                 &commit.log,
                 require_leaf_hashes,
             )?)?;
             // The commit hash covers the log and LSN, so it is rebuilt for the
-            // fork. A rebound Merkle commit is a checked binding and is stored
+            // fork, and a signature is dropped. A rebound Merkle commit is a checked binding and is stored
             // like a fetched one.
             let commit = commit.rebind(volume.local.clone(), lsn)?;
             let verified = !commit.leaf_hashes.is_empty();
@@ -705,8 +757,12 @@ impl<'a> ReadGuard<'a> {
     }
 
     /// Load the most recent Snapshot for a Volume.
+    ///
+    /// Fails if the volume's remote log must not be served, see
+    /// [`Self::check_serve`].
     pub fn snapshot(&self, vid: &VolumeId) -> Result<Snapshot, FjallStorageErr> {
         let volume = self.volume(vid)?;
+        self.check_serve(Serve::Volume(&volume))?;
 
         let remote_lsn = volume.sync().map(|s| s.remote);
         let local_watermark = volume.sync().and_then(|s| s.local_watermark);
@@ -1235,125 +1291,10 @@ impl<'a> ReadWriteGuard<'a> {
         log: &LogId,
         observed: Option<LSN>,
     ) -> Result<Option<LSN>, FjallStorageErr> {
-        let record = self.read.snapshot.get(&self.ks().log_integrity, log)?;
-        let previous = match &record {
-            Some(record) => record.leaf_hash_min_lsn,
-            None => self.read.legacy_log_boundary(log)?,
-        };
-        let boundary = previous.into_iter().chain(observed).min();
-        if record.is_none() || previous != boundary {
-            batch.batch.insert_typed(
-                &self.ks().log_integrity,
-                log.clone(),
-                LogIntegrity { leaf_hash_min_lsn: boundary },
-            );
-        }
-        Ok(boundary)
-    }
-
-    /// Records the boundary shown by the leading commits of a fetch that
-    /// failed before it could be stored. Stops at the first commit that does
-    /// not check out. Stores no commits.
-    pub(crate) fn record_verified_boundary(
-        &self,
-        log: &LogId,
-        commits: &[Commit],
-        required_from: Option<LSN>,
-    ) -> Result<(), FjallStorageErr> {
-        let mut batch = self.read.storage.batch();
-        let boundary = self.stage_log_boundary(&mut batch, log, None)?;
-        let required_from = boundary.into_iter().chain(required_from).min();
-        let mut verified_from: Option<LSN> = None;
-        for commit in commits {
-            let existing = self.read.get_commit(log, commit.lsn)?;
-            if existing.as_ref().is_some_and(|stored| stored != commit)
-                || commit.verify_leaf_index(required_from).is_err()
-            {
-                break;
-            }
-            if commit.establishes_leaf_hash_boundary() {
-                verified_from = verified_from.into_iter().chain([commit.lsn]).min();
-            }
-        }
-        if verified_from.is_some() {
-            let mut batch = self.read.storage.batch();
-            self.stage_log_boundary(&mut batch, log, verified_from)?;
-            batch.commit()?;
-        }
-        Ok(())
-    }
-
-    /// Verifies and stores one fetched batch: a chunk of the log followed by
-    /// the older checkpoints it names. The batch is stored whole or not at
-    /// all; a boundary that verified is kept either way.
-    pub(crate) fn store_fetched_commits(
-        &self,
-        log: &LogId,
-        commits: Vec<Commit>,
-        required_from: Option<LSN>,
-    ) -> Result<(), FjallStorageErr> {
-        #[cfg(feature = "testutil")]
-        self.read
-            .storage
-            .fetch_test_hooks
-            .largest_store
-            .fetch_max(commits.len(), std::sync::atomic::Ordering::Relaxed);
-        let mut batch = self.read.storage.batch();
-        let observed = commits
-            .iter()
-            .filter(|c| c.establishes_leaf_hash_boundary())
-            .map(|c| c.lsn)
-            .min();
-        let boundary = self.stage_log_boundary(&mut batch, log, observed)?;
-        let required_from = boundary.into_iter().chain(required_from).min();
-        // Every LSN a checkpoint list in this batch names. A fetch carries
-        // each such commit in the batch, re-fetched if it is older.
-        let referenced: std::collections::BTreeSet<LSN> = commits
-            .iter()
-            .flat_map(|c| c.checkpoints().iter().copied())
-            .collect();
-        // The earliest commit in this fetch whose Merkle binding verified.
-        let mut verified_from: Option<LSN> = None;
-        let store = |batch: &mut WriteBatch<'_>| -> Result<(), FjallStorageErr> {
-            for commit in commits {
-                let existing = self.read.get_commit(log, commit.lsn)?;
-                // Checkpoints are marked at creation. There is no production
-                // operation that rewrites an existing commit, even its segment ID.
-                if existing.as_ref().is_some_and(|stored| stored != &commit) {
-                    return Err(LogicalErr::StoredCommitMismatch { commit: commit.logref() }.into());
-                }
-                // A commit named as a checkpoint must say so itself.
-                if referenced.contains(&commit.lsn) && !commit.is_checkpoint() {
-                    return Err(
-                        LogicalErr::InvalidCheckpoint { checkpoint: commit.logref() }.into(),
-                    );
-                }
-                commit.verify_leaf_index(required_from)?;
-                if commit.establishes_leaf_hash_boundary() {
-                    verified_from = verified_from.into_iter().chain([commit.lsn]).min();
-                }
-                if existing.is_none() {
-                    let verified = commit.establishes_leaf_hash_boundary()
-                        || required_from.is_some_and(|min| commit.lsn >= min);
-                    batch.store_commit(commit, verified);
-                }
-            }
-            Ok(())
-        };
-        match store(&mut batch) {
-            Ok(()) => batch.commit(),
-            Err(err) => {
-                // The batch is rejected as a whole, but a binding that
-                // verified has been observed. Keep that boundary so a later
-                // fetch cannot accept a commit without one at that LSN.
-                if verified_from.is_some() {
-                    let mut batch = self.read.storage.batch();
-                    self.stage_log_boundary(&mut batch, log, verified_from)?;
-                    batch.commit()?;
-                }
-                Err(err)
-            }
-        }
+        let record = self.update_log_integrity(batch, log, |record| {
+            record.observe_boundary(observed);
+        })?;
+        Ok(record.leaf_hash_min_lsn)
     }
 
     /// opens a volume. if any id is missing, it will be randomly
@@ -1410,10 +1351,12 @@ impl<'a> ReadWriteGuard<'a> {
                 return Err(conflict(remote, "local", "remote"));
             }
         }
-        // Commits of a log that is no volume's local log were fetched.
+        // Commits of a log that is no volume's local log were fetched. An
+        // anchor is only pinned for a log that is to be fetched.
         if let Some(local) = &local
             && !local_elsewhere
-            && self.read.latest_lsn(local)?.is_some()
+            && (self.read.latest_lsn(local)?.is_some()
+                || self.read.log_mode(local)? != LogMode::Unpinned)
         {
             return Err(conflict(local, "remote", "local"));
         }
@@ -1463,6 +1406,8 @@ impl<'a> ReadWriteGuard<'a> {
         }
 
         let volume = self.read.volume(vid)?;
+        // The snapshot may be older than a change of what may be served.
+        self.read.check_serve(Serve::Volume(&volume))?;
 
         // the commit_lsn is the next lsn for the volume's local Log
         let commit_lsn = self
@@ -1728,6 +1673,7 @@ impl<'a> ReadWriteGuard<'a> {
 
     pub fn sync_remote_to_local(self, vid: VolumeId) -> Result<(), FjallStorageErr> {
         let volume = self.read.volume(&vid)?;
+        self.read.check_serve(Serve::Volume(&volume))?;
 
         // check to see if we have any changes to sync
         let latest_remote = self.read.latest_lsn(&volume.remote)?;
@@ -2265,6 +2211,10 @@ mod tests {
         let raw = storage.db.keyspace("log", Default::default)?;
         use super::fjall_repr::FjallReprRef;
         raw.insert(LogRef::new(log.clone(), LSN::FIRST).into_slice(), [0xff])?;
+        // A fetch does read the newest commit.
+        let mut batch = storage.batch();
+        batch.write_commit(Commit::new(log.clone(), lsn!(2), PageCount::ZERO));
+        batch.commit()?;
         assert_eq!(read.log_boundary(&log)?, None);
         assert_eq!(storage.read().log_boundary(&log)?, None);
         runtime.volume_pull(volume.vid).unwrap();

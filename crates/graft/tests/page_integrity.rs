@@ -1637,14 +1637,35 @@ fn upgrade_log(fixture: &Fixture, root: &std::path::Path, prior: Vec<Commit>) ->
     (commit.lsn, std::fs::read(&files[0]).unwrap())
 }
 
-/// This version cannot verify signed commits. It neither stores one it
-/// fetches, nor anything fetched with it, nor writes over one.
+/// Fails like the decoder of the versions that knew only one kind of commit
+/// hash, one that starts with `'C'`. They skipped fields that they did not know.
+#[cfg(feature = "signer-software")]
+fn decode_without_signed_commits(object: &[u8]) -> Result<(), graft::remote::RemoteErr> {
+    use bilrost::{DecodeErrorKind, Message, OwnedMessage};
+
+    #[derive(Message)]
+    struct OldCommit {
+        #[bilrost(4)]
+        commit_hash: Option<bytes::Bytes>,
+    }
+    let commit = OldCommit::decode(object)?;
+    match commit.commit_hash {
+        Some(hash) if hash.first() != Some(&b'C') => {
+            Err(bilrost::DecodeError::new(DecodeErrorKind::InvalidValue).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A client from before signed commits neither stores one it fetches, nor
+/// anything fetched with it, nor writes over one.
 #[cfg(feature = "signer-software")]
 #[test]
-fn fetch_and_push_refuse_signed_commits() {
+fn a_client_that_cannot_decode_signed_commits_stays_out_of_the_log() {
     let mut fixture = Fixture::new();
     let (dir, remote) = fs_remote_with_limit(None);
-    fixture.remote = remote;
+    let remote = Arc::into_inner(remote).unwrap();
+    fixture.remote = Arc::new(remote.with_commit_check_for_test(decode_without_signed_commits));
     let (writer, volume) = fixture.peer(false);
     push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
     push_pages(&writer, &volume, &[(2, 0x22)]);
@@ -1659,8 +1680,7 @@ fn fetch_and_push_refuse_signed_commits() {
         assert!(
             matches!(
                 &result,
-                Err(GraftErr::Logical(LogicalErr::UnsupportedSignedCommit { log, lsn }))
-                    if *log == fixture.log && *lsn == genesis_lsn
+                Err(GraftErr::Remote(graft::remote::RemoteErr::Decode(_)))
             ),
             "{result:?}"
         );

@@ -106,7 +106,11 @@ fn storage_code(err: &FjallStorageErr) -> Code {
 fn logical_code(err: &LogicalErr) -> Code {
     match err {
         LogicalErr::VolumeNotFound(_) | LogicalErr::PageNotFound { .. } => Code::NotFound,
-        LogicalErr::VolumeConcurrentWrite(_) | LogicalErr::VolumeBusy(_) => Code::Busy,
+        LogicalErr::VolumeConcurrentWrite(_)
+        | LogicalErr::VolumeBusy(_)
+        | LogicalErr::PushPending { .. }
+        | LogicalErr::LogInUse { .. }
+        | LogicalErr::StoreContention { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
@@ -119,7 +123,10 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::UnverifiedLeafIndex { .. }
         | LogicalErr::InvalidCheckpoint { .. }
         | LogicalErr::CommitHashMismatch { .. }
-        | LogicalErr::UnsupportedSignedCommit { .. }
+        | LogicalErr::MissingSignature { .. }
+        | LogicalErr::NonContiguousFetch { .. }
+        | LogicalErr::GenesisNotFound { .. }
+        | LogicalErr::BootstrapTooLarge { .. }
         | LogicalErr::InvalidSignedCommit { .. }
         | LogicalErr::BrokenChain { .. }
         | LogicalErr::InvalidTrustPayload { .. }

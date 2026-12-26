@@ -239,6 +239,8 @@ fn remote(store: &Arc<FakeS3>) -> Arc<Remote> {
         store: operator(store).0,
         fs_root: None,
         commit_size_limit: crate::remote::MAX_COMMIT_BYTES,
+        #[cfg(feature = "testutil")]
+        commit_check: None,
     })
 }
 

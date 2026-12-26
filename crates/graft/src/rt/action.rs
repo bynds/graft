@@ -14,6 +14,8 @@ action!(fetch_log, FetchLog);
 action!(hydrate_snapshot, HydrateSnapshot);
 action!(remote_commit, RemoteCommit);
 
+pub use fetch_log::FetchOutcome;
+
 pub type Result<T> = std::result::Result<T, GraftErr>;
 
 /// A one-off async action.

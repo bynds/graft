@@ -30,13 +30,19 @@ use crate::{
         task_set::TaskSet,
     },
     snapshot::Snapshot,
-    trust::{head_source::HeadSource, signer::CommitSigner},
+    trust::{
+        head_source::HeadSource,
+        locator::LogLocator,
+        mode::{LogTrustInfo, TrustAudit},
+        signer::CommitSigner,
+    },
     volume::{Volume, VolumeStatus},
     volume_reader::VolumeReader,
     volume_writer::VolumeWriter,
 };
 
-use crate::local::fjall_storage::FjallStorage;
+use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
+pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
 
 type Result<T> = std::result::Result<T, GraftErr>;
@@ -202,6 +208,17 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Uses only signed logs whose anchor was pinned with
+    /// [`Runtime::pin_anchor`] or that were created here. Any other log is
+    /// neither fetched nor served, whatever the store holds of it. A volume
+    /// whose remote log is still empty can be used locally.
+    ///
+    /// This applies to every runtime on the same open store.
+    pub fn require_signed(mut self, require: bool) -> Self {
+        self.config.require_signed = require;
+        self
+    }
+
     /// **Has no effect yet:** commits are not signed.
     pub fn signer(mut self, signer: Arc<dyn CommitSigner>) -> Self {
         self.signer = Some(signer);
@@ -233,6 +250,9 @@ impl RuntimeBuilder {
                 (handle, Some(driver))
             }
         };
+        if self.config.require_signed {
+            self.storage.require_signed();
+        }
         let cancel = CancellationToken::new();
         let (hints, hints_rx) = mpsc::channel(HINT_CAPACITY);
         let ctx = Arc::new(RtCtx {
@@ -473,6 +493,9 @@ impl Runtime {
             return Err(LogicalErr::MissingLeafHash { sid: idx.sid.clone(), pageidx }.into());
         }
 
+        // A snapshot is checked when it is made. It can be older than a change
+        // of what may be served, so check again before going to the remote.
+        reader.check_serve_snapshot(snapshot)?;
         let range = idx
             .frame_for_pageidx(pageidx)
             .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
@@ -545,7 +568,8 @@ impl Runtime {
             .volume_open(vid, local, remote)?)
     }
 
-    /// creates a new volume by forking an existing logref
+    /// creates a new volume by forking an existing logref. The new volume is
+    /// not signed, even if the commits it is made from are.
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>> {
         Ok(self
             .storage()
@@ -639,26 +663,75 @@ impl Runtime {
 
 // log methods
 impl Runtime {
+    /// Fetches, verifies and stores the commits of the log that are not stored
+    /// yet.
+    ///
+    /// If the anchor of the log is pinned, its genesis must be found the first
+    /// time, and `max_lsn` must be `None` until then.
     pub fn fetch_log(
         &self,
         log: LogId,
         max_lsn: Option<LSN>,
         leaf_hash_min_lsn: Option<LSN>,
-    ) -> Result<()> {
+    ) -> Result<FetchOutcome> {
         let effective_min = if self.require_leaf_hashes() {
             Some(LSN::FIRST)
         } else {
             leaf_hash_min_lsn
         };
-        self.run_action(FetchLog {
+        let fetch = FetchLog {
             log,
             max_lsn,
             leaf_hash_min_lsn: effective_min,
-        })
+        };
+        let span = tracing::debug_span!("Runtime::fetch_log", ?fetch);
+        let ctx = self.inner.ctx.clone();
+        self.block_on(async move { fetch.fetch(&ctx).await }.instrument(span))?
     }
 
     pub fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
-        Ok(self.storage().read().get_commit(log, lsn)?)
+        let reader = self.storage().read();
+        reader.check_serve(Serve::Log(log))?;
+        Ok(reader.get_commit(log, lsn)?)
+    }
+
+    /// Requires a remote log to be signed and to have this anchor.
+    ///
+    /// Until the log has been pulled and its genesis verified, nothing of it is
+    /// served, and volumes on it cannot be written to. That includes what was
+    /// stored before; a [`Snapshot`] that already exists can still be used for
+    /// what is cached. Pinning the anchor that a log already has changes
+    /// nothing, except that a log that was trusted on first use counts as
+    /// configured from then on.
+    ///
+    /// Fails with [`LogicalErr::AnchorMismatch`] if the log has another anchor,
+    /// with [`LogicalErr::PushPending`] while a volume has a push to recover,
+    /// and with [`LogicalErr::VolumeBusy`] while one is being pushed or pulled.
+    pub fn pin_anchor(&self, log: &LogId, anchor: [u8; 32]) -> Result<()> {
+        Ok(self.storage().read_write().pin_anchor(log, anchor)?)
+    }
+
+    /// Pins the anchor of the locator, if it has one. Do this before the log
+    /// is used in any other way.
+    pub fn pin_locator(&self, locator: &LogLocator) -> Result<()> {
+        match locator.anchor {
+            Some(anchor) => self.pin_anchor(&locator.log, anchor),
+            None => Ok(()),
+        }
+    }
+
+    /// Deletes the local copy of a remote log: its commits, and what is known
+    /// about its anchor and keys. This is the only way to remove an anchor.
+    ///
+    /// Fails with [`LogicalErr::LogInUse`] if a volume uses the log. Snapshots
+    /// of deleted volumes that are still around must not be read any more.
+    pub fn log_forget(&self, log: &LogId) -> Result<()> {
+        Ok(self.storage().read_write().log_forget(log)?)
+    }
+
+    /// Returns the anchor of a log and who may sign its next commit.
+    pub fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
+        Ok(self.storage().read().log_trust(log)?)
     }
 }
 
@@ -683,7 +756,9 @@ impl Runtime {
 
     /// returns the checksum of the snapshot
     pub fn snapshot_checksum(&self, snapshot: &Snapshot) -> Result<Checksum> {
-        Ok(self.storage().read().checksum(snapshot)?)
+        let reader = self.storage().read();
+        reader.check_serve_snapshot(snapshot)?;
+        Ok(reader.checksum(snapshot)?)
     }
 
     pub fn snapshot_missing_pages(&self, snapshot: &Snapshot) -> Result<PageSet> {
@@ -701,9 +776,30 @@ impl Runtime {
         self.run_action(HydrateSnapshot { snapshot })
     }
 
+    /// Verifies the signatures of the snapshot's remote log again, from its
+    /// genesis on, and what is stored about its keys. Needs no pages.
+    ///
+    /// Returns `None` if the snapshot has no commits of a remote log.
+    pub fn verify_snapshot_trust(&self, snapshot: &Snapshot) -> Result<Option<TrustAudit>> {
+        let reader = self.storage().read();
+        reader.check_serve_snapshot(snapshot)?;
+        let mut audit = None;
+        for range in snapshot.iter() {
+            if snapshot.is_local_log(&range.log) {
+                continue;
+            }
+            let required =
+                reader.required_from(snapshot, &range.log, self.require_leaf_hashes())?;
+            audit = Some(reader.audit_log_trust(&range.log, *range.lsns.end(), required)?);
+        }
+        Ok(audit)
+    }
+
     /// Verify commit bindings and the leaf hashes of visible cached pages.
+    /// Does not look at signatures, see [`Self::verify_snapshot_trust`].
     pub fn verify_snapshot_commit_hashes(&self, snapshot: &Snapshot) -> Result<()> {
         let reader = self.storage().read();
+        reader.check_serve_snapshot(snapshot)?;
         let mut remaining = snapshot
             .page_count
             .last_pageidx()
@@ -715,7 +811,7 @@ impl Runtime {
             let commit = reader.full_commit(stored)?;
             // One policy for every commit: strict mode or the log's boundary
             // for remote logs, and any claimed binding on the local log.
-            commit.verify_leaf_index(reader.required_from(
+            commit.verify_binding(reader.required_from(
                 snapshot,
                 &commit.log,
                 self.require_leaf_hashes(),

@@ -56,6 +56,12 @@ impl RemoteCommit {
     ) -> Result<(), GraftErr> {
         let storage = &ctx.storage;
         let sync_guard = Arc::new(sync_guard);
+        // Only unsigned commits are written, and only to unsigned logs. The
+        // anchor of the log cannot be pinned while the sync lock is held.
+        {
+            let reader = storage.read();
+            reader.check_unsigned_push(&reader.volume(&self.vid)?.remote)?;
+        }
         // first, check if we need to recover from a pending commit
         // we do this *before* plan since this may modify storage
         attempt_recovery(ctx, &self.vid).await?;

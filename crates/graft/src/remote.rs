@@ -179,6 +179,34 @@ fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     Ok(commit)
 }
 
+/// A commit as the remote returned it.
+pub(crate) struct CommitObject {
+    /// Which commit was asked for.
+    logref: LogRef,
+    bytes: Bytes,
+}
+
+impl CommitObject {
+    /// The size of the object in bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Decodes the commit and checks its structure, and that it is the one
+    /// that was asked for.
+    pub fn decode(self) -> Result<Commit> {
+        let Self { logref, bytes } = self;
+        let commit = decode_untrusted_commit(bytes, || logref.clone())?;
+        if commit.log != logref.log || commit.lsn != logref.lsn {
+            return Err(RemoteErr::CommitIdentityMismatch {
+                expected: logref,
+                actual: commit.logref(),
+            });
+        }
+        Ok(commit)
+    }
+}
+
 /// Creates a filesystem remote's root if it is missing and returns its
 /// canonical, absolute path.
 ///
@@ -510,6 +538,9 @@ pub struct Remote {
     /// Largest commit object read or written, `MAX_COMMIT_BYTES` unless a
     /// test lowers it.
     commit_size_limit: u64,
+    /// See `with_commit_check_for_test`.
+    #[cfg(feature = "testutil")]
+    commit_check: Option<fn(&[u8]) -> Result<()>>,
 }
 
 impl Remote {
@@ -574,6 +605,8 @@ impl Remote {
             store,
             fs_root,
             commit_size_limit: MAX_COMMIT_BYTES,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         })
     }
 
@@ -589,6 +622,8 @@ impl Remote {
             store: s3::S3Service::new(config, host, credentials)?.operator(),
             fs_root: None,
             commit_size_limit: MAX_COMMIT_BYTES,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         })
     }
 
@@ -601,6 +636,17 @@ impl Remote {
         log: &LogId,
         lsns: I,
     ) -> impl Stream<Item = Result<Commit>> {
+        self.stream_commit_objects(log, lsns)
+            .and_then(|object| future::ready(object.decode()))
+    }
+
+    /// `stream_commits_ordered`, for a caller that wants to know the size of
+    /// an object before it is decoded.
+    pub(crate) fn stream_commit_objects<I: IntoIterator<Item = LSN>>(
+        &self,
+        log: &LogId,
+        lsns: I,
+    ) -> impl Stream<Item = Result<CommitObject>> {
         // convert the set into a stream of chunks, such that the first chunk
         // only contains the first LSN, and the remaining chunks have a maximum
         // size of REPLAY_CONCURRENCY
@@ -614,7 +660,7 @@ impl Remote {
             .flat_map(|chunk| {
                 chunk
                     .into_iter()
-                    .map(|lsn| self.get_commit(log, lsn))
+                    .map(|lsn| self.get_commit_object(log, lsn))
                     .collect::<FuturesOrdered<_>>()
             })
             .try_take_while(|result| future::ready(Ok(result.is_some())))
@@ -622,10 +668,21 @@ impl Remote {
     }
 
     /// Fetches a single commit, returning None if the commit is not found.
+    ///
+    /// Nothing that depends on other commits of the log is checked, nor is a
+    /// signature.
     #[tracing::instrument(level = "trace", err(level = "debug"), skip(self))]
     pub async fn get_commit(&self, log: &LogId, lsn: LSN) -> Result<Option<Commit>> {
+        self.get_commit_object(log, lsn)
+            .await?
+            .map(CommitObject::decode)
+            .transpose()
+    }
+
+    /// Reads the object of a commit without looking into it.
+    async fn get_commit_object(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitObject>> {
         let path = RemotePath::Commit(log, lsn).build();
-        let logref = || LogRef::new(log.clone(), lsn);
+        let logref = LogRef::new(log.clone(), lsn);
         // Read the object as a stream and stop as soon as it exceeds the
         // limit, so an oversized object is never buffered whole.
         let read = async {
@@ -645,27 +702,16 @@ impl Remote {
         };
         match read.await {
             Ok(None) => Err(RemoteErr::CommitTooLarge {
-                commit: logref(),
+                commit: logref,
                 limit: self.commit_size_limit,
             }),
             Ok(Some(res)) => {
-                let commit = decode_untrusted_commit(res.to_bytes(), logref)?;
-                if commit.log != *log || commit.lsn != lsn {
-                    return Err(RemoteErr::CommitIdentityMismatch {
-                        expected: logref(),
-                        actual: commit.logref(),
-                    });
+                let bytes = res.to_bytes();
+                #[cfg(feature = "testutil")]
+                if let Some(check) = self.commit_check {
+                    check(&bytes)?;
                 }
-                // This version cannot verify who signed a commit. Everything
-                // fetched passes here, so it stores and serves none.
-                if commit.is_v2() {
-                    return Err(LogicalErr::UnsupportedSignedCommit {
-                        log: commit.log,
-                        lsn: commit.lsn,
-                    }
-                    .into());
-                }
-                Ok(Some(commit))
+                Ok(Some(CommitObject { logref, bytes }))
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
@@ -739,6 +785,14 @@ impl Remote {
     /// The largest commit object this remote reads or writes.
     pub fn commit_size_limit(&self) -> u64 {
         self.commit_size_limit
+    }
+
+    /// Test-only: runs `check` on the bytes of every commit object before they
+    /// are decoded, so that a test can act as a client with another decoder.
+    #[cfg(feature = "testutil")]
+    pub fn with_commit_check_for_test(mut self, check: fn(&[u8]) -> Result<()>) -> Self {
+        self.commit_check = Some(check);
+        self
     }
 
     /// Test-only: lower the commit size limit, which is otherwise
@@ -1047,6 +1101,8 @@ mod tests {
             store,
             fs_root: None,
             commit_size_limit: MAX_COMMIT_BYTES,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         }
     }
 
@@ -2303,6 +2359,8 @@ mod tests {
             store: Operator::new(service).unwrap().with_context(context),
             fs_root: None,
             commit_size_limit: MAX_COMMIT_BYTES,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         };
         let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
         remote.put_commit(&commit).await.unwrap();

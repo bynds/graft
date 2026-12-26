@@ -178,6 +178,7 @@ fn main_inner() -> Result<(), TestErr> {
         data_dir: data_dir.clone(),
         autosync: None,
         require_leaf_hashes: false,
+        require_signed: false,
     })?;
 
     // initialize the main tag if needed

@@ -51,13 +51,6 @@ macro_rules! impl_fjallrepr_for_bilrost {
     };
 }
 
-// A present record with no boundary distinguishes an already scanned legacy log.
-#[derive(Clone, Message)]
-pub(super) struct LogIntegrity {
-    #[bilrost(1)]
-    pub leaf_hash_min_lsn: Option<crate::core::lsn::LSN>,
-}
-
 // Older log values are canonical bilrost Commits, whose first field has
 // tag >= 1. A leading zero (tag 0) marks a locally verified Merkle header. Its leaves, if any, live in page_versions.
 #[derive(Clone)]
@@ -97,7 +90,7 @@ pub(crate) struct PageLeaf {
     pub hash: [u8; 32],
 }
 
-impl_fjallrepr_for_bilrost!(Volume, Commit, LogIntegrity, PageLeaf);
+impl_fjallrepr_for_bilrost!(Volume, Commit, PageLeaf);
 
 impl FjallReprRef for () {
     #[inline]
