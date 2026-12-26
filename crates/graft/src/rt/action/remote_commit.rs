@@ -344,7 +344,9 @@ pub(crate) async fn resolve_pending(
         }
         let log = storage.read().volume(vid)?.remote;
         storage.read().check_finish_push(&log)?;
-        if let Err(err) = fetch_whole_log(ctx, log).await {
+        if let Err(err) = fetch_whole_log(ctx, log).await
+            && !blocked_after_pending(ctx, vid, &err)?
+        {
             return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
         let settled = storage.read_write().settle_pending_push(vid)?;
@@ -365,6 +367,17 @@ pub(crate) async fn resolve_pending(
             result => return result,
         }
     }
+}
+
+/// Whether a fetch failed only because the log is blocked at an LSN after the
+/// one of the volume's pending push. The commit that took that LSN is stored
+/// then, which is all it takes to settle the push.
+fn blocked_after_pending(ctx: &RtCtx, vid: &VolumeId, err: &GraftErr) -> Result<bool, GraftErr> {
+    let GraftErr::Logical(LogicalErr::SlotBlocked { lsn, .. }) = err else {
+        return Ok(false);
+    };
+    let pending = ctx.storage.read().volume(vid)?.pending_commit;
+    Ok(pending.is_some_and(|pending| pending.commit < *lsn))
 }
 
 /// Fetches everything the remote has of `log`, under the runtime's policy.
@@ -393,7 +406,14 @@ fn unpushed_to(
 /// Fails unless this client may write an unsigned commit to `log`, judging by
 /// what it has stored, not by what the last fetch returned. `prepare_push`
 /// asks again in its transaction.
+///
+/// If the log was blocked when it was last fetched, it must not be any more:
+/// the commit could not be created, and its segment would stay for nothing.
 async fn ensure_writable(ctx: &RtCtx, log: &LogId) -> Result<(), GraftErr> {
+    let blocked = ctx.storage.read().blocked_slot(log)?;
+    if blocked.is_some() {
+        fetch_whole_log(ctx, log.clone()).await?;
+    }
     let fence = ctx.storage.read().log_write_fence(log)?;
     match fence.check_unsigned(log) {
         Err(LogicalErr::AnchorPending { .. }) => {}

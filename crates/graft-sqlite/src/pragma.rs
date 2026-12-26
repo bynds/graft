@@ -534,6 +534,23 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
         }
     }
 
+    if let Some(blocked) = runtime.log_trust(&status.remote)?.blocked {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        write!(
+            &mut f,
+            indoc! {"
+                The remote Log is blocked at LSN {} since {} seconds:
+                {}.
+                  (nothing can be pushed until the object store is repaired)
+            "},
+            blocked.lsn,
+            blocked.age().as_secs(),
+            blocked.cause,
+        )?;
+    }
+
     Ok(f)
 }
 

@@ -34,6 +34,7 @@ use crate::{
     },
     snapshot::Snapshot,
     trust::{
+        blocked::LogEvent,
         head_source::HeadSource,
         locator::LogLocator,
         mode::{LogTrustInfo, TrustAudit},
@@ -602,6 +603,9 @@ impl Runtime {
     }
 
     /// fetches the latest changes to the remote and then pulls them into the volume
+    ///
+    /// If the log is blocked ([`LogicalErr::SlotBlocked`]), that is the error,
+    /// but the volume has the commits before the blocked LSN then.
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
@@ -611,8 +615,15 @@ impl Runtime {
         self.block_on(async move {
             resolve_pending(&ctx, &vid, &sync_guard).await?;
             let log = ctx.storage.read().volume(&vid)?.remote;
-            fetch_whole_log(&ctx, log).await?;
-            Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
+            let fetched = fetch_whole_log(&ctx, log).await;
+            if !matches!(
+                fetched,
+                Ok(()) | Err(GraftErr::Logical(LogicalErr::SlotBlocked { .. }))
+            ) {
+                return fetched;
+            }
+            ctx.storage.read_write().sync_remote_to_local(vid)?;
+            fetched
         })?
     }
 
@@ -729,9 +740,17 @@ impl Runtime {
         Ok(self.storage().read_write().log_forget(log)?)
     }
 
-    /// Returns the anchor of a log and who may sign its next commit.
+    /// Returns the anchor of a log, who may sign its next commit, and whether
+    /// the log is blocked.
     pub fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
         Ok(self.storage().read().log_trust(log)?)
+    }
+
+    /// Receives what happens to logs from now on, whichever call or background
+    /// task finds out. A receiver that falls far behind misses the oldest
+    /// events, and is told so; [`Self::log_trust`] has the current state.
+    pub fn log_events(&self) -> tokio::sync::broadcast::Receiver<LogEvent> {
+        self.storage().log_events()
     }
 }
 

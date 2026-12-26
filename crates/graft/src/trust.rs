@@ -11,6 +11,7 @@
 //! - [`genesis`]: accepts the genesis of a log.
 //! - [`verify`]: accepts the signed commits after it.
 //! - [`mode`]: what a client knows about a log and its anchor.
+//! - [`blocked`]: what it knows about a log that nobody can add to.
 //! - [`locator`]: the text that names a log and its anchor.
 //! - `key_file`, with the feature `signer-software`: the secret key file of
 //!   the software signer.
@@ -21,6 +22,7 @@
 //! signed log. It cannot write to a signed log yet.
 
 pub mod alg;
+pub mod blocked;
 pub mod genesis;
 pub mod head_source;
 pub mod key;

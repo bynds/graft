@@ -205,6 +205,11 @@ impl CommitObject {
         self.bytes.len()
     }
 
+    /// The BLAKE3 hash of the object.
+    pub fn digest(&self) -> [u8; 32] {
+        blake3::hash(&self.bytes).into()
+    }
+
     /// Decodes the commit and checks its structure, and that it is the one
     /// that was asked for.
     pub fn decode(self) -> Result<Commit> {

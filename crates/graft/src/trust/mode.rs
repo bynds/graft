@@ -1,6 +1,6 @@
 //! What a client knows about who may write to a log.
 
-use super::{key::fingerprint, state::TrustState};
+use super::{blocked::BlockedSlot, key::fingerprint, state::TrustState};
 use crate::core::lsn::LSN;
 
 /// Whether a log is known to be signed. Every remote log is in one of these
@@ -55,6 +55,8 @@ pub struct LogTrustInfo {
     /// The keys and the policy after the newest stored commit. Present if the
     /// log is signed.
     pub state: Option<TrustState>,
+    /// Where the log was blocked when it was last fetched, if it was.
+    pub blocked: Option<BlockedSlot>,
 }
 
 impl LogTrustInfo {

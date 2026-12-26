@@ -13,6 +13,7 @@ use crate::{
     lsn,
     trust::{
         alg::{SigAlg, SoftwareKey},
+        blocked::{BlockCause, BlockedSlot, LogEvent},
         fixtures::{
             TestLog, key_record, key_without_secret, sign, software_key, unsigned, with_pages,
         },
@@ -96,11 +97,14 @@ fn check_invariants(storage: &FjallStorage, log: &LogId) {
     let reader = storage.read();
     let head = reader.latest_commit(log).unwrap();
     let trust = reader.trust_head(log).unwrap();
+    let blocked = reader.blocked_slot(log).unwrap();
     let LogMode::Signed { anchor, genesis_lsn, .. } = reader.log_mode(log).unwrap() else {
         assert_eq!(trust, None);
+        assert_eq!(blocked, None);
         return;
     };
     let (head, trust) = (head.unwrap(), trust.unwrap());
+    assert!(blocked.is_none_or(|slot| slot.lsn == head.lsn.next()));
     assert!(genesis_lsn <= head.lsn);
     assert_eq!(trust.lsn, head.lsn);
     assert_eq!(Some(&trust.hash), head.commit_hash());
@@ -841,6 +845,12 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
             leaf_hash_min_lsn: Some(lsn!(5)),
             mode,
             generation: 3,
+            blocked: Some(BlockedSlot {
+                lsn: lsn!(9),
+                cause: BlockCause::Rejected,
+                object_digest: Some([5; 32]),
+                first_seen_ms: 6,
+            }),
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);
@@ -861,6 +871,8 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
         &[&[2 << 2, 2][..], &anchor, &[1 << 2, 4, 1 << 2, 1]].concat(), // unknown source
         &[&[2 << 2, 1][..], &anchor, &[1 << 2, 1]].concat(),            // expecting, with a source
         &[&[2 << 2, 1][..], &[1 << 2 | 1, 1, 4]].concat(),              // a short anchor
+        &[7 << 2 | 1, 4, 1 << 2, 1, 1 << 2, 5],                         // blocked by what?
+        &[7 << 2 | 1, 7, 1 << 2, 1, 1 << 2, 1, 1 << 2 | 1, 1, 4],       // a short digest
     ] {
         assert!(decode(bytes).is_err(), "{bytes:?}");
     }
@@ -898,6 +910,14 @@ fn the_record_of_a_log_stays_consistent() {
                     storage.read_write().log_forget(id).unwrap();
                     held.clear();
                     forgot = true;
+                }
+                3 => {
+                    let rejection = Rejection {
+                        lsn: LSN::new(rng.random_range(1..12)),
+                        err: malformed(id),
+                    };
+                    let digest = [rng.random_range(0..2); 32];
+                    storage.record_blocked(id, rejection, Some(digest)).unwrap();
                 }
                 // A step of a fetch, which may be damaged.
                 _ => {
@@ -998,4 +1018,297 @@ fn an_audit_finds_changes_to_the_stored_keys() {
     batch.write_trust_head(id, genuine);
     batch.commit().unwrap();
     assert_same(&logical(audit(lsn!(6))), "BadSignature", ());
+}
+
+/// Why the caller does not want a commit, when that is a fault of the object.
+fn malformed(log: &LogId) -> GraftErr {
+    let commit = LogRef::new(log.clone(), LSN::FIRST);
+    crate::remote::RemoteErr::InvalidCommit { commit, reason: "test" }.into()
+}
+
+/// A reason that has nothing to do with the object.
+fn unwanted(log: &LogId) -> GraftErr {
+    LogicalErr::StoreContention { log: log.clone() }.into()
+}
+
+fn below(
+    storage: &FjallStorage,
+    log: &LogId,
+    commits: &[Commit],
+    rejection: Option<Rejection>,
+) -> Result<StoreOutcome> {
+    let fetched = FetchedCommits {
+        commits: commits.to_vec(),
+        ..Default::default()
+    };
+    storage.store_valid_prefix(log, fetched, rejection, None)
+}
+
+/// Whichever commit of a step is refused, those before it are stored, and the
+/// keys that are stored belong to the last of them.
+#[test]
+fn the_commits_before_a_refused_one_are_stored() {
+    let mut log = signed_log(1, 1);
+    log.append(sign(log.ops([Op::AddKey(key_without_secret(1))]), &key()));
+    log.append(data(&log));
+    log.append(data(&log));
+    let id = &log.log;
+    for refused in 2..log.commits.len() {
+        let storage = FjallStorage::open_temporary().unwrap();
+        store(&storage, &log, 0..2).unwrap();
+        let mut commits = log.commits[2..].to_vec();
+        flip_signature(&mut commits[refused - 2]);
+        // One of the commits before it is not a checkpoint. That another one
+        // calls it one is the fault of the other.
+        if refused > 2 {
+            commits[refused - 2].checkpoints = [LSN::new(refused as u64)].into_iter().collect();
+        }
+        let outcome = below(&storage, id, &commits, None).unwrap();
+        assert_eq!(outcome.stored, refused - 2);
+        assert_eq!(outcome.head, Some(LSN::new(refused as u64)));
+        let rejected = outcome.rejected.unwrap();
+        assert_eq!(rejected.lsn, LSN::new(refused as u64 + 1));
+        let expected = if refused > 2 {
+            "InvalidSignedCommit"
+        } else {
+            "BadSignature"
+        };
+        assert!(
+            format!("{:?}", rejected.err).contains(expected),
+            "{rejected:?}"
+        );
+        check_invariants(&storage, id);
+        assert_eq!(storage.read().latest_lsn(id).unwrap(), outcome.head);
+
+        // The rest follows once it is valid.
+        assert_eq!(
+            store(&storage, &log, refused..log.commits.len()).unwrap(),
+            log.commits.len() - refused
+        );
+        check_invariants(&storage, id);
+    }
+}
+
+/// The caller can end a step at an LSN for a reason of its own.
+#[test]
+fn a_caller_can_refuse_a_commit_that_is_valid() {
+    let log = signed_log(1, 5);
+    let id = &log.log;
+    let reject = |lsn| Some(Rejection { lsn: LSN::new(lsn), err: unwanted(id) });
+    let is_unwanted =
+        |err: &GraftErr| matches!(err, GraftErr::Logical(LogicalErr::StoreContention { .. }));
+    let signed = || {
+        let storage = FjallStorage::open_temporary().unwrap();
+        store(&storage, &log, 0..2).unwrap();
+        storage
+    };
+
+    // Commits up to LSN 2 are stored, and the step has 3 to 7. (The LSN that
+    // is refused, the head after the step.)
+    for (lsn, head) in [(3, 2), (5, 4), (7, 6), (8, 7)] {
+        let storage = signed();
+        let outcome = below(&storage, id, &log.commits[2..], reject(lsn)).unwrap();
+        assert_eq!(outcome.head, Some(LSN::new(head)));
+        assert_eq!(outcome.stored as u64, head - 2);
+        let rejected = outcome.rejected.unwrap();
+        assert_eq!(rejected.lsn, LSN::new(lsn));
+        assert!(is_unwanted(&rejected.err));
+        check_invariants(&storage, id);
+        // Such a reason does not mean that the log is blocked.
+        let err = storage.record_blocked(id, rejected, None).unwrap();
+        assert!(is_unwanted(&err));
+        assert_eq!(storage.read().blocked_slot(id).unwrap(), None);
+    }
+
+    // What the commit has wrong itself comes first, and so does an earlier one.
+    for broken in [5, 4] {
+        let storage = signed();
+        let mut commits = log.commits[2..].to_vec();
+        flip_signature(&mut commits[broken - 3]);
+        let outcome = below(&storage, id, &commits, reject(5)).unwrap();
+        let rejected = outcome.rejected.unwrap();
+        assert_eq!(rejected.lsn, LSN::new(broken as u64));
+        assert!(matches!(
+            rejected.err,
+            GraftErr::Logical(LogicalErr::BadSignature { .. })
+        ));
+        check_invariants(&storage, id);
+    }
+
+    // One that is stored already stays, and nothing is added.
+    let storage = signed();
+    let outcome = below(&storage, id, &log.commits, reject(1)).unwrap();
+    assert_eq!((outcome.stored, outcome.head), (0, Some(lsn!(2))));
+    assert!(is_unwanted(&outcome.rejected.unwrap().err));
+}
+
+/// Before the genesis is stored a step is stored as a whole or not at all,
+/// also if the genesis is in it.
+#[test]
+fn nothing_is_stored_before_a_refused_commit_until_the_log_is_signed() {
+    let log = signed_log(1, 3);
+    let id = &log.log;
+    for pinned in [false, true] {
+        for by_caller in [false, true] {
+            let storage = FjallStorage::open_temporary().unwrap();
+            if pinned {
+                pin(&storage, id, anchor(&log)).unwrap();
+            }
+            let mode = storage.read().log_mode(id).unwrap();
+            if by_caller {
+                let rejection = Some(Rejection { lsn: lsn!(4), err: unwanted(id) });
+                let outcome = below(&storage, id, &log.commits, rejection).unwrap();
+                assert_eq!((outcome.stored, outcome.head), (0, None));
+                assert!(outcome.held.is_empty());
+                assert_eq!(outcome.rejected.unwrap().lsn, lsn!(4));
+            } else {
+                let mut commits = log.commits.clone();
+                flip_signature(&mut commits[3]);
+                let err = logical(below(&storage, id, &commits, None));
+                assert_same(&err, "BadSignature", pinned);
+            }
+            let rejection = Rejection { lsn: LSN::FIRST, err: malformed(id) };
+            let err = storage.record_blocked(id, rejection, None).unwrap();
+            assert!(matches!(err, GraftErr::Remote(_)));
+            assert_eq!(storage.read().latest_lsn(id).unwrap(), None);
+            assert_eq!(storage.read().log_mode(id).unwrap(), mode);
+            check_invariants(&storage, id);
+        }
+    }
+}
+
+/// An error that is not about the commits is one, and nothing is stored.
+#[test]
+fn a_damaged_store_is_not_taken_for_a_blocked_log() {
+    let log = signed_log(0, 3);
+    let id = &log.log;
+    let storage = FjallStorage::open_temporary().unwrap();
+    store(&storage, &log, 0..2).unwrap();
+    let mut head = storage.read().trust_head(id).unwrap().unwrap();
+    head.lsn = lsn!(1);
+    let mut batch = storage.batch();
+    batch.write_trust_head(id, head);
+    batch.commit().unwrap();
+    let err = logical(below(&storage, id, &log.commits[2..], None));
+    assert_same(&err, "TrustStateMismatch", ());
+
+    // The step contradicts what is stored.
+    let storage = FjallStorage::open_temporary().unwrap();
+    store(&storage, &log, 0..2).unwrap();
+    let mut commits = log.commits.clone();
+    commits[1].page_count = 9u32.into();
+    let err = logical(below(&storage, id, &commits, None));
+    assert_same(&err, "StoredCommitMismatch", ());
+    assert_eq!(storage.read().latest_lsn(id).unwrap(), Some(lsn!(2)));
+}
+
+/// The commit that ends a log is stored even if something follows it, or its
+/// readers would never hear of the successor.
+#[test]
+fn a_retirement_is_stored_before_a_commit_that_follows_it() {
+    let mut log = signed_log(0, 0);
+    let through = log.last().unwrap();
+    let op = Op::Retire(Succession {
+        log: LogId::random(),
+        anchor: [2; 32],
+        through_lsn: through.lsn,
+        through_hash: through.commit_hash.clone().unwrap().into(),
+    });
+    log.append(sign(log.ops([op]), &key()));
+    log.append(data(&log));
+    let storage = FjallStorage::open_temporary().unwrap();
+    store(&storage, &log, 0..1).unwrap();
+    let outcome = below(&storage, &log.log, &log.commits[1..], None).unwrap();
+    assert_eq!(outcome.head, Some(lsn!(2)));
+    let err = storage.record_blocked(&log.log, outcome.rejected.unwrap(), None);
+    assert!(matches!(
+        err.unwrap(),
+        GraftErr::Logical(LogicalErr::LogRetired { .. })
+    ));
+    assert!(
+        storage
+            .read()
+            .log_status(&log.log)
+            .unwrap()
+            .retired
+            .is_some()
+    );
+    assert_eq!(storage.read().blocked_slot(&log.log).unwrap(), None);
+}
+
+#[test]
+fn the_record_of_a_blocked_log_follows_its_head() {
+    let log = signed_log(0, 3);
+    let id = &log.log;
+    let storage = FjallStorage::open_temporary().unwrap();
+    store(&storage, &log, 0..2).unwrap();
+    let mut events = storage.log_events();
+    let mut block = |lsn: u64, digest: u8| {
+        let rejection = Rejection { lsn: LSN::new(lsn), err: malformed(id) };
+        let err = storage.record_blocked(id, rejection, Some([digest; 32]));
+        let blocked = matches!(
+            err.unwrap(),
+            GraftErr::Logical(LogicalErr::SlotBlocked { lsn: at, cause: BlockCause::Malformed, .. })
+                if at == LSN::new(lsn)
+        );
+        (
+            blocked,
+            std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>(),
+        )
+    };
+    let is_blocked = || LogEvent::Blocked {
+        log: id.clone(),
+        lsn: lsn!(3),
+        cause: BlockCause::Malformed,
+    };
+    let is_unblocked = || LogEvent::Unblocked { log: id.clone(), lsn: lsn!(3) };
+    let slot = || storage.read().blocked_slot(id).unwrap();
+
+    // Only the next LSN can be blocked.
+    for lsn in [1, 2, 4] {
+        assert_eq!(block(lsn, 1), (false, vec![]));
+    }
+    assert_eq!(slot(), None);
+    assert_eq!(block(3, 1), (true, vec![is_blocked()]));
+    let first = slot().unwrap();
+    assert!(first.first_seen_ms > 0 && first.age().as_secs() < 3600);
+    assert!(storage.has_refused(id, &first, &[1; 32]));
+    assert!(!storage.has_refused(id, &first, &[2; 32]));
+    // Another object is no new event, and the time stays.
+    assert_eq!(block(3, 2), (true, vec![]));
+    let second = slot().unwrap();
+    assert_eq!(second.object_digest, Some([2; 32]));
+    assert_eq!(second.first_seen_ms, first.first_seen_ms);
+    // Not the one that was there when the slot was found empty.
+    storage.clear_blocked(id, &first).unwrap();
+    assert_eq!(slot(), Some(second.clone()));
+    storage.clear_blocked(id, &second).unwrap();
+    assert_eq!(slot(), None);
+    assert_eq!(block(3, 2), (true, vec![is_unblocked(), is_blocked()]));
+
+    // The batch that stores the commit clears it.
+    store(&storage, &log, 2..3).unwrap();
+    assert_eq!(slot(), None);
+    assert_eq!(block(9, 1), (false, vec![is_unblocked()]));
+
+    // What a request does not find may still be in a listing.
+    for cause in [BlockCause::Hole, BlockCause::BadKey] {
+        let hole = BlockedSlot { lsn: lsn!(4), cause, ..second.clone() };
+        let writer = storage.read_write();
+        let mut batch = storage.batch();
+        writer
+            .update_log_integrity(&mut batch, id, |record| record.blocked = Some(hole.clone()))
+            .unwrap();
+        batch.commit().unwrap();
+        drop(writer);
+        storage.clear_blocked(id, &hole).unwrap();
+        assert_eq!(slot(), Some(hole));
+    }
+    storage.read_write().log_forget(id).unwrap();
+    assert_eq!(slot(), None);
+    let (_, events) = block(1, 1);
+    assert_eq!(
+        events.last(),
+        Some(&LogEvent::Unblocked { log: id.clone(), lsn: lsn!(4) })
+    );
 }

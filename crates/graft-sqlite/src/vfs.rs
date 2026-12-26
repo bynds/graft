@@ -111,7 +111,9 @@ impl ErrCtx {
                 | LogicalErr::PushPending { .. }
                 | LogicalErr::PlanStale { .. }
                 | LogicalErr::LogInUse { .. }
-                | LogicalErr::StoreContention { .. } => SQLITE_BUSY,
+                | LogicalErr::StoreContention { .. }
+                // It ends without anything being done here.
+                | LogicalErr::SlotBlocked { .. } => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
