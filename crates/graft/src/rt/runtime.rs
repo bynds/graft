@@ -9,9 +9,10 @@ use crate::core::{
 use bytestring::ByteString;
 #[cfg(not(target_family = "wasm"))]
 use futures::FutureExt;
-use tokio::runtime::Handle;
 #[cfg(not(target_family = "wasm"))]
 use tokio::runtime::RuntimeFlavor;
+use tokio::{runtime::Handle, sync::mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tryiter::TryIteratorExt;
 
@@ -20,12 +21,16 @@ use crate::{
     remote::Remote,
     rt::{
         action::{Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit},
+        ctx::{RtCtx, RuntimeConfig},
+        notify::{HINT_CAPACITY, SyncHint, SyncNotifier},
         task::{
             autosync::{AutosyncTask, sync_volumes},
             supervise,
         },
+        task_set::TaskSet,
     },
     snapshot::Snapshot,
+    trust::{head_source::HeadSource, signer::CommitSigner},
     volume::{Volume, VolumeStatus},
     volume_reader::VolumeReader,
     volume_writer::VolumeWriter,
@@ -57,9 +62,11 @@ pub struct Runtime {
 #[derive(Debug)]
 struct RuntimeInner {
     tokio: Handle,
-    storage: Arc<FjallStorage>,
-    remote: Arc<Remote>,
-    require_leaf_hashes: bool,
+    ctx: Arc<RtCtx>,
+    /// Kept so that the channel stays open. Nothing sends or reads hints yet.
+    _hints: mpsc::Receiver<SyncHint>,
+    /// Cancelled when dropped, before the driver below is stopped.
+    tasks: TaskSet,
     /// Present when this Runtime owns its Tokio runtime. Dropped after the
     /// fields above, when the last clone of the Runtime is dropped.
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
@@ -146,6 +153,123 @@ impl Drop for Driver {
     }
 }
 
+/// Builds a [`Runtime`].
+#[derive(Debug)]
+#[must_use]
+pub struct RuntimeBuilder {
+    remote: Arc<Remote>,
+    storage: Arc<FjallStorage>,
+    tokio_rt: Option<Handle>,
+    autosync: Option<Duration>,
+    config: RuntimeConfig,
+    signer: Option<Arc<dyn CommitSigner>>,
+    notifier: Option<Arc<dyn SyncNotifier>>,
+    head_source: Option<Arc<dyn HeadSource>>,
+}
+
+impl RuntimeBuilder {
+    /// Without further settings, the runtime owns its Tokio runtime, does not
+    /// sync in the background, and does not require leaf hashes.
+    pub fn new(remote: Arc<Remote>, storage: Arc<FjallStorage>) -> Self {
+        Self {
+            remote,
+            storage,
+            tokio_rt: None,
+            autosync: None,
+            config: RuntimeConfig::default(),
+            signer: None,
+            notifier: None,
+            head_source: None,
+        }
+    }
+
+    /// Runs Graft on a Tokio runtime the caller owns and drives. See the
+    /// contract of [`Runtime::new_with_driven_handle`].
+    pub fn driven_handle(mut self, tokio_rt: Handle) -> Self {
+        self.tokio_rt = Some(tokio_rt);
+        self
+    }
+
+    /// Syncs every volume in the background at this interval.
+    pub fn autosync(mut self, interval: Option<Duration>) -> Self {
+        self.autosync = interval;
+        self
+    }
+
+    /// Refuses commits without leaf hashes.
+    pub fn require_leaf_hashes(mut self, require: bool) -> Self {
+        self.config.require_leaf_hashes = require;
+        self
+    }
+
+    /// **Has no effect yet:** commits are not signed.
+    pub fn signer(mut self, signer: Arc<dyn CommitSigner>) -> Self {
+        self.signer = Some(signer);
+        self
+    }
+
+    /// **Has no effect yet:** the notifier is not run.
+    pub fn notifier(mut self, notifier: Arc<dyn SyncNotifier>) -> Self {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// **Has no effect yet:** the head source is not asked.
+    pub fn head_source(mut self, head_source: Arc<dyn HeadSource>) -> Self {
+        self.head_source = Some(head_source);
+        self
+    }
+
+    /// Starts the runtime and its background tasks.
+    ///
+    /// Returns an error if the Tokio runtime or its thread cannot be created,
+    /// and an `Unsupported` error for autosync on wasm (see [`Runtime::new`]).
+    pub fn build(self) -> std::io::Result<Runtime> {
+        check_autosync_supported(self.autosync)?;
+        let (tokio_rt, driver) = match self.tokio_rt {
+            Some(handle) => (handle, None),
+            None => {
+                let (handle, driver) = Driver::start()?;
+                (handle, Some(driver))
+            }
+        };
+        let cancel = CancellationToken::new();
+        let (hints, hints_rx) = mpsc::channel(HINT_CAPACITY);
+        let ctx = Arc::new(RtCtx {
+            storage: self.storage,
+            remote: self.remote,
+            config: Arc::new(self.config),
+            signer: self.signer,
+            notifier: self.notifier,
+            head_source: self.head_source,
+            hints,
+            cancel: cancel.clone(),
+        });
+
+        // spin up background tasks as needed
+        let mut tasks = TaskSet::new(cancel);
+        if let Some(interval) = self.autosync {
+            let _guard = tokio_rt.enter();
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let ctx = ctx.clone();
+            tasks.spawn_on(&tokio_rt, async move {
+                // The supervisor logs the errors of the task.
+                let _ = supervise(&ctx, AutosyncTask::new(ticker)).await;
+            });
+        }
+        Ok(Runtime {
+            inner: Arc::new(RuntimeInner {
+                tokio: tokio_rt,
+                ctx,
+                _hints: hints_rx,
+                tasks,
+                driver,
+            }),
+        })
+    }
+}
+
 impl Runtime {
     /// Create a Graft `Runtime` with its own Tokio runtime.
     ///
@@ -170,16 +294,10 @@ impl Runtime {
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
-        check_autosync_supported(autosync)?;
-        let (handle, driver) = Driver::start()?;
-        Ok(Self::start(
-            handle,
-            Some(driver),
-            remote,
-            storage,
-            autosync,
-            require_leaf_hashes,
-        ))
+        RuntimeBuilder::new(remote, storage)
+            .autosync(autosync)
+            .require_leaf_hashes(require_leaf_hashes)
+            .build()
     }
 
     /// Create a Graft `Runtime` on a Tokio runtime the caller owns.
@@ -214,45 +332,30 @@ impl Runtime {
         autosync: Option<Duration>,
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
-        check_autosync_supported(autosync)?;
-        Ok(Self::start(
-            tokio_rt,
-            None,
-            remote,
-            storage,
-            autosync,
-            require_leaf_hashes,
-        ))
+        RuntimeBuilder::new(remote, storage)
+            .driven_handle(tokio_rt)
+            .autosync(autosync)
+            .require_leaf_hashes(require_leaf_hashes)
+            .build()
     }
 
-    fn start(
-        tokio_rt: Handle,
-        driver: Option<Driver>,
-        remote: Arc<Remote>,
-        storage: Arc<FjallStorage>,
-        autosync: Option<Duration>,
-        require_leaf_hashes: bool,
-    ) -> Runtime {
-        // spin up background tasks as needed
-        if let Some(interval) = autosync {
-            let _guard = tokio_rt.enter();
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            tokio_rt.spawn(supervise(
-                storage.clone(),
-                remote.clone(),
-                AutosyncTask::new(ticker, require_leaf_hashes),
-            ));
-        }
-        Runtime {
-            inner: Arc::new(RuntimeInner {
-                tokio: tokio_rt,
-                storage,
-                remote,
-                require_leaf_hashes,
-                driver,
-            }),
-        }
+    /// Stops the background tasks of this `Runtime` and its clones, such as
+    /// autosync, and waits until they have returned. A push that is cut off is
+    /// recovered from its pending record, as after a crash. If it was publishing
+    /// a commit to a filesystem remote, that goes on, with the volume locked,
+    /// and may end after this returns. Tasks that do not stop within 5 seconds
+    /// are aborted, and not waited for.
+    ///
+    /// Synchronous calls still work afterwards. The storage is released when
+    /// the last clone is dropped, which also stops the tasks, but waits for
+    /// them only if Graft owns its Tokio runtime (see [`Runtime::new`]).
+    ///
+    /// Returns [`LogicalErr::BlockingCallInsideRuntime`] where a synchronous
+    /// call cannot wait. The tasks are told to stop in this case too.
+    pub fn shutdown(&self) -> Result<()> {
+        let tasks = &self.inner.tasks;
+        tasks.cancel();
+        self.block_on(tasks.shutdown())
     }
 
     /// Runs `future` to completion for a synchronous caller.
@@ -318,14 +421,18 @@ impl Runtime {
         }
     }
 
+    fn require_leaf_hashes(&self) -> bool {
+        self.inner.ctx.config.require_leaf_hashes
+    }
+
     pub(crate) fn storage(&self) -> &FjallStorage {
-        &self.inner.storage
+        &self.inner.ctx.storage
     }
 
     /// Test-only: expose storage for page corruption tests.
     #[cfg(feature = "testutil")]
     pub fn storage_for_test(&self) -> &FjallStorage {
-        &self.inner.storage
+        &self.inner.ctx.storage
     }
 
     pub(crate) fn read_page(&self, snapshot: &Snapshot, pageidx: PageIdx) -> Result<Page> {
@@ -357,7 +464,7 @@ impl Runtime {
             commit.check_required_leaf_hashes(reader.required_from(
                 snapshot,
                 &commit.log,
-                self.inner.require_leaf_hashes,
+                self.require_leaf_hashes(),
             )?)?;
             if let Some(page) = reader.read_page(idx.sid.clone(), pageidx)? {
                 return Ok(page);
@@ -380,12 +487,9 @@ impl Runtime {
 
     fn run_action<A: Action + 'static>(&self, action: A) -> Result<()> {
         let span = tracing::debug_span!("Action::run", ?action);
+        let ctx = self.inner.ctx.clone();
 
-        self.block_on(
-            action
-                .run(self.inner.storage.clone(), self.inner.remote.clone())
-                .instrument(span),
-        )?
+        self.block_on(async move { action.run(&ctx).await }.instrument(span))?
     }
 }
 
@@ -445,14 +549,14 @@ impl Runtime {
     pub fn volume_from_logref(&self, logref: LogRef) -> Result<Option<Volume>> {
         Ok(self
             .storage()
-            .volume_from_logref(logref, self.inner.require_leaf_hashes)?)
+            .volume_from_logref(logref, self.require_leaf_hashes())?)
     }
 
     /// creates a new volume by forking an existing snapshot
     pub fn volume_from_snapshot(&self, snapshot: &Snapshot) -> Result<Volume> {
         Ok(self
             .storage()
-            .volume_from_snapshot(snapshot, self.inner.require_leaf_hashes)?)
+            .volume_from_snapshot(snapshot, self.require_leaf_hashes())?)
     }
 
     /// retrieves an existing volume. returns `LogicalErr::VolumeNotFound` if missing
@@ -472,14 +576,14 @@ impl Runtime {
         // push that is still in flight.
         let sync_lock = self.storage().volume_sync_lock(&vid);
         let _sync_guard = self.block_on(sync_lock.lock_owned())?;
-        let volume = self.inner.storage.read().volume(&vid)?;
+        let volume = self.storage().read().volume(&vid)?;
         if let Err(err) = self.fetch_log(volume.remote.clone(), None, None) {
             if volume.pending_commit.is_none() {
                 return Err(err);
             }
-            let (storage, remote) = (self.inner.storage.clone(), self.inner.remote.clone());
+            let ctx = self.inner.ctx.clone();
             return Err(self.block_on(async move {
-                RemoteCommit::diagnose_failed_recovery_fetch(&storage, &remote, &vid, err).await
+                RemoteCommit::diagnose_failed_recovery_fetch(&ctx, &vid, err).await
             })?);
         }
 
@@ -494,10 +598,7 @@ impl Runtime {
 
     /// Pushes the volume's local commits to the remote.
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
-        self.run_action(RemoteCommit {
-            vid,
-            require_leaf_hashes: self.inner.require_leaf_hashes,
-        })
+        self.run_action(RemoteCommit { vid })
     }
 
     /// Syncs every volume once, as a tick of autosync does: fetches the logs,
@@ -509,9 +610,8 @@ impl Runtime {
     /// this when it suits, from the thread that uses Graft. No other call
     /// makes progress meanwhile.
     pub fn sync_volumes(&self) -> Result<Vec<SyncFailure>> {
-        let (storage, remote) = (self.inner.storage.clone(), self.inner.remote.clone());
-        let require_leaf_hashes = self.inner.require_leaf_hashes;
-        self.block_on(async move { sync_volumes(&storage, &remote, require_leaf_hashes).await })?
+        let ctx = self.inner.ctx.clone();
+        self.block_on(async move { sync_volumes(&ctx).await })?
     }
 
     pub fn volume_status(&self, vid: &VolumeId) -> Result<VolumeStatus> {
@@ -545,7 +645,7 @@ impl Runtime {
         max_lsn: Option<LSN>,
         leaf_hash_min_lsn: Option<LSN>,
     ) -> Result<()> {
-        let effective_min = if self.inner.require_leaf_hashes {
+        let effective_min = if self.require_leaf_hashes() {
             Some(LSN::FIRST)
         } else {
             leaf_hash_min_lsn
@@ -598,10 +698,7 @@ impl Runtime {
     }
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
-        self.run_action(HydrateSnapshot {
-            snapshot,
-            require_leaf_hashes: self.inner.require_leaf_hashes,
-        })
+        self.run_action(HydrateSnapshot { snapshot })
     }
 
     /// Verify commit bindings and the leaf hashes of visible cached pages.
@@ -621,7 +718,7 @@ impl Runtime {
             commit.verify_leaf_index(reader.required_from(
                 snapshot,
                 &commit.log,
-                self.inner.require_leaf_hashes,
+                self.require_leaf_hashes(),
             )?)?;
             let Some(idx) = commit.nonempty_segment() else {
                 continue;
@@ -652,7 +749,7 @@ mod tests {
     use crate::{
         local::fjall_storage::FjallStorage,
         remote::RemoteConfig,
-        rt::runtime::{Runtime, SyncFailure},
+        rt::runtime::{Runtime, RuntimeBuilder, SyncFailure},
         volume_reader::VolumeRead,
         volume_writer::VolumeWrite,
     };
@@ -1444,5 +1541,115 @@ mod tests {
             runtime_2.volume_get(&vid_2).unwrap().sync().unwrap().remote,
             LSN::FIRST
         );
+    }
+
+    /// Waits until only the caller holds `storage`, so no task does.
+    #[cfg(not(target_family = "wasm"))]
+    async fn wait_until_unshared(storage: &Arc<FjallStorage>) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(storage) > 1 {
+            assert!(tokio::time::Instant::now() < deadline, "a task still runs");
+            sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// `shutdown` returns once every background task has, well within its
+    /// limit. Synchronous calls still work, and shutting down again is fine.
+    #[cfg(not(target_family = "wasm"))] // autosync needs a thread
+    #[test]
+    fn runtime_shutdown_stops_tasks() {
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let interval = Duration::from_millis(5);
+        let runtime = Runtime::new(remote, storage.clone(), Some(interval), false).unwrap();
+        let ctx = Arc::downgrade(&runtime.inner.ctx);
+        assert_eq!(ctx.strong_count(), 2, "the runtime and autosync");
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+        std::thread::sleep(4 * interval);
+        assert_eq!(ctx.strong_count(), 2, "autosync runs");
+
+        let start = std::time::Instant::now();
+        runtime.shutdown().unwrap();
+        assert!(start.elapsed() < crate::rt::task_set::SHUTDOWN_TIMEOUT);
+        assert_eq!(ctx.strong_count(), 1, "autosync has returned");
+
+        runtime.shutdown().unwrap();
+        runtime.volume_pull(vid).unwrap();
+        drop(runtime);
+        assert_eq!(Arc::strong_count(&storage), 1);
+    }
+
+    /// On a Tokio runtime that Graft does not own, dropping the last clone
+    /// stops the background tasks too, and a shutdown that cannot wait still
+    /// tells them to stop.
+    #[cfg(not(target_family = "wasm"))] // autosync needs a thread
+    #[test]
+    fn tasks_on_a_driven_handle_stop() {
+        use crate::{GraftErr, LogicalErr};
+
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = || {
+            let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+            let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+            let runtime = Runtime::new_with_driven_handle(
+                tokio_rt.handle().clone(),
+                remote,
+                storage.clone(),
+                Some(Duration::from_millis(5)),
+                false,
+            );
+            (storage, runtime.unwrap())
+        };
+
+        let (storage, runtime) = start();
+        drop(runtime);
+        tokio_rt.block_on(wait_until_unshared(&storage));
+
+        let (_storage, runtime) = start();
+        tokio_rt.block_on(async {
+            assert!(matches!(
+                runtime.shutdown(),
+                Err(GraftErr::Logical(LogicalErr::BlockingCallInsideRuntime))
+            ));
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&runtime.inner.ctx) > 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "autosync still runs"
+                );
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        runtime.shutdown().unwrap();
+    }
+
+    /// What is passed to the builder reaches the context of actions and tasks.
+    #[test]
+    fn builder_fills_the_context() {
+        #[derive(Debug)]
+        struct Host;
+        impl crate::trust::signer::CommitSigner for Host {}
+        impl crate::trust::head_source::HeadSource for Host {}
+        impl crate::rt::notify::SyncNotifier for Host {}
+
+        let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let builder = RuntimeBuilder::new(remote, storage);
+        let runtime = builder
+            .require_leaf_hashes(true)
+            .signer(Arc::new(Host))
+            .notifier(Arc::new(Host))
+            .head_source(Arc::new(Host))
+            .build()
+            .unwrap();
+        let ctx = &runtime.inner.ctx;
+        assert!(ctx.config.require_leaf_hashes);
+        assert!(ctx.signer.is_some() && ctx.notifier.is_some() && ctx.head_source.is_some());
+        assert!(!ctx.hints.is_closed() && !ctx.cancel.is_cancelled());
+        runtime.shutdown().unwrap();
+        assert!(ctx.cancel.is_cancelled());
     }
 }

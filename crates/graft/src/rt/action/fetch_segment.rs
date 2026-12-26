@@ -1,14 +1,15 @@
 use std::fmt::Debug;
-use std::sync::Arc;
 
 use crate::core::commit::SegmentRangeRef;
 use crate::local::fjall_storage::PageHashes;
 
 use crate::{
     LogicalErr,
-    local::fjall_storage::FjallStorage,
-    remote::{Remote, RemoteErr, segment::segment_frame_iter},
-    rt::action::{Action, Result},
+    remote::{RemoteErr, segment::segment_frame_iter},
+    rt::{
+        action::{Action, Result},
+        ctx::RtCtx,
+    },
 };
 
 /// Fetches one or more Segment frames and loads the pages into Storage.
@@ -19,8 +20,10 @@ pub struct FetchSegment {
 }
 
 impl Action for FetchSegment {
-    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<()> {
-        let bytes = remote
+    async fn run(self, ctx: &RtCtx) -> Result<()> {
+        let storage = &ctx.storage;
+        let bytes = ctx
+            .remote
             .get_segment_range(&self.range.sid, self.range.bytes)
             .await?;
         let mut pages = segment_frame_iter(&bytes);
@@ -58,9 +61,12 @@ impl Action for FetchSegment {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         core::{PageIdx, SegmentId, page::Page, pageset::PageSet},
+        local::fjall_storage::FjallStorage,
         remote::{RemoteConfig, segment::SegmentBuilder},
     };
 
@@ -82,7 +88,7 @@ mod tests {
             range,
             leaf_hashes: PageHashes::Unbound,
         }
-        .run(storage.clone(), remote)
+        .run(&RtCtx::for_test(storage.clone(), remote))
         .await;
         assert!(
             matches!(result, Err(crate::GraftErr::Logical(LogicalErr::PageNotFound { pageidx, .. }))
@@ -111,7 +117,7 @@ mod tests {
             range,
             leaf_hashes: PageHashes::Unbound,
         }
-        .run(storage.clone(), remote)
+        .run(&RtCtx::for_test(storage.clone(), remote))
         .await;
         assert!(
             matches!(
