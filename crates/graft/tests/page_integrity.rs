@@ -1607,3 +1607,168 @@ fn push_whose_conflict_reads_as_absent_is_retryable() {
         Some(LSN::FIRST)
     );
 }
+
+/// A log with a genesis at the LSN after its last commit, and what the file of
+/// that signed commit holds. Its signature is real, so nothing but its kind can
+/// make a client refuse it.
+#[cfg(feature = "signer-software")]
+fn upgrade_log(fixture: &Fixture, root: &std::path::Path, prior: Vec<Commit>) -> (LSN, Vec<u8>) {
+    use graft::trust::{
+        alg::SigAlg,
+        fixtures::{TestLog, key_record, sign, software_key},
+        genesis::verify_genesis,
+        key::{ROLE_ROOT, ROLE_WRITER},
+    };
+    let key = software_key(SigAlg::DEFAULT, 1);
+    let mut log = TestLog::new(fixture.log.clone());
+    for commit in prior {
+        log.append(commit);
+    }
+    let genesis = log.genesis_record(vec![key_record(&key, ROLE_ROOT | ROLE_WRITER)]);
+    let commit = sign(log.genesis(&genesis), &key);
+    let prior = log.commits.iter().map(Ok::<_, LogicalErr>);
+    verify_genesis(&commit, log.last(), prior, None).unwrap();
+
+    let before = remote_files(root, "logs");
+    fixture.replace(&commit);
+    let mut files = remote_files(root, "logs");
+    files.retain(|file| !before.contains(file));
+    assert_eq!(files.len(), 1);
+    (commit.lsn, std::fs::read(&files[0]).unwrap())
+}
+
+/// This version cannot verify signed commits. It neither stores one it
+/// fetches, nor anything fetched with it, nor writes over one.
+#[cfg(feature = "signer-software")]
+#[test]
+fn fetch_and_push_refuse_signed_commits() {
+    let mut fixture = Fixture::new();
+    let (dir, remote) = fs_remote_with_limit(None);
+    fixture.remote = remote;
+    let (writer, volume) = fixture.peer(false);
+    push_pages(&writer, &volume, &[(1, 0x11), (2, 0x12)]);
+    push_pages(&writer, &volume, &[(2, 0x22)]);
+    let prior: Vec<Commit> = (1..=2)
+        .map(|lsn| {
+            let commit = writer.get_commit(&fixture.log, LSN::new(lsn));
+            commit.unwrap().unwrap()
+        })
+        .collect();
+    let (genesis_lsn, object) = upgrade_log(&fixture, dir.path(), prior);
+    let refused = |result: Result<(), GraftErr>| {
+        assert!(
+            matches!(
+                &result,
+                Err(GraftErr::Logical(LogicalErr::UnsupportedSignedCommit { log, lsn }))
+                    if *log == fixture.log && *lsn == genesis_lsn
+            ),
+            "{result:?}"
+        );
+    };
+
+    // A new client stores nothing, whether it is strict or not.
+    for strict in [false, true] {
+        let (reader, volume) = fixture.peer(strict);
+        refused(reader.volume_pull(volume.vid));
+        for lsn in 1..=3 {
+            let stored = reader.get_commit(&fixture.log, LSN::new(lsn)).unwrap();
+            assert_eq!(stored, None);
+        }
+    }
+
+    // With smaller chunks, the ones before the signed commit are stored.
+    let (_, reader) = limited_reader(&fixture, 1, 0);
+    let limited = reader
+        .volume_open(None, None, Some(fixture.log.clone()))
+        .unwrap();
+    refused(reader.volume_pull(limited.vid));
+    assert!(
+        reader
+            .get_commit(&fixture.log, LSN::new(2))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(reader.get_commit(&fixture.log, genesis_lsn).unwrap(), None);
+
+    // The client that has every commit below the signed one tries to write in
+    // its place, and fails each time.
+    let mut local = writer.volume_writer(volume.vid.clone()).unwrap();
+    local
+        .write_page(PageIdx::FIRST, Page::test_filled(0x33))
+        .unwrap();
+    local.commit().unwrap();
+    for _ in 0..2 {
+        refused(writer.volume_push(volume.vid.clone()));
+        let files: Vec<_> = remote_files(dir.path(), "logs")
+            .iter()
+            .map(|file| std::fs::read(file).unwrap())
+            .collect();
+        assert_eq!(files.len(), 3);
+        assert!(files.contains(&object));
+    }
+    // Its own data is still there.
+    let page = writer
+        .volume_reader(volume.vid)
+        .unwrap()
+        .read_page(PageIdx::FIRST)
+        .unwrap();
+    assert_eq!(page, Page::test_filled(0x33));
+}
+
+/// Objects that no typed commit encodes to are refused through the whole fetch
+/// path too.
+#[test]
+fn malformed_signed_fields_are_refused_at_fetch() {
+    use bilrost::Message;
+    use graft::remote::RemoteErr;
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 0x11);
+    let commit = writer
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    // The last field has tag 9. These add tag 10 to 13 with a value each.
+    let encoded = commit.encode_to_vec();
+    let with = |tag: u8, value: &[u8]| {
+        let length = u8::try_from(value.len()).unwrap();
+        [&encoded[..], &[(tag - 9) << 2 | 1, length], value].concat()
+    };
+    let hash = <[u8; 32]>::from(commit.commit_hash().unwrap().clone());
+    let pull = |bytes: Vec<u8>| {
+        let path = Remote::testonly_commit_path(&fixture.log, LSN::FIRST);
+        fixture
+            .tokio
+            .block_on(fixture.remote.testonly_put_raw(&path, bytes.into()))
+            .unwrap();
+        let (reader, volume) = fixture.peer(false);
+        let result = reader.volume_pull(volume.vid);
+        let stored = reader.get_commit(&fixture.log, LSN::FIRST).unwrap();
+        assert_eq!(stored.is_some(), result.is_ok());
+        result
+    };
+    pull(encoded.clone()).unwrap();
+    pull(with(11, &[])).unwrap();
+    pull(with(12, &[])).unwrap();
+    for bytes in [
+        with(10, &hash),
+        with(11, &[1]),
+        with(12, &hash),
+        with(13, &[]),
+    ] {
+        assert!(matches!(
+            pull(bytes),
+            Err(GraftErr::Remote(RemoteErr::InvalidCommit { .. }))
+        ));
+    }
+    for bytes in [
+        with(10, &[]),
+        with(10, &hash[1..]),
+        with(10, &[&hash[..], &[0]].concat()),
+    ] {
+        assert!(matches!(
+            pull(bytes),
+            Err(GraftErr::Remote(RemoteErr::Decode(_)))
+        ));
+    }
+}

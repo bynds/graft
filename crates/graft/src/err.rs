@@ -9,7 +9,7 @@ pub enum GraftErr {
     Storage(FjallStorageErr),
 
     #[error(transparent)]
-    Remote(#[from] RemoteErr),
+    Remote(RemoteErr),
 
     #[error(transparent)]
     Logical(#[from] LogicalErr),
@@ -20,6 +20,15 @@ impl From<FjallStorageErr> for GraftErr {
         match value {
             FjallStorageErr::LogicalErr(verr) => GraftErr::Logical(verr),
             other => GraftErr::Storage(other),
+        }
+    }
+}
+
+impl From<RemoteErr> for GraftErr {
+    fn from(value: RemoteErr) -> Self {
+        match value {
+            RemoteErr::Logical(err) => GraftErr::Logical(err),
+            other => GraftErr::Remote(other),
         }
     }
 }
@@ -122,6 +131,39 @@ pub enum LogicalErr {
         expected: CommitHash,
         actual: CommitHash,
     },
+
+    #[error(
+        "The commit at LSN {lsn} of log {log} is signed. This version of Graft cannot verify \
+         signed commits and does not read or write logs that have them"
+    )]
+    UnsupportedSignedCommit { log: LogId, lsn: LSN },
+
+    #[error("Signed commit {commit} is malformed")]
+    InvalidSignedCommit { commit: crate::core::logref::LogRef },
+
+    #[error("The signed commit at LSN {lsn} of log {log} does not follow the commit before it")]
+    BrokenChain { log: LogId, lsn: LSN },
+
+    #[error("Commit {commit} has an invalid trust payload")]
+    InvalidTrustPayload { commit: crate::core::logref::LogRef },
+
+    #[error("Log {log} was not created with the expected genesis record")]
+    AnchorMismatch { log: LogId },
+
+    #[error("The genesis record of log {log} does not describe the commits before it")]
+    PriorHistoryMismatch { log: LogId },
+
+    #[error("The key that signed commit {commit} was not allowed to")]
+    SignerNotAuthorised { commit: crate::core::logref::LogRef },
+
+    #[error("Commit {commit} has the wrong trust state digest")]
+    TrustStateMismatch { commit: crate::core::logref::LogRef },
+
+    #[error("The signature of the commit at LSN {lsn} of log {log} is not valid")]
+    BadSignature { log: LogId, lsn: LSN },
+
+    #[error("Log {log} is retired and continues in log {successor}")]
+    LogRetired { log: LogId, successor: LogId },
 
     #[error(
         "A synchronous Graft call was made from inside the current-thread Tokio runtime that \

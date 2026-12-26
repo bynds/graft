@@ -1,6 +1,8 @@
 [files]
 extend-exclude = [
  "context7.json",
+ # hashes and encodings in hex
+ "crates/graft/tests/vectors/signed-commits.txt",
  # third-party sources, kept as upstream wrote them
  "vendor/",
  # test vectors: keys and signatures in base58 and hex

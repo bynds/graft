@@ -15,7 +15,7 @@ use thin_vec::ThinVec;
 
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
-    commit::{Commit, SegmentFrameIdx, SegmentIdx},
+    commit::{Commit, CommitSignature, SegmentFrameIdx, SegmentIdx},
     commit_hash::{CommitHash, CommitHashBuilder},
     logref::LogRef,
     lsn::LSN,
@@ -23,6 +23,13 @@ use crate::core::{
     pageset::PageSet,
 };
 use crate::remote::{RemoteErr, Result};
+use crate::trust::{
+    alg::SigAlg,
+    fixtures::{TestLog, key_without_secret, seal},
+    genesis::{hist, verify_genesis},
+    payload::{DecodedPayload, Op, Succession, TrustPayload, TrustPolicy},
+    state::TrustState,
+};
 
 /// Size of the footer (checksum and magic) that ends an encoded page set.
 pub const PAGESET_FOOTER_SIZE: usize = 12;
@@ -46,6 +53,11 @@ pub fn decode_untrusted(bytes: &[u8]) -> Result<Commit> {
 pub fn exercise(commit: &Commit) {
     let _ = commit.verify_leaf_index(None);
     let _ = commit.verify_leaf_index(Some(commit.lsn()));
+    if commit.is_v2() {
+        exercise_signed(commit);
+    } else {
+        hist(commit);
+    }
     if let Some(idx) = commit.segment_idx() {
         let pages = idx.pageset.cardinality().to_usize();
         assert_eq!(idx.pageset.iter().count(), pages, "cardinality disagrees");
@@ -64,6 +76,70 @@ pub fn exercise(commit: &Commit) {
     let again = decode_and_validate(&commit.encode_to_bytes())
         .expect("a validated commit re-encodes to a valid commit");
     assert_eq!(&again, commit, "re-encoding changed the commit");
+}
+
+/// Runs every check of signed commits that a reader makes on its own.
+///
+/// Production refuses a signed commit after decoding it. This looks at what
+/// it would have to accept to read one.
+fn exercise_signed(commit: &Commit) {
+    commit
+        .verify_v2_structure()
+        .expect("decoding checked the structure");
+    let verify = |commit: &Commit| {
+        let _ = commit.verify_v2_standalone();
+        let none: [std::result::Result<Commit, crate::LogicalErr>; 0] = [];
+        let _ = verify_genesis(commit, None, none, None);
+    };
+    verify(commit);
+    exercise_trust(&commit.trust);
+    // Changing a commit seldom leaves its hash right, so repair it to get
+    // past that check.
+    if commit.verify_v2_hash().is_err() {
+        let mut repaired = commit.clone();
+        let preimage = commit.v2_preimage().expect("decoding checked the sizes");
+        repaired.commit_hash = Some(crate::core::commit::v2_hash_of_preimage(&preimage));
+        repaired.verify_v2_hash().expect("the hash was repaired");
+        verify(&repaired);
+    }
+}
+
+/// The log and the state that `exercise_trust` applies operations to.
+fn trust_base() -> &'static (LogId, TrustState) {
+    static BASE: OnceLock<(LogId, TrustState)> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let log = signed_seed_log();
+        let state = log.state.clone().expect("the log has a genesis");
+        (log.log, state)
+    })
+}
+
+/// Decodes a trust payload and applies it, and checks that an accepted
+/// payload has no other encoding. Panics if it has.
+pub fn exercise_trust(bytes: &[u8]) {
+    let bytes = Bytes::copy_from_slice(bytes);
+    let Ok(payload) = DecodedPayload::decode(&bytes) else {
+        return;
+    };
+    let again = match payload {
+        DecodedPayload::Genesis { genesis, .. } => {
+            if let (Ok(log), Ok(lsn)) = (
+                LogId::try_from(genesis.log.clone()),
+                LSN::try_from(genesis.genesis_lsn),
+            ) {
+                let _ = genesis.validate(&log, lsn);
+            }
+            TrustPayload::from_genesis(&genesis)
+        }
+        DecodedPayload::Ops(ops) => {
+            let (log, state) = trust_base();
+            if let Ok(state) = state.apply(log, LSN::new(9), &ops) {
+                state.digest();
+            }
+            TrustPayload::from_ops(ops)
+        }
+    };
+    assert_eq!(again.encode_to_bytes(), bytes, "two encodings of a payload");
 }
 
 /// Mirrors `SegmentIdx` with the page set as raw bytes.
@@ -96,6 +172,14 @@ struct RawCommit {
     leaf_hashes: Bytes,
     #[bilrost(9)]
     leaf_hashes_required: bool,
+    #[bilrost(10)]
+    parent: Option<CommitHash>,
+    #[bilrost(11)]
+    trust: Bytes,
+    #[bilrost(12)]
+    trust_state: Bytes,
+    #[bilrost(13)]
+    signature: Option<CommitSignature>,
 }
 
 /// Appends a valid footer (CRC-64/NVME checksum and magic) to the body of an
@@ -163,6 +247,10 @@ pub fn structured_commit(data: &[u8]) -> Option<Vec<u8>> {
         checkpoints: base.checkpoints().clone(),
         leaf_hashes,
         leaf_hashes_required: base.leaf_hashes_required || flags & REQUIRE_LEAF_HASHES != 0,
+        parent: base.parent.clone(),
+        trust: base.trust.clone(),
+        trust_state: base.trust_state.clone(),
+        signature: base.signature.clone(),
     };
     Some(raw.encode_to_vec())
 }
@@ -397,16 +485,149 @@ pub fn seed_commits() -> Vec<(&'static str, Commit)> {
             Seed::new(u32::MAX, page_range(u32::MAX - 300, u32::MAX)),
         ),
     ];
-    let commits: Vec<_> = seeds
+    let mut commits: Vec<_> = seeds
         .into_iter()
         .map(|(name, seed)| (name, seed.build()))
         .collect();
+    commits.extend(signed_seed_commits());
     for (name, commit) in &commits {
         if let Err(err) = decode_and_validate(&commit.encode_to_bytes()) {
             panic!("seed {name} does not validate: {err}");
         }
     }
     commits
+}
+
+/// A key for signed seeds. Nobody can sign with it, so their signatures are
+/// zeros: production checks signatures last, after everything seeds are for.
+const SEED_KEY: u8 = 1;
+
+fn seal_seed(commit: Commit) -> Commit {
+    let id = key_without_secret(SEED_KEY).key_id().expect("a valid key");
+    seal(commit, SigAlg::PairMlDsa65Ed25519, id)
+}
+
+/// A log that has a genesis at LSN 1.
+fn signed_seed_log() -> TestLog {
+    let mut log = TestLog::new(LogId::EMPTY);
+    let genesis = log.genesis_record(vec![key_without_secret(SEED_KEY)]);
+    log.append(seal_seed(log.genesis(&genesis)));
+    log
+}
+
+/// The operations of the trust commits among the seeds.
+fn seed_ops() -> Vec<(&'static str, Vec<Op>)> {
+    let state = &trust_base().1;
+    let genesis_key = *state.keys.keys().next().expect("the genesis has a key");
+    // Shares no component with the key of the genesis: another ML-DSA-65
+    // key, and the base point of P-256.
+    let mut public_key = vec![2; 1952];
+    public_key.extend_from_slice(&P256_BASE_POINT);
+    let mut added = key_without_secret(SEED_KEY);
+    added.alg = SigAlg::PairMlDsa65P256.into();
+    added.public_key = public_key.into();
+    let policy = TrustPolicy { allowed_algs: vec![16], min_roots: 1 };
+    let other = Succession {
+        log: LogId::random(),
+        anchor: [3; 32],
+        through_lsn: LSN::FIRST,
+        through_hash: [4; 32],
+    };
+    vec![
+        (
+            "signed_trust_keys_and_policy",
+            vec![
+                Op::AddKey(added),
+                Op::RevokeKey(genesis_key),
+                Op::SetPolicy(policy),
+            ],
+        ),
+        ("signed_trust_retire", vec![Op::Retire(other.clone())]),
+        ("signed_trust_succeed", vec![Op::Succeed(other)]),
+    ]
+}
+
+/// The base point of P-256, uncompressed.
+const P256_BASE_POINT: [u8; 65] = [
+    0x04, 0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40,
+    0xF2, 0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2,
+    0x96, 0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B, 0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E,
+    0x16, 0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51,
+    0xF5,
+];
+
+/// Signed commits: genesis, data, a checkpoint, a page count, and every
+/// operation. All but their signatures are valid.
+fn signed_seed_commits() -> Vec<(&'static str, Commit)> {
+    let log = signed_seed_log();
+    let all: Vec<u32> = (1..=70).collect();
+    let mut checkpoint = log.data(70, &all);
+    checkpoint.checkpoints = [checkpoint.lsn].into_iter().collect();
+    let mut resize = log.next();
+    resize.page_count = PageCount::new(1000);
+    let mut commits = vec![
+        ("signed_genesis", log.commits[0].clone()),
+        ("signed_data", seal_seed(log.data(1000, &[1, 2, 77, 1000]))),
+        ("signed_checkpoint", seal_seed(checkpoint)),
+        ("signed_page_count", seal_seed(resize)),
+    ];
+    for (name, ops) in seed_ops() {
+        commits.push((name, seal_seed(log.ops(ops))));
+    }
+    for (name, commit) in &commits {
+        if let Err(err) = commit.verify_v2_standalone() {
+            panic!("seed {name} does not verify: {err}");
+        }
+    }
+    commits
+}
+
+/// The trust payloads of the seed commits.
+pub fn trust_seeds() -> Vec<(&'static str, Bytes)> {
+    signed_seed_commits()
+        .into_iter()
+        .filter(|(_, commit)| !commit.trust.is_empty())
+        .map(|(name, commit)| (name, commit.trust))
+        .collect()
+}
+
+/// Signed commits that production must reject for their form, before it
+/// refuses them for being signed.
+fn malformed_signed_commits() -> Vec<(&'static str, Vec<u8>)> {
+    type Change = fn(&mut Commit);
+    let log = signed_seed_log();
+    let data = seal_seed(log.data(9, &[1, 9]));
+    let changes: [(&str, Change); 7] = [
+        ("signed_without_signature", |c| c.signature = None),
+        ("signed_with_short_state", |c| {
+            c.trust_state = c.trust_state.slice(1..);
+        }),
+        ("signed_with_payload_and_pages", |c| {
+            c.trust = Bytes::from_static(&[1]);
+        }),
+        ("signed_without_leaves", |c| {
+            c.leaf_hashes = Default::default()
+        }),
+        ("signed_with_old_checkpoint", |c| {
+            c.checkpoints = [LSN::FIRST].into_iter().collect();
+        }),
+        ("signed_with_large_payload", |c| {
+            c.segment_idx = None;
+            c.leaf_hashes = Default::default();
+            c.trust = vec![0; crate::core::commit::MAX_TRUST_LEN + 1].into();
+        }),
+        ("signature_on_unsigned", |c| {
+            c.commit_hash = Some(CommitHash::ZERO)
+        }),
+    ];
+    changes
+        .into_iter()
+        .map(|(name, change)| {
+            let mut commit = data.clone();
+            change(&mut commit);
+            (name, commit.encode_to_vec())
+        })
+        .collect()
 }
 
 /// Commits that production must reject: page sets that expand far beyond
@@ -440,11 +661,13 @@ pub fn adversarial_commits() -> Vec<(&'static str, Vec<u8>)> {
                 .collect(),
         ),
     ));
-    vec![
+    let mut commits = vec![
         ("huge_range_one_frame", huge.encode_to_vec()),
         ("huge_range_no_frames", huge_unframed.encode_to_vec()),
         ("frame_of_65_pages", wide_frame.encode_to_vec()),
-    ]
+    ];
+    commits.extend(malformed_signed_commits());
+    commits
 }
 
 /// Inputs that fuzzing found to be handled wrongly and that are now

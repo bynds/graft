@@ -349,6 +349,11 @@ impl GraftPragma {
                         checkpoints,
                         leaf_hashes: _,
                         leaf_hashes_required: _,
+                        // `get_commit` returns no signed commits.
+                        parent: _,
+                        trust: _,
+                        trust_state: _,
+                        signature: _,
                     } = commit;
                     Ok(Some(formatdoc!(
                         "

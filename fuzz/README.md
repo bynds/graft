@@ -17,11 +17,16 @@ The targets call `graft::remote::fuzzing::decode_and_validate`, the body of
 It is exposed only with the `fuzzing` feature of `graft`. After a commit
 passes, the targets also run the reads production makes on it
 (`graft::remote::fuzzing::exercise`: leaf index verification, frame lookup)
-and check that it re-encodes to the same valid commit.
+and check that it re-encodes to the same valid commit. A signed commit, which
+production refuses after decoding it, also goes through the checks of
+signed commits: its hash, its trust payload, and whether it is the genesis of a
+log. If its hash is wrong, as after most changes, they run again with the
+right one.
 
 | Target | Input |
 |---|---|
 | `decode_commit` | Arbitrary bytes, decoded as a commit object. |
+| `decode_trust` | The trust payload of a signed commit: a genesis record, or operations, which are applied to a fixed state. An accepted payload must encode to the input again, as it may have one encoding only. |
 | `decode_pageset` | A seed selector byte, a flag byte and a page set body. The harness appends a valid checksum footer to the body and puts it into a copy of a valid seed commit, so mutations get past the outer decoder and the checksum and reach the page set decoder. Flags drop the frames or leaf hashes, set the page count to the maximum, or keep the body's own footer. |
 | `pageset_model` | Two page set bodies and a list of operations. Every read of an accepted set, in encoded and owned form, and every operation on it must agree with a `BTreeSet`. |
 
@@ -68,6 +73,7 @@ $B/decode_commit corpus/decode_commit seeds/decode_commit \
     -artifact_prefix=artifacts/decode_commit/ -fork=3 \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
     -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=65536
+$B/decode_trust corpus/decode_trust seeds/decode_trust -max_len=65536
 $B/decode_pageset corpus/decode_pageset seeds/decode_pageset \
     -artifact_prefix=artifacts/decode_pageset/ -fork=3 \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
