@@ -29,6 +29,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_trust"
+path = "fuzz_targets/decode_trust.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "decode_pageset"
 path = "fuzz_targets/decode_pageset.rs"
 test = false
