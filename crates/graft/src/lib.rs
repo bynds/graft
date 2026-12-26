@@ -11,6 +11,9 @@ pub mod rt {
     mod ctx;
     mod task;
     mod task_set;
+    // Uses the native S3 service.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    mod test_store;
 }
 
 pub mod core;
