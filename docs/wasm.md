@@ -172,6 +172,9 @@ that, in the browser:
 - `openDatabase(name, { log })` pulls. If that fails for lack of a network or of
   credentials, or because both sides changed, a database that is in the store
   already is opened as it is.
+- A database that diverged and is below a pinned head is opened as well, by its
+  `name` without `log`. Its statements fail with `diverged`, but `pragma
+  graft_salvage` copies it, with its local changes, into a new volume.
 - The module cannot make a log a signed one or change its keys. It leaves out what
   that takes (the feature `trust-changes`), and `pragma graft_key_add` and
   `pragma graft_key_revoke` fail. It verifies signed logs, and `pragma graft_keys`

@@ -26,7 +26,11 @@ sqlite-plugin = { workspace = true, features = ["static"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-graft = { path = "../graft", default-features = false, features = ["testutil"] }
+graft = { path = "../graft", default-features = false, features = [
+  "signer-software",
+  "testutil",
+] }
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

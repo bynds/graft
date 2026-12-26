@@ -1250,6 +1250,7 @@ dependencies = [
  "serde_json",
  "sqlite-plugin",
  "thiserror 2.0.17",
+ "tokio",
 ]
 
 [[package]]

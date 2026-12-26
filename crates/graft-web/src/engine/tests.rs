@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use graft::{
     remote::s3::{HttpRequest, HttpResponse, credentials::Credentials},
     testutil::tempdir,
+    trust::fixtures::RemoteLog,
 };
 
 use super::*;
@@ -659,4 +660,92 @@ fn values_of_every_type_are_bound_and_returned() {
     let unknown = json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":b"] });
     let (response, _) = send(&mut engine, unknown, &[Bytes::from_static(&[0])]);
     assert_eq!(response["error"]["code"], "invalid", "{response}");
+}
+
+/// Such a database cannot be read, but its changes must not be lost. This is
+/// how they are got out where there is no Rust API. The module is built without
+/// the feature `trust-changes`, which this does not need.
+#[test]
+fn a_diverged_database_below_the_pinned_head_is_opened_and_salvaged() {
+    fn block_on(future: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future);
+    }
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let mut log = RemoteLog::new(remote.clone(), LogId::random());
+
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    sql(&mut engine, "CREATE TABLE t(a)");
+    let runtime = engine.runtime().unwrap();
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let reader = runtime.volume_reader(vid).unwrap();
+    let pages: Vec<_> = reader
+        .page_count()
+        .iter()
+        .map(|index| (index, reader.read_page(index).unwrap()))
+        .collect();
+    block_on(async {
+        log.push_genesis().await;
+        log.push_page_data(pages.len() as u32, &pages).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+    let mut engine = self::engine();
+    engine.runtime = Some(Runtime::new(remote, storage, None, true).unwrap());
+    let locator = format!("{}#{}", log.log(), format_anchor(&log.anchor()));
+    ok(
+        &mut engine,
+        json!({ "op": "pin-locator", "locator": locator }),
+    );
+    let volume = json!({ "op": "volume-open", "tag": "main", "log": log.log().to_string() });
+    let vid = ok(&mut engine, volume)["vid"].clone();
+    ok(&mut engine, json!({ "op": "pull", "vid": vid }));
+    let open = json!({ "op": "database-open", "db": 1, "name": "main" });
+    ok(&mut engine, open.clone());
+    let (response, _) = sql(&mut engine, "INSERT INTO t VALUES (7)");
+    assert!(response.get("ok").is_some(), "{response}");
+    ok(&mut engine, json!({ "op": "database-close", "db": 1 }));
+
+    block_on(log.push_page_data(pages.len() as u32, &pages));
+    let last = log.content.last().unwrap();
+    let head = HeadMark {
+        lsn: last.lsn,
+        hash: last.commit_hash.clone().unwrap(),
+    };
+    let pin = json!({ "op": "pin-head", "log": log.log().to_string(), "head": head.to_string() });
+    ok(&mut engine, pin);
+    // What only needs a pull is not opened.
+    assert_eq!(code(&mut engine, open.clone()), "failed");
+    assert_eq!(
+        code(&mut engine, json!({ "op": "pull", "vid": vid })),
+        "diverged"
+    );
+
+    ok(&mut engine, open);
+    let read = |engine: &mut Engine| sql(engine, "SELECT a FROM t");
+    assert_eq!(read(&mut engine).0["error"]["code"], "diverged");
+    let (response, payload) = sql(&mut engine, "PRAGMA graft_salvage");
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    let text = String::from_utf8_lossy(&payload).into_owned();
+    let (_, copy) = text.split_once("into Volume: ").expect(&text);
+    let copy = copy.lines().next().unwrap();
+    assert_eq!(read(&mut engine).0["error"]["code"], "diverged");
+    let script = format!("PRAGMA graft_switch = \"{copy}\"; PRAGMA graft_hydrate");
+    ok(
+        &mut engine,
+        json!({ "op": "script", "db": 1, "sql": script }),
+    );
+    let (response, payload) = read(&mut engine);
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    assert_eq!(payload[..], [&[1][..], &7_i64.to_le_bytes()].concat());
+    // The original is as it was.
+    assert_eq!(
+        code(&mut engine, json!({ "op": "volume-status", "vid": vid })),
+        "diverged"
+    );
 }

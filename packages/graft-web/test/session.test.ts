@@ -661,6 +661,19 @@ test("the module cannot change the keys of a log, and says so", async () => {
   assert.match(keys!, /not known to be signed/);
 });
 
+test("the module can salvage a database", async () => {
+  const client = await Client.open();
+  const { vid } = await client.volume({ tag: "main" });
+  await client.session.request({ op: "database-open", db: 1, name: "main" });
+  await sql(client, 1, "CREATE TABLE t(a); INSERT INTO t VALUES (7);");
+  const [[text]] = (await sql(client, 1, "PRAGMA graft_salvage", [])) as string[][];
+  const copy = /into Volume: (\S+)/.exec(text!)?.[1];
+  assert.ok(copy && copy !== vid, text);
+  await sql(client, 1, "INSERT INTO t VALUES (8)");
+  await sql(client, 1, `PRAGMA graft_switch = "${copy}"; PRAGMA graft_hydrate`);
+  assert.deepEqual(await sql(client, 1, "SELECT a FROM t", []), [[7]]);
+});
+
 test("a script goes on where credentials were missing, a transaction does not", async () => {
   const s3 = new FakeS3();
   const one = await Client.open({ s3 });
