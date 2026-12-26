@@ -93,6 +93,13 @@ a client that only pulls never does.
 - **Default:** Not set (no automatic synchronization)
 - **Example:** `autosync = 60` (sync every 60 seconds)
 
+### `require_signed`
+
+- **Environment variable:** `GRAFT_REQUIRE_SIGNED`
+- **Description:** Only use remote Logs that are signed and whose anchor was pinned, for example with [`pragma graft_pin`](/docs/sqlite/pragmas/) or by cloning from `<LogId>#<anchor>`. Any other remote Log is neither fetched nor shown, even if it is already stored locally. A new database whose remote Log is still empty can be used, but not pushed.
+- **Before you turn it on:** Finish every push, with `pragma graft_push` or `pragma graft_pull`. A push to an unsigned Log that was interrupted cannot be finished while this setting is on, and the anchor of the Log cannot be pinned before it is. Push, pull and pin then fail with an error that says so. Nothing is uploaded or lost: turn the setting off, push or pull once, and turn it on again.
+- **Default:** `false`
+
 ### `log_file`
 
 - **Environment variable:** `GRAFT_LOG_FILE`

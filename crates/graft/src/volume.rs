@@ -1,6 +1,7 @@
 use std::{fmt::Display, ops::RangeInclusive};
 
 use bilrost::Message;
+use bytes::Bytes;
 
 use crate::core::{LogId, commit_hash::CommitHash, gid::VolumeId, lsn::LSN};
 
@@ -36,6 +37,27 @@ pub struct PendingCommit {
     /// bindings. Records written by pre-Merkle writers decode as false.
     #[bilrost(4)]
     pub merkle: bool,
+
+    /// Identifies this attempt to push: 16 random bytes, drawn when the record
+    /// is written. The steps that follow apply only to the attempt they belong
+    /// to. Empty in records of earlier versions.
+    #[bilrost(5)]
+    pub attempt: Bytes,
+
+    /// How far the attempt has come, one of the `STAGE_` constants.
+    #[bilrost(6)]
+    pub stage: u32,
+}
+
+impl PendingCommit {
+    /// Written by an earlier version, which did not keep the encoded commit.
+    pub const STAGE_LEGACY: u32 = 0;
+    /// The commit is built and recorded. Its segment may have been uploaded,
+    /// but no request to create the commit was ever made.
+    pub const STAGE_PREPARED: u32 = 1;
+    /// The segment, if there is one, is stored. The commit may have been
+    /// sent, and may still arrive.
+    pub const STAGE_SEGMENT_STORED: u32 = 2;
 }
 
 impl From<PendingCommit> for SyncPoint {

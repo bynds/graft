@@ -10,7 +10,7 @@ use graft::core::LogId;
 use graft::{
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
-    rt::runtime::Runtime,
+    rt::runtime::{Runtime, RuntimeBuilder},
 };
 use graft_sqlite::vfs::GraftVfs;
 use graft_tracing::{SubscriberInitExt, TracingConsumer, setup_tracing_with_writer};
@@ -137,20 +137,37 @@ impl GraftTestRuntime {
         Self::with_remote(remote)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn with_remote(remote: Arc<Remote>) -> GraftTestRuntime {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        Self::with_storage(remote, storage, false)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn with_storage(
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        require_signed: bool,
+    ) -> GraftTestRuntime {
         let (driver, handle) = Driver::start();
-        let runtime =
-            Runtime::new_with_driven_handle(handle, remote.clone(), storage, None, false).unwrap();
+        let runtime = RuntimeBuilder::new(remote.clone(), storage)
+            .driven_handle(handle)
+            .require_signed(require_signed)
+            .build()
+            .unwrap();
         GraftTestRuntime { driver, runtime, remote, vfs_id: None }
     }
 
     /// On wasm the calling thread drives the runtime.
     #[cfg(target_family = "wasm")]
-    pub fn with_remote(remote: Arc<Remote>) -> GraftTestRuntime {
-        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote.clone(), storage, None, false).unwrap();
+    pub fn with_storage(
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        require_signed: bool,
+    ) -> GraftTestRuntime {
+        let runtime = RuntimeBuilder::new(remote.clone(), storage)
+            .require_signed(require_signed)
+            .build()
+            .unwrap();
         GraftTestRuntime { runtime, remote, vfs_id: None }
     }
 

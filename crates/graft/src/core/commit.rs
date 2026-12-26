@@ -496,6 +496,24 @@ impl Commit {
         self.check_hash(self.merkle_hash()?)
     }
 
+    /// Checks that the hash of the commit binds its content, in the way of its
+    /// format. `min_lsn` says from where on an unsigned commit must have leaf
+    /// hashes; a signed one always has them. Does not check a signature.
+    pub(crate) fn verify_binding(&self, min_lsn: Option<LSN>) -> Result<(), LogicalErr> {
+        if self.is_v2() {
+            self.verify_v2_standalone()
+        } else {
+            self.verify_leaf_index(min_lsn)
+        }
+    }
+
+    /// The identity, page count and hash of this commit, which is all that the
+    /// commit after it refers to.
+    pub(crate) fn as_predecessor(&self) -> Self {
+        Self::new(self.log.clone(), self.lsn, self.page_count)
+            .with_commit_hash(self.commit_hash.clone())
+    }
+
     /// Computes the Merkle commit hash for this commit's identity from its
     /// leaf index, after checking that the index matches the segment.
     fn merkle_hash(&self) -> Result<CommitHash, LogicalErr> {
@@ -555,10 +573,21 @@ impl Commit {
     /// them) must have a valid one. A commit without a Merkle binding (local
     /// or legacy) only changes its log and LSN.
     ///
+    /// A signature covers the log too, so the copy of a signed commit is not
+    /// signed: it becomes an ordinary Merkle commit with the same pages. The
+    /// copy of a trust commit changes nothing.
+    ///
     /// Checkpoint references use the source log's LSNs. Only the commit's own
     /// checkpoint status carries over.
     pub(crate) fn rebind(mut self, log: LogId, lsn: LSN) -> Result<Self, LogicalErr> {
-        let bound = if !self.leaf_hashes.is_empty() {
+        let bound = if self.is_v2() {
+            self.verify_v2_standalone()?;
+            self.parent = None;
+            self.trust = Bytes::new();
+            self.trust_state = Bytes::new();
+            self.signature = None;
+            true
+        } else if !self.leaf_hashes.is_empty() {
             self.check_hash(self.merkle_hash()?)?;
             true
         } else if self.leaf_hashes_required {

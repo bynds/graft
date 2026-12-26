@@ -22,6 +22,7 @@ pub struct HydrateSnapshot {
 impl Action for HydrateSnapshot {
     async fn run(self, ctx: &RtCtx) -> Result<(), GraftErr> {
         let reader = ctx.storage.read();
+        reader.check_serve_snapshot(&self.snapshot)?;
         let mut remaining = self
             .snapshot
             .page_count

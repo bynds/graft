@@ -17,6 +17,10 @@ use crate::{
 pub struct RuntimeConfig {
     /// Every commit must include leaf hashes.
     pub require_leaf_hashes: bool,
+
+    /// Only signed logs with a known anchor are used. The store enforces it:
+    /// see `FjallStorage::require_signed`.
+    pub require_signed: bool,
 }
 
 /// Shared by every action and task of one runtime. It does not refer to the

@@ -13,7 +13,10 @@ case "$profile" in
 esac
 target="${CARGO_TARGET_DIR:-../../target}"
 
-cargo build --package graft-web --lib --target wasm32-wasip1 --profile "$profile"
+# Only the module: the crate is also a Rust library, and rustc does no link-time
+# optimization, which the profile web asks for, when it builds both at once.
+cargo rustc --package graft-web --lib --crate-type cdylib \
+  --target wasm32-wasip1 --profile "$profile"
 rm -rf dist
 npx tsc --project tsconfig.build.json
 cp "$target/wasm32-wasip1/$directory/graft_web.wasm" dist/

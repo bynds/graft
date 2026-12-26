@@ -167,9 +167,14 @@ collision and (second-)preimage resistance, and no claim here exceeds it.
 A `CommitHash` that starts with `'D'` (`0x44`) belongs to a signed commit,
 which has fields for its parent, its signature and the keys of the log. Its
 hash is made from other bytes than the ones above
-(`crates/graft/src/core/commit/signed.rs`). This version decodes such a commit
-but does not verify or write any: a fetch that meets one fails with
-`UnsupportedSignedCommit`, and a push cannot take its place.
+(`crates/graft/src/core/commit/signed.rs`). A log
+has unsigned commits up to its genesis, and signed ones from there on. A fetch
+verifies each signed commit: its structure, that it follows the commit before
+it, its hash, that its key may sign, and the signature
+(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot write
+signed commits, so it refuses to push to a log that is signed, that has a pinned
+anchor or that is retired, and with `require_signed` to every log without an
+anchor. A push with nothing to upload succeeds in any case.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -408,9 +413,14 @@ same policy: a commit with leaf hashes must match its root and metadata, and
 a page-bearing commit without a leaf index fails if the policy requires one
 (it is no longer skipped). For commits with leaf hashes it checks every
 visible cached page. Overwritten and truncated page bytes can be absent from
-the cache.
+the cache. For a signed log it also replays the signed commits from the genesis
+on and compares the resulting keys with those that are stored, which needs no
+pages.
 
 ### Forks
+
+A fork is never signed: the copy of a signed commit gets an ordinary commit hash
+for its new identity, after its own hash has been checked.
 
 Forking a snapshot copies its commits into a new local log with new LSNs.
 Each source commit is first checked under its own identity and the policy of
@@ -467,12 +477,14 @@ appear. Deleting a volume tries the
 same lock without waiting: while a push or pull holds it, `volume_delete`
 returns `VolumeBusy` (`SQLITE_BUSY` through the SQLite VFS) and changes
 nothing, and the delete holds the lock while it runs. The push plan is checked
-again when the pending commit is recorded and when the push completes: the
-volume must still name the planned local and remote logs, the remote head
-must still be the planned one, and the pending record must be exactly the
-one this push wrote. A stale plan returns `VolumeConcurrentWrite`, and a
-remote log that moved under local changes returns `VolumeDiverged`; neither
-is an assertion any more.
+again in the transaction that records the push: the volume must still name the
+planned local and remote logs and have the same sync point and no pending push,
+the remote head must still be the planned commit, and the log must still take
+unsigned commits, judging by the trust mode that is stored with it
+(`crates/graft/src/local/fjall_storage/write_fence.rs`). If not, nothing is written and the push plans again, up to
+three times, before it fails with `PlanStale` (`SQLITE_BUSY`). A remote log that
+moved under local changes returns `VolumeDiverged`. A push completes only as the
+attempt it was recorded as; otherwise completion returns `PendingSuperseded`.
 
 A writer's own successful push always records the boundary at the pushed
 LSN, including a push that changes only the page count.
@@ -487,19 +499,26 @@ after its initial recovery: local writes made while it runs (they do not
 take the sync lock) wait for the next push, so a steady stream of writes
 cannot hold the lock indefinitely. A soft truncate followed by a regrow
 then shows the newest local write of a hidden page on every node, whether or
-not a push fell between the truncate and the regrow. If a batch ends in a
-recovery that found its LSN empty (the remote refused the create-only write
-but holds nothing there), the pending commit is dropped and the push fails
-with `VolumeConcurrentWrite`, which autosync retries on its next tick and
-the SQLite VFS reports as `SQLITE_BUSY_SNAPSHOT`.
+not a push fell between the truncate and the regrow.
+
+Each batch goes through these steps:
+
+1. It is planned and built, commit included. Nothing is written.
+2. One synced batch records the push in the volume record, stores the encoded
+   commit in the keyspace `pending_push`, and caches the pages of the new
+   segment. A push that fails before this leaves nothing behind.
+3. The segment is uploaded, and a second synced write records that. A commit
+   without a segment skips this step.
+4. The recorded bytes are sent as the commit object. `Remote::put_commit` takes
+   only a commit that was recorded in step 2.
+5. The volume's sync point moves and the record is cleared.
 
 Before anything is uploaded, a push is refused with `CommitTooLarge` if its
 commit would exceed the 256 MiB commit limit. The check runs twice. Before
 any page is read, the number of pages to push times 36 bytes of leaf index
 (a lower bound on the commit's size) is compared with the limit. After the
 segment is built, the push builds the exact commit it will publish and
-compares its encoded length with the limit, before the segment is uploaded
-and before the pending commit is recorded. About 7 million changed pages fit
+compares its encoded length with the limit, before the push is recorded. About 7 million changed pages fit
 in one commit. A segment larger than the remote's limit is likewise refused
 before its pages are written to the local cache.
 
@@ -513,7 +532,8 @@ truncated commit that would block the LSN. Reads still go through OpenDAL.
 
 An S3 remote depends on the store for this, and some stores and gateways ignore
 `If-None-Match`. So before its first create-only write of any kind (in a push,
-before the segment is built), each `Remote` creates the object
+once it has something to upload and may write to the log, and before the segment
+is built), each `Remote` creates the object
 `probe/create-only` below its prefix, twice if it did not exist, and requires
 that the store refuses one of the two (`Remote::check_creates`). If both succeed,
 the push fails with `RemoteErr::CreateOnlyNotEnforced` before it builds a segment
@@ -539,15 +559,38 @@ remote is built, and OpenDAL and Graft both use that absolute path, so a
 relative root cannot name two directories after a change of working
 directory.
 
-The pending-commit record is written with a synced batch (the journal is
-fsynced) before the commit is written to the remote, so a crash or power loss
-after that point cannot lose the record while the remote commit exists. This
-costs one fsync per remote commit. Other local writes keep fjall's default
+Both records of a push are written with synced batches (the journal is
+fsynced) before what they allow is done, so a crash or power loss cannot lose
+the record while the remote commit exists. This costs two fsyncs per remote
+commit, or one if it has no segment. Other local writes keep fjall's default
 buffered durability: they survive a process crash but not power loss. Graft
 requires fjall 3.1.13 or later, which reports a failed journal write instead
 of acknowledging the batch.
 
-When a push is interrupted, recovery
+An interrupted push is settled at the start of the next push or pull of the
+volume, including those of a sync. If the segment was not recorded as stored,
+the commit was never sent, and the record is dropped; the segment may stay in
+the remote, where nothing refers to it. Otherwise the log is fetched. If it has
+exactly the recorded commit, the push completes. (A copy that differs only in
+`leaf_hashes_required`, which the hash does not cover, counts as the same.) If
+it has another commit at that LSN, the record is dropped and the volume has
+diverged. If it has none, that proves nothing: a request sent earlier may still
+arrive. So the record stays and the same bytes are sent again. Whichever
+request arrives first, the LSN holds this commit or another writer's, and never
+a second version of this one. If the store refuses the commit and yet holds
+nothing there, the push fails with `VolumeConcurrentWrite` after a few attempts
+and stays pending.
+
+The anchor of a log cannot be pinned while a push to it is pending, because its
+unsigned commit may still arrive. A client that sets `require_signed` makes no
+request for a log without an anchor. So if it opens a store in which such a
+push is pending, it can neither finish the push nor pin the anchor. Push, pull
+and pin then fail with `UnsignedPushPending`, make no request and leave the
+record and the local commits alone. The way out is to open the store without
+`require_signed` and to push or pull the volume.
+
+A push that an earlier version left pending has no recorded bytes. For such a
+push, recovery
 fetches the log and accepts the commit at the pending LSN only if it has the
 pending hash and a valid Merkle binding. A commit that carries the hash
 without a binding is treated as divergence. A push left pending by a
@@ -803,7 +846,7 @@ Signed commits and independently pinned log heads are future work.
   to the pages before it: about 16 ms per million pages measured on a
   loaded machine, so on the order of 0.1 s at `MAX_COMMIT_PAGES`. Reading
   every frame of a commit reads the set once.
-- **Local commit durability** -- only the pending-commit record is synced.
+- **Local commit durability** -- only the records of a push are synced.
   Local commits and fetched commits use fjall's buffered durability, so a
   power loss can drop the most recent of them. The browser client flushes local
   commits before it acknowledges them, but not fetched ones.
