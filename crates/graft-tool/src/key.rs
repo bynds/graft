@@ -13,7 +13,7 @@ use graft::trust::{
 pub enum KeyCommand {
     /// Generate a key and write it, unencrypted, to a new file
     Generate {
-        /// pair-mldsa65-p256 or pair-mldsa65-ed25519
+        /// pair-mldsa65-p384, pair-mldsa65-p256 or pair-mldsa65-ed25519
         #[arg(long, default_value_t = SigAlg::DEFAULT)]
         alg: SigAlg,
 

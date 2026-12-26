@@ -4,6 +4,9 @@ pub const ML_DSA_65: &str = include_str!("testdata/ml-dsa-65.txt");
 pub const ED25519_SPECCHECK: &str = include_str!("testdata/ed25519-speccheck.txt");
 pub const PAIR_16: &str = include_str!("testdata/pair-16.txt");
 pub const PAIR_17: &str = include_str!("testdata/pair-17.txt");
+pub const PAIR_20: &str = include_str!("testdata/pair-20.txt");
+pub const ECDSA_P384_RAW: &str = include_str!("testdata/ecdsa-p384-raw.txt");
+pub const ECDSA_P384_DER: &str = include_str!("testdata/ecdsa-p384-der.txt");
 
 pub fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len().is_multiple_of(2) && text.is_ascii());

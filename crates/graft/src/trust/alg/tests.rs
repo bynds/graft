@@ -46,9 +46,10 @@ const ED25519_RFC_8032: [[&str; 3]; 3] = [
     ],
 ];
 
-const PAIRS: [(SigAlg, &str); 2] = [
+const PAIRS: [(SigAlg, &str); 3] = [
     (SigAlg::PairMlDsa65P256, testdata::PAIR_16),
     (SigAlg::PairMlDsa65Ed25519, testdata::PAIR_17),
+    (SigAlg::PairMlDsa65P384, testdata::PAIR_20),
 ];
 
 fn with_bit_flipped(bytes: &[u8], index: usize) -> Vec<u8> {
@@ -57,25 +58,34 @@ fn with_bit_flipped(bytes: &[u8], index: usize) -> Vec<u8> {
     bytes
 }
 
-/// Replaces `r` (index 0) or `s` (index 1) in a P-256 signature.
+/// Replaces `r` (index 0) or `s` (index 1) in an ECDSA signature.
 fn with_scalar(signature: &[u8], index: usize, scalar: &[u8]) -> Vec<u8> {
     let mut signature = signature.to_vec();
-    signature[index * 32..][..32].copy_from_slice(scalar);
+    let len = signature.len() / 2;
+    signature[index * len..][..len].copy_from_slice(scalar);
     signature
 }
 
 #[test]
 fn registry() {
-    assert_eq!(SigAlg::DEFAULT.to_u16(), 16);
-    assert_eq!(SigAlg::PairMlDsa65P256.public_key_len(), 2017);
-    assert_eq!(SigAlg::PairMlDsa65Ed25519.public_key_len(), 1984);
+    assert_eq!(SigAlg::DEFAULT.to_u16(), 20);
+    for (alg, value, public_key_len, signature_len) in [
+        (SigAlg::PairMlDsa65P256, 16, 2017, 3373),
+        (SigAlg::PairMlDsa65Ed25519, 17, 1984, 3373),
+        (SigAlg::PairMlDsa65P384, 20, 2049, 3405),
+    ] {
+        assert!(SigAlg::IMPLEMENTED.contains(&alg));
+        assert_eq!(alg.to_u16(), value);
+        assert_eq!(alg.public_key_len(), public_key_len);
+        assert_eq!(alg.signature_len(), signature_len);
+    }
+    assert!(SigAlg::IMPLEMENTED.is_sorted());
     for alg in SigAlg::IMPLEMENTED {
-        assert_eq!(alg.signature_len(), 3373);
         assert_eq!(SigAlg::try_from(u32::from(alg)), Ok(alg));
         assert_eq!(alg.name().parse(), Ok(alg));
     }
-    for value in (0..=0xFFFF).chain([0x1_0010, 0x1_0011, u32::MAX]) {
-        if value != 16 && value != 17 {
+    for value in (0..=0xFFFF).chain([0x1_0010, 0x1_0011, 0x1_0014, u32::MAX]) {
+        if ![16, 17, 20].contains(&value) {
             assert_eq!(SigAlg::try_from(value), Err(AlgErr::Unsupported(value)));
         }
     }
@@ -119,6 +129,7 @@ fn pair_requires_both_components() {
         let classical = match alg {
             SigAlg::PairMlDsa65P256 => Component::P256,
             SigAlg::PairMlDsa65Ed25519 => Component::Ed25519,
+            SigAlg::PairMlDsa65P384 => Component::P384,
         };
 
         assert_eq!(validate_public_key(alg, &key), Ok(()));
@@ -414,6 +425,8 @@ fn public_key_validation() {
     }
 }
 
+mod p384;
+
 #[cfg(feature = "signer-software")]
 mod software {
     use super::*;
@@ -421,8 +434,9 @@ mod software {
     #[test]
     fn keys_from_secrets() {
         let file = testdata::ML_DSA_65;
-        let seed = testdata::bytes(file, "seed").try_into().unwrap();
-        // The secret keys of RFC 6979, appendix A.2.5, and RFC 8032, test 1.
+        let seed: [u8; 32] = testdata::bytes(file, "seed").try_into().unwrap();
+        // The secret keys of RFC 6979, appendix A.2.5, RFC 8032, test 1, and
+        // RFC 6979, appendix A.2.6.
         for (alg, secret, public_key) in [
             (
                 SigAlg::PairMlDsa65P256,
@@ -434,9 +448,20 @@ mod software {
                 "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
                 ED25519_RFC_8032[0][0],
             ),
+            (
+                SigAlg::PairMlDsa65P384,
+                "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8\
+                 96d5724e4c70a825f872c9ea60d2edf5",
+                p384::KEY,
+            ),
         ] {
-            let secret = unhex(secret).try_into().unwrap();
-            let key = SoftwareKey::from_secrets(alg, seed, secret).unwrap();
+            let secret = unhex(secret);
+            assert_eq!(secret.len(), alg.classical_secret_len());
+            let key = SoftwareKey::from_secret_bytes(alg, &seed, &secret).unwrap();
+            if let Ok(secret) = secret.try_into() {
+                let same = SoftwareKey::from_secrets(alg, seed, secret).unwrap();
+                assert_eq!(same.public_key(), key.public_key());
+            }
             let (ml_dsa, classical) = alg.split_public_key(key.public_key()).unwrap();
             assert_eq!(ml_dsa, testdata::bytes(file, "public_key"));
             assert_eq!(classical, unhex(public_key));
@@ -450,6 +475,47 @@ mod software {
                 Err(AlgErr::InvalidSecretKey(Component::P256))
             );
         }
+        let alg = SigAlg::PairMlDsa65P384;
+        let order = unhex(p384::ORDER);
+        for scalar in [&[0; 48][..], &order, &[0xFF; 48]] {
+            assert_matches!(
+                SoftwareKey::from_secret_bytes(alg, &seed, scalar),
+                Err(AlgErr::InvalidSecretKey(Component::P384))
+            );
+        }
+        // The highest scalar, whose point is the negative of the base point.
+        let highest = with_bit_flipped(&order, 47);
+        SoftwareKey::from_secret_bytes(alg, &seed, &highest).unwrap();
+    }
+
+    /// Every component has its own length, and no other is accepted.
+    #[test]
+    fn secret_lengths() {
+        for (alg, len, component) in [
+            (SigAlg::PairMlDsa65P256, 32, Component::P256),
+            (SigAlg::PairMlDsa65Ed25519, 32, Component::Ed25519),
+            (SigAlg::PairMlDsa65P384, 48, Component::P384),
+        ] {
+            assert_eq!(alg.classical_secret_len(), len);
+            let from = |seed: usize, classical: usize| {
+                SoftwareKey::from_secret_bytes(alg, &vec![1; seed], &vec![1; classical])
+                    .map(|key| key.alg())
+            };
+            assert_eq!(from(32, len), Ok(alg));
+            for wrong in [0, 31, 32, 33, 47, 48, 49, 96] {
+                if wrong != len {
+                    assert_eq!(from(32, wrong), Err(AlgErr::InvalidSecretKey(component)));
+                }
+                if wrong != 32 {
+                    let invalid = Err(AlgErr::InvalidSecretKey(Component::MlDsa65));
+                    assert_eq!(from(wrong, len), invalid);
+                }
+            }
+        }
+        assert_matches!(
+            SoftwareKey::from_secrets(SigAlg::PairMlDsa65P384, [1; 32], [1; 32]),
+            Err(AlgErr::InvalidSecretKey(Component::P384))
+        );
     }
 
     #[test]

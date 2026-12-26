@@ -88,7 +88,8 @@ pub fn sign_hash(mut commit: Commit, key: &SoftwareKey) -> Commit {
 /// A key pair that is the same for the same `seed`.
 #[cfg(feature = "signer-software")]
 pub fn software_key(alg: SigAlg, seed: u8) -> SoftwareKey {
-    SoftwareKey::from_secrets(alg, [seed; 32], [seed; 32]).expect("the secrets are valid")
+    let classical = vec![seed; alg.classical_secret_len()];
+    SoftwareKey::from_secret_bytes(alg, &[seed; 32], &classical).expect("the secrets are valid")
 }
 
 #[cfg(feature = "signer-software")]

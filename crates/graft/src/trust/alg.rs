@@ -22,12 +22,15 @@ compile_error!("graft needs a cryptography backend: enable the feature `crypto-a
 #[cfg(feature = "crypto-aws-lc")]
 #[path = "alg/aws_lc.rs"]
 mod backend;
+mod ecdsa;
 mod ed25519;
 mod p256;
+mod p384;
 #[cfg(feature = "signer-software")]
 mod software;
 
 pub use p256::{p256_signature_from_der, p256_signature_low_s};
+pub use p384::{p384_signature_from_der, p384_signature_low_s};
 #[cfg(feature = "signer-software")]
 pub use software::{SECRET_LEN, SoftwareKey};
 
@@ -43,10 +46,12 @@ const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 pub enum SigAlg {
-    /// ML-DSA-65 and ECDSA P-256 with SHA-256. The default.
+    /// ML-DSA-65 and ECDSA P-256 with SHA-256.
     PairMlDsa65P256 = 16,
     /// ML-DSA-65 and Ed25519.
     PairMlDsa65Ed25519 = 17,
+    /// ML-DSA-65 and ECDSA P-384 with SHA-384. The default.
+    PairMlDsa65P384 = 20,
 }
 
 /// One half of a pair.
@@ -55,6 +60,7 @@ pub enum Component {
     MlDsa65,
     P256,
     Ed25519,
+    P384,
 }
 
 impl Display for Component {
@@ -63,6 +69,7 @@ impl Display for Component {
             Self::MlDsa65 => "ML-DSA-65",
             Self::P256 => "P-256",
             Self::Ed25519 => "Ed25519",
+            Self::P384 => "P-384",
         })
     }
 }
@@ -104,10 +111,14 @@ pub enum AlgErr {
 
 impl SigAlg {
     /// Every implemented algorithm, in ascending order of its value.
-    pub const IMPLEMENTED: [Self; 2] = [Self::PairMlDsa65P256, Self::PairMlDsa65Ed25519];
+    pub const IMPLEMENTED: [Self; 3] = [
+        Self::PairMlDsa65P256,
+        Self::PairMlDsa65Ed25519,
+        Self::PairMlDsa65P384,
+    ];
 
     /// The algorithm of new keys.
-    pub const DEFAULT: Self = Self::PairMlDsa65P256;
+    pub const DEFAULT: Self = Self::PairMlDsa65P384;
 
     /// The value in the registry.
     pub const fn to_u16(self) -> u16 {
@@ -118,6 +129,7 @@ impl SigAlg {
         match self {
             Self::PairMlDsa65P256 => "pair-mldsa65-p256",
             Self::PairMlDsa65Ed25519 => "pair-mldsa65-ed25519",
+            Self::PairMlDsa65P384 => "pair-mldsa65-p384",
         }
     }
 
@@ -127,6 +139,7 @@ impl SigAlg {
             + match self {
                 Self::PairMlDsa65P256 => p256::PUBLIC_KEY_LEN,
                 Self::PairMlDsa65Ed25519 => ed25519::PUBLIC_KEY_LEN,
+                Self::PairMlDsa65P384 => p384::PUBLIC_KEY_LEN,
             }
     }
 
@@ -136,6 +149,7 @@ impl SigAlg {
             + match self {
                 Self::PairMlDsa65P256 => p256::SIGNATURE_LEN,
                 Self::PairMlDsa65Ed25519 => ed25519::SIGNATURE_LEN,
+                Self::PairMlDsa65P384 => p384::SIGNATURE_LEN,
             }
     }
 
@@ -219,6 +233,11 @@ pub fn validate_public_key(alg: SigAlg, public_key: &[u8]) -> Result<(), AlgErr>
                 return Err(AlgErr::InvalidPublicKey(Component::Ed25519));
             }
         }
+        SigAlg::PairMlDsa65P384 => {
+            if !p384::is_uncompressed(classical) || !backend::p384_public_key_parses(classical) {
+                return Err(AlgErr::InvalidPublicKey(Component::P384));
+            }
+        }
     }
     Ok(())
 }
@@ -237,6 +256,7 @@ pub fn verify(
     match alg {
         SigAlg::PairMlDsa65P256 => verify_p256(classical_key, message, classical_signature)?,
         SigAlg::PairMlDsa65Ed25519 => verify_ed25519(classical_key, message, classical_signature)?,
+        SigAlg::PairMlDsa65P384 => verify_p384(classical_key, message, classical_signature)?,
     }
     if !backend::ml_dsa_65_verify(ml_dsa_key, message, ml_dsa_signature) {
         return Err(AlgErr::InvalidSignature(Component::MlDsa65));
@@ -255,6 +275,21 @@ fn verify_p256(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<()
         || !backend::p256_sha256_verify(public_key, message, signature)
     {
         return Err(AlgErr::InvalidSignature(Component::P256));
+    }
+    Ok(())
+}
+
+/// Verifies `r || s` over the SHA-384 hash of `message`.
+fn verify_p384(public_key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), AlgErr> {
+    // As for P-256, the backend also parses other forms of a key and accepts a
+    // high `s`.
+    if !p384::is_uncompressed(public_key) {
+        return Err(AlgErr::InvalidPublicKey(Component::P384));
+    }
+    if !p384::is_canonical_signature(signature)
+        || !backend::p384_sha384_verify(public_key, message, signature)
+    {
+        return Err(AlgErr::InvalidSignature(Component::P384));
     }
     Ok(())
 }
