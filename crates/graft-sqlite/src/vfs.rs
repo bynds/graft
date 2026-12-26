@@ -112,7 +112,18 @@ impl ErrCtx {
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. }
-                | LogicalErr::LogRoleConflict { .. } => SQLITE_INTERNAL,
+                | LogicalErr::LogRoleConflict { .. }
+                | LogicalErr::UnsupportedSignedCommit { .. }
+                | LogicalErr::InvalidSignedCommit { .. }
+                | LogicalErr::BrokenChain { .. }
+                | LogicalErr::InvalidTrustPayload { .. }
+                | LogicalErr::AnchorMismatch { .. }
+                | LogicalErr::PriorHistoryMismatch { .. }
+                | LogicalErr::TrustStateMismatch { .. }
+                | LogicalErr::BadSignature { .. } => SQLITE_INTERNAL,
+                LogicalErr::SignerNotAuthorised { .. } | LogicalErr::LogRetired { .. } => {
+                    vars::SQLITE_AUTH
+                }
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
                 LogicalErr::PageIntegrity { .. }

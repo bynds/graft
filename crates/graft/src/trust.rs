@@ -1,16 +1,39 @@
-//! Signed commits: keys, algorithms and what they sign.
+//! Signed commits: keys, algorithms, what they sign, and who may sign.
 //!
-//! Nothing in the storage engine uses this module yet. It holds the signature
-//! algorithms ([`alg`]), the key formats ([`key`]) and, with the feature
-//! `signer-software`, the secret key file of the software signer.
+//! A log with signed commits starts with a *genesis record*, or gets one when
+//! it is upgraded. The record lists the first keys, and its hash, the
+//! *anchor*, identifies the log. Later *trust commits* add and revoke keys.
+//!
+//! - [`alg`]: the signature algorithms.
+//! - [`key`]: the key formats.
+//! - [`payload`]: the genesis record and the operations of trust commits.
+//! - [`state`]: which keys may sign at a point in the log.
+//! - [`genesis`]: accepts the genesis of a log.
+//! - `key_file`, with the feature `signer-software`: the secret key file of
+//!   the software signer.
+//!
+//! The fields of a signed commit, its hash and the checks that need nothing
+//! else are methods of [`Commit`](crate::core::commit::Commit). The storage
+//! engine does not use any of this yet: a commit that is signed is refused
+//! when it is fetched.
 
 pub mod alg;
+pub mod genesis;
 pub mod key;
 #[cfg(feature = "signer-software")]
 pub mod key_file;
+pub mod payload;
+pub mod state;
+
+#[cfg(any(test, feature = "testutil", feature = "fuzzing"))]
+pub mod fixtures;
 
 #[cfg(test)]
-mod testdata;
+pub(crate) mod testdata;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
 
 /// Separates Graft's commit signatures from anything else a key might sign.
 pub const SIG_DOMAIN: [u8; 20] = *b"graft/commit-sig/v1\0";

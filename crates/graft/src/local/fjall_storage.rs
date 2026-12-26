@@ -1920,8 +1920,12 @@ mod tests {
             let db = Database::builder(dir.path()).open().unwrap();
             seed_old_row(&db, &commit, &page);
         }
+        let hist = crate::trust::genesis::hist(&commit);
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
         assert!(is_promoted(&storage, &commit));
+        // The digest of a commit does not depend on how it is stored.
+        let split = storage.read().get_commit(&log, LSN::FIRST).unwrap();
+        assert_eq!(crate::trust::genesis::hist(&split.unwrap()), hist);
         let runtime = Runtime::new(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),

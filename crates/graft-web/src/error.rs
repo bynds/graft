@@ -118,12 +118,24 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::StoredCommitMismatch { .. }
         | LogicalErr::UnverifiedLeafIndex { .. }
         | LogicalErr::InvalidCheckpoint { .. }
-        | LogicalErr::CommitHashMismatch { .. } => Code::Integrity,
+        | LogicalErr::CommitHashMismatch { .. }
+        | LogicalErr::UnsupportedSignedCommit { .. }
+        | LogicalErr::InvalidSignedCommit { .. }
+        | LogicalErr::BrokenChain { .. }
+        | LogicalErr::InvalidTrustPayload { .. }
+        | LogicalErr::AnchorMismatch { .. }
+        | LogicalErr::PriorHistoryMismatch { .. }
+        | LogicalErr::SignerNotAuthorised { .. }
+        | LogicalErr::TrustStateMismatch { .. }
+        | LogicalErr::BadSignature { .. } => Code::Integrity,
         _ => Code::Failed,
     }
 }
 
 fn remote_code(err: &RemoteErr) -> Code {
+    if let RemoteErr::Logical(err) = err {
+        return logical_code(err);
+    }
     if err.is_invalid_data() {
         return Code::Integrity;
     }

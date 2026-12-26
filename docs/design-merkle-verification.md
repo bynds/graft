@@ -164,6 +164,13 @@ self-describing in their base58 encoding. With that leading byte a
 2^124 hash evaluations. BLAKE3's stated security target is 128 bits for
 collision and (second-)preimage resistance, and no claim here exceeds it.
 
+A `CommitHash` that starts with `'D'` (`0x44`) belongs to a signed commit,
+which has fields for its parent, its signature and the keys of the log. Its
+hash is made from other bytes than the ones above
+(`crates/graft/src/core/commit/signed.rs`). This version decodes such a commit
+but does not verify or write any: a fetch that meets one fails with
+`UnsupportedSignedCommit`, and a push cannot take its place.
+
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
 

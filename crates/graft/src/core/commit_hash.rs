@@ -36,7 +36,7 @@ const COMMIT_HASH_MAGIC: [u8; 4] = [0x68, 0xA4, 0x19, 0x30];
 const ENCODED_LEN: usize = 44;
 
 /// The Merkle root bound in place of a tree for a commit with no pages.
-fn empty_merkle_root() -> [u8; 32] {
+pub(crate) fn empty_merkle_root() -> [u8; 32] {
     blake3::hash(b"EMPTY_MERKLE").into()
 }
 
@@ -121,8 +121,11 @@ pub enum CommitHashParseErr {
 )]
 #[repr(u8)]
 pub enum CommitHashPrefix {
+    /// A commit without a signature.
     #[default]
     Value = b'C',
+    /// A signed commit, see [`Commit::v2_preimage`](crate::core::commit::Commit::v2_preimage).
+    V2 = b'D',
 }
 
 #[derive(
@@ -158,6 +161,17 @@ impl CommitHash {
         let mut bytes = *hash.as_bytes();
         bytes[0] = CommitHashPrefix::Value as u8;
         zerocopy::try_transmute!(bytes).expect("prefix byte manually set")
+    }
+
+    /// Makes the hash of a signed commit from the digest of its preimage.
+    pub(crate) fn from_v2_digest(digest: [u8; COMMIT_HASH_SIZE]) -> Self {
+        let [_, hash @ ..] = digest;
+        Self { prefix: CommitHashPrefix::V2, hash }
+    }
+
+    /// True for the hash of a signed commit.
+    pub fn is_v2(&self) -> bool {
+        self.prefix == CommitHashPrefix::V2
     }
 
     /// The hash of a commit that changes no pages: it binds the metadata with

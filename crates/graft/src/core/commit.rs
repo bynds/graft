@@ -9,7 +9,9 @@ use thin_vec::ThinVec;
 use crate::LogicalErr;
 use crate::core::{
     LogId, PageCount, PageIdx, SegmentId,
-    commit_hash::{CommitHash, CommitMetadata, compute_leaf_hash, compute_merkle_node},
+    commit_hash::{
+        CommitHash, CommitMetadata, compute_leaf_hash, compute_merkle_node, empty_merkle_root,
+    },
     logref::LogRef,
     lsn::LSN,
     merkle,
@@ -21,6 +23,11 @@ use crate::remote::{
     MAX_COMMIT_CHECKPOINTS, MAX_COMMIT_FRAMES, MAX_COMMIT_PAGES,
     segment::{FRAME_MAX_BYTES, FRAME_MAX_PAGES, SEGMENT_READ_MAX_BYTES},
 };
+
+mod signed;
+
+pub(crate) use signed::count;
+pub use signed::{CommitSignature, MAX_TRUST_LEN, V2_PREIMAGE_LEN, v2_hash_of_preimage};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
 pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;
@@ -181,9 +188,9 @@ derive_newtype_proxy!(
 /// A collection that keeps at most `N` entries while it is decoded and
 /// notes whether more arrived, so a decode never builds more than `N`.
 #[derive(Debug, Default)]
-struct Capped<T, const N: usize> {
+pub(crate) struct Capped<T, const N: usize> {
     items: Vec<T>,
-    overflowed: bool,
+    pub(crate) overflowed: bool,
 }
 
 impl<T, const N: usize> bilrost::encoding::ForOverwrite<(), Capped<T, N>> for () {
@@ -253,12 +260,12 @@ struct CommitShape {
 #[derive(Message, Default)]
 struct SegmentIdxShape {
     #[bilrost(tag(3), encoding(unpacked))]
-    frames: Capped<FrameShape, MAX_COMMIT_FRAMES>,
+    frames: Capped<Skipped, MAX_COMMIT_FRAMES>,
 }
 
-/// A frame with its fields skipped: decoding it builds nothing.
+/// A message with its fields skipped: decoding it builds nothing.
 #[derive(Message, Default)]
-struct FrameShape {}
+pub(crate) struct Skipped {}
 
 /// Checks the entry counts of an untrusted commit's repeated fields before
 /// `Commit::decode` builds them.
@@ -329,6 +336,26 @@ pub struct Commit {
     /// for this commit. Readers remember the boundary across fetches.
     #[bilrost(9)]
     pub leaf_hashes_required: bool,
+
+    /// In a signed commit, the hash of the commit before it, if that one has
+    /// a hash.
+    #[bilrost(10)]
+    pub parent: Option<CommitHash>,
+
+    /// In a signed commit that changes who may write to the log, an encoded
+    /// [`TrustPayload`](crate::trust::payload::TrustPayload). Empty in every
+    /// other commit.
+    #[bilrost(11)]
+    pub trust: Bytes,
+
+    /// In a signed commit, the digest of the log's
+    /// [`TrustState`](crate::trust::state::TrustState) after this commit.
+    #[bilrost(12)]
+    pub trust_state: Bytes,
+
+    /// Present in signed commits only.
+    #[bilrost(13)]
+    pub signature: Option<CommitSignature>,
 }
 
 impl Commit {
@@ -343,6 +370,10 @@ impl Commit {
             checkpoints: Default::default(),
             leaf_hashes: Default::default(),
             leaf_hashes_required: false,
+            parent: None,
+            trust: Bytes::new(),
+            trust_state: Bytes::new(),
+            signature: None,
         }
     }
 
@@ -439,7 +470,7 @@ impl Commit {
         if self.is_checkpoint() && pages != self.page_count.to_usize() {
             return Err("checkpoint does not contain every page");
         }
-        Ok(())
+        self.validate_untrusted_signed_fields()
     }
 
     /// A checkpoint list names older LSNs once each, in order, and at most
@@ -469,10 +500,21 @@ impl Commit {
     /// leaf index, after checking that the index matches the segment.
     fn merkle_hash(&self) -> Result<CommitHash, LogicalErr> {
         let invalid = || LogicalErr::InvalidMerkleCommit { commit: self.logref() };
-        let segment = self.nonempty_segment().ok_or_else(invalid)?;
-        let count = segment.page_count();
-        if count.to_usize() != self.leaf_hashes.len() {
-            return Err(invalid());
+        let count = self.nonempty_segment().ok_or_else(invalid)?.page_count();
+        let root = self.leaf_root().ok_or_else(invalid)?;
+        let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
+        Ok(CommitHash::from_root(metadata.as_bytes(), &root))
+    }
+
+    /// Computes the Merkle root over the leaf index, each leaf bound to its
+    /// page index. Returns `None` if the index does not list exactly the
+    /// pages of the segment. Compares no hash.
+    pub(crate) fn leaf_root(&self) -> Option<[u8; 32]> {
+        let Some(segment) = self.nonempty_segment() else {
+            return self.leaf_hashes.is_empty().then(empty_merkle_root);
+        };
+        if segment.page_count().to_usize() != self.leaf_hashes.len() {
+            return None;
         }
         // A push never includes pages beyond the commit's own page count.
         if segment
@@ -480,7 +522,7 @@ impl Commit {
             .last()
             .is_some_and(|last| !self.page_count.contains(last))
         {
-            return Err(invalid());
+            return None;
         }
         // Walk the page set itself, not its stored cardinality: a decoded
         // set can iterate more pages than it counts. Every page must have
@@ -489,16 +531,14 @@ impl Commit {
         let mut pages = segment.pageset.iter();
         for (leaf_idx, hash) in self.leaf_hashes.iter() {
             if pages.next() != Some(leaf_idx) {
-                return Err(invalid());
+                return None;
             }
             nodes.push(compute_merkle_node(leaf_idx, &hash));
         }
         if pages.next().is_some() {
-            return Err(invalid());
+            return None;
         }
-        let root = merkle::root_in_place(nodes).ok_or_else(invalid)?;
-        let metadata = CommitMetadata::new(self.log.clone(), self.lsn, self.page_count, count);
-        Ok(CommitHash::from_root(metadata.as_bytes(), &root))
+        merkle::root_in_place(nodes)
     }
 
     fn empty_merkle_hash(&self) -> CommitHash {

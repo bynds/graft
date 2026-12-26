@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    LogicalErr,
     core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN},
     rt::blocking::run_blocking,
 };
@@ -56,7 +57,7 @@ const REMOTE_CONCURRENCY: usize = 5;
 /// Directory under a filesystem remote's root that holds commit objects
 /// while they are written. Nothing reads it; a crash can leave files here.
 const FS_TMP_DIR: &str = ".tmp";
-const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+pub(crate) const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// Largest commit object this client reads or writes. A commit holds 36
 /// bytes of leaf index per changed page, so this allows about 7 million
 /// changed pages in one commit.
@@ -139,6 +140,10 @@ pub enum RemoteErr {
 
     #[error("Failed to decode file: {0}")]
     Decode(#[from] bilrost::DecodeError),
+
+    /// `GraftErr::from` turns this into `GraftErr::Logical`.
+    #[error(transparent)]
+    Logical(#[from] LogicalErr),
 }
 
 /// Decodes and structurally validates a commit read from the remote.
@@ -650,6 +655,15 @@ impl Remote {
                         actual: commit.logref(),
                     });
                 }
+                // This version cannot verify who signed a commit. Everything
+                // fetched passes here, so it stores and serves none.
+                if commit.is_v2() {
+                    return Err(LogicalErr::UnsupportedSignedCommit {
+                        log: commit.log,
+                        lsn: commit.lsn,
+                    }
+                    .into());
+                }
                 Ok(Some(commit))
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
@@ -888,6 +902,20 @@ impl Remote {
         let path = RemotePath::Commit(&commit.log, commit.lsn).build();
         self.store.write(&path, commit.encode_to_bytes()).await?;
         Ok(())
+    }
+
+    /// Test-only: write raw bytes to a path in remote storage, for objects
+    /// that no typed value encodes to.
+    #[cfg(any(test, feature = "testutil"))]
+    pub async fn testonly_put_raw(&self, path: &str, bytes: Bytes) -> Result<()> {
+        self.store.write(path, bytes).await?;
+        Ok(())
+    }
+
+    /// Test-only: the path of a commit object, for `testonly_put_raw`.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn testonly_commit_path(log: &LogId, lsn: LSN) -> String {
+        RemotePath::Commit(log, lsn).build()
     }
 
     /// TESTONLY: list contents of this remote in a tree-like format
@@ -1771,11 +1799,12 @@ mod tests {
     /// single-bit changes to its two encoded bytes, `04 01`, are accepted and
     /// what they change.
     ///
-    /// Accepted: bit 0 of the value (true becomes false), and bits 3 to 6 of
-    /// the key byte, which move the tag to 11, 13, 17 or 25: an unknown
-    /// field, skipped like any other unknown field, so the flag reads false.
-    /// Every other flip (wire type bits, the key's continuation bit, any
-    /// other value bit) is refused at decode.
+    /// Accepted: bit 0 of the value (true becomes false), and bits 5 and
+    /// 6 of the key byte, which move the tag to 17 or 25: an unknown field,
+    /// skipped like any other unknown field, so the flag reads false. Every
+    /// other flip (wire type bits, the key's continuation bit, any other
+    /// value bit, and bits 3 and 4 of the key, which move the tag to 11 or
+    /// 13, a field with another wire type) is refused at decode.
     ///
     /// For a commit that has a leaf index the flag is redundant: the checks
     /// key on the index being present. Clearing the flag changes nothing
@@ -1798,7 +1827,7 @@ mod tests {
             }
         }
         let positions: Vec<_> = accepted.iter().map(|(b, bit, _)| (*b, *bit)).collect();
-        assert_eq!(positions, [(0, 3), (0, 4), (0, 5), (0, 6), (1, 0)]);
+        assert_eq!(positions, [(0, 5), (0, 6), (1, 0)]);
 
         for (_, _, decoded) in accepted {
             // Only the flag differs, and it reads false.
