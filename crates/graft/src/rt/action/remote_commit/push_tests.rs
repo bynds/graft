@@ -1278,8 +1278,9 @@ mod blocked {
         client.runtime.volume_snapshot(&client.vid).unwrap();
         assert!(store.requests(Method::PUT, "").is_empty());
         // Each fetch asks for the blocked LSN only.
+        let blocked = path(&client.log, 3);
         for (method, path, _) in store.0.requests.lock().iter() {
-            assert_eq!((method, path), (&Method::GET, &path(&client.log, 3)));
+            assert_eq!((method, path), (&Method::GET, &blocked));
         }
 
         remove(&store, &client.log, 3);
