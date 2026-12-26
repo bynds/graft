@@ -172,7 +172,9 @@ has unsigned commits up to its genesis, and signed ones from there on. A fetch
 verifies each signed commit: its structure, that it follows the commit before
 it, its hash, that its key may sign, and the signature
 (`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot write
-signed commits, so it refuses to push to a log that is signed.
+signed commits, so it refuses to push to a log that is signed, that has a pinned
+anchor or that is retired, and with `require_signed` to every log without an
+anchor. A push with nothing to upload succeeds in any case.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -478,7 +480,8 @@ nothing, and the delete holds the lock while it runs. The push plan is checked
 again in the transaction that records the push: the volume must still name the
 planned local and remote logs and have the same sync point and no pending push,
 the remote head must still be the planned commit, and the log must still take
-unsigned commits. If not, nothing is written and the push plans again, up to
+unsigned commits, judging by the trust mode that is stored with it
+(`crates/graft/src/local/fjall_storage/write_fence.rs`). If not, nothing is written and the push plans again, up to
 three times, before it fails with `PlanStale` (`SQLITE_BUSY`). A remote log that
 moved under local changes returns `VolumeDiverged`. A push completes only as the
 attempt it was recorded as; otherwise completion returns `PendingSuperseded`.
@@ -529,7 +532,8 @@ truncated commit that would block the LSN. Reads still go through OpenDAL.
 
 An S3 remote depends on the store for this, and some stores and gateways ignore
 `If-None-Match`. So before its first create-only write of any kind (in a push,
-before the segment is built), each `Remote` creates the object
+once it has something to upload and may write to the log, and before the segment
+is built), each `Remote` creates the object
 `probe/create-only` below its prefix, twice if it did not exist, and requires
 that the store refuses one of the two (`Remote::check_creates`). If both succeed,
 the push fails with `RemoteErr::CreateOnlyNotEnforced` before it builds a segment
@@ -576,6 +580,14 @@ request arrives first, the LSN holds this commit or another writer's, and never
 a second version of this one. If the store refuses the commit and yet holds
 nothing there, the push fails with `VolumeConcurrentWrite` after a few attempts
 and stays pending.
+
+The anchor of a log cannot be pinned while a push to it is pending, because its
+unsigned commit may still arrive. A client that sets `require_signed` makes no
+request for a log without an anchor. So if it opens a store in which such a
+push is pending, it can neither finish the push nor pin the anchor. Push, pull
+and pin then fail with `UnsignedPushPending`, make no request and leave the
+record and the local commits alone. The way out is to open the store without
+`require_signed` and to push or pull the volume.
 
 A push that an earlier version left pending has no recorded bytes. For such a
 push, recovery

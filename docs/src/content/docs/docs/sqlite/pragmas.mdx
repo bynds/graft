@@ -71,6 +71,8 @@ If the remote Log is signed, add its anchor after a `#`: 64 lowercase hexadecima
 
 Requires the current Volume's remote Log to be signed and to have this anchor. Nothing of the Log is shown any more, not even what is stored locally, until `pragma graft_pull` has verified it. A pinned anchor cannot be replaced.
 
+This fails while a push of a Volume on this Log is running or was interrupted. Finish the push first, with `pragma graft_push` or `pragma graft_pull`.
+
 ```sql
 pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b45790";
 ```
