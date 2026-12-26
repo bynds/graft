@@ -5,18 +5,28 @@ name: Dependabot review
 # Dependabot is merged without it: a dependency update changes code that
 # runs, and a compromised release usually looks like an ordinary patch
 # release. This workflow checks out and runs nothing.
+#
+# The label is asked for again whenever Dependabot itself pushes to the
+# branch (a rebase, or a new version of the update): the commit is then no
+# longer the one that was reviewed. That also covers a pull request that was
+# opened in conflict with `main`, for which GitHub starts no workflow until
+# Dependabot has rebased it. A push by anyone else, such as a correction by
+# the reviewer, asks for nothing, so that a review cannot start itself again.
 
 on:
   pull_request:
     branches: ["main"]
-    types: [opened, reopened]
+    types: [opened, reopened, synchronize]
 
 permissions: {}
 
 jobs:
   label:
     name: ask for a review
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository != 'orbitinghail/graft'
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]'
+      && github.repository != 'orbitinghail/graft'
+      && (github.event.action != 'synchronize' || github.event.sender.login == 'dependabot[bot]')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
