@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt::Debug, sync::Arc};
+use std::{collections::HashSet, fmt::Debug};
 
 use crate::core::{LogId, VolumeId, lsn::LSN};
 use futures::stream::FuturesUnordered;
@@ -9,22 +9,20 @@ use tryiter::TryIteratorExt;
 
 use crate::{
     GraftErr,
-    local::fjall_storage::FjallStorage,
-    remote::Remote,
     rt::{
         action::{Action, FetchLog, RemoteCommit},
+        ctx::RtCtx,
         task::{Result, Task},
     },
 };
 
 pub struct AutosyncTask {
     ticker: Interval,
-    require_leaf_hashes: bool,
 }
 
 impl AutosyncTask {
-    pub fn new(ticker: Interval, require_leaf_hashes: bool) -> Self {
-        Self { ticker, require_leaf_hashes }
+    pub fn new(ticker: Interval) -> Self {
+        Self { ticker }
     }
 }
 
@@ -39,11 +37,11 @@ impl Debug for AutosyncTask {
 impl Task for AutosyncTask {
     const NAME: &'static str = "autosync";
 
-    async fn run(&mut self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<()> {
+    async fn run(&mut self, ctx: &RtCtx) -> Result<()> {
         loop {
             // wait for the next tick
             self.ticker.tick().await;
-            for failure in sync_volumes(&storage, &remote, self.require_leaf_hashes).await? {
+            for failure in sync_volumes(ctx).await? {
                 match failure {
                     SyncFailure::Fetch { .. } | SyncFailure::Volume { .. } => {
                         tracing::error!("Autosync: {failure}");
@@ -89,11 +87,8 @@ enum Subtask {
 /// every other one. Volumes are handled independently of each other.
 ///
 /// Fails only if the local store cannot be read.
-pub(crate) async fn sync_volumes(
-    storage: &Arc<FjallStorage>,
-    remote: &Arc<Remote>,
-    require_leaf_hashes: bool,
-) -> Result<Vec<SyncFailure>> {
+pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
+    let storage = &ctx.storage;
     let mut failures = Vec::new();
     let mut fetches = HashSet::new();
     // a set of actions to execute
@@ -138,9 +133,9 @@ pub(crate) async fn sync_volumes(
             let fetch = FetchLog {
                 log: log.clone(),
                 max_lsn: None,
-                leaf_hash_min_lsn: require_leaf_hashes.then_some(LSN::FIRST),
+                leaf_hash_min_lsn: ctx.config.require_leaf_hashes.then_some(LSN::FIRST),
             };
-            let result = fetch.run(storage.clone(), remote.clone()).await;
+            let result = fetch.run(ctx).await;
             result.map_err(|err| SyncFailure::Fetch { log, err })
         })
         .collect();
@@ -163,11 +158,7 @@ pub(crate) async fn sync_volumes(
                 return Err(SyncFailure::Busy { vid });
             };
             let result = match action {
-                Subtask::Push { vid } => {
-                    RemoteCommit { vid, require_leaf_hashes }
-                        .run_locked(storage, remote, sync_guard)
-                        .await
-                }
+                Subtask::Push { vid } => RemoteCommit { vid }.run_locked(ctx, sync_guard).await,
                 Subtask::Pull { vid } => {
                     let result = storage.read_write().sync_remote_to_local(vid);
                     drop(sync_guard);

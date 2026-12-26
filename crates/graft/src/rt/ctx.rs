@@ -1,0 +1,56 @@
+//! What actions and background tasks work with.
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    local::fjall_storage::FjallStorage,
+    remote::Remote,
+    rt::notify::{SyncHint, SyncNotifier},
+    trust::{head_source::HeadSource, signer::CommitSigner},
+};
+
+/// Settings of a runtime, fixed when it is built.
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeConfig {
+    /// Every commit must include leaf hashes.
+    pub require_leaf_hashes: bool,
+}
+
+/// Shared by every action and task of one runtime. It does not refer to the
+/// runtime itself, so a task that holds it does not keep the runtime alive.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "signer, notifier, head_source and hints are carried for features to come"
+)]
+pub struct RtCtx {
+    pub storage: Arc<FjallStorage>,
+    pub remote: Arc<Remote>,
+    pub config: Arc<RuntimeConfig>,
+    pub signer: Option<Arc<dyn CommitSigner>>,
+    pub notifier: Option<Arc<dyn SyncNotifier>>,
+    pub head_source: Option<Arc<dyn HeadSource>>,
+    pub hints: mpsc::Sender<SyncHint>,
+    /// Fires when the runtime shuts down. Background tasks must then return.
+    pub cancel: CancellationToken,
+}
+
+#[cfg(test)]
+impl RtCtx {
+    /// A context for running an action without a runtime.
+    pub fn for_test(storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Self {
+        Self {
+            storage,
+            remote,
+            config: Arc::default(),
+            signer: None,
+            notifier: None,
+            head_source: None,
+            hints: mpsc::channel(1).0,
+            cancel: CancellationToken::new(),
+        }
+    }
+}

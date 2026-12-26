@@ -1,14 +1,13 @@
-use std::sync::Arc;
-
 use futures::TryStreamExt;
 use itertools::Itertools;
 
 use crate::{
     GraftErr, LogicalErr,
     core::{PageIdx, commit::SegmentRangeRef, pageset::PageSet},
-    local::fjall_storage::FjallStorage,
-    remote::Remote,
-    rt::action::{Action, fetch_segment::FetchSegment},
+    rt::{
+        action::{Action, fetch_segment::FetchSegment},
+        ctx::RtCtx,
+    },
     snapshot::Snapshot,
 };
 
@@ -18,12 +17,11 @@ const HYDRATE_CONCURRENCY: usize = 5;
 #[derive(Debug)]
 pub struct HydrateSnapshot {
     pub snapshot: Snapshot,
-    pub require_leaf_hashes: bool,
 }
 
 impl Action for HydrateSnapshot {
-    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
-        let reader = storage.read();
+    async fn run(self, ctx: &RtCtx) -> Result<(), GraftErr> {
+        let reader = ctx.storage.read();
         let mut remaining = self
             .snapshot
             .page_count
@@ -42,7 +40,7 @@ impl Action for HydrateSnapshot {
                 commit.check_required_leaf_hashes(reader.required_from(
                     &self.snapshot,
                     &commit.log,
-                    self.require_leaf_hashes,
+                    ctx.config.require_leaf_hashes,
                 )?)?;
             }
             let Some(idx) = commit.nonempty_segment() else {
@@ -73,9 +71,7 @@ impl Action for HydrateSnapshot {
             }
         }
         futures::stream::iter(fetches.into_iter().map(Ok))
-            .try_for_each_concurrent(HYDRATE_CONCURRENCY, |fetch| {
-                fetch.run(storage.clone(), remote.clone())
-            })
+            .try_for_each_concurrent(HYDRATE_CONCURRENCY, |fetch| fetch.run(ctx))
             .await
     }
 }

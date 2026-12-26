@@ -44,6 +44,7 @@ use thiserror::Error;
 /// The kind of an error in [`RemoteErr::ObjectStore`].
 pub use opendal::ErrorKind as ObjectErrorKind;
 
+pub mod credentials;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
 pub mod s3;

@@ -19,10 +19,12 @@
 
 pub mod alg;
 pub mod genesis;
+pub mod head_source;
 pub mod key;
 #[cfg(feature = "signer-software")]
 pub mod key_file;
 pub mod payload;
+pub mod signer;
 pub mod state;
 
 #[cfg(any(test, feature = "testutil", feature = "fuzzing"))]
