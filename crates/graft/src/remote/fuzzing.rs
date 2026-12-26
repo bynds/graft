@@ -27,6 +27,7 @@ use crate::trust::{
     alg::SigAlg,
     fixtures::{TestLog, key_without_secret, seal},
     genesis::{hist, verify_genesis},
+    key::KeyRecord,
     payload::{DecodedPayload, Op, Succession, TrustPayload, TrustPolicy},
     state::TrustState,
 };
@@ -556,8 +557,51 @@ const P256_BASE_POINT: [u8; 65] = [
     0xF5,
 ];
 
-/// Signed commits: genesis, data, a checkpoint, a page count, and every
-/// operation. All but their signatures are valid.
+/// The base point of P-384, uncompressed.
+const P384_BASE_POINT: [u8; 97] = [
+    0x04, 0xAA, 0x87, 0xCA, 0x22, 0xBE, 0x8B, 0x05, 0x37, 0x8E, 0xB1, 0xC7, 0x1E, 0xF3, 0x20, 0xAD,
+    0x74, 0x6E, 0x1D, 0x3B, 0x62, 0x8B, 0xA7, 0x9B, 0x98, 0x59, 0xF7, 0x41, 0xE0, 0x82, 0x54, 0x2A,
+    0x38, 0x55, 0x02, 0xF2, 0x5D, 0xBF, 0x55, 0x29, 0x6C, 0x3A, 0x54, 0x5E, 0x38, 0x72, 0x76, 0x0A,
+    0xB7, 0x36, 0x17, 0xDE, 0x4A, 0x96, 0x26, 0x2C, 0x6F, 0x5D, 0x9E, 0x98, 0xBF, 0x92, 0x92, 0xDC,
+    0x29, 0xF8, 0xF4, 0x1D, 0xBD, 0x28, 0x9A, 0x14, 0x7C, 0xE9, 0xDA, 0x31, 0x13, 0xB5, 0xF0, 0xB8,
+    0xC0, 0x0A, 0x60, 0xB1, 0xCE, 0x1D, 0x7E, 0x81, 0x9D, 0x7A, 0x43, 0x1D, 0x7C, 0x90, 0xEA, 0x0E,
+    0x5F,
+];
+
+/// A pair with P-384 that nobody can sign with. It shares no component with
+/// the other keys of the seeds.
+fn p384_seed_key() -> KeyRecord {
+    let mut public_key = vec![3; 1952];
+    public_key.extend_from_slice(&P384_BASE_POINT);
+    KeyRecord {
+        alg: SigAlg::PairMlDsa65P384.into(),
+        public_key: public_key.into(),
+        ..key_without_secret(SEED_KEY)
+    }
+}
+
+fn seal_p384_seed(commit: Commit) -> Commit {
+    let id = p384_seed_key().key_id().expect("a valid key");
+    seal(commit, SigAlg::PairMlDsa65P384, id)
+}
+
+/// The seeds with P-384: a key added to a log, a genesis, and data. New seeds
+/// belong at the end: structured inputs select a seed by its position.
+fn p384_seed_commits(log: &TestLog) -> Vec<(&'static str, Commit)> {
+    let add = seal_seed(log.ops([Op::AddKey(p384_seed_key())]));
+    let mut log = TestLog::new(LogId::EMPTY);
+    let genesis = log.genesis_record(vec![p384_seed_key()]);
+    let genesis = seal_p384_seed(log.genesis(&genesis));
+    log.append(genesis.clone());
+    vec![
+        ("signed_trust_p384_key", add),
+        ("signed_genesis_p384", genesis),
+        ("signed_data_p384", seal_p384_seed(log.data(9, &[2, 9]))),
+    ]
+}
+
+/// Signed commits: genesis, data, a checkpoint, a page count, every
+/// operation, and P-384. All but their signatures are valid.
 fn signed_seed_commits() -> Vec<(&'static str, Commit)> {
     let log = signed_seed_log();
     let all: Vec<u32> = (1..=70).collect();
@@ -574,6 +618,7 @@ fn signed_seed_commits() -> Vec<(&'static str, Commit)> {
     for (name, ops) in seed_ops() {
         commits.push((name, seal_seed(log.ops(ops))));
     }
+    commits.extend(p384_seed_commits(&log));
     for (name, commit) in &commits {
         if let Err(err) = commit.verify_v2_standalone() {
             panic!("seed {name} does not verify: {err}");
