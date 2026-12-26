@@ -593,6 +593,8 @@ fn an_anchor_is_not_pinned_while_a_volume_pushes() {
         commit: LSN::FIRST,
         commit_hash: CommitHash::testonly_random(),
         merkle: true,
+        attempt: vec![1; 16].into(),
+        stage: PendingCommit::STAGE_PREPARED,
     };
     let mut batch = storage.batch();
     batch.write_volume(volume.clone().with_pending_commit(Some(pending)));
@@ -600,10 +602,8 @@ fn an_anchor_is_not_pinned_while_a_volume_pushes() {
     assert_same(&logical(pin(&storage, log, [1; 32])), "PushPending", ());
     assert_eq!(storage.read().log_mode(log).unwrap(), LogMode::Unpinned);
 
-    storage
-        .read_write()
-        .drop_pending_commit(&volume.vid)
-        .unwrap();
+    let dropped = storage.read_write().drop_unsent_push(&volume.vid);
+    assert!(dropped.unwrap());
     pin(&storage, log, [1; 32]).unwrap();
     let status = storage.read().log_status(log).unwrap();
     assert_eq!(status.mode, LogMode::Expecting { anchor: [1; 32] });

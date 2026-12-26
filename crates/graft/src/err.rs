@@ -202,6 +202,12 @@ pub enum LogicalErr {
     #[error("Log {log} kept changing while fetched commits were stored. Try again")]
     StoreContention { log: LogId },
 
+    #[error("Volume {vid} changed while a push of it was being prepared")]
+    PlanStale { vid: VolumeId },
+
+    #[error("The pending push of volume {vid} is not the one that was to be completed")]
+    PendingSuperseded { vid: VolumeId },
+
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 

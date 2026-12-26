@@ -1550,8 +1550,9 @@ fn oversized_commit_refused_before_upload() {
 
 /// A create-only commit write can report a conflict while a read of that LSN
 /// then finds nothing (a conflicting request that did not land, or an
-/// object that reads as absent). Recovery drops the pending commit; the
-/// push must not then report success with its batch unpushed.
+/// object that reads as absent). A commit sent earlier could still land, so
+/// the push stays pending; it must not report success with its batch
+/// unpushed, and the next push sends the same commit again.
 ///
 /// Reproduced on a filesystem remote with a dangling symlink at the
 /// commit's name: `link` refuses to replace it, and a read finds no file.
@@ -1596,16 +1597,17 @@ fn push_whose_conflict_reads_as_absent_is_retryable() {
         "{result:?}"
     );
     let after = runtime.volume_get(&volume.vid).unwrap();
-    assert_eq!(after.pending_commit, None);
+    let pending = after.pending_commit.expect("the push is still pending");
     assert_eq!(after.sync, None);
 
     // Once the name is free, the same push succeeds.
     std::fs::remove_file(&link).unwrap();
     runtime.volume_push(volume.vid.clone()).unwrap();
-    assert_eq!(
-        runtime.volume_get(&volume.vid).unwrap().local_watermark(),
-        Some(LSN::FIRST)
-    );
+    let after = runtime.volume_get(&volume.vid).unwrap();
+    assert_eq!(after.local_watermark(), Some(LSN::FIRST));
+    assert_eq!(after.pending_commit, None);
+    let pushed = runtime.get_commit(&volume.remote, LSN::FIRST).unwrap();
+    assert_eq!(pushed.unwrap().commit_hash, Some(pending.commit_hash));
 }
 
 /// A log with a genesis at the LSN after its last commit, and what the file of

@@ -11,9 +11,12 @@ use std::{
 use crate::{
     LogicalErr,
     core::{LogId, SegmentId, cbe::CBE64, commit::Commit, logref::LogRef, lsn::LSN},
+    local::fjall_storage::FencedCommit,
     rt::blocking::run_blocking,
 };
-use bilrost::{Message, OwnedMessage};
+#[cfg(any(test, feature = "testutil"))]
+use bilrost::Message;
+use bilrost::OwnedMessage;
 use bytes::Bytes;
 use futures::{
     Stream, StreamExt, TryStreamExt,
@@ -168,7 +171,7 @@ fn contain_panic<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T>
 /// The work `decode_untrusted_commit` contains: decoding and structural
 /// validation, with no panic containment. Fuzzing calls this directly so a
 /// panic is reported instead of hidden.
-fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
+pub(crate) fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     if let Some((commit, reason)) = crate::core::commit::check_repeated_fields(bytes.clone())? {
         return Err(RemoteErr::InvalidCommit { commit, reason });
     }
@@ -725,7 +728,11 @@ impl Remote {
     /// filesystem remote `opendal` cannot give both that and create-only (it
     /// opens the target with `O_EXCL` and then writes into it), so Graft
     /// publishes the commit itself with `FsRemote::publish_commit`.
-    pub async fn put_commit(&self, commit: &Commit) -> Result<()> {
+    ///
+    /// Only a [`FencedCommit`] can be written: a commit that was recorded in
+    /// the local store as a pending push, in a transaction that also checked
+    /// that its log may be written to.
+    pub async fn put_commit(&self, commit: &FencedCommit) -> Result<()> {
         self.put_commit_holding(commit, ()).await
     }
 
@@ -737,16 +744,20 @@ impl Remote {
     /// dropped only after the publication returns, so a lock passed here is
     /// not released while a commit may still appear. Elsewhere the write is
     /// a request owned by this future, and `hold` is dropped with it.
-    #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, commit, hold),
-        fields(log = %commit.log, lsn = %commit.lsn, sid = ?commit.segment_id())
+    #[tracing::instrument(level = "debug", err(level = "debug"), skip(self, fenced, hold),
+        fields(log = %fenced.commit().log, lsn = %fenced.commit().lsn,
+            sid = ?fenced.commit().segment_id())
     )]
     pub(crate) async fn put_commit_holding<H: Send + 'static>(
         &self,
-        commit: &Commit,
+        fenced: &FencedCommit,
         hold: H,
     ) -> Result<()> {
+        let commit = fenced.commit();
         let path = RemotePath::Commit(commit.log(), commit.lsn()).build();
-        let bytes = commit.encode_to_bytes();
+        // The recorded bytes, never a new encoding: every request for this
+        // attempt sends the same object.
+        let bytes = fenced.bytes().clone();
         // Never publish a commit that readers would refuse.
         if bytes.len() as u64 > self.commit_size_limit {
             return Err(RemoteErr::CommitTooLarge {
@@ -1080,7 +1091,7 @@ pub(crate) mod test_hooks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(target_family = "wasm")]
     use std::time::Duration;
 
@@ -1089,7 +1100,7 @@ mod tests {
     use opendal::{Buffer, HttpBody, HttpTransport};
 
     #[cfg(not(target_family = "wasm"))]
-    fn s3_with_transport(transport: impl HttpTransport) -> Remote {
+    pub(crate) fn s3_with_transport(transport: impl HttpTransport) -> Remote {
         let service = S3::default()
             .bucket("segments-test")
             .region("us-east-1")
@@ -2064,7 +2075,7 @@ mod tests {
         let put = {
             let remote = remote.clone();
             let commit = commit.clone();
-            tokio::spawn(async move { remote.put_commit(&commit).await })
+            tokio::spawn(async move { remote.put_commit(&FencedCommit::testonly(&commit)).await })
         };
         put.await.unwrap().unwrap();
         done.store(true, Ordering::Release);
@@ -2095,11 +2106,11 @@ mod tests {
             let (ra, rb) = tokio::join!(
                 tokio::spawn({
                     let (remote, a) = (remote.clone(), a.clone());
-                    async move { remote.put_commit(&a).await }
+                    async move { remote.put_commit(&FencedCommit::testonly(&a)).await }
                 }),
                 tokio::spawn({
                     let (remote, b) = (remote.clone(), b.clone());
-                    async move { remote.put_commit(&b).await }
+                    async move { remote.put_commit(&FencedCommit::testonly(&b)).await }
                 }),
             );
             let (winner, loser) = match (ra.unwrap(), rb.unwrap()) {
@@ -2178,17 +2189,26 @@ mod tests {
         let logs = logdir.parent().unwrap().to_path_buf();
 
         let put = |lsn| Commit::new(log.clone(), LSN::new(lsn), PageCount::new(1));
-        remote.put_commit(&put(1)).await.unwrap();
+        remote
+            .put_commit(&FencedCommit::testonly(&put(1)))
+            .await
+            .unwrap();
         assert_eq!(
             take_synced(&remote),
             [commits.clone(), logdir, logs.clone(), root.clone()]
         );
         // The ancestors are now known durable: only the new entry is synced.
-        remote.put_commit(&put(2)).await.unwrap();
+        remote
+            .put_commit(&FencedCommit::testonly(&put(2)))
+            .await
+            .unwrap();
         assert_eq!(take_synced(&remote), [commits]);
         // A new log syncs its own directories and the `logs` entry for it.
         let other = Commit::new(LogId::random(), LSN::FIRST, PageCount::new(1));
-        remote.put_commit(&other).await.unwrap();
+        remote
+            .put_commit(&FencedCommit::testonly(&other))
+            .await
+            .unwrap();
         let synced = take_synced(&remote);
         assert_eq!(synced.len(), 3, "{synced:?}");
         assert_eq!(synced[2], logs);
@@ -2253,16 +2273,25 @@ mod tests {
         let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
         for answer in [(412, "PreconditionFailed"), (412, "")] {
             let (remote, count) = s3_answering(&[answer]);
-            let err = remote.put_commit(&commit).await.unwrap_err();
+            let err = remote
+                .put_commit(&FencedCommit::testonly(&commit))
+                .await
+                .unwrap_err();
             assert!(err.precondition_failed(), "{err}");
             assert_eq!(*count.lock().unwrap(), 1, "not repeated");
         }
         // Two writers at once: who wins is not known, so the commit must not
         // be taken for one that exists.
         let (remote, _) = s3_answering(&[(409, "ConditionalRequestConflict"), (200, "")]);
-        remote.put_commit(&commit).await.unwrap();
+        remote
+            .put_commit(&FencedCommit::testonly(&commit))
+            .await
+            .unwrap();
         let (remote, _) = s3_answering(&[(403, "AccessDenied")]);
-        let err = remote.put_commit(&commit).await.unwrap_err();
+        let err = remote
+            .put_commit(&FencedCommit::testonly(&commit))
+            .await
+            .unwrap_err();
         assert!(!err.precondition_failed() && !err.is_not_found(), "{err}");
 
         let (log, lsn) = (LogId::random(), LSN::FIRST);
@@ -2363,7 +2392,10 @@ mod tests {
             commit_check: None,
         };
         let commit = Commit::new(LogId::random(), LSN::FIRST, crate::core::PageCount::ZERO);
-        remote.put_commit(&commit).await.unwrap();
+        remote
+            .put_commit(&FencedCommit::testonly(&commit))
+            .await
+            .unwrap();
     }
 
     /// The key exchange offered first is the post-quantum hybrid, and a

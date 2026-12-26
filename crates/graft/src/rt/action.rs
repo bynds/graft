@@ -13,6 +13,7 @@ action!(fetch_segment, FetchSegment);
 action!(fetch_log, FetchLog);
 action!(hydrate_snapshot, HydrateSnapshot);
 action!(remote_commit, RemoteCommit);
+pub(crate) use remote_commit::{SyncGuard, fetch_whole_log, resolve_pending};
 
 pub use fetch_log::FetchOutcome;
 

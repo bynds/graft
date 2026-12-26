@@ -278,6 +278,8 @@ fn test_crash_after_commit_recovered_by_pull() {
     bank_validate(&mut env).unwrap();
 }
 
+/// A push that stops after it uploaded its segment, and before it recorded
+/// that, never sent a commit. It is given up, and the next push starts anew.
 #[test]
 fn retry_after_segment_upload_uses_fresh_segment() {
     let _fault_lock = graft_test::fault_lock();
@@ -298,7 +300,7 @@ fn retry_after_segment_upload_uses_fresh_segment() {
         .unwrap();
     writer.commit().unwrap();
 
-    precept::fault::get_fault_by_name("RemoteCommit: before commit")
+    precept::fault::get_fault_by_name("RemoteCommit: before segment recorded")
         .unwrap()
         .set_pending(1);
     assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
@@ -641,4 +643,146 @@ fn autosync_recovers_pending_push_after_fetch() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A push crashes at each of its steps, the store is opened again, and a push,
+/// a pull or a sync finishes the work. Until the commit may have been sent, the
+/// push is given up; from then on, exactly that commit ends up in the log.
+#[test]
+fn a_push_that_crashes_at_any_step_is_settled() {
+    use graft::{
+        core::PageCount, local::fjall_storage::FjallStorage, remote::RemoteConfig,
+        rt::runtime::Runtime,
+    };
+    use std::sync::Arc;
+
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+
+    #[derive(Debug, PartialEq)]
+    struct Left {
+        pending: Option<u32>,
+        segments: usize,
+        commits: usize,
+    }
+    let left = |pending, segments, commits| Left { pending, segments, commits };
+    let (prepared, sendable) = (
+        Some(PendingCommit::STAGE_PREPARED),
+        Some(PendingCommit::STAGE_SEGMENT_STORED),
+    );
+    // (fault, with pages: what is left, without: the same if it applies)
+    let steps = [
+        ("before prepare", left(None, 0, 0), Some(left(None, 0, 0))),
+        ("before segment upload", left(prepared, 0, 0), None),
+        ("before segment recorded", left(prepared, 1, 0), None),
+        (
+            "before commit",
+            left(sendable, 1, 0),
+            Some(left(sendable, 0, 0)),
+        ),
+        (
+            "after commit",
+            left(sendable, 1, 1),
+            Some(left(sendable, 0, 1)),
+        ),
+    ];
+    for (step, with_pages, without_pages) in steps {
+        for (has_pages, expected) in [(true, Some(with_pages)), (false, without_pages)] {
+            let Some(expected) = expected else { continue };
+            for settle in ["push", "pull", "sync"] {
+                let case = format!("{step}, pages: {has_pages}, {settle}");
+                let (remote_dir, store_dir) = (
+                    graft::testutil::tempdir().unwrap(),
+                    graft::testutil::tempdir().unwrap(),
+                );
+                let remote = || {
+                    let root = remote_dir.path().to_str().unwrap().to_owned();
+                    Arc::new(RemoteConfig::Fs { root }.build().unwrap())
+                };
+                let open = || {
+                    let storage = FjallStorage::open(store_dir.path()).unwrap();
+                    Runtime::new(remote(), Arc::new(storage), None, true).unwrap()
+                };
+                let files = |dir: &std::path::Path| {
+                    std::fs::read_dir(dir).map_or(0, |entries| entries.count())
+                };
+                let runtime = open();
+                let volume = runtime.volume_open(None, None, None).unwrap();
+                let vid = volume.vid.clone();
+                let commits_dir = remote_dir
+                    .path()
+                    .join("logs")
+                    .join(volume.remote.serialize())
+                    .join("commits");
+                let on_remote = || {
+                    let segments = files(&remote_dir.path().join("segments"));
+                    (segments, files(&commits_dir))
+                };
+                let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+                if has_pages {
+                    writer
+                        .write_page(PageIdx::FIRST, Page::test_filled(1))
+                        .unwrap();
+                } else {
+                    writer.soft_truncate(PageCount::new(3)).unwrap();
+                }
+                writer.commit().unwrap();
+
+                let fault =
+                    precept::fault::get_fault_by_name(&format!("RemoteCommit: {step}")).unwrap();
+                fault.set_pending(1);
+                let err = catch_unwind(AssertUnwindSafe(|| runtime.volume_push(vid.clone())))
+                    .expect_err(&case);
+                assert!(err.downcast_ref::<PowerlossPanic>().is_some(), "{case}");
+                assert_eq!(fault.count_pending(), 0, "{case}");
+                drop(runtime);
+
+                let runtime = open();
+                let crashed = runtime.volume_get(&vid).unwrap();
+                let (segments, commits) = on_remote();
+                let pending = crashed.pending_commit.clone();
+                assert_eq!(
+                    left(pending.as_ref().map(|p| p.stage), segments, commits),
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(crashed.sync, None, "{case}");
+
+                match settle {
+                    "push" => runtime.volume_push(vid.clone()).unwrap(),
+                    "pull" => runtime.volume_pull(vid.clone()).unwrap(),
+                    _ => assert!(runtime.sync_volumes().unwrap().is_empty(), "{case}"),
+                }
+                let settled = runtime.volume_get(&vid).unwrap();
+                assert_eq!(settled.pending_commit, None, "{case}");
+                let landed = runtime.get_commit(&volume.remote, LSN::FIRST).unwrap();
+                if expected.pending == sendable {
+                    // Whoever settles it, it is this commit that landed.
+                    let hash = &pending.unwrap().commit_hash;
+                    assert_eq!(landed.unwrap().commit_hash(), Some(hash), "{case}");
+                    assert_eq!(on_remote(), (expected.segments, 1), "{case}");
+                } else if settle == "pull" {
+                    assert_eq!((landed, settled.sync), (None, None), "{case}");
+                }
+
+                runtime.volume_push(vid.clone()).unwrap();
+                assert_eq!(on_remote().1, 1, "{case}");
+                let status = runtime.volume_status(&vid).unwrap().to_string();
+                assert_eq!(status, "1 r1", "{case}");
+                let peer = GraftTestRuntime::with_remote(remote());
+                let copy = peer
+                    .volume_open(None, None, Some(volume.remote.clone()))
+                    .unwrap();
+                peer.volume_pull(copy.vid.clone()).unwrap();
+                let reader = peer.volume_reader(copy.vid).unwrap();
+                let page = reader.read_page(PageIdx::FIRST).unwrap();
+                let written = if has_pages {
+                    Page::test_filled(1)
+                } else {
+                    Page::EMPTY
+                };
+                assert_eq!(page, written, "{case}");
+            }
+        }
+    }
 }

@@ -5,7 +5,6 @@ use crate::{
         LogId, PageCount, PageIdx, SegmentId, VolumeId,
         checksum::{Checksum, ChecksumBuilder},
         commit::{Commit, LeafHashIndex, SegmentIdx, SegmentRangeRef},
-        commit_hash::CommitHash,
         logref::LogRef,
         lsn::{LSN, LSNRangeExt, LSNSet},
         page::Page,
@@ -18,6 +17,7 @@ use crate::{
         values::{PageLeaf, StoredCommit},
     },
 };
+use bytes::Bytes;
 use bytestring::ByteString;
 use fjall::{Database, KeyspaceCreateOptions, KvSeparationOptions, OwnedWriteBatch};
 use parking_lot::{Mutex, MutexGuard};
@@ -30,7 +30,7 @@ use crate::{
     local::fjall_storage::keys::PageKey,
     snapshot::Snapshot,
     trust::{mode::LogMode, verify::TrustHead},
-    volume::{PendingCommit, SyncPoint, Volume},
+    volume::{SyncPoint, Volume},
 };
 
 pub(crate) mod fetched;
@@ -38,7 +38,15 @@ mod fjall_repr;
 mod fjall_typed;
 mod keys;
 pub(crate) mod log_trust;
+mod pending_push;
 mod values;
+mod write_fence;
+
+pub use pending_push::FencedCommit;
+pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
+pub(crate) use write_fence::LogWriteFence;
+#[cfg(test)]
+pub(crate) use write_fence::WriteMode;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FjallStorageErr {
@@ -94,6 +102,11 @@ struct Keyspaces {
     /// This keyspace stores Pages
     pages: TypedKeyspace<PageKey, Page>,
 
+    /// This keyspace holds the encoded commit of each volume's pending push,
+    /// byte for byte what is sent to the remote. A volume has a row exactly
+    /// while it has a pending commit past `PendingCommit::STAGE_LEGACY`.
+    pending_push: TypedKeyspace<VolumeId, Bytes>,
+
     /// Markers for one-time migrations that have completed.
     meta: TypedKeyspace<ByteString, ()>,
 }
@@ -132,6 +145,7 @@ impl Keyspaces {
             pages: TypedKeyspace::open(db, "pages", || {
                 keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
+            pending_push: TypedKeyspace::open(db, "pending_push", keyspace_options)?,
             meta: TypedKeyspace::open(db, "meta", keyspace_options)?,
         })
     }
@@ -171,6 +185,19 @@ pub struct FjallStorage {
     /// Test-only: how many batches were committed with synced durability.
     #[cfg(test)]
     synced_batches: std::sync::atomic::AtomicUsize,
+
+    #[cfg(test)]
+    push_test_hooks: PushTestHooks,
+}
+
+/// Test-only: what tests of a push replace or run in one store.
+#[cfg(test)]
+#[derive(Default)]
+struct PushTestHooks {
+    /// What `ReadGuard::log_write_fence` returns for a log.
+    fences: Mutex<std::collections::HashMap<LogId, LogWriteFence>>,
+    /// Runs after a push was planned and built, before it is recorded.
+    before_prepare: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[cfg(test)]
@@ -268,6 +295,8 @@ impl FjallStorage {
             before_store: Default::default(),
             #[cfg(test)]
             synced_batches: Default::default(),
+            #[cfg(test)]
+            push_test_hooks: Default::default(),
         };
         storage.migrate_inline_leaf_indexes()?;
         Ok(storage)
@@ -491,6 +520,7 @@ impl FjallStorage {
             writer.stage_log_boundary(&mut batch, &volume.remote, None)?;
         }
         batch.batch.remove_typed(&self.ks.volumes, vid.clone());
+        batch.batch.remove_typed(&self.ks.pending_push, vid.clone());
         batch.commit()
     }
 
@@ -551,15 +581,6 @@ impl FjallStorage {
         batch.commit()?;
         Ok(volume)
     }
-}
-
-/// Whether `landed` is the commit a pre-Merkle writer prepared as `pending`:
-/// its hash, and no Merkle binding this build could check.
-fn is_legacy_landing(pending: &PendingCommit, landed: &Commit) -> bool {
-    !pending.merkle
-        && landed.commit_hash() == Some(&pending.commit_hash)
-        && landed.leaf_hashes.is_empty()
-        && !landed.leaf_hashes_required
 }
 
 /// Where the leaf hashes of a stored commit's pages are, if anywhere.
@@ -1448,229 +1469,6 @@ impl<'a> ReadWriteGuard<'a> {
         self.read.storage.read().snapshot(&volume.vid)
     }
 
-    /// Verify we are ready to make a remote commit and update the volume
-    /// with a `PendingCommit`
-    pub fn remote_commit_prepare(
-        self,
-        vid: &VolumeId,
-        local: &LogId,
-        remote: &LogId,
-        pending_commit: PendingCommit,
-    ) -> Result<(), FjallStorageErr> {
-        let volume = self.read.volume(vid)?;
-
-        // The volume may have been deleted and reopened with other logs
-        // while this push was planning.
-        if &volume.local != local || &volume.remote != remote {
-            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
-        }
-
-        // Another push prepared since this one planned. The sync lock
-        // prevents this; refuse rather than overwrite its record.
-        if volume.pending_commit().is_some() {
-            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
-        }
-
-        // ensure LSN monotonicity: the plan must start after the watermark,
-        // which a stale plan may not.
-        if volume
-            .local_watermark()
-            .is_some_and(|watermark| watermark >= pending_commit.local)
-        {
-            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
-        }
-        // Another volume on the same remote log may have fetched a newer
-        // commit while this push was planning. The plan is stale; the next
-        // attempt will see the new state.
-        let latest_remote = self.read.latest_lsn(&volume.remote)?;
-        if latest_remote != pending_commit.commit.checked_prev() {
-            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
-        }
-
-        // remember to set the commit hash
-        assert!(pending_commit.commit_hash != CommitHash::ZERO);
-
-        // Save the new pending commit, synced: after this returns the push
-        // writes to the remote, and recovery needs this record to recognise
-        // its own commit after a crash or power loss.
-        let volume = volume.with_pending_commit(Some(pending_commit));
-        let mut batch = self.read.storage.batch();
-        batch.write_volume(volume);
-        batch.commit_synced()
-    }
-
-    /// Finish the remote commit process by writing out an updated volume
-    /// and recording the remote commit locally
-    pub fn remote_commit_success(
-        &self,
-        vid: &VolumeId,
-        remote_commit: Commit,
-    ) -> Result<(), FjallStorageErr> {
-        let volume = self.read.volume(vid)?;
-
-        // verify the pending commit matches the remote commit
-        if volume.remote != remote_commit.log {
-            return Err(LogicalErr::VolumeConcurrentWrite(volume.vid).into());
-        }
-        // Completion applies only to the exact operation that was prepared.
-        let pending_commit = volume
-            .pending_commit
-            .clone()
-            .filter(|pending| {
-                pending.commit == remote_commit.lsn()
-                    && Some(&pending.commit_hash) == remote_commit.commit_hash()
-            })
-            .ok_or_else(|| LogicalErr::VolumeConcurrentWrite(volume.vid.clone()))?;
-
-        // if we already know about this remote commit (which can happen during
-        // recovery), verify that the commit we have is the same as the remote
-        let existing = self
-            .read
-            .get_commit(&remote_commit.log, remote_commit.lsn)?;
-        if existing
-            .as_ref()
-            .is_some_and(|stored| stored != &remote_commit)
-        {
-            return Err(LogicalErr::StoredCommitMismatch { commit: remote_commit.logref() }.into());
-        }
-
-        // update the volume with the new sync points and no pending_commit
-        let volume = Volume {
-            sync: Some(pending_commit.into()),
-            pending_commit: None,
-            ..volume
-        };
-
-        let mut batch = self.read.storage.batch();
-        // This writer only pushes commits with a Merkle binding, so its own
-        // push establishes the boundary whatever the fetched copy claims.
-        self.stage_log_boundary(&mut batch, &remote_commit.log, Some(remote_commit.lsn))?;
-        if existing.is_none() {
-            // The push path built the index and commitment together.
-            batch.store_commit(remote_commit, true);
-        }
-        batch.write_volume(volume);
-        batch.commit()?;
-
-        Ok(())
-    }
-
-    /// Drop a pending commit without applying it. This should only be called
-    /// after receiving a rejection from the remote.
-    pub fn drop_pending_commit(&self, vid: &VolumeId) -> Result<(), FjallStorageErr> {
-        let volume = self.read.volume(vid)?;
-        self.ks()
-            .volumes
-            .insert(volume.vid.clone(), volume.with_pending_commit(None))
-    }
-
-    /// Recognises a pending push of a pre-Merkle writer that landed as
-    /// `landed`, read directly from the remote because the log's policy will
-    /// not admit it to fetched history. If it is that push, the pending
-    /// commit is dropped and `LegacyPendingCommit` returned, as recovery does
-    /// for a fetched copy. `landed` is never stored. Otherwise nothing
-    /// changes and this returns `Ok`.
-    pub fn refuse_landed_legacy_pending(
-        self,
-        vid: &VolumeId,
-        landed: &Commit,
-    ) -> Result<(), FjallStorageErr> {
-        let volume = self.read.volume(vid)?;
-        let Some(pending) = &volume.pending_commit else {
-            return Ok(());
-        };
-        if landed.log != volume.remote
-            || landed.lsn != pending.commit
-            || !is_legacy_landing(pending, landed)
-        {
-            return Ok(());
-        }
-        self.drop_pending_commit(&volume.vid)?;
-        tracing::warn!(
-            "volume {} has a pending push from a pre-Merkle writer that landed at {}/{}; not completing it",
-            volume.vid,
-            volume.remote,
-            pending.commit
-        );
-        Err(LogicalErr::LegacyPendingCommit { vid: volume.vid, commit: landed.logref() }.into())
-    }
-
-    /// Attempt to recover a pending commit by checking to see if it's included in the remote log.
-    /// There are three outcomes:
-    /// 1. the remote log contains a commit with the pending LSN and commit hash -> `remote_commit_success`
-    /// 2. the remote log contains a commit with the pending LSN and different commit hash -> `drop_pending_commit`
-    /// 3. the remote log doesn't contain a commit with the pending LSN -> `drop_pending_commit`
-    ///
-    /// Notably, this function ALWAYS drops the pending commit. So make sure you fetch the log before calling this function
-    pub fn recover_pending_commit(self, vid: &VolumeId) -> Result<(), FjallStorageErr> {
-        let volume = self.read.volume(vid)?;
-        if let Some(pending) = volume.pending_commit {
-            tracing::debug!(?pending, "attempting to recover pending commit");
-
-            match self.read.get_commit(&volume.remote, pending.commit)? {
-                // This writer only pushes commits with a Merkle binding, so
-                // the hash alone is not enough: a commit carrying our hash
-                // without a valid binding is not the commit we prepared.
-                Some(commit)
-                    if commit.commit_hash() == Some(&pending.commit_hash)
-                        && commit.verify_leaf_index(Some(commit.lsn)).is_ok() =>
-                {
-                    // case 1: remote contains the commit
-                    #[cfg(feature = "precept")]
-                    precept::expect_reachable!("recover pending commit: success", { "vid": vid });
-                    self.remote_commit_success(&volume.vid, commit)?;
-                    tracing::debug!("recovery success");
-                    Ok(())
-                }
-                Some(commit) if is_legacy_landing(&pending, &commit) => {
-                    // Case 2a: the commit landed, but it was prepared by a
-                    // pre-Merkle writer and has no binding this build can
-                    // check. Refuse it as divergence is refused, with an
-                    // error that says what happened.
-                    self.drop_pending_commit(&volume.vid)?;
-                    tracing::warn!(
-                        "volume {} has a pending push from a pre-Merkle writer that landed at {}/{}; not completing it",
-                        volume.vid,
-                        volume.remote,
-                        pending.commit
-                    );
-                    Err(LogicalErr::LegacyPendingCommit {
-                        vid: volume.vid,
-                        commit: commit.logref(),
-                    }
-                    .into())
-                }
-                Some(commit) => {
-                    // Case 2: remote contains a different commit
-                    #[cfg(feature = "precept")]
-                    precept::expect_reachable!("recover pending commit: diverged", { "vid": vid });
-                    self.drop_pending_commit(&volume.vid)?;
-                    tracing::warn!(
-                        "pending commit recovery failed for volume {}, commit {}/{} already exists with different hash: {:?}",
-                        volume.vid,
-                        volume.remote,
-                        pending.commit,
-                        commit.commit_hash
-                    );
-                    Err(LogicalErr::VolumeDiverged(volume.vid).into())
-                }
-                None => {
-                    // Case 3: remote doesn't contain the commit
-                    #[cfg(feature = "precept")]
-                    precept::expect_reachable!("recover pending commit: push failed", { "vid": vid });
-                    self.drop_pending_commit(&volume.vid)?;
-                    tracing::debug!(
-                        "recovered from failed push; dropped uncommitted pending commit"
-                    );
-                    Ok(())
-                }
-            }
-        } else {
-            // recovery not needed
-            Ok(())
-        }
-    }
-
     pub fn sync_remote_to_local(self, vid: VolumeId) -> Result<(), FjallStorageErr> {
         let volume = self.read.volume(&vid)?;
         self.read.check_serve(Serve::Volume(&volume))?;
@@ -2160,7 +1958,7 @@ mod tests {
         let key = commit.logref();
         let mut stored = storage.read().commit_header(&key).unwrap();
         assert!(stored.verified && stored.header.leaf_hashes.is_empty());
-        stored.header.commit_hash = Some(CommitHash::ZERO);
+        stored.header.commit_hash = Some(crate::core::commit_hash::CommitHash::ZERO);
         storage.ks.log.insert(key, stored).unwrap();
         let runtime = Runtime::new(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
@@ -2260,265 +2058,6 @@ mod tests {
                 .store_fetched_commits(&log, vec![], None)?;
             let volume = storage.read_write().volume_open(None, None, Some(log))?;
             assert_eq!(volume.leaf_hash_min_lsn, expected);
-        }
-        Ok(())
-    }
-
-    fn is_concurrent_write<T: Debug>(result: &Result<T, FjallStorageErr>) -> bool {
-        matches!(
-            result,
-            Err(FjallStorageErr::LogicalErr(
-                LogicalErr::VolumeConcurrentWrite(_)
-            ))
-        )
-    }
-
-    fn empty_commit(log: &LogId, lsn: LSN) -> Commit {
-        let hash = crate::core::CommitHashBuilder::new(log.clone(), lsn, PageCount::ZERO)
-            .build()
-            .unwrap();
-        Commit::new(log.clone(), lsn, PageCount::ZERO).with_commit_hash(Some(hash))
-    }
-
-    /// A push plans without the storage lock. Prepare and completion must
-    /// refuse a plan that no longer matches the volume, with an error and
-    /// without changing anything.
-    #[test]
-    fn stale_plan_is_refused_at_prepare_and_success() -> Result<(), FjallStorageErr> {
-        let storage = FjallStorage::open_temporary()?;
-        let volume = storage.read_write().volume_open(None, None, None)?;
-        let vid = volume.vid.clone();
-        let (local, remote) = (volume.local, volume.remote);
-        let other = LogId::random();
-        let pending_at = |lsn: LSN| PendingCommit {
-            local: LSN::FIRST,
-            commit: lsn,
-            commit_hash: empty_commit(&remote, lsn).commit_hash.unwrap(),
-            merkle: true,
-        };
-        let record = |vid: &VolumeId| storage.read().volume(vid).unwrap();
-        let before = record(&vid);
-
-        // Prepare against logs the volume no longer has.
-        let wrong_local = storage.read_write().remote_commit_prepare(
-            &vid,
-            &other,
-            &remote,
-            pending_at(LSN::FIRST),
-        );
-        assert!(is_concurrent_write(&wrong_local), "{wrong_local:?}");
-        assert_eq!(record(&vid), before);
-        let wrong_remote = storage.read_write().remote_commit_prepare(
-            &vid,
-            &local,
-            &other,
-            pending_at(LSN::FIRST),
-        );
-        assert!(is_concurrent_write(&wrong_remote), "{wrong_remote:?}");
-        assert_eq!(record(&vid), before);
-
-        // Prepare after another volume fetched LSN 1 of the same log.
-        storage.read_write().store_fetched_commits(
-            &remote,
-            vec![empty_commit(&remote, LSN::FIRST)],
-            None,
-        )?;
-        let stale = storage.read_write().remote_commit_prepare(
-            &vid,
-            &local,
-            &remote,
-            pending_at(LSN::FIRST),
-        );
-        assert!(is_concurrent_write(&stale), "{stale:?}");
-        assert_eq!(record(&vid), before);
-
-        // A current plan is accepted.
-        let lsn2 = lsn!(2);
-        storage
-            .read_write()
-            .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn2))?;
-        let prepared = record(&vid);
-        assert_eq!(prepared.pending_commit, Some(pending_at(lsn2)));
-
-        // A second prepare while one is pending is refused, not a panic.
-        let twice =
-            storage
-                .read_write()
-                .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn2));
-        assert!(is_concurrent_write(&twice), "{twice:?}");
-        assert_eq!(record(&vid), prepared);
-
-        // Completion without a pending commit.
-        let idle = storage
-            .read_write()
-            .volume_open(None, None, Some(remote.clone()))?;
-        let idle_before = record(&idle.vid);
-        let no_pending = storage
-            .read_write()
-            .remote_commit_success(&idle.vid, empty_commit(&remote, lsn2));
-        assert!(is_concurrent_write(&no_pending), "{no_pending:?}");
-        assert_eq!(record(&idle.vid), idle_before);
-
-        // Completion with a commit that is not the prepared one.
-        let pending_hash = pending_at(lsn2).commit_hash;
-        let wrong_lsn = Commit::new(remote.clone(), lsn!(3), PageCount::ZERO)
-            .with_commit_hash(Some(pending_hash.clone()));
-        let wrong_hash = Commit::new(remote.clone(), lsn2, PageCount::ZERO)
-            .with_commit_hash(Some(empty_commit(&other, lsn2).commit_hash.unwrap()));
-        let wrong_log =
-            Commit::new(other, lsn2, PageCount::ZERO).with_commit_hash(Some(pending_hash));
-        for commit in [wrong_lsn, wrong_hash, wrong_log] {
-            let logref = commit.logref();
-            let result = storage.read_write().remote_commit_success(&vid, commit);
-            assert!(is_concurrent_write(&result), "{logref:?}: {result:?}");
-            assert_eq!(record(&vid), prepared, "{logref:?}");
-            assert_eq!(
-                storage.read().get_commit(&logref.log, logref.lsn)?,
-                None,
-                "{logref:?}"
-            );
-        }
-
-        // The prepared commit completes.
-        storage
-            .read_write()
-            .remote_commit_success(&vid, empty_commit(&remote, lsn2))?;
-        let done = record(&vid);
-        assert_eq!(done.pending_commit, None);
-        assert_eq!(
-            done.sync,
-            Some(SyncPoint {
-                remote: lsn2,
-                local_watermark: Some(LSN::FIRST),
-            })
-        );
-        assert!(storage.read().get_commit(&remote, lsn2)?.is_some());
-
-        // A plan that does not start after the local watermark is refused,
-        // not a panic.
-        let behind =
-            storage
-                .read_write()
-                .remote_commit_prepare(&vid, &local, &remote, pending_at(lsn!(3)));
-        assert!(is_concurrent_write(&behind), "{behind:?}");
-        assert_eq!(record(&vid), done);
-        Ok(())
-    }
-
-    /// The pending-commit record guards an external side effect (the remote
-    /// commit), so `remote_commit_prepare` writes it with a synced batch.
-    /// Structural only: power loss itself is not tested.
-    #[test]
-    fn prepare_is_synced() -> Result<(), FjallStorageErr> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let storage = FjallStorage::open_temporary()?;
-        let volume = storage.read_write().volume_open(None, None, None)?;
-        let pending = PendingCommit {
-            local: LSN::FIRST,
-            commit: LSN::FIRST,
-            commit_hash: empty_commit(&volume.remote, LSN::FIRST)
-                .commit_hash
-                .unwrap(),
-            merkle: true,
-        };
-        let before = storage.synced_batches.load(Relaxed);
-        storage.read_write().remote_commit_prepare(
-            &volume.vid,
-            &volume.local,
-            &volume.remote,
-            pending.clone(),
-        )?;
-        assert_eq!(storage.synced_batches.load(Relaxed), before + 1);
-        assert_eq!(
-            storage.read().volume(&volume.vid)?.pending_commit,
-            Some(pending)
-        );
-        Ok(())
-    }
-
-    /// A push left pending by a pre-Merkle writer, whose commit landed, is
-    /// refused after an upgrade with an error that says so. A different
-    /// legacy commit at that LSN is still divergence.
-    #[test]
-    fn legacy_pending_push_after_upgrade() -> Result<(), FjallStorageErr> {
-        use crate::core::pageset::PageSet;
-        // (landed commit has pages, same hash as the pending record, pending
-        // record written by a Merkle writer, expected LegacyPendingCommit)
-        let cases = [
-            (true, true, false, true),
-            (false, true, false, true),
-            // Another writer's commit at that LSN.
-            (true, false, false, false),
-            // A Merkle writer's own commit, stripped of its binding.
-            (true, true, true, false),
-        ];
-        for (with_pages, same_hash, merkle, legacy) in cases {
-            let storage = FjallStorage::open_temporary()?;
-            let log = LogId::random();
-            let volume = storage
-                .read_write()
-                .volume_open(None, None, Some(log.clone()))?;
-            let snapshot = storage.read().snapshot(&volume.vid)?;
-            let pages = BTreeMap::from([(PageIdx::FIRST, Page::test_filled(1))]);
-            storage
-                .read_write()
-                .commit(&volume.vid, snapshot, PageCount::new(1), pages)?;
-            // A legacy hash: any value, since this build cannot recompute it.
-            let pending_hash = CommitHash::testonly_random();
-            let mut batch = storage.batch();
-            batch.write_volume(
-                storage
-                    .read()
-                    .volume(&volume.vid)?
-                    .with_pending_commit(Some(PendingCommit {
-                        local: LSN::FIRST,
-                        commit: LSN::FIRST,
-                        commit_hash: pending_hash.clone(),
-                        merkle,
-                    })),
-            );
-            batch.commit()?;
-
-            let landed_hash = if same_hash {
-                pending_hash
-            } else {
-                CommitHash::testonly_random()
-            };
-            let mut landed = Commit::new(log.clone(), LSN::FIRST, PageCount::new(1))
-                .with_commit_hash(Some(landed_hash));
-            if with_pages {
-                let pageset = PageSet::from(Splinter::from_iter([1u32]));
-                landed =
-                    landed.with_segment_idx(Some(SegmentIdx::new(SegmentId::random(), pageset)));
-            }
-            assert!(landed.leaf_hashes.is_empty() && !landed.leaf_hashes_required);
-            storage
-                .read_write()
-                .store_fetched_commits(&log, vec![landed], None)?;
-
-            let result = storage.read_write().recover_pending_commit(&volume.vid);
-            if legacy {
-                assert!(
-                    matches!(
-                        &result,
-                        Err(FjallStorageErr::LogicalErr(LogicalErr::LegacyPendingCommit {
-                            vid, commit
-                        })) if vid == &volume.vid && commit.lsn == LSN::FIRST
-                    ),
-                    "{result:?}"
-                );
-            } else {
-                assert!(
-                    matches!(
-                        &result,
-                        Err(FjallStorageErr::LogicalErr(LogicalErr::VolumeDiverged(_)))
-                    ),
-                    "{result:?}"
-                );
-            }
-            // Either way the volume is not completed onto the legacy commit.
-            let after = storage.read().volume(&volume.vid)?;
-            assert_eq!(after.sync, None);
         }
         Ok(())
     }

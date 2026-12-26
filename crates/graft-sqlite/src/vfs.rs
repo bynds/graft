@@ -109,13 +109,15 @@ impl ErrCtx {
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeBusy(_)
                 | LogicalErr::PushPending { .. }
+                | LogicalErr::PlanStale { .. }
                 | LogicalErr::LogInUse { .. }
                 | LogicalErr::StoreContention { .. } => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. }
-                | LogicalErr::LogRoleConflict { .. } => SQLITE_INTERNAL,
+                | LogicalErr::LogRoleConflict { .. }
+                | LogicalErr::PendingSuperseded { .. } => SQLITE_INTERNAL,
                 // The configuration or the state of the log forbids it.
                 LogicalErr::SignerNotAuthorised { .. }
                 | LogicalErr::LogRetired { .. }

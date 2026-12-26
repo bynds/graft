@@ -5,16 +5,20 @@ use crate::core::{
     commit::{Commit, LEAF_HASH_ENTRY_SIZE, SegmentIdx},
     logref::LogRef,
     lsn::{LSN, LSNRangeExt},
+    page::Page,
 };
 use bilrost::Message;
 use bytes::Bytes;
 use splinter_rs::{Optimizable, PartitionRead, Splinter};
 use thin_vec::thin_vec;
+use tokio::sync::OwnedMutexGuard;
 use tryiter::TryIteratorExt;
 
 use crate::{
     GraftErr, LogicalErr,
-    local::fjall_storage::{FjallStorage, ReadGuard},
+    local::fjall_storage::{
+        FjallStorage, FjallStorageErr, PreparedPush, PushPlan, ReadGuard, Settled,
+    },
     remote::{RemoteErr, segment::SegmentBuilder},
     rt::{
         action::{Action, FetchLog},
@@ -22,10 +26,34 @@ use crate::{
         ctx::RtCtx,
     },
     snapshot::Snapshot,
-    volume::PendingCommit,
 };
 
+/// How often one batch of a push is planned again because the store changed
+/// before it was recorded. After that the push fails with `PlanStale`.
+const MAX_REPLANS: usize = 3;
+
+/// How often settling a pending push fetches the log and sends the commit
+/// again after the store refused to create it, although a fetch had found
+/// nothing at its LSN.
+const MAX_RESENDS: usize = 3;
+
+/// The sync lock of a volume. Every write that may outlive a cancelled push
+/// keeps a share of it.
+pub(crate) type SyncGuard = Arc<OwnedMutexGuard<()>>;
+
 /// Commits a Volume's local changes into its remote.
+///
+/// The local commits are pushed in batches (see `batch_end`), each as one
+/// remote commit, which goes through these steps:
+///
+/// 1. Plan and build it. Nothing is written.
+/// 2. Record it, encoded, in the local store: `prepare_push`.
+/// 3. Upload the segment, and record that: `mark_segment_stored`.
+/// 4. Send the recorded bytes: `put_commit`.
+/// 5. Move the volume's sync point: `complete_push`.
+///
+/// A push that stops after step 2 leaves its record, and the next push or
+/// pull of the volume starts with `resolve_pending`.
 #[derive(Debug)]
 pub struct RemoteCommit {
     pub vid: VolumeId,
@@ -37,7 +65,7 @@ impl Action for RemoteCommit {
         // every batch, so no pull or delete interleaves with this push.
         let sync_lock = ctx.storage.volume_sync_lock(&self.vid);
         let sync_guard = sync_lock.lock_owned().await;
-        self.run_locked(ctx, sync_guard).await
+        self.run_locked(ctx, Arc::new(sync_guard)).await
     }
 }
 
@@ -46,31 +74,29 @@ impl RemoteCommit {
     /// `sync_guard` keeps held until the push returns.
     ///
     /// If this future is dropped (the runtime shuts down) while a commit is
-    /// being published on a blocking thread, that thread keeps a share of
-    /// the guard until it finishes, so no pull or delete acts on the volume
-    /// while the commit may still appear.
+    /// being recorded or published on a blocking thread, that thread keeps a
+    /// share of the guard until it finishes, so no pull or delete acts on the
+    /// volume while the commit may still appear.
     pub(crate) async fn run_locked(
         self,
         ctx: &RtCtx,
-        sync_guard: tokio::sync::OwnedMutexGuard<()>,
+        sync_guard: SyncGuard,
     ) -> Result<(), GraftErr> {
-        let storage = &ctx.storage;
-        let sync_guard = Arc::new(sync_guard);
         // Only unsigned commits are written, and only to unsigned logs. The
         // anchor of the log cannot be pinned while the sync lock is held.
         {
-            let reader = storage.read();
+            let reader = ctx.storage.read();
             reader.check_unsigned_push(&reader.volume(&self.vid)?.remote)?;
         }
-        // first, check if we need to recover from a pending commit
-        // we do this *before* plan since this may modify storage
-        attempt_recovery(ctx, &self.vid).await?;
+        // An interrupted push comes first: it may have pushed some of what
+        // would be planned now.
+        resolve_pending(ctx, &self.vid, &sync_guard).await?;
 
         // The push covers the local head as it is now. Local writes do not
         // take the sync lock, so they can continue meanwhile; they wait for
         // the next push rather than extend this one indefinitely.
         let target = {
-            let reader = storage.read();
+            let reader = ctx.storage.read();
             let local = reader.volume(&self.vid)?.local;
             reader.latest_lsn(&local)?
         };
@@ -78,91 +104,71 @@ impl RemoteCommit {
             // nothing to push
             return Ok(());
         };
-
-        // A push may need several remote commits (see `plan_commit`). Each
-        // iteration starts again from storage: recover any pending commit,
-        // plan the next batch, push it.
+        // Each batch is planned from what the store holds then.
         loop {
-            attempt_recovery(ctx, &self.vid).await?;
-
-            let Some(plan) = plan_commit(storage, &self.vid, Some(target))? else {
-                // nothing to commit
+            let before = ctx.storage.read().volume(&self.vid)?.sync;
+            if !self.push_batch(ctx, target, &sync_guard).await? {
                 return Ok(());
-            };
-            let pushed_through = *plan.lsns.end();
-
-            self.push_batch(ctx, plan, &sync_guard).await?;
-
-            // Continue only if this batch landed. A push that ended in a
-            // recovery which found the LSN empty and dropped the pending
-            // commit made no progress: the remote refused the write but holds
-            // nothing there. Report it as a retryable conflict, as a stale
-            // plan is, rather than retry it here or report success.
-            let watermark = storage.read().volume(&self.vid)?.local_watermark();
-            if watermark != Some(pushed_through) {
+            }
+            // Continue only if the volume moved. Every batch that does not
+            // fail moves it. If one did not, repeating it could go on for
+            // ever; report a conflict that the caller can retry.
+            if ctx.storage.read().volume(&self.vid)?.sync == before {
                 return Err(LogicalErr::VolumeConcurrentWrite(self.vid.clone()).into());
             }
         }
     }
 
-    /// Builds, uploads and commits one planned batch of local commits.
+    /// Pushes the next batch of local commits up to `through`. Returns false
+    /// if there is nothing left to push.
     async fn push_batch(
         &self,
         ctx: &RtCtx,
-        plan: CommitPlan,
-        sync_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
-    ) -> Result<(), GraftErr> {
+        through: LSN,
+        sync_guard: &SyncGuard,
+    ) -> Result<bool, GraftErr> {
         let (storage, remote) = (&ctx.storage, &ctx.remote);
-        tracing::debug!(?plan, "RemoteCommit plan");
 
-        // Build the segment and the exact commit that will be published. The
-        // commit's size is checked there, before anything is uploaded.
-        let (commit, segment_chunks) = {
-            let plan = plan.clone();
-            let storage = storage.clone();
-            let limits = SizeLimits {
-                segment: remote.segment_size_limit(),
-                commit: remote.commit_size_limit(),
-            };
-            run_blocking(move || build_segment(storage, plan, limits)).await?
+        let Some((prepared, segment_chunks)) = self.prepare_batch(ctx, through, sync_guard).await?
+        else {
+            return Ok(false);
         };
-        let commit_hash = commit
-            .commit_hash()
-            .cloned()
-            .expect("BUG: a built commit has a hash");
 
-        if let Some(segment_idx) = commit.segment_idx() {
-            remote
-                .put_segment(segment_idx.sid(), segment_chunks)
-                .await?;
+        if let Some(segment_idx) = prepared.commit.commit().segment_idx() {
+            #[cfg(feature = "precept")]
+            precept::sometimes_fault!(
+                "RemoteCommit: before segment upload",
+                crate::fault::fault_crash(),
+                { "vid": self.vid }
+            );
+
+            let sid = segment_idx.sid();
+            if let Err(err) = remote.put_segment(sid, segment_chunks).await {
+                // The commit was never sent, so the push can be given up.
+                if let Err(drop_err) = storage.read_write().drop_unsent_push(&self.vid) {
+                    tracing::warn!(?drop_err, "failed to drop the record of a failed push");
+                }
+                return Err(err.into());
+            }
             tracing::debug!(
-                sid = %segment_idx.sid(),
+                %sid,
                 pages = %segment_idx.page_count(),
                 "RemoteCommit: uploaded segment to the remote"
             );
+
+            #[cfg(feature = "precept")]
+            precept::sometimes_fault!(
+                "RemoteCommit: before segment recorded",
+                crate::fault::fault_crash(),
+                { "vid": self.vid }
+            );
+
+            let (vid, attempt) = (self.vid.clone(), prepared.attempt.clone());
+            with_store(ctx, sync_guard, move |storage| {
+                storage.read_write().mark_segment_stored(&vid, &attempt)
+            })
+            .await?;
         }
-
-        #[cfg(feature = "precept")]
-        precept::sometimes_fault!(
-            "RemoteCommit: before prepare",
-            crate::fault::fault_crash(),
-            { "vid": self.vid }
-        );
-
-        // make final preparations before pushing to the remote.
-        // these preparations include checking preconditions and setting
-        // pending_commit on the Volume
-        storage.read_write().remote_commit_prepare(
-            &self.vid,
-            &plan.local,
-            plan.commit_ref.log(),
-            PendingCommit {
-                local: *plan.lsns.end(),
-                commit: plan.commit_ref.lsn,
-                commit_hash,
-                merkle: true,
-            },
-        )?;
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
@@ -171,62 +177,237 @@ impl RemoteCommit {
             { "vid": self.vid }
         );
 
-        // issue the remote commit! The publication holds the sync lock
-        // until it finishes, even if this push is cancelled meanwhile.
-        let result = remote
-            .put_commit_holding(&commit, sync_guard.clone())
+        let sent = send_commit(ctx, &self.vid, &prepared, sync_guard).await;
+        match sent {
+            Ok(()) => Ok(true),
+            Err(GraftErr::Remote(err)) if err.precondition_failed() => {
+                tracing::debug!(?err, "RemoteCommit: the LSN is taken");
+                // By this push, if the answer to an earlier request was lost,
+                // or by another writer. In the first case the push completes
+                // here, in the second this fails.
+                resolve_pending(ctx, &self.vid, sync_guard).await?;
+                Ok(true)
+            }
+            // The commit may have been created or may still be. The record
+            // stays for the next push or pull to settle.
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Plans, builds and records the next batch, up to `through`. Returns the
+    /// recorded push and the chunks of its segment, or `None` if nothing is
+    /// left to push. Nothing is uploaded, and on error nothing is stored.
+    async fn prepare_batch(
+        &self,
+        ctx: &RtCtx,
+        through: LSN,
+        sync_guard: &SyncGuard,
+    ) -> Result<Option<(PreparedPush, Vec<Bytes>)>, GraftErr> {
+        let limits = SizeLimits {
+            segment: ctx.remote.segment_size_limit(),
+            commit: ctx.remote.commit_size_limit(),
+        };
+        let mut replans = 0;
+        loop {
+            // Whether the log may be written to matters only if there is
+            // something to write. It is asked again for every plan.
+            let Some(log) = unpushed_to(&ctx.storage, &self.vid, through)? else {
+                return Ok(None);
+            };
+            ensure_writable(ctx, &log).await?;
+            check_serve_for_push(ctx, &log)?;
+
+            let Some(plan) = plan_commit(&ctx.storage, &self.vid, Some(through))? else {
+                return Ok(None);
+            };
+            tracing::debug!(?plan, "RemoteCommit plan");
+
+            // Build the segment and the exact commit that will be published.
+            // The commit's size is checked there.
+            let (storage, build_plan) = (ctx.storage.clone(), plan.clone());
+            let built = run_blocking(move || build_segment(storage, build_plan, limits)).await?;
+
+            #[cfg(test)]
+            ctx.storage.run_before_prepare_for_test();
+
+            #[cfg(feature = "precept")]
+            precept::sometimes_fault!(
+                "RemoteCommit: before prepare",
+                crate::fault::fault_crash(),
+                { "vid": self.vid }
+            );
+
+            let BuiltSegment { commit, bytes, chunks, pages } = built;
+            let prepared = with_store(ctx, sync_guard, move |storage| {
+                storage.prepare_push(&plan, commit, bytes, pages)
+            })
             .await;
-
-        #[cfg(feature = "precept")]
-        precept::sometimes_fault!(
-            "RemoteCommit: after commit",
-            crate::fault::fault_crash(),
-            { "vid": self.vid }
-        );
-
-        match result {
-            Ok(()) => {
-                tracing::debug!(
-                    log = %commit.log,
-                    lsn = %commit.lsn,
-                    page_count = %commit.page_count,
-                    commit_hash = ?commit.commit_hash,
-                    "successfully pushed commit to the remote"
-                );
-
-                storage
-                    .read_write()
-                    .remote_commit_success(&self.vid, commit)?;
-
-                Ok(())
-            }
-            Err(err) if err.precondition_failed() => {
-                tracing::debug!(
-                    ?err,
-                    "RemoteCommit: precondition failed, attempting recovery"
-                );
-                // The commit already exists on the remote. This could be because:
-                // 1. Someone (including us) pushed the same commit (idempotency)
-                // 2. Someone (including us) pushed a DIFFERENT commit (divergence)
-                attempt_recovery(ctx, &self.vid).await
-            }
-            Err(err) => {
-                // if any other error occurs, we leave the pending_commit in place and fail the job.
-                // this allows the `recover_pending_commit` job to run at a later
-                // point which will attempt to figure out if the commit was
-                // successful on the remote or not
-                Err(err.into())
+            match prepared {
+                Ok(prepared) => return Ok(Some((prepared, chunks))),
+                Err(GraftErr::Logical(LogicalErr::PlanStale { .. })) if replans < MAX_REPLANS => {
+                    replans += 1;
+                    tracing::debug!(vid = ?self.vid, replans, "the plan of a push is stale");
+                }
+                Err(err) => return Err(err),
             }
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct CommitPlan {
-    local: LogId,
-    lsns: RangeInclusive<LSN>,
-    commit_ref: LogRef,
-    page_count: PageCount,
+/// Runs a synced write to the store without holding up other tasks. If the
+/// caller is cancelled the write still finishes, and the volume's sync lock is
+/// held until it has.
+async fn with_store<T: Send + 'static>(
+    ctx: &RtCtx,
+    sync_guard: &SyncGuard,
+    write: impl FnOnce(&FjallStorage) -> Result<T, FjallStorageErr> + Send + 'static,
+) -> Result<T, GraftErr> {
+    let (storage, sync_guard) = (ctx.storage.clone(), sync_guard.clone());
+    run_blocking(move || {
+        let result = write(&storage);
+        drop(sync_guard);
+        result
+    })
+    .await
+    .map_err(GraftErr::from)
+}
+
+/// Sends the recorded commit of a push and, if the remote created it,
+/// completes the push. The request holds the sync lock until it finishes,
+/// even if this future is dropped meanwhile.
+async fn send_commit(
+    ctx: &RtCtx,
+    vid: &VolumeId,
+    push: &PreparedPush,
+    sync_guard: &SyncGuard,
+) -> Result<(), GraftErr> {
+    let result = ctx
+        .remote
+        .put_commit_holding(&push.commit, sync_guard.clone())
+        .await;
+
+    #[cfg(feature = "precept")]
+    precept::sometimes_fault!(
+        "RemoteCommit: after commit",
+        crate::fault::fault_crash(),
+        { "vid": vid }
+    );
+
+    result?;
+    let commit = push.commit.commit().clone();
+    tracing::debug!(
+        log = %commit.log,
+        lsn = %commit.lsn,
+        page_count = %commit.page_count,
+        commit_hash = ?commit.commit_hash,
+        "successfully pushed commit to the remote"
+    );
+    ctx.storage
+        .read_write()
+        .complete_push(vid, &push.attempt, commit)?;
+    Ok(())
+}
+
+/// Settles what an interrupted push of the volume left behind. The caller
+/// holds the volume's sync lock. Does nothing if no push is pending.
+///
+/// After `Ok` no push is pending: it is completed, or was dropped because its
+/// commit was never sent. `VolumeDiverged` means that another commit took its
+/// place; the record is dropped. After any other error the record remains,
+/// because the commit may still arrive.
+///
+/// That the remote has no commit at the LSN proves nothing, for the same
+/// reason. The recorded bytes are then sent again. Whichever request arrives
+/// first, the LSN ends up with this commit or with another writer's, never
+/// with a second version of this one.
+pub(crate) async fn resolve_pending(
+    ctx: &RtCtx,
+    vid: &VolumeId,
+    sync_guard: &SyncGuard,
+) -> Result<(), GraftErr> {
+    let storage = &ctx.storage;
+
+    #[cfg(feature = "precept")]
+    precept::sometimes_fault!(
+        "RemoteCommit: attempting recovery",
+        crate::fault::fault_crash(),
+        { "vid": vid }
+    );
+
+    let mut resends = 0;
+    loop {
+        // Needs no request if nothing is pending or nothing was sent.
+        if storage.read().volume(vid)?.pending_commit.is_none()
+            || storage.read_write().drop_unsent_push(vid)?
+        {
+            return Ok(());
+        }
+        let log = storage.read().volume(vid)?.remote;
+        if let Err(err) = fetch_whole_log(ctx, log).await {
+            return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
+        }
+        let settled = storage.read_write().settle_pending_push(vid)?;
+        let Settled::Resend(push) = settled else {
+            return Ok(());
+        };
+        match send_commit(ctx, vid, &push, sync_guard).await {
+            Err(GraftErr::Remote(err)) if err.precondition_failed() => {
+                // Taken since the fetch, perhaps by an earlier request. Or the
+                // store refuses the write but holds nothing there, for now or
+                // for good. That is a conflict the caller can retry.
+                if resends == MAX_RESENDS {
+                    tracing::warn!(%err, "the remote neither holds the commit nor accepts it");
+                    return Err(LogicalErr::VolumeConcurrentWrite(vid.clone()).into());
+                }
+                resends += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Fetches everything the remote has of `log`, under the runtime's policy.
+pub(crate) async fn fetch_whole_log(ctx: &RtCtx, log: LogId) -> Result<(), GraftErr> {
+    FetchLog {
+        log,
+        max_lsn: None,
+        leaf_hash_min_lsn: ctx.config.require_leaf_hashes.then_some(LSN::FIRST),
+    }
+    .run(ctx)
+    .await
+}
+
+/// The remote log of the volume, if the volume has local commits up to
+/// `through` that are not pushed.
+fn unpushed_to(
+    storage: &FjallStorage,
+    vid: &VolumeId,
+    through: LSN,
+) -> Result<Option<LogId>, GraftErr> {
+    let volume = storage.read().volume(vid)?;
+    let unpushed = volume.local_changes(Some(through)).is_some();
+    Ok(unpushed.then_some(volume.remote))
+}
+
+/// Fails unless this client may write an unsigned commit to `log`, judging by
+/// what it has stored, not by what the last fetch returned. `prepare_push`
+/// asks again in its transaction.
+async fn ensure_writable(ctx: &RtCtx, log: &LogId) -> Result<(), GraftErr> {
+    let fence = ctx.storage.read().log_write_fence(log)?;
+    match fence.check_unsigned(log) {
+        Err(LogicalErr::AnchorPending { .. }) => {}
+        result => return Ok(result?),
+    }
+    // What the log is missing may be there by now.
+    fetch_whole_log(ctx, log.clone()).await?;
+    let fence = ctx.storage.read().log_write_fence(log)?;
+    Ok(fence.check_unsigned(log)?)
+}
+
+/// Where a push asks whether what is stored of `log` may be used at all,
+/// before it plans on top of it. Nothing restricts that yet.
+fn check_serve_for_push(_ctx: &RtCtx, _log: &LogId) -> Result<(), GraftErr> {
+    Ok(())
 }
 
 /// Plans the next remote commit: the local commits after the sync point, up
@@ -236,7 +417,7 @@ fn plan_commit(
     storage: &FjallStorage,
     vid: &VolumeId,
     through: Option<LSN>,
-) -> Result<Option<CommitPlan>, GraftErr> {
+) -> Result<Option<PushPlan>, GraftErr> {
     let reader = storage.read();
     let volume = reader.volume(vid)?;
 
@@ -250,9 +431,10 @@ fn plan_commit(
         return Ok(None);
     };
     let latest_local = through.map_or(latest_local, |through| latest_local.min(through));
-    let latest_remote = reader.latest_lsn(&volume.remote)?;
+    let head = reader.log_head(&volume.remote)?;
+    let latest_remote = head.as_ref().map(|(lsn, _)| *lsn);
 
-    let (local_lsns, commit_lsn) = match volume.sync() {
+    let local_lsns = match volume.sync() {
         None => {
             // this is the first time we are pushing this volume to the remote.
             // Another volume may have fetched this log since this one opened, in
@@ -260,9 +442,9 @@ fn plan_commit(
             if latest_remote.is_some() {
                 return Err(LogicalErr::VolumeDiverged(volume.vid).into());
             }
-            (LSN::FIRST..=latest_local, LSN::FIRST)
+            LSN::FIRST..=latest_local
         }
-        Some(sync) => {
+        Some(_) => {
             // calculate which LSNs we need to sync
             let Some(local_lsns) = volume.local_changes(Some(latest_local)) else {
                 // nothing to push
@@ -276,7 +458,7 @@ fn plan_commit(
                 tracing::debug!(%status, "volume {} has diverged", volume.local);
                 return Err(LogicalErr::VolumeDiverged(volume.vid).into());
             }
-            (local_lsns, sync.remote.next())
+            local_lsns
         }
     };
 
@@ -285,11 +467,15 @@ fn plan_commit(
         .page_count(&volume.local, end)?
         .expect("BUG: no page count for commit");
 
-    Ok(Some(CommitPlan {
-        local: volume.local.clone(),
+    Ok(Some(PushPlan {
+        fence: reader.log_write_fence(&volume.remote)?,
+        vid: volume.vid,
+        local: volume.local,
+        remote: volume.remote,
+        sync: volume.sync,
         lsns: *local_lsns.start()..=end,
-        commit_ref: LogRef::new(volume.remote, commit_lsn),
         page_count,
+        head,
     }))
 }
 
@@ -331,25 +517,39 @@ struct SizeLimits {
     commit: u64,
 }
 
+/// A planned batch, ready to be recorded and uploaded.
+#[derive(Debug)]
+struct BuiltSegment {
+    commit: Commit,
+    /// The encoding of `commit`. It is encoded once; this is what is recorded
+    /// and sent.
+    bytes: Bytes,
+    /// The segment object.
+    chunks: Vec<Bytes>,
+    /// The segment's pages, for the page cache.
+    pages: Vec<(PageIdx, Page)>,
+}
+
 /// Builds the segment for a planned batch and the exact commit that will be
-/// published for it, returning the commit and the segment's chunks.
+/// published for it. Writes nothing, neither to the remote nor to the store.
 ///
-/// Both size limits are checked before anything is uploaded or cached: the
+/// Both size limits are checked here, before anything is uploaded: the
 /// commit first against a lower bound from its page count, before any page
 /// is loaded, then against its exact encoded length.
 fn build_segment(
     storage: Arc<FjallStorage>,
-    plan: CommitPlan,
+    plan: PushPlan,
     limits: SizeLimits,
-) -> Result<(Commit, Vec<Bytes>), GraftErr> {
+) -> Result<BuiltSegment, GraftErr> {
     let reader = storage.read();
+    let commit_ref = plan.commit_ref();
 
     // built a snapshot which only matches the LSNs we want to
     // include in the segment
     let snapshot = Snapshot::new(plan.local.clone(), plan.lsns.clone(), plan.page_count);
     let page_count = plan.page_count;
     let too_large = || RemoteErr::CommitTooLarge {
-        commit: plan.commit_ref.clone(),
+        commit: commit_ref.clone(),
         limit: limits.commit,
     };
 
@@ -430,15 +630,12 @@ fn build_segment(
     );
 
     let mut segment_builder = SegmentBuilder::new();
-    let mut commithash_builder = CommitHashBuilder::new(
-        plan.commit_ref.log().clone(),
-        plan.commit_ref.lsn(),
-        plan.page_count,
-    );
+    let mut commithash_builder =
+        CommitHashBuilder::new(commit_ref.log().clone(), commit_ref.lsn(), plan.page_count);
 
     let sid = SegmentId::random();
 
-    let mut batch = storage.batch();
+    let mut cache = Vec::with_capacity(pages.len());
     for (pageidx, page) in pages {
         commithash_builder.write_page(pageidx, &page);
         segment_builder.write(pageidx, &page);
@@ -450,10 +647,7 @@ fn build_segment(
             { "sid": sid }
         );
 
-        // we immediately cache the new segment's pages into storage, as new
-        // Snapshots will read from the new commits rather than the local
-        // commits.
-        batch.write_page(sid.clone(), pageidx, page);
+        cache.push((pageidx, page));
     }
 
     // Every page is within the plan's page count (truncated above), so this
@@ -461,11 +655,9 @@ fn build_segment(
     // every reader would reject.
     let (commit_hash, leaf_hashes) = commithash_builder
         .build_with_leaf_hashes()
-        .map_err(|_| LogicalErr::InvalidMerkleCommit { commit: plan.commit_ref.clone() })?;
+        .map_err(|_| LogicalErr::InvalidMerkleCommit { commit: commit_ref.clone() })?;
     let (frames, chunks) = segment_builder.finish();
 
-    // Refuse an oversized segment before caching its pages, so a push that
-    // can never succeed does not leave a copy behind on every attempt.
     let size = chunks
         .iter()
         .fold(0u64, |n, chunk| n.saturating_add(chunk.len() as u64));
@@ -480,65 +672,24 @@ fn build_segment(
         .then(|| SegmentIdx::new(sid, pageset.into()).with_frames(frames));
     // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
     let checkpoints = if segment_pages == plan.page_count {
-        thin_vec![plan.commit_ref.lsn]
+        thin_vec![commit_ref.lsn]
     } else {
         thin_vec![]
     };
-    let commit = Commit::new(
-        plan.commit_ref.log().clone(),
-        plan.commit_ref.lsn(),
-        plan.page_count,
-    )
-    .with_commit_hash(Some(commit_hash))
-    .with_segment_idx(segment_idx)
-    .with_checkpoints(checkpoints)
-    .with_leaf_hashes(leaf_hashes)
-    .with_leaf_hashes_required(true);
+    let commit = Commit::new(commit_ref.log().clone(), commit_ref.lsn(), plan.page_count)
+        .with_commit_hash(Some(commit_hash))
+        .with_segment_idx(segment_idx)
+        .with_checkpoints(checkpoints)
+        .with_leaf_hashes(leaf_hashes)
+        .with_leaf_hashes_required(true);
 
-    // The exact size of the object `put_commit` will write.
-    if commit.encoded_len() as u64 > limits.commit {
+    // The object `put_commit` will write.
+    let bytes = commit.encode_to_bytes();
+    if bytes.len() as u64 > limits.commit {
         return Err(too_large().into());
     }
 
-    batch.commit()?;
-
-    Ok((commit, chunks))
-}
-
-/// Attempts to recover from a remote commit conflict by checking the remote
-/// for the commit we tried to push.
-async fn attempt_recovery(ctx: &RtCtx, vid: &VolumeId) -> Result<(), GraftErr> {
-    let storage = &ctx.storage;
-    let reader = storage.read();
-    let volume = reader.volume(vid)?;
-
-    #[cfg(feature = "precept")]
-    precept::sometimes_fault!(
-        "RemoteCommit: attempting recovery",
-        crate::fault::fault_crash(),
-        { "vid": vid }
-    );
-
-    if volume.pending_commit.is_some() {
-        // If we have a pending commit, we need to fetch the remote log to see
-        // if our pending commit already landed.
-        let fetched = FetchLog {
-            log: volume.remote.clone(),
-            max_lsn: None,
-            leaf_hash_min_lsn: ctx.config.require_leaf_hashes.then_some(LSN::FIRST),
-        }
-        .run(ctx)
-        .await;
-        if let Err(err) = fetched {
-            return Err(RemoteCommit::diagnose_failed_recovery_fetch(ctx, vid, err).await);
-        }
-
-        storage.read_write().recover_pending_commit(vid)?;
-        Ok(())
-    } else {
-        // recovery not needed
-        Ok(())
-    }
+    Ok(BuiltSegment { commit, bytes, chunks, pages: cache })
 }
 
 /// Explains a fetch that failed while a pending commit awaits recovery.
@@ -550,36 +701,34 @@ async fn attempt_recovery(ctx: &RtCtx, vid: &VolumeId) -> Result<(), GraftErr> {
 /// push, the pending commit is dropped and `LegacyPendingCommit` returned,
 /// as recovery would after a permissive fetch. The commit is never stored.
 /// Any other case returns `err` unchanged.
-impl RemoteCommit {
-    pub(crate) async fn diagnose_failed_recovery_fetch(
-        ctx: &RtCtx,
-        vid: &VolumeId,
-        err: GraftErr,
-    ) -> GraftErr {
-        let Ok(volume) = ctx.storage.read().volume(vid) else {
-            return err;
-        };
-        let Some(pending) = volume.pending_commit.filter(|pending| !pending.merkle) else {
-            return err;
-        };
-        match ctx.remote.get_commit(&volume.remote, pending.commit).await {
-            Ok(Some(landed)) => match ctx
-                .storage
-                .read_write()
-                .refuse_landed_legacy_pending(vid, &landed)
-            {
-                Ok(()) => err,
-                Err(diagnosis) => diagnosis.into(),
-            },
-            _ => err,
-        }
+async fn diagnose_failed_recovery_fetch(ctx: &RtCtx, vid: &VolumeId, err: GraftErr) -> GraftErr {
+    let Ok(volume) = ctx.storage.read().volume(vid) else {
+        return err;
+    };
+    let Some(pending) = volume.pending_commit.filter(|pending| !pending.merkle) else {
+        return err;
+    };
+    match ctx.remote.get_commit(&volume.remote, pending.commit).await {
+        Ok(Some(landed)) => match ctx
+            .storage
+            .read_write()
+            .refuse_landed_legacy_pending(vid, &landed)
+        {
+            Ok(()) => err,
+            Err(diagnosis) => diagnosis.into(),
+        },
+        _ => err,
     }
 }
+
+// Uses the native S3 service and threads.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod push_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{core::page::Page, remote::Remote};
+    use crate::remote::Remote;
 
     /// A segment over the remote's size limit is refused before any of its
     /// pages are cached under the new segment ID.
@@ -887,6 +1036,8 @@ mod tests {
                         commit: LSN::FIRST,
                         commit_hash: hash.clone(),
                         merkle: false,
+                        attempt: Bytes::new(),
+                        stage: PendingCommit::STAGE_LEGACY,
                     })),
             );
             batch.commit().unwrap();

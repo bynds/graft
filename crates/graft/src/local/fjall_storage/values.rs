@@ -92,6 +92,25 @@ pub(crate) struct PageLeaf {
 
 impl_fjallrepr_for_bilrost!(Volume, Commit, PageLeaf);
 
+impl FjallReprRef for Bytes {
+    #[inline]
+    fn as_slice(&self) -> impl AsRef<[u8]> {
+        self
+    }
+
+    #[inline]
+    fn into_slice(self) -> fjall::Slice {
+        self.into()
+    }
+}
+
+impl FjallRepr for Bytes {
+    #[inline]
+    fn try_from_slice(slice: fjall::Slice) -> Result<Self, DecodeErr> {
+        Ok(slice.into())
+    }
+}
+
 impl FjallReprRef for () {
     #[inline]
     fn as_slice(&self) -> impl AsRef<[u8]> {

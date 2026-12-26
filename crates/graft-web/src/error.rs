@@ -109,6 +109,7 @@ fn logical_code(err: &LogicalErr) -> Code {
         LogicalErr::VolumeConcurrentWrite(_)
         | LogicalErr::VolumeBusy(_)
         | LogicalErr::PushPending { .. }
+        | LogicalErr::PlanStale { .. }
         | LogicalErr::LogInUse { .. }
         | LogicalErr::StoreContention { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
