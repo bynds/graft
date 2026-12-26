@@ -1,6 +1,6 @@
-use std::{fmt::Debug, sync::Arc};
+use std::fmt::Debug;
 
-use crate::{GraftErr, local::fjall_storage::FjallStorage, remote::Remote};
+use crate::{GraftErr, rt::ctx::RtCtx};
 
 macro_rules! action {
     ($mod:tt, $action:ident) => {
@@ -17,12 +17,8 @@ action!(remote_commit, RemoteCommit);
 pub type Result<T> = std::result::Result<T, GraftErr>;
 
 /// A one-off async action.
-pub trait Action: Debug {
+pub trait Action: Debug + Send {
     /// Run the action. The future is `Send` so a synchronous caller can run
     /// it on Graft's runtime from another thread.
-    fn run(
-        self,
-        storage: Arc<FjallStorage>,
-        remote: Arc<Remote>,
-    ) -> impl Future<Output = Result<()>> + Send;
+    fn run(self, ctx: &RtCtx) -> impl Future<Output = Result<()>> + Send;
 }
