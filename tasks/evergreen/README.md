@@ -14,7 +14,8 @@ merged, however small the version step: a compromised release usually looks
 like an ordinary patch release.
 
 Merging is always done by GitHub's auto-merge, once the required check of
-`main`, **CI result**, has passed. `ci-retry.yml` runs jobs again that failed
+`main`, **CI result**, has passed. That includes a build of the documentation
+site when a change touches `docs/`. `ci-retry.yml` runs jobs again that failed
 only because no runner took them, three times. macOS runners are often not
 available here: if a macOS or iOS job still has no runner on the fourth
 attempt, **CI result** passes without it, with a warning on the run, and the
