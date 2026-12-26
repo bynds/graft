@@ -3,16 +3,16 @@
 use crate::{LogicalErr, core::LogId};
 
 use super::{FjallStorageErr, ReadGuard};
+use crate::trust::mode::LogMode;
 
 /// What is known about a log, as far as it matters to a writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "every log is unpinned until modes are stored")
-)]
 pub(crate) enum WriteMode {
     /// Nothing says that the log is signed. It takes unsigned commits.
     Unpinned,
+    /// Nothing says that the log is signed, and this client is set to use
+    /// signed logs only.
+    AnchorRequired,
     /// The log must turn out to be signed, but its first signed commit was
     /// not verified yet.
     Expecting,
@@ -40,6 +40,7 @@ impl LogWriteFence {
         let log = log.clone();
         match &self.mode {
             WriteMode::Unpinned => Ok(()),
+            WriteMode::AnchorRequired => Err(LogicalErr::AnchorRequired { log }),
             WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }),
             WriteMode::Signed => Err(LogicalErr::SignedPushUnsupported { log }),
             WriteMode::Retired { successor } => {
@@ -58,9 +59,17 @@ impl ReadGuard<'_> {
         if let Some(fence) = self.storage.push_test_hooks.fences.lock().get(log) {
             return Ok(fence.clone());
         }
-        // No record says that a log is signed yet, so none can be known to be.
-        let _ = log;
-        Ok(LogWriteFence { mode: WriteMode::Unpinned, generation: 0 })
+        let status = self.log_status(log)?;
+        let mode = match (status.mode, status.retired) {
+            (_, Some(successor)) => WriteMode::Retired { successor },
+            (LogMode::Signed { .. }, None) => WriteMode::Signed,
+            (LogMode::Expecting { .. }, None) => WriteMode::Expecting,
+            (LogMode::Unpinned, None) if self.storage.requires_signed() => {
+                WriteMode::AnchorRequired
+            }
+            (LogMode::Unpinned, None) => WriteMode::Unpinned,
+        };
+        Ok(LogWriteFence { mode, generation: status.generation })
     }
 }
 

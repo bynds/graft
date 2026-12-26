@@ -5,7 +5,7 @@ use rand::{RngExt, SeedableRng, rngs::StdRng, seq::IndexedRandom};
 
 use super::*;
 use crate::{
-    core::{SegmentId, commit::LeafHashIndex},
+    core::{PageCount, SegmentId, commit::LeafHashIndex},
     local::fjall_storage::{
         fjall_repr::{FjallRepr, FjallReprRef},
         log_trust::Serve,
@@ -619,6 +619,109 @@ fn an_anchor_is_not_pinned_while_a_volume_pushes() {
     ));
 }
 
+/// What a push may do follows from the stored record of the log, and its
+/// generation tells a push that the record changed.
+#[test]
+fn the_write_fence_follows_the_stored_mode() {
+    let log = signed_log(1, 1);
+    let id = &log.log;
+    let unsigned = || {
+        let storage = FjallStorage::open_temporary().unwrap();
+        store(&storage, &log, 0..1).unwrap();
+        storage
+    };
+    let expecting = || {
+        let storage = unsigned();
+        pin(&storage, id, anchor(&log)).unwrap();
+        storage
+    };
+    let signed = || {
+        let storage = unsigned();
+        store(&storage, &log, 1..3).unwrap();
+        storage
+    };
+    let check = |storage: &FjallStorage| {
+        let fence = storage.read().log_write_fence(id).unwrap();
+        let stored = storage.read().stored_integrity(id).unwrap();
+        assert_eq!(
+            fence.generation,
+            stored.map_or(0, |record| record.generation)
+        );
+        (fence.check_unsigned(id), fence.generation)
+    };
+
+    let (unknown, _) = check(&FjallStorage::open_temporary().unwrap());
+    unknown.unwrap();
+    let (unpinned, before) = check(&unsigned());
+    unpinned.unwrap();
+    for (name, storage, expected, strict) in [
+        ("expecting", expecting(), "AnchorPending", "AnchorPending"),
+        (
+            "signed",
+            signed(),
+            "SignedPushUnsupported",
+            "SignedPushUnsupported",
+        ),
+        ("unpinned", unsigned(), "", "AnchorRequired"),
+    ] {
+        if !expected.is_empty() {
+            let (result, generation) = check(&storage);
+            assert_same(&result.unwrap_err(), expected, name);
+            assert!(generation > before, "{name}");
+        }
+        storage.require_signed();
+        assert_same(&check(&storage).0.unwrap_err(), strict, name);
+    }
+}
+
+/// A later version may leave a signed commit pending. This one checks the
+/// record in the way of its format, never sends it, and completes the push if
+/// the commit landed.
+#[test]
+fn a_signed_commit_that_was_left_pending_is_not_sent() {
+    let log = signed_log(0, 0);
+    let commit = &log.commits[0];
+    let storage = FjallStorage::open_temporary().unwrap();
+    let volume = storage
+        .read_write()
+        .volume_open(None, None, Some(log.log.clone()))
+        .unwrap();
+    let pending = PendingCommit {
+        local: LSN::FIRST,
+        commit: LSN::FIRST,
+        commit_hash: commit.commit_hash.clone().unwrap(),
+        merkle: true,
+        attempt: vec![1; 16].into(),
+        stage: PendingCommit::STAGE_SEGMENT_STORED,
+    };
+    let pending = volume.with_pending_commit(Some(pending));
+    let vid = &pending.vid;
+    let record = |bytes: Bytes| {
+        storage.ks.pending_push.insert(vid.clone(), bytes).unwrap();
+        let mut batch = storage.batch();
+        batch.write_volume(pending.clone());
+        batch.commit().unwrap();
+    };
+    let settle = || storage.read_write().settle_pending_push(vid);
+
+    // The signature is not looked at here, but the hash is.
+    let mut changed = commit.clone();
+    changed.page_count = PageCount::new(changed.page_count.to_u32() + 1);
+    record(bilrost::Message::encode_to_bytes(&changed));
+    assert_same(&logical(settle()), "VolumeNeedsRecovery", ());
+
+    record(bilrost::Message::encode_to_bytes(commit));
+    assert_same(&logical(settle()), "SignedPushUnsupported", ());
+    assert_eq!(storage.read().volume(vid).unwrap(), pending);
+
+    store(&storage, &log, 0..1).unwrap();
+    settle().unwrap();
+    let volume = storage.read().volume(vid).unwrap();
+    assert_eq!(volume.pending_commit, None);
+    assert_eq!(volume.remote_commit(), Some(LSN::FIRST));
+    check_invariants(&storage, &log.log);
+}
+
 #[test]
 fn a_forgotten_log_leaves_nothing_behind() {
     let storage = FjallStorage::open_temporary().unwrap();
@@ -685,8 +788,9 @@ fn a_retired_log_is_served_and_takes_no_more_commits() {
     );
     reader.check_serve(Serve::Log(&log.log)).unwrap();
     reader.check_fetch(&log.log).unwrap();
+    let fence = reader.log_write_fence(&log.log).unwrap();
     assert_same(
-        &logical(reader.check_unsigned_push(&log.log)),
+        &fence.check_unsigned(&log.log).unwrap_err(),
         "LogRetired",
         (),
     );

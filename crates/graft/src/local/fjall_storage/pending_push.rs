@@ -231,13 +231,6 @@ impl ReadGuard<'_> {
     /// settled. Its commit may still arrive there.
     ///
     /// Ask inside a `ReadWriteGuard`, or a push can be recorded right after.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "for pinning a log, which must not happen meanwhile"
-        )
-    )]
     pub(crate) fn has_pending_push(&self, log: &LogId) -> Result<bool, FjallStorageErr> {
         for volume in self.iter_volumes() {
             let volume = volume?;
@@ -267,7 +260,7 @@ impl ReadGuard<'_> {
         if commit.log != volume.remote
             || commit.lsn != pending.commit
             || commit.commit_hash() != Some(&pending.commit_hash)
-            || commit.verify_leaf_index(Some(commit.lsn)).is_err()
+            || commit.verify_binding(Some(commit.lsn)).is_err()
         {
             return Err(unusable().into());
         }
@@ -384,6 +377,12 @@ impl ReadWriteGuard<'_> {
 
     /// Moves the sync point of `volume` over its pending push and clears the
     /// record. `commit` is stored in the same batch, if given.
+    ///
+    /// `commit` is unsigned, and its log is not known to be signed: a fetch
+    /// stores a genesis only together with every commit before it, so then this
+    /// one would be stored. Once signed commits are pushed, they have to go
+    /// through the verified path of `store_fetched_commits` instead, which also
+    /// moves the trust head of the log with its newest commit.
     fn finish_push(&self, volume: Volume, commit: Option<Commit>) -> Result<(), FjallStorageErr> {
         let pending = volume
             .pending_commit
@@ -445,6 +444,11 @@ impl ReadWriteGuard<'_> {
                 self.read
                     .log_write_fence(&volume.remote)?
                     .check_unsigned(&volume.remote)?;
+                if recorded.commit.is_v2() {
+                    // Recorded by a later version. The fence is not about it.
+                    let log = volume.remote;
+                    return Err(LogicalErr::SignedPushUnsupported { log }.into());
+                }
                 Ok(Settled::Resend(Box::new(PreparedPush {
                     attempt: pending.attempt,
                     commit: recorded,
@@ -483,7 +487,7 @@ impl ReadWriteGuard<'_> {
             // a valid binding is not the commit that was prepared.
             Some(stored)
                 if stored.commit_hash() == Some(&pending.commit_hash)
-                    && stored.verify_leaf_index(Some(stored.lsn)).is_ok() =>
+                    && stored.verify_binding(Some(stored.lsn)).is_ok() =>
             {
                 self.finish_push(volume, None)
             }

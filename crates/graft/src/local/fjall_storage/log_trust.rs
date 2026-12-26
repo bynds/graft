@@ -283,7 +283,6 @@ pub(crate) struct LogStatus {
     /// be added to it then.
     pub retired: Option<LogId>,
     /// See [`LogIntegrity::generation`].
-    #[cfg_attr(not(test), allow(dead_code, reason = "for pushes to compare"))]
     pub generation: u64,
 }
 
@@ -306,7 +305,7 @@ impl FjallStorage {
         self.signed_only.store(true, Ordering::Relaxed);
     }
 
-    fn requires_signed(&self) -> bool {
+    pub(super) fn requires_signed(&self) -> bool {
         self.signed_only.load(Ordering::Relaxed)
     }
 }
@@ -408,20 +407,18 @@ impl ReadGuard<'_> {
             .try_for_each(|range| self.check_serve(Serve::Log(&range.log)))
     }
 
-    /// Whether an unsigned commit may be pushed to the log.
-    pub(crate) fn check_unsigned_push(&self, log: &LogId) -> Result<()> {
-        let status = self.log_status(log)?;
-        let log = log.clone();
-        let refusal = match (status.mode, status.retired) {
-            (_, Some(successor)) => LogicalErr::LogRetired { log, successor },
-            (LogMode::Signed { .. }, None) => LogicalErr::SignedPushUnsupported { log },
-            (LogMode::Expecting { .. }, None) => LogicalErr::AnchorPending { log },
-            (LogMode::Unpinned, None) if self.storage.requires_signed() => {
-                LogicalErr::AnchorRequired { log }
+    /// Whether a push to the log that was interrupted can be finished here.
+    ///
+    /// It needs a fetch. A client that uses signed logs only makes none for a
+    /// log without a known anchor, and none can be pinned while the push is
+    /// pending. So say how to get out of that.
+    pub(crate) fn check_finish_push(&self, log: &LogId) -> Result<()> {
+        match self.check_fetch(log) {
+            Err(FjallStorageErr::LogicalErr(LogicalErr::AnchorRequired { log })) => {
+                Err(LogicalErr::UnsignedPushPending { log }.into())
             }
-            (LogMode::Unpinned, None) => return Ok(()),
-        };
-        Err(refusal.into())
+            result => result,
+        }
     }
 }
 
@@ -499,16 +496,20 @@ impl ReadWriteGuard<'_> {
             LogMode::Expecting { .. } | LogMode::Signed { .. } => return Ok(()),
         };
 
-        // A push holds the lock of its volume and has checked the mode before
-        // it writes to the remote. One that starts later sees the new mode.
+        // The commit of a push that is recorded may be sent at any time, or be
+        // on its way. One that is not recorded yet will be refused: the record
+        // is written only if the mode is still what the push was planned with.
+        if self.read.has_pending_push(log)? {
+            self.read.check_finish_push(log)?;
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        }
+        // Nor is the mode changed under a push or pull that is running. Its
+        // lock also outlives a cancelled one until its last write is done.
         let mut idle = Vec::new();
         for volume in self.read.iter_volumes() {
             let volume = volume?;
             if volume.remote != *log {
                 continue;
-            }
-            if volume.pending_commit.is_some() {
-                return Err(LogicalErr::PushPending { log: log.clone() }.into());
             }
             let lock = self.read.storage.volume_sync_lock(&volume.vid);
             let guard = lock

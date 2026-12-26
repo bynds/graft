@@ -18,8 +18,14 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::{
     local::fjall_storage::WriteMode,
-    remote::{Remote, tests::s3_with_transport},
-    rt::{runtime::Runtime, task::autosync::SyncFailure},
+    remote::{
+        Remote,
+        tests::{s3_with_transport, unprobed_s3},
+    },
+    rt::{
+        runtime::{Runtime, RuntimeBuilder},
+        task::autosync::SyncFailure,
+    },
     volume::{PendingCommit, SyncPoint, Volume},
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
@@ -54,6 +60,8 @@ struct StoreState {
     late: Mutex<Vec<(String, Bytes)>>,
     requests: Mutex<Vec<(Method, String, Bytes)>>,
     reads_fail: AtomicBool,
+    /// Whether it replaces what a request was to create only.
+    ignores_conditions: AtomicBool,
     holding: AtomicUsize,
     release: Option<Semaphore>,
 }
@@ -118,7 +126,7 @@ impl Store {
 
     fn create(&self, path: &str, body: Bytes) -> (u16, Bytes) {
         let mut objects = self.0.objects.lock();
-        if objects.contains_key(path) {
+        if objects.contains_key(path) && !self.0.ignores_conditions.load(SeqCst) {
             return (412, error_body("PreconditionFailed"));
         }
         objects.insert(path.to_owned(), body);
@@ -571,9 +579,10 @@ fn a_pull_waits_for_a_push_in_flight() {
 }
 
 /// The modes in which a log takes no unsigned commit.
-fn closed_modes() -> [WriteMode; 3] {
+fn closed_modes() -> [WriteMode; 4] {
     let successor = LogId::random();
     [
+        WriteMode::AnchorRequired,
         WriteMode::Expecting,
         WriteMode::Signed,
         WriteMode::Retired { successor },
@@ -587,6 +596,7 @@ fn explains(err: &GraftErr, mode: &WriteMode) -> bool {
     };
     match mode {
         WriteMode::Unpinned => false,
+        WriteMode::AnchorRequired => matches!(err, LogicalErr::AnchorRequired { .. }),
         WriteMode::Expecting => matches!(err, LogicalErr::AnchorPending { .. }),
         WriteMode::Signed => matches!(err, LogicalErr::SignedPushUnsupported { .. }),
         WriteMode::Retired { successor } => {
@@ -671,6 +681,281 @@ fn a_failed_fetch_does_not_open_a_signed_log() {
     let err = client.push().unwrap_err();
     assert!(is_store_error(&err), "{err:?}");
     assert!(store.requests(Method::PUT, "").is_empty());
+}
+
+fn is_logical(result: Result<(), GraftErr>, expected: fn(&LogicalErr) -> bool) -> bool {
+    matches!(result, Err(GraftErr::Logical(err)) if expected(&err))
+}
+
+/// An anchor cannot be pinned from the start of a push until its commit is
+/// known to be there, so no unsigned commit is sent to a log that must be
+/// signed.
+#[test]
+fn an_anchor_is_not_pinned_during_a_push() {
+    let pending = |err: &LogicalErr| matches!(err, LogicalErr::PushPending { .. });
+    let busy = |err: &LogicalErr| matches!(err, LogicalErr::VolumeBusy(_));
+
+    // Planned, but not recorded.
+    let store = Store::new();
+    let client = Client::new(&store, &LogId::random());
+    client.write(1, 1);
+    let (runtime, log) = (client.runtime.clone(), client.log.clone());
+    change_before_prepare(&client, 1, move |_| {
+        assert!(is_logical(runtime.pin_anchor(&log, [1; 32]), busy));
+    });
+    client.push().unwrap();
+
+    // Recorded, with a request on its way.
+    for hold_segment in [true, false] {
+        client.write(1, 2);
+        if hold_segment {
+            store.fail_segments([Fault::Held]);
+        } else {
+            store.fail_commits([Fault::Held]);
+        }
+        let push = client.start(CALLERS[0].1);
+        store.wait_until_holding();
+        let pin = client.runtime.pin_anchor(&client.log, [1; 32]);
+        assert!(is_logical(pin, pending));
+        store.release();
+        push.recv_timeout(WAIT).unwrap().unwrap();
+    }
+
+    // Nobody is pushing, but the commit may still arrive.
+    client.write(1, 3);
+    store.fail_commits([Fault::Lost]);
+    client.push().unwrap_err();
+    let pin = client.runtime.pin_anchor(&client.log, [1; 32]);
+    assert!(is_logical(pin, pending));
+    client.push().unwrap();
+
+    client.runtime.pin_anchor(&client.log, [1; 32]).unwrap();
+    client.runtime.volume_writer(client.vid.clone()).unwrap_err();
+}
+
+/// A client that uses signed logs only makes no request for a log without an
+/// anchor, so it cannot finish a push to one, and while the push is pending no
+/// anchor can be pinned. Every way out says what to do, nothing is sent or
+/// lost, and doing that works.
+#[test]
+fn an_unfinished_push_to_an_unsigned_log_is_kept_when_only_signed_logs_are_used() {
+    let blocked = |err: &LogicalErr| {
+        matches!(err, LogicalErr::UnsignedPushPending { .. })
+            && err.to_string().contains("require_signed")
+    };
+    for left_by_earlier_version in [false, true] {
+        let dir = crate::local::fjall_storage::tempdir().unwrap();
+        let store = Store::new();
+        let open = |strict: bool| {
+            let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+            let remote = Arc::new(s3_with_transport(store.clone()));
+            let runtime = RuntimeBuilder::new(remote.clone(), storage.clone())
+                .require_leaf_hashes(true)
+                .require_signed(strict)
+                .build()
+                .unwrap();
+            (storage, remote, runtime)
+        };
+        let (storage, remote, runtime) = open(false);
+        let volume = runtime.volume_open(None, None, None).unwrap();
+        let (vid, log) = (volume.vid, volume.remote);
+        let client = |(storage, remote, runtime)| Client {
+            storage,
+            remote,
+            runtime,
+            vid: vid.clone(),
+            log: log.clone(),
+        };
+
+        let first = client((storage, remote, runtime));
+        first.write(1, 1);
+        store.fail_commits([Fault::Lost]);
+        first.push().unwrap_err();
+        let mut volume = first.volume();
+        if left_by_earlier_version {
+            let pending = volume.pending_commit.as_mut().unwrap();
+            pending.attempt = Bytes::new();
+            pending.stage = PendingCommit::STAGE_LEGACY;
+            let mut batch = first.storage.batch();
+            batch.write_volume(volume.clone());
+            batch.commit().unwrap();
+        }
+        // Not part of the pending push.
+        first.write(1, 2);
+        drop(first);
+
+        let strict = client(open(true));
+        store.0.requests.lock().clear();
+        for _ in 0..2 {
+            assert!(is_logical(strict.push(), blocked));
+            assert!(is_logical(strict.pull(), blocked));
+            let pin = strict.runtime.pin_anchor(&log, [1; 32]);
+            assert!(is_logical(pin, blocked));
+            let failures = strict.runtime.sync_volumes().unwrap();
+            assert!(
+                failures.into_iter().any(|failure| matches!(
+                    failure,
+                    SyncFailure::Volume { err: GraftErr::Logical(err), .. } if blocked(&err)
+                )),
+                "the sync does not say so"
+            );
+        }
+        assert!(store.0.requests.lock().is_empty());
+        assert_eq!(strict.volume(), volume);
+        drop(strict);
+
+        let again = client(open(false));
+        assert_eq!(again.read(1), Page::test_filled(2));
+        again.push().unwrap();
+        assert_eq!(again.pending(), None);
+        let reader = Client::new(&store, &log);
+        reader.pull().unwrap();
+        assert_eq!(reader.read(1), Page::test_filled(2));
+        again.runtime.pin_anchor(&log, [1; 32]).unwrap();
+    }
+}
+
+/// If the commit was never sent, the record is dropped and pinning is possible
+/// at once.
+#[test]
+fn an_unsent_push_does_not_keep_a_strict_client_from_pinning() {
+    let store = Store::new();
+    let client = Client::new(&store, &LogId::random());
+    client.write(1, 1);
+    store.fail_commits([Fault::Lost]);
+    client.push().unwrap_err();
+    let mut volume = client.volume();
+    volume.pending_commit.as_mut().unwrap().stage = PendingCommit::STAGE_PREPARED;
+    let mut batch = client.storage.batch();
+    batch.write_volume(volume);
+    batch.commit().unwrap();
+    store.0.requests.lock().clear();
+
+    let strict = RuntimeBuilder::new(client.remote.clone(), client.storage.clone())
+        .require_signed(true)
+        .build()
+        .unwrap();
+    let result = strict.volume_push(client.vid.clone());
+    assert!(is_logical(result, |err| matches!(
+        err,
+        LogicalErr::AnchorRequired { .. }
+    )));
+    assert_eq!(client.pending(), None);
+    assert_eq!(client.status(), "+1 r_");
+    assert!(store.0.requests.lock().is_empty());
+    strict.pin_anchor(&client.log, [1; 32]).unwrap();
+}
+
+/// While a push is planned, a fetch finds that the log is signed. Nothing is
+/// written to it, and what was written locally is still there.
+#[cfg(feature = "signer-software")]
+#[test]
+fn a_push_stops_when_a_fetch_finds_a_genesis() {
+    use crate::{
+        local::fjall_storage::fetched::FetchedCommits,
+        trust::{
+            alg::SigAlg,
+            fixtures::{TestLog, key_record, sign, software_key},
+            key::{ROLE_ROOT, ROLE_WRITER},
+            mode::LogMode,
+        },
+    };
+    let key = software_key(SigAlg::DEFAULT, 1);
+    let store = Store::new();
+    let client = Client::new(&store, &LogId::random());
+    client.write(1, 1);
+    let log = TestLog::new(client.log.clone());
+    let record = log.genesis_record(vec![key_record(&key, ROLE_ROOT | ROLE_WRITER)]);
+    let genesis = sign(log.genesis(&record), &key);
+    let storage = client.storage.clone();
+    change_before_prepare(&client, 1, move |_| {
+        let fetched = FetchedCommits {
+            commits: vec![genesis.clone()],
+            ..FetchedCommits::default()
+        };
+        storage
+            .store_fetched_commits(&genesis.log, fetched, None)
+            .unwrap();
+    });
+    for _ in 0..2 {
+        assert!(is_logical(client.push(), |err| matches!(
+            err,
+            LogicalErr::SignedPushUnsupported { .. }
+        )));
+    }
+    let mode = client.storage.read().log_mode(&client.log).unwrap();
+    assert!(matches!(mode, LogMode::Signed { .. }));
+    assert_eq!(client.pending(), None);
+    assert_eq!(client.status(), "+1 r+1");
+    assert!(store.requests(Method::PUT, "").is_empty());
+}
+
+/// A store that would replace a commit gets none, nor a segment, and the push
+/// is not recorded. The check itself writes an object, so it is made only for
+/// a push that has something to upload and may do so.
+#[test]
+fn a_push_asks_whether_the_store_enforces_create_only() {
+    let unprobed = |store: &Store| {
+        let client = Client::new(store, &LogId::random());
+        let remote = Arc::new(unprobed_s3(store.clone()));
+        let runtime = Runtime::new(remote.clone(), client.storage.clone(), None, true).unwrap();
+        Client { remote, runtime, ..client }
+    };
+    let not_enforced = |result: &Result<(), GraftErr>| {
+        matches!(
+            result,
+            Err(GraftErr::Remote(RemoteErr::CreateOnlyNotEnforced))
+        )
+    };
+
+    // Nothing to push.
+    let store = Store::new();
+    let client = unprobed(&store);
+    client.push().unwrap();
+    // Something to push, but not to this log.
+    client.write(1, 1);
+    for mode in closed_modes() {
+        client.set_mode(mode);
+        client.push().unwrap_err();
+    }
+    assert!(store.requests(Method::PUT, "").is_empty());
+    client.set_mode(WriteMode::Unpinned);
+    client.push().unwrap();
+    client.write(1, 2);
+    client.push().unwrap();
+    assert_eq!(store.requests(Method::PUT, "/probe/").len(), 2);
+    assert_eq!((store.segments_sent(), store.commits()), (2, 2));
+
+    let store = Store::new();
+    store.0.ignores_conditions.store(true, SeqCst);
+    let client = unprobed(&store);
+    client.write(1, 1);
+    let cached = client.storage.cached_pages_for_test();
+    for attempt in 1..=2 {
+        let result = client.push();
+        assert!(not_enforced(&result), "{result:?}");
+        assert_eq!(client.pending(), None);
+        assert_eq!(client.storage.cached_pages_for_test(), cached);
+        let sent = store.requests(Method::PUT, "").len();
+        assert_eq!(sent, 2 * attempt, "only the probe is written");
+        assert_eq!(store.requests(Method::PUT, "/probe/").len(), sent);
+    }
+
+    // A push that is pending already is not sent to such a store either, and
+    // stays.
+    let store = Store::new();
+    let client = unprobed(&store);
+    client.write(1, 1);
+    store.fail_commits([Fault::Lost]);
+    client.push().unwrap_err();
+    let pending = client.pending().unwrap();
+    store.0.ignores_conditions.store(true, SeqCst);
+    let remote = Arc::new(unprobed_s3(store.clone()));
+    let runtime = Runtime::new(remote, client.storage.clone(), None, true).unwrap();
+    let result = runtime.volume_push(client.vid.clone());
+    assert!(not_enforced(&result), "{result:?}");
+    assert_eq!(client.pending(), Some(pending));
+    assert_eq!(store.commits_sent().len(), 1);
 }
 
 /// An empty commit of another writer at `lsn`.

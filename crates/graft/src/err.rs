@@ -196,6 +196,13 @@ pub enum LogicalErr {
     #[error("Log {log} has a push that is not finished. Finish it before pinning an anchor")]
     PushPending { log: LogId },
 
+    #[error(
+        "Log {log} has a push that is not finished, and this client cannot finish it while it is \
+         set to use signed logs only. Open the store without that setting (require_signed) and \
+         push or pull the volume. Then the anchor of the log can be pinned"
+    )]
+    UnsignedPushPending { log: LogId },
+
     #[error("Log {log} is in use by a volume")]
     LogInUse { log: LogId },
 

@@ -216,6 +216,10 @@ impl RuntimeBuilder {
     /// neither fetched nor served, whatever the store holds of it. A volume
     /// whose remote log is still empty can be used locally.
     ///
+    /// Finish the pushes to unsigned logs before this is set. One that was
+    /// interrupted cannot be finished with it, see
+    /// [`LogicalErr::UnsignedPushPending`].
+    ///
     /// This applies to every runtime on the same open store.
     pub fn require_signed(mut self, require: bool) -> Self {
         self.config.require_signed = require;
@@ -697,8 +701,11 @@ impl Runtime {
     /// configured from then on.
     ///
     /// Fails with [`LogicalErr::AnchorMismatch`] if the log has another anchor,
-    /// with [`LogicalErr::PushPending`] while a volume has a push to recover,
-    /// and with [`LogicalErr::VolumeBusy`] while one is being pushed or pulled.
+    /// with [`LogicalErr::PushPending`] while a volume has a push that is not
+    /// finished, and with [`LogicalErr::VolumeBusy`] while one is being pushed
+    /// or pulled. With [`RuntimeBuilder::require_signed`] an unfinished push is
+    /// [`LogicalErr::UnsignedPushPending`]: it has to be finished without that
+    /// setting.
     pub fn pin_anchor(&self, log: &LogId, anchor: [u8; 32]) -> Result<()> {
         Ok(self.storage().read_write().pin_anchor(log, anchor)?)
     }

@@ -18,6 +18,7 @@ use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::{
         FjallStorage, FjallStorageErr, PreparedPush, PushPlan, ReadGuard, Settled,
+        log_trust::Serve,
     },
     remote::{RemoteErr, segment::SegmentBuilder},
     rt::{
@@ -82,12 +83,6 @@ impl RemoteCommit {
         ctx: &RtCtx,
         sync_guard: SyncGuard,
     ) -> Result<(), GraftErr> {
-        // Only unsigned commits are written, and only to unsigned logs. The
-        // anchor of the log cannot be pinned while the sync lock is held.
-        {
-            let reader = ctx.storage.read();
-            reader.check_unsigned_push(&reader.volume(&self.vid)?.remote)?;
-        }
         // An interrupted push comes first: it may have pushed some of what
         // would be planned now.
         resolve_pending(ctx, &self.vid, &sync_guard).await?;
@@ -215,7 +210,7 @@ impl RemoteCommit {
                 return Ok(None);
             };
             ensure_writable(ctx, &log).await?;
-            check_serve_for_push(ctx, &log)?;
+            check_serve_for_push(ctx, &self.vid)?;
 
             let Some(plan) = plan_commit(&ctx.storage, &self.vid, Some(through))? else {
                 return Ok(None);
@@ -348,6 +343,7 @@ pub(crate) async fn resolve_pending(
             return Ok(());
         }
         let log = storage.read().volume(vid)?.remote;
+        storage.read().check_finish_push(&log)?;
         if let Err(err) = fetch_whole_log(ctx, log).await {
             return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
@@ -409,10 +405,11 @@ async fn ensure_writable(ctx: &RtCtx, log: &LogId) -> Result<(), GraftErr> {
     Ok(fence.check_unsigned(log)?)
 }
 
-/// Where a push asks whether what is stored of `log` may be used at all,
-/// before it plans on top of it. Nothing restricts that yet.
-fn check_serve_for_push(_ctx: &RtCtx, _log: &LogId) -> Result<(), GraftErr> {
-    Ok(())
+/// Fails unless what is stored of the volume's remote log may be used at all. A
+/// push plans on top of it.
+fn check_serve_for_push(ctx: &RtCtx, vid: &VolumeId) -> Result<(), GraftErr> {
+    let reader = ctx.storage.read();
+    Ok(reader.check_serve(Serve::Volume(&reader.volume(vid)?))?)
 }
 
 /// Plans the next remote commit: the local commits after the sync point, up
@@ -713,6 +710,10 @@ async fn diagnose_failed_recovery_fetch(ctx: &RtCtx, vid: &VolumeId, err: GraftE
     let Some(pending) = volume.pending_commit.filter(|pending| !pending.merkle) else {
         return err;
     };
+    // This asks the remote without `FetchLog`, which would check it.
+    if ctx.storage.read().check_fetch(&volume.remote).is_err() {
+        return err;
+    }
     match ctx.remote.get_commit(&volume.remote, pending.commit).await {
         Ok(Some(landed)) => match ctx
             .storage

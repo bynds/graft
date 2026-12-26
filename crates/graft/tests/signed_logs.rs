@@ -267,7 +267,8 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             Some("AnchorPending"),
             // The request is made, and does not find a genesis.
             Some("GenesisNotFound"),
-            "AnchorPending",
+            // So is that of a push, which looks for the genesis first.
+            "GenesisNotFound",
             Box::new(unpinned),
         ),
         row(
@@ -299,7 +300,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             true,
             Some("AnchorPending"),
             Some("GenesisNotFound"),
-            "AnchorPending",
+            "GenesisNotFound",
             Box::new(unpinned),
         ),
         row(
@@ -351,6 +352,18 @@ fn check_row(row: &Row) {
     let fork_client = {
         let volume = client.runtime.volume_from_snapshot(&snapshot).unwrap();
         (volume.vid.clone(), volume)
+    };
+    // A volume with something to push.
+    let unpushed = {
+        let runtime = &client.runtime;
+        let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
+        runtime.volume_pull(volume.vid.clone()).unwrap();
+        let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
+        writer
+            .write_page(PageIdx::FIRST, Page::test_filled(0x55))
+            .unwrap();
+        writer.commit().unwrap();
+        volume.vid
     };
     if row.name == "expecting" {
         client.runtime.pin_anchor(log, [1; 32]).unwrap();
@@ -409,7 +422,13 @@ fn check_row(row: &Row) {
 
     // Nothing is written to a log that may be signed.
     if !row.push.is_empty() {
-        assert_err(runtime.volume_push(vid), row.push);
+        assert_err(runtime.volume_push(unpushed), row.push);
+        // The first one could be written to if it was served. Without anything
+        // to push there is nothing to refuse.
+        match row.serve {
+            None => assert_err(runtime.volume_push(vid), row.push),
+            Some(_) => runtime.volume_push(vid).unwrap(),
+        }
         for failure in runtime.sync_volumes().unwrap() {
             println!("  {failure}");
         }

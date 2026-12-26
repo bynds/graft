@@ -425,6 +425,7 @@ fn a_pending_push_is_settled_by_its_stage() {
     // Not if the log may no longer be written to.
     let successor = LogId::random();
     for mode in [
+        WriteMode::AnchorRequired,
         WriteMode::Expecting,
         WriteMode::Signed,
         WriteMode::Retired { successor },
@@ -434,7 +435,8 @@ fn a_pending_push_is_settled_by_its_stage() {
         assert!(
             matches!(
                 err,
-                LogicalErr::AnchorPending { .. }
+                LogicalErr::AnchorRequired { .. }
+                    | LogicalErr::AnchorPending { .. }
                     | LogicalErr::SignedPushUnsupported { .. }
                     | LogicalErr::LogRetired { .. }
             ),

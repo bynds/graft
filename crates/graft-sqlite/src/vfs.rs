@@ -123,7 +123,8 @@ impl ErrCtx {
                 | LogicalErr::LogRetired { .. }
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
-                | LogicalErr::SignedPushUnsupported { .. } => vars::SQLITE_AUTH,
+                | LogicalErr::SignedPushUnsupported { .. }
+                | LogicalErr::UnsignedPushPending { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
                 LogicalErr::PageIntegrity { .. }
