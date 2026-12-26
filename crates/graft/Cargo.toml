@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 assert_matches = { workspace = true }
+aws-lc-rs = { workspace = true, optional = true }
 bilrost = { workspace = true, features = ["bytestring", "thin-vec"] }
 blake3 = { workspace = true }
 bs58 = { workspace = true }
@@ -98,7 +99,13 @@ name = "fuzz_replay"
 required-features = ["fuzzing"]
 
 [features]
-default = []
+default = ["crypto-aws-lc"]
+# The cryptography of commit signatures (src/trust/alg.rs). One backend must be
+# enabled. This one is the only one so far.
+crypto-aws-lc = ["dep:aws-lc-rs"]
+# Generates keys and signs in software, and reads and writes secret key files.
+# Verifying signatures does not need it.
+signer-software = []
 testutil = []
 # Exposes the commit decoder to the fuzz targets in /fuzz and to the
 # `decode_abort` example. Not for production use.

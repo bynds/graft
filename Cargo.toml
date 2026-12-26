@@ -24,6 +24,11 @@ strip = true
 [workspace.dependencies]
 anyhow = "1.0.100"
 assert_matches = "1.5.0"
+# Commit signatures. An exact version, because what it accepts decides which
+# commits are valid: run the tests of `graft::trust` on every target before
+# changing it. Not the FIPS build. wasm32-wasip1 is not on the library's list of
+# supported targets. rustls uses the same library.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 bilrost = "0.1014.1"
 blake3 = "1.8.2"
 bs58 = "0.5.1"

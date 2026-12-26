@@ -16,6 +16,7 @@ pub mod oracle;
 pub mod remote;
 pub mod setup;
 pub mod snapshot;
+pub mod trust;
 pub mod volume;
 pub mod volume_reader;
 pub mod volume_writer;

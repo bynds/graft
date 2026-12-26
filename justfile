@@ -50,7 +50,7 @@ run *args:
 # graft-test turns on fault injection in graft. Cargo would do that for graft's
 # own tests as well if it built them together, so they run on their own.
 test-rust:
-    cargo nextest run --workspace --exclude graft-test --features graft/testutil,graft/fuzzing
+    cargo nextest run --workspace --exclude graft-test --features graft/testutil,graft/fuzzing,graft/signer-software
     cargo nextest run --package graft-test
 
 test: test-rust
