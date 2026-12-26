@@ -71,6 +71,7 @@ pub struct FencedCommit {
 
 impl FencedCommit {
     /// `bytes` is the recorded encoding of `commit`.
+    #[cfg(feature = "trust-changes")]
     pub(super) fn recorded(commit: Commit, bytes: Bytes) -> Self {
         Self { commit, bytes }
     }

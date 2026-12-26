@@ -3,16 +3,22 @@
 
 use std::{path::PathBuf, str::FromStr};
 
-use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::{
     alg::SigAlg,
-    key::{KeyRecord, PublicKeyRecord, ROLE_ROOT, ROLE_WRITER, Roles},
-    payload::{GENESIS_VERSION, Genesis, TrustPolicy},
+    key::{PublicKeyRecord, Roles},
     signer::CommitSigner,
 };
-use crate::core::{LogId, lsn::LSN};
+#[cfg(feature = "trust-changes")]
+use {
+    super::{
+        key::{KeyRecord, ROLE_ROOT, ROLE_WRITER},
+        payload::{GENESIS_VERSION, Genesis, TrustPolicy},
+    },
+    crate::core::{LogId, lsn::LSN},
+    bytes::Bytes,
+};
 
 /// Whether this client makes logs signed ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -35,7 +41,8 @@ pub struct SigningConfig {
     /// the log any more.
     pub upgrade_existing: bool,
 
-    /// The policy of new signed logs, see [`TrustPolicy`].
+    /// The policy of new signed logs, see
+    /// [`TrustPolicy`](super::payload::TrustPolicy).
     pub allowed_algs: Vec<u32>,
     pub min_roots: u32,
 
@@ -91,6 +98,40 @@ mod as_text {
 }
 
 impl SigningConfig {
+    /// Checks at startup what would otherwise fail when a log is created.
+    pub(crate) fn validate(
+        &self,
+        signer: Option<&dyn CommitSigner>,
+        require_signed: bool,
+    ) -> Result<(), String> {
+        if self.upgrade_existing && require_signed {
+            return Err(
+                "signing.upgrade_existing cannot be used together with require_signed: a client \
+                 that uses signed logs only cannot read the log it would upgrade"
+                    .into(),
+            );
+        }
+        let signer = signer.map(CommitSigner::public_key);
+        if let Some(signer) = &signer {
+            signer
+                .validate()
+                .map_err(|err| format!("the signer has an unusable key: {err}"))?;
+        }
+        if self.mode == SigningMode::Off {
+            return Ok(());
+        }
+        let signer = signer.ok_or("signing.mode = \"sign\" needs a signer or signing.key_file")?;
+        self.validate_new_logs(signer)
+    }
+
+    #[cfg(not(feature = "trust-changes"))]
+    fn validate_new_logs(&self, _: PublicKeyRecord) -> Result<(), String> {
+        Err("signing.mode = \"sign\" is not possible: this build of Graft cannot create signed logs".into())
+    }
+}
+
+#[cfg(feature = "trust-changes")]
+impl SigningConfig {
     /// The genesis record that makes `log` a signed one at `lsn`.
     pub(crate) fn genesis(
         &self,
@@ -117,29 +158,8 @@ impl SigningConfig {
         }
     }
 
-    /// Checks at startup what would otherwise fail when a log is created.
-    pub(crate) fn validate(
-        &self,
-        signer: Option<&dyn CommitSigner>,
-        require_signed: bool,
-    ) -> Result<(), String> {
-        if self.upgrade_existing && require_signed {
-            return Err(
-                "signing.upgrade_existing cannot be used together with require_signed: a client \
-                 that uses signed logs only cannot read the log it would upgrade"
-                    .into(),
-            );
-        }
-        let signer = signer.map(CommitSigner::public_key);
-        if let Some(signer) = &signer {
-            signer
-                .validate()
-                .map_err(|err| format!("the signer has an unusable key: {err}"))?;
-        }
-        if self.mode == SigningMode::Off {
-            return Ok(());
-        }
-        let signer = signer.ok_or("signing.mode = \"sign\" needs a signer or signing.key_file")?;
+    /// Checks that a log can be created with these settings.
+    fn validate_new_logs(&self, signer: PublicKeyRecord) -> Result<(), String> {
         let log = LogId::random();
         self.genesis(signer, &log, LSN::FIRST, [0; 32])
             .validate(&log, LSN::FIRST)

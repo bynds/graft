@@ -15,8 +15,10 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bytes = { workspace = true }
 fjall = { workspace = true }
-graft = { path = "../graft" }
-graft-sqlite = { path = "../graft-sqlite" }
+# Without `trust-changes`, see there: it would be a part of the download that
+# nothing can use.
+graft = { path = "../graft", default-features = false, features = ["crypto-aws-lc"] }
+graft-sqlite = { path = "../graft-sqlite", default-features = false }
 rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -24,7 +26,7 @@ sqlite-plugin = { workspace = true, features = ["static"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-graft = { path = "../graft", features = ["testutil"] }
+graft = { path = "../graft", default-features = false, features = ["testutil"] }
 
 [lints]
 workspace = true

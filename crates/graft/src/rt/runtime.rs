@@ -50,6 +50,7 @@ use crate::{
 use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
+#[cfg(feature = "trust-changes")]
 use crate::{
     rt::trust_commit::{TrustChange, TrustRequest},
     trust::{
@@ -911,6 +912,7 @@ impl Runtime {
 /// [`RuntimeBuilder::signer`]. If one fails, its commit may still be written
 /// later: call again, with the same request id to learn what became of it. The
 /// next call for the log, whatever it is for, settles it.
+#[cfg(feature = "trust-changes")]
 impl Runtime {
     /// Makes `log` a signed log, with the key of this client and those in the
     /// signing settings, and returns its anchor.

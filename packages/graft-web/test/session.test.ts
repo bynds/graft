@@ -650,6 +650,17 @@ test("a database is written, reopened, and pulled by another client", async () =
   assert.equal(error.sqliteCode, 1);
 });
 
+test("the module cannot change the keys of a log, and says so", async () => {
+  const client = await Client.open();
+  await client.volume({ tag: "main" });
+  await client.session.request({ op: "database-open", db: 1, name: "main" });
+  for (const pragma of ["graft_key_add = 'gk1:x writer'", "graft_key_revoke = '00'"]) {
+    await rejects("sql", sql(client, 1, `PRAGMA ${pragma}`, []), /cannot change the keys/);
+  }
+  const [[keys]] = (await sql(client, 1, "PRAGMA graft_keys", [])) as string[][];
+  assert.match(keys!, /not known to be signed/);
+});
+
 test("a script goes on where credentials were missing, a transaction does not", async () => {
   const s3 = new FakeS3();
   const one = await Client.open({ s3 });

@@ -100,7 +100,13 @@ name = "fuzz_replay"
 required-features = ["fuzzing"]
 
 [features]
-default = ["crypto-aws-lc"]
+default = ["crypto-aws-lc", "trust-changes"]
+# `Runtime::trust_init`, `Runtime::trust_commit` and `SigningMode::Sign`, which
+# make logs signed ones and change their keys. Not needed to verify signed logs,
+# to push to them, or to complete the record of such a change when a fetch finds
+# its commit in the log. Only the module for browsers (crates/graft-web) is built
+# without it: a browser may hold a key that writes, not one that changes keys.
+trust-changes = []
 # The cryptography of commit signatures (src/trust/alg.rs). One backend must be
 # enabled. This one is the only one so far.
 crypto-aws-lc = ["dep:aws-lc-rs"]

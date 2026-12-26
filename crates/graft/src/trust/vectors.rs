@@ -302,6 +302,17 @@ fn keys() -> [KeyRecord; 2] {
     [first, second]
 }
 
+/// A pair with P-384, which shares its ML-DSA-65 key with the first of
+/// [`keys`].
+fn p384_key() -> KeyRecord {
+    KeyRecord {
+        alg: SigAlg::PairMlDsa65P384.into(),
+        public_key: testdata::bytes(testdata::PAIR_20, "public_key").into(),
+        roles: ROLE_ROOT | ROLE_WRITER,
+        label: "server".into(),
+    }
+}
+
 fn signer(key: &KeyRecord) -> (SigAlg, KeyId) {
     (SigAlg::try_from(key.alg).unwrap(), key.key_id().unwrap())
 }
@@ -329,8 +340,34 @@ fn legacy_commit(log: &LogId, lsn: LSN) -> Commit {
         .with_checkpoints([lsn].into_iter().collect())
 }
 
+/// The policy names the algorithms of the keys, not all that are implemented,
+/// so that a new algorithm does not change these vectors.
 fn genesis_record(log: &TestLog) -> Genesis {
-    log.genesis_record(keys().into())
+    Genesis {
+        policy: TrustPolicy { allowed_algs: vec![16, 17], min_roots: 1 },
+        ..log.genesis_record(keys().into())
+    }
+}
+
+/// A log whose commits a pair with P-384 signs.
+fn p384_log() -> TestLog {
+    let key = p384_key();
+    let (alg, id) = signer(&key);
+    let mut log = TestLog::new(log(0x13));
+    let genesis = Genesis {
+        policy: TrustPolicy {
+            allowed_algs: vec![16, 17, 20],
+            min_roots: 1,
+        },
+        ..log.genesis_record(vec![key])
+    };
+    log.append(seal(log.genesis(&genesis), alg, id));
+    log.append(seal(
+        with_pages(log.data(9, &[]), segment(0x26), &[2, 9]),
+        alg,
+        id,
+    ));
+    log
 }
 
 /// A log that starts with a genesis, has every kind of commit, and is
@@ -427,6 +464,12 @@ fn commit_sections() -> Vec<Section> {
     for (name, log) in upgraded_logs() {
         sections.push(signed_commit(name, &log.commits[1]));
     }
+    for (name, commit) in ["genesis-signed-with-p384", "data-signed-with-p384"]
+        .iter()
+        .zip(&p384_log().commits)
+    {
+        sections.push(signed_commit(name, commit));
+    }
     sections
 }
 
@@ -479,6 +522,10 @@ fn payload_sections() -> Vec<Section> {
         };
         sections.push(genesis_payload(name, &genesis));
     }
+    let Ok(DecodedPayload::Genesis { genesis, .. }) = p384_log().commits[0].decode_trust() else {
+        panic!("the log with P-384 has no genesis");
+    };
+    sections.push(genesis_payload("with-p384-key", &genesis));
     let policy = TrustPolicy { allowed_algs: vec![16, 17], min_roots: 2 };
     sections.push(ops_payload(
         "add-revoke-policy",
@@ -487,6 +534,14 @@ fn payload_sections() -> Vec<Section> {
             Op::RevokeKey(first.key_id().unwrap()),
             Op::SetPolicy(policy),
         ],
+    ));
+    let policy = TrustPolicy {
+        allowed_algs: vec![16, 17, 20],
+        min_roots: 1,
+    };
+    sections.push(ops_payload(
+        "allow-and-add-p384",
+        &[Op::SetPolicy(policy), Op::AddKey(p384_key())],
     ));
     sections.push(ops_payload("retire", &[Op::Retire(other_log())]));
     sections.push(ops_payload("succeed", &[Op::Succeed(other_log())]));
@@ -519,6 +574,7 @@ fn state_sections() -> Vec<Section> {
         state.succeeds = None;
         state
     }));
+    sections.push(state_section("p384", &p384_log().state.unwrap()));
     sections
 }
 
