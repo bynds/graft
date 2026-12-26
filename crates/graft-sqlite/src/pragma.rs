@@ -19,6 +19,7 @@ use graft::trust::{
     payload::Op,
 };
 use graft::{
+    GraftErr, LogicalErr,
     rt::runtime::Runtime,
     snapshot::Snapshot,
     trust::{
@@ -93,6 +94,9 @@ pub enum GraftPragma {
 
     /// `pragma graft_fork;`
     Fork,
+
+    /// `pragma graft_salvage;`
+    Salvage,
 
     /// `pragma graft_checkout = "remote[#anchor]:LSN";`
     Checkout { log: LogLocator, lsn: LSN },
@@ -175,6 +179,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                     Ok(GraftPragma::Clone { remote })
                 }
                 "fork" => Ok(GraftPragma::Fork),
+                "salvage" => Ok(GraftPragma::Salvage),
                 "checkout" => {
                     let (log, lsn) = p.require_arg()?.split_once(':').ok_or_else(|| {
                         pragma_fail("argument must be in the form: `log[#anchor]:lsn`")
@@ -344,6 +349,27 @@ impl GraftPragma {
                 } else {
                     pragma_err!("ERROR: must hydrate volume before forking")
                 }
+            }
+
+            // Does not switch to the copy, so that a connection on the volume
+            // that is refused stays on it until it is told otherwise.
+            GraftPragma::Salvage => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot salvage while there is an open transaction");
+                }
+
+                let volume = runtime.volume_salvage(&file.vid)?;
+
+                Ok(Some(formatdoc!(
+                    "
+                        Copied Volume {} into Volume: {}
+                          (use 'pragma graft_switch = \"{}\"' to open the copy)
+                          (then use 'pragma graft_hydrate' to fetch its missing pages before you discard the original)
+                    ",
+                    file.vid,
+                    volume.vid,
+                    volume.vid,
+                )))
             }
 
             GraftPragma::Checkout { log, lsn } => {
@@ -783,6 +809,12 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
             &mut f,
             "The remote Log was pinned at LSN {floor}. The Volume cannot be used: {err}."
         )?;
+        if matches!(err, GraftErr::Logical(LogicalErr::VolumeDiverged(_))) {
+            writeln!(
+                &mut f,
+                "  (use 'pragma graft_salvage' to copy it, with its local changes, into a new Volume)"
+            )?;
+        }
     }
 
     Ok(f)

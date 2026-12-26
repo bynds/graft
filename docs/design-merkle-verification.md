@@ -399,7 +399,9 @@ opened before.
 
 A volume with local commits that would have to be pulled to get to the floor has
 diverged, and is refused with `VolumeDiverged`. `Runtime::volume_salvage` copies it,
-with its local commits, into a new volume on no known log.
+with its local commits, into a new volume on no known log. `pragma graft_salvage`
+does the same for the volume of a connection, which stays on the original. Pages
+that are not cached are fetched when the copy is read or hydrated.
 
 A mark that was wrong is removed with `Runtime::unpin_head`, which has to be given
 exactly that mark. The floor stays until the log is forgotten. If a commit that is

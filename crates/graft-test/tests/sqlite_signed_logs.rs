@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use graft::{
-    core::{LogId, lsn::LSN, page::Page},
+    GraftErr,
+    core::{LogId, VolumeId, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
     trust::{
@@ -757,6 +758,231 @@ fn a_database_that_cannot_get_to_the_pinned_head_says_so() {
         .unwrap();
     assert_eq!(ids, [1, 2]);
     drop((conn, salvaged));
+    first.shutdown().unwrap();
+    other.shutdown().unwrap();
+}
+
+/// The ID of the copy that `graft_salvage` prints.
+#[track_caller]
+fn salvaged(text: &str) -> VolumeId {
+    let (_, rest) = text.split_once("into Volume: ").expect(text);
+    first_line(rest).parse().unwrap()
+}
+
+/// The whole way out for a host that only has SQL. The database has changes of
+/// its own and cannot get to the pinned head.
+#[test]
+fn a_diverged_database_is_salvaged_by_a_pragma() {
+    ensure_test_env();
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    // `big` has more pages than are fetched together with those of `t`.
+    conn.execute_batch(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);
+         CREATE TABLE big (data);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+         INSERT INTO big SELECT randomblob(3000) FROM n;",
+    )
+    .unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let log: LogId = ticket.split('#').next().unwrap().parse().unwrap();
+
+    let storage = storage();
+    let (other, conn2) = host(&remote, &storage, &key);
+    pragma(&conn2, &format!("clone = '{ticket}'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let head = ticket.split('@').next_back().unwrap();
+    pragma(&conn2, &format!("pin_head = '{head}'")).unwrap();
+    pragma(&conn2, "pull").unwrap_err();
+    drop(conn2);
+    other.shutdown().unwrap();
+
+    // The process starts again, and finds a database that it cannot use.
+    let (other, conn2) = host(&remote, &storage, &key);
+    let original = other.tag_get("main").unwrap().unwrap();
+    let assert_refused = |conn: &Connection| {
+        // SQLite has no text for what stops a statement. The pragmas say it.
+        for err in [
+            count(conn).unwrap_err(),
+            conn.execute_batch("INSERT INTO t VALUES (4)").unwrap_err(),
+        ] {
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(ErrorCode::InternalMalfunction),
+                "{err}"
+            );
+        }
+        for err in [
+            pragma(conn, "snapshot").unwrap_err(),
+            pragma(conn, "hydrate").unwrap_err(),
+            pragma(conn, "fork").unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("diverged"), "{err}");
+        }
+    };
+    assert_refused(&conn2);
+    let status = pragma(&conn2, "status").unwrap();
+    assert!(status.contains("pragma graft_salvage"), "{status}");
+
+    let out = pragma(&conn2, "salvage").unwrap();
+    let copy = salvaged(&out);
+    assert_eq!(
+        out,
+        format!(
+            "Copied Volume {original} into Volume: {copy}\n  \
+             (use 'pragma graft_switch = \"{copy}\"' to open the copy)\n  \
+             (then use 'pragma graft_hydrate' to fetch its missing pages \
+             before you discard the original)\n"
+        )
+    );
+    // The connection is still on the original, which is as it was.
+    assert_eq!(other.tag_get("main").unwrap(), Some(original.clone()));
+    assert_refused(&conn2);
+
+    // What the output says to do.
+    pragma(&conn2, &format!("switch = \"{copy}\"")).unwrap();
+    let ids = |conn: &Connection| -> rusqlite::Result<Vec<u32>> {
+        conn.prepare("SELECT id FROM t ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    let big = |conn: &Connection| -> rusqlite::Result<u32> {
+        conn.query_row("SELECT sum(length(data)) FROM big", [], |row| row.get(0))
+    };
+    assert_eq!(ids(&conn2).unwrap(), [1, 2]);
+    let volume = other.volume_get(&copy).unwrap();
+    assert_ne!(volume.remote, log);
+    assert_eq!(volume.sync(), None);
+    let info = pragma(&conn2, "info").unwrap();
+    assert!(info.contains("Last sync: Never synced"), "{info}");
+    let audit = pragma(&conn2, "audit").unwrap();
+    assert!(audit.contains("graft_hydrate"), "{audit}");
+    drop(conn2);
+    other.shutdown().unwrap();
+
+    // The missing pages are still those of the original's remote.
+    let empty = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (other, conn2) = host(&empty, &storage, &key);
+    assert_eq!(ids(&conn2).unwrap(), [1, 2]);
+    big(&conn2).unwrap_err();
+    drop(conn2);
+    other.shutdown().unwrap();
+    let (other, conn2) = host(&remote, &storage, &key);
+    conn2.execute_batch("PRAGMA graft_hydrate").unwrap();
+    drop(conn2);
+    other.shutdown().unwrap();
+
+    // Now it needs neither the remote nor the original.
+    let (other, conn2) = host(&empty, &storage, &key);
+    let audit = pragma(&conn2, "audit").unwrap();
+    assert!(audit.contains("(100%)"), "{audit}");
+    assert_eq!(big(&conn2).unwrap(), 300 * 3000);
+    conn2.execute_batch("INSERT INTO t VALUES (5)").unwrap();
+    pragma(&conn2, &format!("switch = \"{original}\"")).unwrap();
+    assert_refused(&conn2);
+    pragma(&conn2, &format!("switch = \"{copy}\"")).unwrap();
+    other.volume_delete(&original).unwrap();
+    assert_eq!(ids(&conn2).unwrap(), [1, 2, 5]);
+    assert_eq!(big(&conn2).unwrap(), 300 * 3000);
+    drop((conn, conn2));
+    first.shutdown().unwrap();
+    other.shutdown().unwrap();
+}
+
+/// The pragma refuses what `Runtime::volume_salvage` refuses, for the reason
+/// that it gives, and leaves nothing behind.
+#[test]
+fn what_need_not_be_salvaged_is_refused() {
+    ensure_test_env();
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let locator = ticket.split('@').next().unwrap();
+    let log: LogId = locator.split('#').next().unwrap().parse().unwrap();
+
+    // A client without settings uses an unsigned log.
+    let unsigned = Fixture::new(false);
+    let storage3 = storage();
+    let (loose, conn3) = unsigned.open(&storage3, false);
+    pragma(&conn3, &format!("clone = '{}'", unsigned.log)).unwrap();
+    pragma(&conn3, "pull").unwrap();
+    // There is no reason to, but a database that can be used can be copied.
+    let copy = salvaged(&pragma(&conn3, "salvage").unwrap());
+    // Not in a transaction, though, as with the other pragmas like it.
+    conn3
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    let err = pragma(&conn3, "salvage").unwrap_err();
+    assert!(err.to_string().contains("open transaction"), "{err}");
+    conn3.execute_batch("COMMIT").unwrap();
+    pragma(&conn3, &format!("switch = \"{copy}\"")).unwrap();
+    assert_eq!(count(&conn3).unwrap(), 3);
+    pragma(&conn3, &format!("clone = '{}'", unsigned.log)).unwrap();
+    pragma(&conn3, "pull").unwrap();
+    drop(conn3);
+    loose.shutdown().unwrap();
+
+    let refused = |runtime: &GraftTestRuntime, conn: &Connection, reason: &str| {
+        let volumes = || runtime.volume_iter().map(Result::unwrap).count();
+        let before = volumes();
+        let vid = runtime.tag_get("main").unwrap().unwrap();
+        let expected: GraftErr = runtime.volume_salvage(&vid).unwrap_err();
+        assert!(format!("{expected:?}").contains(reason), "{expected:?}");
+        let err = pragma(conn, "salvage").unwrap_err();
+        assert!(err.to_string().contains(&expected.to_string()), "{err}");
+        assert_eq!(volumes(), before);
+    };
+    // One that only takes signed logs whose anchor it knows does not.
+    let (strict, conn3) = unsigned.open(&storage3, true);
+    refused(&strict, &conn3, "AnchorRequired");
+    drop(conn3);
+    strict.shutdown().unwrap();
+
+    let (other, conn2) = host(&remote, &storage(), &key);
+    pragma(&conn2, &format!("clone = '{ticket}'")).unwrap();
+    refused(&other, &conn2, "AnchorPending");
+    pragma(&conn2, "pull").unwrap();
+    assert_eq!(count(&conn2).unwrap(), 1);
+
+    conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let head = ticket.split('@').next_back().unwrap();
+    pragma(&conn2, &format!("pin_head = '{head}'")).unwrap();
+    refused(&other, &conn2, "HeadPending");
+    pragma(&conn2, "fetch").unwrap();
+    // It only needs a pull.
+    refused(&other, &conn2, "HeadPending");
+    let status = pragma(&conn2, "status").unwrap();
+    assert!(!status.contains("graft_salvage"), "{status}");
+    pragma(&conn2, "pull").unwrap();
+    assert_eq!(count(&conn2).unwrap(), 2);
+
+    // Local changes make no difference before the log has the head.
+    conn2.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    conn.execute_batch("INSERT INTO t VALUES (5)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let head = ticket.split('@').next_back().unwrap();
+    pragma(&conn2, &format!("pin_head = '{head}'")).unwrap();
+    refused(&other, &conn2, "HeadPending");
+    other.fetch_log(log, None, None).unwrap();
+    salvaged(&pragma(&conn2, "salvage").unwrap());
+
+    let vid = other.tag_get("main").unwrap().unwrap();
+    other.volume_delete(&vid).unwrap();
+    refused(&other, &conn2, "VolumeNotFound");
+    drop((conn, conn2));
     first.shutdown().unwrap();
     other.shutdown().unwrap();
 }

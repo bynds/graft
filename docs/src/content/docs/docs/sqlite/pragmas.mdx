@@ -148,6 +148,27 @@ pragma graft_fork;
 
 The Volume must be fully hydrated (all pages downloaded) before forking.
 
+### `pragma graft_salvage`
+
+Copies the current Volume, with the changes that were not pushed, into a new Volume that has a local Log of its own and tracks no existing remote Log.
+
+This is the way out for a database that has changes of its own and was not pulled as far as a pinned head of its remote Log. The two have diverged, so `pragma graft_pull` cannot get it there, and every statement on it fails. Pragmas still work, and `pragma graft_status` says so.
+
+```sql
+pragma graft_salvage;
+```
+
+Prints the Volume ID of the copy. The connection and the current tag stay on the original, which is not changed. To use the copy, switch to it, and download the pages that it is missing:
+
+```sql
+pragma graft_switch = "5rMJkfPC21-3AHxh6aeSWzCp";
+pragma graft_hydrate;
+```
+
+Unlike `graft_fork`, this does not need a hydrated Volume. Until the copy is hydrated, it reads missing pages from the remote when they are needed, so do that before you discard the original or its remote Log. Then clone the remote Log again with `pragma graft_clone`, and apply to it what you need of the copy.
+
+Fails if `pragma graft_pull` is what the Volume needs: while a pinned anchor or head of the remote Log is not fetched, and if the Volume is behind it without changes of its own.
+
 ## Introspection
 
 ### `pragma graft_info`
@@ -180,7 +201,7 @@ Indicates whether the local Log is ahead, behind, or up-to-date with the remote 
 
 Also says if the remote Log is blocked. This happens if the Log is signed and the object store holds something that is not a valid commit where the next one belongs. The database can still be read and changed, but `pragma graft_pull` and `pragma graft_push` fail with `SQLITE_BUSY` until someone removes that object from the store.
 
-If a head of the remote Log is pinned and was not reached, or the Volume was not pulled that far, says so, and what the object store had when it was last asked.
+If a head of the remote Log is pinned and was not reached, or the Volume was not pulled that far, says so, and what the object store had when it was last asked. Suggests `pragma graft_salvage` if a pull cannot get the Volume there.
 
 ### `pragma graft_snapshot`
 
