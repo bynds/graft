@@ -21,6 +21,11 @@ codegen-units = 1
 inherits = "release"
 strip = true
 
+# AWS-LC for size. Its build script also defines `OPENSSL_SMALL` at this level,
+# which leaves out large tables for elliptic curves and makes verifying slower.
+[profile.web.package.aws-lc-sys]
+opt-level = "z"
+
 [workspace.dependencies]
 anyhow = "1.0.100"
 assert_matches = "1.5.0"
