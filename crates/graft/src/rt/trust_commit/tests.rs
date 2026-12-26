@@ -808,6 +808,10 @@ fn changes_that_are_not_allowed_are_refused_before_signing() {
     let policy = |algs: &[u32], min_roots| {
         Op::SetPolicy(TrustPolicy { allowed_algs: algs.into(), min_roots })
     };
+    // The algorithm of the keys, and all the others.
+    let used = u32::from(SigAlg::DEFAULT);
+    let mut others = Vec::from(SigAlg::IMPLEMENTED.map(u32::from));
+    others.retain(|alg| *alg != used);
     let other = crate::trust::payload::Succession {
         log: LogId::random(),
         anchor: [1; 32],
@@ -820,8 +824,8 @@ fn changes_that_are_not_allowed_are_refused_before_signing() {
         // Other roles than the key has.
         vec![Op::AddKey(key(2))],
         vec![Op::RevokeKey(id(7))],
-        vec![policy(&[17], 1)],
-        vec![policy(&[16], 2)],
+        vec![policy(&others, 1)],
+        vec![policy(&[used], 2)],
         (3..=67).map(|seed| Op::AddKey(key(seed))).collect(),
         vec![Op::Retire(other.clone())],
         vec![Op::Succeed(other)],

@@ -106,6 +106,13 @@ impl Client {
     }
 }
 
+/// The algorithm of the keys that the clients have.
+const DEFAULT_ALG: u32 = SigAlg::DEFAULT.to_u16() as u32;
+
+fn all_algs() -> Vec<u32> {
+    SigAlg::IMPLEMENTED.map(u32::from).into()
+}
+
 fn remote() -> Arc<Remote> {
     Arc::new(RemoteConfig::Memory.build().unwrap())
 }
@@ -202,7 +209,10 @@ fn a_change_that_was_made_is_not_made_again() {
     client.init().unwrap();
     let other = Client::new(&remote, &log);
     let add = Op::AddKey(other.record(ROLE_WRITER));
-    let policy = Op::SetPolicy(TrustPolicy { allowed_algs: vec![16], min_roots: 1 });
+    let policy = Op::SetPolicy(TrustPolicy {
+        allowed_algs: vec![DEFAULT_ALG],
+        min_roots: 1,
+    });
     let revoke = Op::RevokeKey(other.id());
     let mut lsn = 1;
     for op in [&add, &policy, &revoke] {
@@ -293,7 +303,7 @@ fn a_log_keeps_as_many_roots_as_its_policy_demands() {
 
     let revoke = Op::RevokeKey(recovery);
     assert_err(client.commit([revoke.clone()]), "InvalidTrustPayload");
-    let policy = Op::SetPolicy(TrustPolicy { allowed_algs: vec![16, 17], min_roots: 1 });
+    let policy = Op::SetPolicy(TrustPolicy { allowed_algs: all_algs(), min_roots: 1 });
     assert_eq!(client.commit([policy, revoke]).unwrap(), Some(2));
 }
 
@@ -355,6 +365,13 @@ fn signing_settings_are_checked_at_startup() {
         assert_eq!(read.signing, config.signing);
         setup_graft(config)
     };
+    // The first leaves out the algorithm of the key, the second is not sorted.
+    let mut descending = all_algs();
+    descending.reverse();
+    let other_alg = all_algs()
+        .into_iter()
+        .find(|alg| *alg != DEFAULT_ALG)
+        .unwrap();
     let refused = [
         ("mode = 'sign'".to_string(), false),
         ("mode = 'maybe'".into(), false),
@@ -365,11 +382,11 @@ fn signing_settings_are_checked_at_startup() {
             false,
         ),
         (
-            format!("mode = 'sign'\nkey_file = '{path}'\nallowed_algs = [17]"),
+            format!("mode = 'sign'\nkey_file = '{path}'\nallowed_algs = [{other_alg}]"),
             false,
         ),
         (
-            format!("mode = 'sign'\nkey_file = '{path}'\nallowed_algs = [17, 16]"),
+            format!("mode = 'sign'\nkey_file = '{path}'\nallowed_algs = {descending:?}"),
             false,
         ),
         (
@@ -395,7 +412,7 @@ fn signing_settings_are_checked_at_startup() {
 
     let runtime = start(
         &format!(
-            "mode = 'sign'\nkey_file = '{path}'\nmin_roots = 2\nallowed_algs = [16]\n\
+            "mode = 'sign'\nkey_file = '{path}'\nmin_roots = 2\nallowed_algs = [{DEFAULT_ALG}]\n\
              initial_keys = [{{ key = '{}', roles = 'root,writer' }}]",
             other.public_key()
         ),
@@ -408,5 +425,5 @@ fn signing_settings_are_checked_at_startup() {
     for key in [&key, &other] {
         assert!(state.keys.contains_key(&key.public_key().key_id().unwrap()));
     }
-    assert_eq!(state.policy.allowed_algs, [16]);
+    assert_eq!(state.policy.allowed_algs, [DEFAULT_ALG]);
 }
