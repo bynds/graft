@@ -199,6 +199,10 @@ not have, and do not compile for it.
   allocated what a damaged length said: on a 32-bit target that ends the
   process, at every start. Two lengths that contradict each other are an
   error instead of a debug assertion.
+- `rotate_memtable_and_wait`, a helper for tests, also waits until the flush
+  worker has freed the flushed bytes in the write buffer count. The release
+  returned as soon as no sealed memtable was left, a moment earlier, which made
+  one of fjall's own tests fail now and then under load.
 - `DatabaseBuilder::inline_maintenance` turns the inline mode on for tests. It
   is off by default outside WASI. A failure of the work that recovery queues
   poisons the database and does not fail the recovery, as with workers: what

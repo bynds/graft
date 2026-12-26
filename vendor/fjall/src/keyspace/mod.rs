@@ -728,6 +728,13 @@ impl Keyspace {
             while self.tree.sealed_memtable_count() > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+
+            // The sealed memtables are gone as soon as the flush has written
+            // its table, but the worker frees their bytes in the write buffer
+            // count only after that, still holding the flush lock. Taking the
+            // lock once waits for it, so that the count is right when this
+            // returns.
+            drop(self.tree.get_flush_lock());
         }
         Ok(())
     }

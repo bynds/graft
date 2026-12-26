@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Fri, 25 Dec 2026 20:31:38 -0800
+Subject: [PATCH] Wait for the write buffer count in rotate_memtable_and_wait
+
+The function returned once no sealed memtable was left. The flush worker
+frees the flushed bytes in the write buffer count only after that, so a
+caller could still read the old count: the upstream test
+write_buffer_size_after_reopen_of_flushed_db failed about once in fifty
+runs under load, with and without the other patches. The worker holds the
+flush lock until it has freed the bytes, so taking that lock once waits
+for it.
+
+diff --git a/src/keyspace/mod.rs b/src/keyspace/mod.rs
+index 3d742cec7a3e1060abd2d164e746dbbe0c893e23..ab66dbdcfaf628d8be80c17783819b7464cdb5a1 100644
+--- a/src/keyspace/mod.rs
++++ b/src/keyspace/mod.rs
+@@ -728,6 +728,13 @@ impl Keyspace {
+             while self.tree.sealed_memtable_count() > 0 {
+                 std::thread::sleep(std::time::Duration::from_millis(10));
+             }
++
++            // The sealed memtables are gone as soon as the flush has written
++            // its table, but the worker frees their bytes in the write buffer
++            // count only after that, still holding the flush lock. Taking the
++            // lock once waits for it, so that the count is right when this
++            // returns.
++            drop(self.tree.get_flush_lock());
+         }
+         Ok(())
+     }
