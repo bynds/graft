@@ -195,7 +195,7 @@ impl FjallStorage {
 
     /// Test-only: `hook` runs after a push was planned and built and before it
     /// is recorded, each time.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn set_before_prepare_for_test(&self, hook: impl FnMut() + Send + 'static) {
         *self.push_test_hooks.before_prepare.lock() = Some(Box::new(hook));
     }
