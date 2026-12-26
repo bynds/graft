@@ -98,10 +98,19 @@ impl RemoteCommit {
             // nothing to push
             return Ok(());
         };
-        // Each batch is planned from what the store holds then, and either
-        // moves the sync point or fails.
-        while self.push_batch(ctx, target, &sync_guard).await? {}
-        Ok(())
+        // Each batch is planned from what the store holds then.
+        loop {
+            let before = ctx.storage.read().volume(&self.vid)?.sync;
+            if !self.push_batch(ctx, target, &sync_guard).await? {
+                return Ok(());
+            }
+            // Continue only if the volume moved. Every batch that does not
+            // fail moves it. If one did not, repeating it could go on for
+            // ever; report a conflict that the caller can retry.
+            if ctx.storage.read().volume(&self.vid)?.sync == before {
+                return Err(LogicalErr::VolumeConcurrentWrite(self.vid.clone()).into());
+            }
+        }
     }
 
     /// Pushes the next batch of local commits up to `through`. Returns false
