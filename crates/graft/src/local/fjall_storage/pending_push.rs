@@ -397,7 +397,10 @@ impl ReadWriteGuard<'_> {
         let mut batch = self.read.storage.batch();
         // This writer only pushes commits with a Merkle binding, so its own
         // push establishes the boundary whatever the fetched copy claims.
-        self.stage_log_boundary(&mut batch, &volume.remote, Some(pending.commit))?;
+        self.update_log_integrity(&mut batch, &volume.remote, |record| {
+            record.observe_boundary(Some(pending.commit));
+            record.stored_through(pending.commit);
+        })?;
         if let Some(commit) = commit {
             // The index and the hash were built together, or checked when the
             // record was read back.

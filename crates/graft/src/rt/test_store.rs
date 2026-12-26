@@ -49,6 +49,8 @@ pub struct StoreState {
     pub late: Mutex<Vec<(String, Bytes)>>,
     pub requests: Mutex<Vec<(Method, String, Bytes)>>,
     pub reads_fail: AtomicBool,
+    /// The paths whose reads fail, and whether by a timeout.
+    pub failing_reads: Mutex<HashMap<String, bool>>,
     /// Whether it replaces what a request was to create only.
     pub ignores_conditions: AtomicBool,
     pub holding: AtomicUsize,
@@ -193,8 +195,16 @@ impl HttpTransport for Store {
             self.put(path, body).await
         } else {
             assert_eq!(parts.method, Method::GET);
+            let timeout = self.0.failing_reads.lock().get(&path).copied();
+            if timeout == Some(true) {
+                let err = opendal::Error::new(opendal::ErrorKind::Unexpected, "timed out");
+                return Err(err.set_temporary());
+            }
             let range = parts.headers.get(http::header::RANGE);
-            self.get(&path, range.map(|range| range.to_str().unwrap()))
+            match timeout {
+                Some(_) => (503, error_body("SlowDown")),
+                None => self.get(&path, range.map(|range| range.to_str().unwrap())),
+            }
         };
         let size = body.len() as u64;
         Ok(http::Response::builder()

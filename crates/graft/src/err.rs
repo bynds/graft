@@ -2,7 +2,7 @@ use crate::core::commit_hash::CommitHash;
 use crate::core::lsn::LSN;
 use crate::core::{LogId, PageIdx, SegmentId, VolumeId};
 use crate::trust::locator::format_anchor;
-use crate::trust::{request::RequestId, signer::SignErr};
+use crate::trust::{blocked::BlockCause, request::RequestId, signer::SignErr};
 use crate::{local::fjall_storage::FjallStorageErr, remote::RemoteErr};
 
 #[derive(Debug, thiserror::Error)]
@@ -240,6 +240,18 @@ pub enum LogicalErr {
 
     #[error("Log {log} kept changing while fetched commits were stored. Try again")]
     StoreContention { log: LogId },
+
+    /// The commits of the log before `lsn` are stored and can be used. A later
+    /// fetch or push succeeds once the object is removed from the store.
+    #[error(
+        "Log {log} is blocked at LSN {lsn}: {cause}. The commits before it can be used. Nobody \
+         can add to the log until the object store is repaired"
+    )]
+    SlotBlocked {
+        log: LogId,
+        lsn: LSN,
+        cause: BlockCause,
+    },
 
     #[error("Volume {vid} changed while a push of it was being prepared")]
     PlanStale { vid: VolumeId },

@@ -314,6 +314,29 @@ chunks before it stay stored and nothing from its own chunk is, so the
 local copy is still an unbroken prefix of the remote log. A fetch reports
 success only once the remote has no further commit up to the requested LSN.
 
+Each commit after the genesis of a signed log is verified with what comes
+before it only. So once the log is known to be signed, a commit that is
+rejected does not take the valid ones of its chunk with it: they are stored,
+and the head is the commit before the rejected one. The log is then *blocked*
+at that LSN, because objects are only ever created and every reader refuses this
+one. The fetch fails with `SlotBlocked`, and the record of the log keeps the
+LSN, whether the object is malformed or a commit that fails verification, the
+hash of the object and the time (`crates/graft/src/trust/blocked.rs`). A failed
+request never blocks a log.
+
+What is stored of a blocked log is read and changed locally as before, and a
+pull applies it. Each fetch asks for the object at the blocked LSN again. If it
+is the one that this process has refused already, that is the result. A push
+fetches first and uploads nothing while the log is blocked, and one that is
+pending stays so until the object is gone. The record is cleared when the object
+is found to be gone, or together with storing a commit in its place.
+`Runtime::log_trust` and `pragma graft_status` show it, and
+`Runtime::log_events` announces when a log gets blocked and when it no longer
+is. Graft does not remove the object.
+
+If a chunk also holds the genesis, or comes before it, nothing of it is stored
+when one of its commits is rejected, and the log does not count as blocked.
+
 A rejected chunk still records the earliest LSN in it whose binding
 verified, so a later fetch cannot accept a commit without one at or above
 that LSN. This also holds when the chunk fails before the storage step, for

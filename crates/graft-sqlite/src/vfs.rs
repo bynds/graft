@@ -115,7 +115,9 @@ impl ErrCtx {
                 | LogicalErr::PlanStale { .. }
                 | LogicalErr::LogInUse { .. }
                 | LogicalErr::StoreContention { .. }
-                | LogicalErr::TrustCommitConflict { .. } => SQLITE_BUSY,
+                | LogicalErr::TrustCommitConflict { .. }
+                // It ends without anything being done here.
+                | LogicalErr::SlotBlocked { .. } => SQLITE_BUSY,
                 LogicalErr::GenesisConflict { .. } | LogicalErr::TrustRequestMismatch { .. } => {
                     vars::SQLITE_CONSTRAINT
                 }

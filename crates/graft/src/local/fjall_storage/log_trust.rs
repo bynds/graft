@@ -9,6 +9,7 @@ use bytes::Bytes;
 
 use super::{
     FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, WriteBatch,
+    blocked::{BlockedSlotRecord, events},
     fjall_repr::{DecodeErr, FjallRepr, FjallReprRef},
     fjall_typed::{ReadableExt, WriteBatchExt},
 };
@@ -17,6 +18,7 @@ use crate::{
     core::{LogId, commit_hash::CommitHash, lsn::LSN},
     snapshot::Snapshot,
     trust::{
+        blocked::BlockedSlot,
         key::KeyRecord,
         mode::{AnchorSource, LogMode, LogTrustInfo},
         payload::{Succession, SuccessionRef, TrustPolicy},
@@ -40,9 +42,17 @@ pub(crate) struct LogIntegrity {
     /// Counts the writes of this record. Whoever decides something from the
     /// record can tell by it whether the record is still the same.
     pub generation: u64,
+    /// Where the remote has something else than the next commit of the log.
+    /// It is always the LSN after the newest stored commit.
+    pub blocked: Option<BlockedSlot>,
 }
 
 impl LogIntegrity {
+    /// Notes that the commits up to `lsn` are stored, or are in the same batch.
+    pub fn stored_through(&mut self, lsn: LSN) {
+        self.blocked.take_if(|slot| slot.lsn <= lsn);
+    }
+
     /// Notes a commit with leaf hashes. The boundary never moves up.
     pub fn observe_boundary(&mut self, observed: Option<LSN>) {
         self.leaf_hash_min_lsn = self.leaf_hash_min_lsn.into_iter().chain(observed).min();
@@ -50,7 +60,7 @@ impl LogIntegrity {
 }
 
 /// [`LogIntegrity`] as it is stored. Fields that are missing, as in a record of
-/// an older version, are those of an unpinned log. The tags 7 to 13 are
+/// an older version, are those of an unpinned log. The tags 8 to 13 are
 /// reserved.
 #[derive(Clone, Message)]
 struct LogIntegrityRecord {
@@ -69,6 +79,8 @@ struct LogIntegrityRecord {
     genesis_lsn: Option<LSN>,
     #[bilrost(6)]
     generation: u64,
+    #[bilrost(7)]
+    blocked: Option<BlockedSlotRecord>,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -96,6 +108,7 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
             anchor_source,
             genesis_lsn,
             generation: value.generation,
+            blocked: value.blocked.as_ref().map(BlockedSlotRecord::from),
         }
     }
 }
@@ -131,6 +144,7 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             leaf_hash_min_lsn: record.leaf_hash_min_lsn,
             mode,
             generation: record.generation,
+            blocked: record.blocked.map(BlockedSlot::try_from).transpose()?,
         })
     }
 }
@@ -346,6 +360,7 @@ impl ReadGuard<'_> {
         Ok(LogTrustInfo {
             mode: self.log_mode(log)?,
             state: self.trust_head(log)?.map(|head| head.state),
+            blocked: self.blocked_slot(log)?,
         })
     }
 
@@ -456,6 +471,11 @@ impl ReadWriteGuard<'_> {
         record.generation = before.generation;
         if is_new || record != before {
             record.generation = before.generation.saturating_add(1);
+            batch.log_events.extend(events(
+                log,
+                before.blocked.as_ref(),
+                record.blocked.as_ref(),
+            ));
             batch
                 .batch
                 .insert_typed(&self.ks().log_integrity, log.clone(), record.clone());
@@ -559,6 +579,8 @@ impl ReadWriteGuard<'_> {
         for key in snapshot.prefix(&ks.page_versions, log).keys() {
             batch.batch.remove_typed(&ks.page_versions, key?);
         }
+        let blocked = self.read.blocked_slot(log)?;
+        batch.log_events.extend(events(log, blocked.as_ref(), None));
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());
         self.stage_forget_trust(&mut batch, log)?;

@@ -112,7 +112,8 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::PlanStale { .. }
         | LogicalErr::LogInUse { .. }
         | LogicalErr::StoreContention { .. }
-        | LogicalErr::TrustCommitConflict { .. } => Code::Busy,
+        | LogicalErr::TrustCommitConflict { .. }
+        | LogicalErr::SlotBlocked { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }

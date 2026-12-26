@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use graft::{
-    core::{LogId, page::Page},
+    core::{LogId, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
     trust::{alg::SigAlg, fixtures::RemoteLog, key_file::SecretKeyFile, locator::format_anchor},
@@ -344,6 +344,39 @@ fn keys_are_enrolled_and_revoked_with_their_fingerprints() {
     assert!(revoke().contains("already"));
     let keys = pragma(&conn, "keys").unwrap();
     assert!(keys.contains("added at 2, revoked at 3"), "{keys}");
+    drop(conn);
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn a_blocked_log_is_reported_and_stays_usable() {
+    let fixture = Fixture::new(true);
+    let (runtime, conn) = fixture.open(&storage(), true);
+    pragma(&conn, &format!("clone = '{}'", fixture.locator())).unwrap();
+    pragma(&conn, "pull").unwrap();
+    let status = pragma(&conn, "status").unwrap();
+    assert!(!status.contains("blocked"), "{status}");
+
+    let path = Remote::testonly_commit_path(&fixture.log, LSN::new(3));
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(fixture.remote.testonly_put_raw(&path, "junk".into()))
+        .unwrap();
+    for sql in ["pull", "fetch"] {
+        let err = pragma(&conn, sql).unwrap_err();
+        assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    }
+    conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    assert_eq!(count(&conn).unwrap(), 4);
+    let err = pragma(&conn, "push").unwrap_err();
+    assert_eq!(err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    let status = pragma(&conn, "status").unwrap();
+    assert!(
+        status.contains("ahead of the remote by 1 commit"),
+        "{status}"
+    );
+    assert!(status.contains("blocked at LSN 3 since "), "{status}");
     drop(conn);
     runtime.shutdown().unwrap();
 }

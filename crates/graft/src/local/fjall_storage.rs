@@ -30,10 +30,11 @@ use crate::{
     LogicalErr,
     local::fjall_storage::keys::PageKey,
     snapshot::Snapshot,
-    trust::{mode::LogMode, verify::TrustHead},
+    trust::{blocked::LogEvent, mode::LogMode, verify::TrustHead},
     volume::{SyncPoint, Volume},
 };
 
+mod blocked;
 pub(crate) mod fetched;
 mod fjall_repr;
 mod fjall_typed;
@@ -194,6 +195,12 @@ pub struct FjallStorage {
     /// How many logs were forgotten since the store was opened.
     forgotten: std::sync::atomic::AtomicU64,
 
+    /// The hash of the object that was last refused in each blocked log.
+    refused_objects: Mutex<std::collections::HashMap<LogId, [u8; 32]>>,
+
+    /// Where batches announce changes that applications may want to know.
+    log_events: tokio::sync::broadcast::Sender<LogEvent>,
+
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
 
@@ -330,6 +337,8 @@ impl FjallStorage {
             trust_locks: Default::default(),
             signed_only: Default::default(),
             forgotten: Default::default(),
+            refused_objects: Default::default(),
+            log_events: tokio::sync::broadcast::Sender::new(blocked::EVENT_CAPACITY),
             #[cfg(feature = "testutil")]
             fetch_test_hooks: Default::default(),
             #[cfg(test)]
@@ -1205,9 +1214,19 @@ impl<'a> ReadGuard<'a> {
     }
 }
 
+fn announce(to: &tokio::sync::broadcast::Sender<LogEvent>, events: Vec<LogEvent>) {
+    for event in events {
+        // Fails if nobody listens.
+        let _ = to.send(event);
+    }
+}
+
 pub struct WriteBatch<'a> {
     ks: &'a Keyspaces,
     batch: OwnedWriteBatch,
+    /// Announced once the batch is committed.
+    log_events: Vec<LogEvent>,
+    announce_to: &'a tokio::sync::broadcast::Sender<LogEvent>,
     #[cfg(test)]
     synced_batches: &'a std::sync::atomic::AtomicUsize,
 }
@@ -1219,6 +1238,8 @@ impl<'a> WriteBatch<'a> {
         Self {
             ks,
             batch,
+            log_events: Vec::new(),
+            announce_to: &storage.log_events,
             #[cfg(test)]
             synced_batches: &storage.synced_batches,
         }
@@ -1286,7 +1307,9 @@ impl<'a> WriteBatch<'a> {
     }
 
     pub fn commit(self) -> Result<(), FjallStorageErr> {
-        Ok(self.batch.commit()?)
+        self.batch.commit()?;
+        announce(self.announce_to, self.log_events);
+        Ok(())
     }
 
     /// Commits the batch and syncs the journal before returning, so the
@@ -1300,10 +1323,11 @@ impl<'a> WriteBatch<'a> {
         #[cfg(test)]
         self.synced_batches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self
-            .batch
+        self.batch
             .durability(Some(fjall::PersistMode::SyncAll))
-            .commit()?)
+            .commit()?;
+        announce(self.announce_to, self.log_events);
+        Ok(())
     }
 }
 
