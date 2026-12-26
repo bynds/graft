@@ -21,7 +21,7 @@ use std::{
     fmt::Debug,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicI64, Ordering},
     },
     time::{Duration, SystemTime},
 };
@@ -48,9 +48,6 @@ const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 4;
 /// The pause after the first transient failure. It doubles each time.
 const FIRST_PAUSE: Duration = Duration::from_millis(200);
-/// The object that shows whether the store refuses to create what exists. It
-/// is below the prefix, where the credentials allow writes.
-const PROBE_KEY: &str = "probe/create-only";
 
 /// Where a bucket is and how to address it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,11 +231,6 @@ struct Client {
     /// Seconds to add to the local clock to get the store's, learned when it
     /// refuses a request because of the difference.
     clock_offset: AtomicI64,
-    /// Whether the store was seen to refuse a create-only write of an object
-    /// that exists.
-    creates_checked: AtomicBool,
-    /// Makes each probe for that a different object.
-    probes: AtomicU64,
 }
 
 /// A request before it is signed. It is signed again for each attempt.
@@ -375,48 +367,6 @@ impl Client {
                 }
             }
         }
-    }
-
-    /// Makes sure that the store refuses to create an object that exists.
-    ///
-    /// Two clients that push to the same log both try to create the commit
-    /// with the next number, and the one that is refused knows that it is
-    /// behind. A store that ignores `If-None-Match` lets the second replace
-    /// the commit of the first, which the first has already reported as
-    /// pushed, and nobody is told. There are stores, gateways and proxies
-    /// that do. So before the first such write this creates an object twice,
-    /// and requires a refusal. The object stays; the client deletes nothing.
-    fn check_creates(&self) -> Result<()> {
-        if self.creates_checked.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let path = self.path(PROBE_KEY)?;
-        let create = || {
-            // Never the same content, or a refusal could be taken for the
-            // answer to a repeated request that had arrived the first time.
-            let nonce = self.probes.fetch_add(1, Ordering::Relaxed);
-            let time = self.now().duration_since(SystemTime::UNIX_EPOCH);
-            let body = format!("{nonce} {}", time.unwrap_or_default().as_nanos());
-            self.send(&Operation {
-                method: "PUT",
-                path: path.clone(),
-                headers: vec![("if-none-match", "*".to_owned())],
-                body: body.into(),
-                max_response: 0,
-            })
-        };
-        // It exists if this is not the first time.
-        let refused = create()?.status == 412 || create()?.status == 412;
-        if !refused {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "the store ignores If-None-Match and would let a push replace the commit of \
-                 another client; Graft cannot push to it",
-            )
-            .with_context("path", &path));
-        }
-        self.creates_checked.store(true, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Whether the object is what `operation` writes. When the response to a
@@ -620,8 +570,6 @@ impl S3Service {
                 host,
                 credentials: CredentialCache::new(credentials),
                 clock_offset: AtomicI64::new(0),
-                creates_checked: AtomicBool::new(false),
-                probes: AtomicU64::new(0),
             }),
             info,
         })
@@ -834,7 +782,6 @@ impl oio::Write for S3Writer {
         let length = body.len() as u64;
         let mut headers = Vec::new();
         if self.if_not_exists {
-            self.client.check_creates()?;
             headers.push(("if-none-match", "*".to_owned()));
         }
         let response = self.client.send(&Operation {

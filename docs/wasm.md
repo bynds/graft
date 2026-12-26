@@ -121,7 +121,8 @@ command above was never run.
   replaces the first without a word. AWS S3 does it since 2024; some compatible
   stores and gateways ignore the header. The client checks before its first push,
   by creating `probe/create-only` below the prefix twice, and refuses to push to a
-  store that lets it. The object stays.
+  store that lets it (`RemoteErr::CreateOnlyNotEnforced`). The object stays. The
+  native S3 remote does the same.
 - Answer a missing object with the S3 error `NoSuchKey`. A `404` without it, as
   from a proxy, is an error and not "no such commit".
 - Tested is MinIO. AWS S3, R2 and others are not.

@@ -504,6 +504,22 @@ exists, reported as a precondition failure), removes the temporary file and
 syncs the directory. A crash leaves at most a temporary file, never a
 truncated commit that would block the LSN. Reads still go through OpenDAL.
 
+An S3 remote depends on the store for this, and some stores and gateways ignore
+`If-None-Match`. So before its first create-only write of any kind (in a push,
+before the segment is built), each `Remote` creates the object
+`probe/create-only` below its prefix, twice if it did not exist, and requires
+that the store refuses one of the two (`Remote::check_creates`). If both succeed,
+the push fails with `RemoteErr::CreateOnlyNotEnforced` before it builds a segment
+or records a pending commit, and the next push asks again.
+
+Status 412 counts as a refusal, and so do two codes that come with status 409:
+`ObjectLockedByBucketPolicy`, and `ConditionalRequestConflict` if it persists
+through the retries. Any other error, such as `OperationAborted` or a 409 without
+a known code, shows nothing about the store: what is temporary is retried, then
+the push fails with that error, and the next one asks again. A client that only
+reads writes nothing. The memory and filesystem remotes are create-only by
+construction and are not probed.
+
 Segments on the filesystem remote are written through OpenDAL, which syncs
 the file but not its directory, so `put_segment` then syncs `segments/`
 itself before it returns. The segment's name is therefore durable before
