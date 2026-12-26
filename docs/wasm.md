@@ -190,7 +190,7 @@ with a server on the same machine:
 | Fetch and verify 16 MiB | 0.6 s | 1.3 s | 0.6 s |
 | 100 SQL transactions | 110 ms | 180 ms | 60 ms |
 
-The module has 6.7 MB, 2.2 MB compressed. Serve it compressed. A push takes two
+The module has 7.1 MB, 2.4 MB compressed. Serve it compressed. A push takes two
 requests for each volume, and a pull one for each new commit and one more, one
 after the other, so latency counts. The first push of a client takes one or two
 more, see "What the bucket must do".
