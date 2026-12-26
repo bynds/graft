@@ -41,7 +41,7 @@ pragma graft_new;
 
 This is a convenience shortcut for `pragma graft_switch` with a randomly generated VolumeId. It creates a fresh, empty database.
 
-### `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]"`
+### `pragma graft_switch = "local_vid[:local[:remote[#anchor[@head]]]]"`
 
 Switches the current connection to a different Volume. You may optionally specify local and remote log ids. If any of the ids don't exist they will be created. Updates the current tag to point at the Volume.
 
@@ -53,7 +53,7 @@ pragma graft_switch = "5rMJkfqcEt-2ei3bXFrcteHv";
 pragma graft_switch="5rMJkf2zHE-2xMqqKcN8RLZh:74ggc1B6R4-2kkvcy9fi4CHJ:74ggc1B6jg-2udz14pbDayZC";
 ```
 
-### `pragma graft_clone = "remote_log_id[#anchor]"`
+### `pragma graft_clone = "remote_log_id[#anchor[@head]]"`
 
 Creates a new local Volume that tracks the specified remote Log. Like `git clone`. Updates the current tag to point at the new Volume.
 
@@ -67,6 +67,8 @@ pragma graft_clone;
 
 If the remote Log is signed, add its anchor after a `#`: 64 lowercase hexadecimal digits. The database can then not be used until `pragma graft_pull` has verified that the Log really has this anchor. `graft_switch` and `graft_checkout` accept an anchor in the same place.
 
+The anchor can be followed by an `@` and a head: a commit that the Log is known to have. This is what `pragma graft_locator = "head"` prints. The database can then not be used until `pragma graft_pull` has reached that commit. If the object store has less of the Log, or something else, `graft_pull` fails and the database stays unusable. Without a head, a store that leaves out the newest commits goes unnoticed.
+
 ### `pragma graft_pin = "anchor"`
 
 Requires the current Volume's remote Log to be signed and to have this anchor. Nothing of the Log is shown any more, not even what is stored locally, until `pragma graft_pull` has verified it. A pinned anchor cannot be replaced.
@@ -77,13 +79,34 @@ This fails while a push of a Volume on this Log is running or was interrupted. F
 pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b45790";
 ```
 
-### `pragma graft_locator`
+### `pragma graft_pin_head = "head"`
+
+Requires the current Volume's remote Log to have this commit: its LSN, a hyphen, and its hash as 64 lowercase hexadecimal digits. The Log must have an anchor. If the commit is not there yet, the database cannot be used until `pragma graft_pull` has reached it. A later commit replaces one that was not reached.
+
+```sql
+pragma graft_pin_head = "1024-44a5...";
+```
+
+### `pragma graft_unpin_head = "head"`
+
+Takes back a head that was wrong. It has to be exactly the one that is pinned. This only works as long as the commit was not reached.
+
+```sql
+pragma graft_unpin_head = "1024-44a5...";
+```
+
+### `pragma graft_locator [= "head"]`
 
 Shows what someone else needs to clone the current Volume's remote Log: its id, and its anchor if the Log is signed.
 
 ```sql
 pragma graft_locator;
+
+-- To go on with this database on another machine
+pragma graft_locator = "head";
 ```
+
+With `head`, the locator ends with the newest commit of the Log that is known here. Whoever clones it is not shown an older state. Push first, as changes that were not pushed are not part of it.
 
 Whoever can change the locator on its way can point its receiver to another Log. So unless the channel is safe, compare the anchor fingerprint that is shown below it on both sides before the locator is used.
 
@@ -156,6 +179,8 @@ pragma graft_status;
 Indicates whether the local Log is ahead, behind, or up-to-date with the remote Log. Suggests actions like `pragma graft_pull` or `pragma graft_push` when appropriate.
 
 Also says if the remote Log is blocked. This happens if the Log is signed and the object store holds something that is not a valid commit where the next one belongs. The database can still be read and changed, but `pragma graft_pull` and `pragma graft_push` fail with `SQLITE_BUSY` until someone removes that object from the store.
+
+If a head of the remote Log is pinned and was not reached, or the Volume was not pulled that far, says so, and what the object store had when it was last asked.
 
 ### `pragma graft_snapshot`
 

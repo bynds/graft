@@ -3,8 +3,8 @@
 //! `cargo run -p graft --features fuzzing --example fuzz_seeds -- fuzz/seeds`
 //! writes `decode_commit/*` (encoded commits), `decode_pageset/*`
 //! (structured inputs), `pageset_model/*` (pairs of page sets with
-//! operations) and `decode_trust/*` (trust payloads) under the given
-//! directory.
+//! operations), `decode_trust/*` (trust payloads) and `parse_locator/*` (log
+//! locators) under the given directory.
 //!
 //! `... --example fuzz_seeds -- --regressions <dir>` instead writes the
 //! commit objects that once made decoding panic (`REGRESSIONS` and
@@ -15,7 +15,8 @@ use std::{fs, path::PathBuf};
 
 use bilrost::Message;
 use graft::remote::fuzzing::{
-    PAGESET_REGRESSIONS, REGRESSIONS, model_seeds, seed_commits, structured_seeds, trust_seeds,
+    PAGESET_REGRESSIONS, REGRESSIONS, locator_seeds, model_seeds, seed_commits, structured_seeds,
+    trust_seeds,
 };
 
 fn write_regressions(dir: PathBuf) -> std::io::Result<()> {
@@ -66,6 +67,12 @@ fn main() -> std::io::Result<()> {
     fs::create_dir_all(&trust)?;
     for (name, bytes) in trust_seeds() {
         fs::write(trust.join(name), bytes)?;
+        count += 1;
+    }
+    let locators = root.join("parse_locator");
+    fs::create_dir_all(&locators)?;
+    for (name, text) in locator_seeds() {
+        fs::write(locators.join(name), text)?;
         count += 1;
     }
     println!("wrote {count} seeds under {}", root.display());

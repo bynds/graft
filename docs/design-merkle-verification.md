@@ -54,7 +54,8 @@ the client checks them. The checks establish three properties:
   or serve incomplete data. Most of this causes fetch errors, not silent
   corruption. Withholding the newest commits is different: a missing next
   commit looks like the end of the log, so the fetch succeeds with a stale
-  view.
+  view. A client of a signed log that was told of a newer commit detects this,
+  see [Pinned heads](#pinned-heads). One that was told nothing does not.
 - **Side channels** -- page sizes, access patterns, and timing are not
   protected.
 - **The device of the user** -- local files are not encrypted or signed. In a
@@ -352,6 +353,62 @@ A chunk that holds the genesis ends with it, so everything after the genesis is
 handled this way, also by a client that had nothing of the log. If a commit up to
 the genesis is rejected, nothing of its chunk is stored, and the log does not
 count as blocked.
+
+#### Pinned heads
+
+A store that leaves out the newest commits of a log looks like one that never had
+them. The store cannot be asked about that, so the client has to know from
+elsewhere how long the log is. The hash of a signed commit covers its log, its
+LSN and the hash of the commit before it. So a *head mark*, the LSN and the hash of
+one signed commit, stands for everything up to there
+(`crates/graft/src/trust/head.rs`).
+
+A host that moves to another machine calls `Runtime::head_mark` after its last
+push and passes the mark on in the locator, `<LogId>#<anchor>@<lsn>-<hash>`. The
+new machine calls `Runtime::pin_locator`, which stores the anchor and the mark in
+one batch, or neither. A mark can also be pinned on a log that is in use already
+(`Runtime::pin_head`). There is one for each log, in the record of the log, always
+above the newest stored commit, and only on a log with an anchor.
+
+While a head is pinned:
+
+- Nothing of the log is served, not even what is stored, and volumes on it take
+  no local commits. The error is `HeadPending`, or `AnchorPending` as long as the
+  genesis is missing as well.
+- Nothing is written to the log. That is part of what is read again in the
+  transaction that records a push or a trust commit. While one of these is
+  recorded and not settled, no head can be pinned, except one that changes
+  nothing.
+- A fetch that is meant to reach the pinned LSN and finds no next commit before it
+  fails with `HeadWithheld`. What it found is stored.
+- A fetched commit at the pinned LSN is verified like every other one, and then
+  its hash is compared. If it is another one, the fetch fails with `HeadConflict`.
+  In a log that is known to be signed the commits before it are stored. The log
+  does not count as blocked, as the object is a valid commit and must not be
+  removed.
+
+The mark is removed together with storing its commit, and its LSN is kept as the
+*floor* of the log. A volume shows a log only up to its own sync point, so the log
+having the commit is not enough: a volume, and also a snapshot that exists
+already, is refused with `HeadPending` until it goes as far as the floor. Trust
+commits do not count, as they change no pages. A pull is what gets a volume there,
+so it is exempt from this rule, but not from the others. Commits that the
+application asks for by their LSN (`get_commit`, `volume_from_logref`) are not held
+to the floor. Pages that are cached can still be read through a reader that was
+opened before.
+
+A volume with local commits that would have to be pulled to get to the floor has
+diverged, and is refused with `VolumeDiverged`. `Runtime::volume_salvage` copies it,
+with its local commits, into a new volume on no known log.
+
+A mark that was wrong is removed with `Runtime::unpin_head`, which has to be given
+exactly that mark. The floor stays until the log is forgotten. If a commit that is
+stored contradicts a mark, it cannot be told here which is wrong: the way out is
+to delete the volumes on the log and to call `Runtime::log_forget`.
+
+This says nothing about commits after the pinned one. A mark is as good as the
+channel it came through: whoever can replace it by an older one can have an older
+state shown.
 
 A rejected chunk still records the earliest LSN in it whose binding
 verified, so a later fetch cannot accept a commit without one at or above
