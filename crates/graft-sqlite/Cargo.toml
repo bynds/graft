@@ -29,6 +29,9 @@ zerocopy = { workspace = true }
 
 [features]
 default = []
+# `pragma graft_key_add` and `pragma graft_key_revoke`. See the feature of
+# `graft`.
+unstable-trust-commits = ["graft/unstable-trust-commits"]
 # export a register_static method allowing the Graft SQLite extension to be
 # statically setup in a Rust project
 register-static = ["sqlite-plugin/static"]

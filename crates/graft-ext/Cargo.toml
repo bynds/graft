@@ -26,6 +26,14 @@ tracing = { workspace = true }
 default = ["dynamic"]
 dynamic = ["sqlite-plugin/dynamic"]
 static = ["sqlite-plugin/static"]
+# Reads the key in `signing.key_file`.
+signer-software = ["graft/signer-software"]
+# Creates signed logs and changes their keys. See the feature of `graft`.
+unstable-trust-commits = [
+  "graft/unstable-trust-commits",
+  "graft-sqlite/unstable-trust-commits",
+  "signer-software",
+]
 
 [lints]
 workspace = true

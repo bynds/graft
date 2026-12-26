@@ -12,8 +12,8 @@ rust-version = { workspace = true }
 workspace = true
 
 [dependencies]
-graft = { path = "../graft", features = ["testutil", "signer-software"] }
-graft-sqlite = { path = "../graft-sqlite" }
+graft = { path = "../graft", features = ["testutil", "signer-software", "unstable-trust-commits"] }
+graft-sqlite = { path = "../graft-sqlite", features = ["unstable-trust-commits"] }
 graft-tracing = { path = "../graft-tracing" }
 
 anyhow = { workspace = true }

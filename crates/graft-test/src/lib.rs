@@ -142,32 +142,37 @@ impl GraftTestRuntime {
         Self::with_storage(remote, storage, false)
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub fn with_storage(
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
         require_signed: bool,
     ) -> GraftTestRuntime {
+        Self::configured(remote, storage, |builder| {
+            builder.require_signed(require_signed)
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn configured(
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        configure: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
+    ) -> GraftTestRuntime {
         let (driver, handle) = Driver::start();
-        let runtime = RuntimeBuilder::new(remote.clone(), storage)
-            .driven_handle(handle)
-            .require_signed(require_signed)
-            .build()
-            .unwrap();
+        let builder = RuntimeBuilder::new(remote.clone(), storage).driven_handle(handle);
+        let runtime = configure(builder).build().unwrap();
         GraftTestRuntime { driver, runtime, remote, vfs_id: None }
     }
 
     /// On wasm the calling thread drives the runtime.
     #[cfg(target_family = "wasm")]
-    pub fn with_storage(
+    pub fn configured(
         remote: Arc<Remote>,
         storage: Arc<FjallStorage>,
-        require_signed: bool,
+        configure: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
     ) -> GraftTestRuntime {
-        let runtime = RuntimeBuilder::new(remote.clone(), storage)
-            .require_signed(require_signed)
-            .build()
-            .unwrap();
+        let builder = RuntimeBuilder::new(remote.clone(), storage);
+        let runtime = configure(builder).build().unwrap();
         GraftTestRuntime { runtime, remote, vfs_id: None }
     }
 

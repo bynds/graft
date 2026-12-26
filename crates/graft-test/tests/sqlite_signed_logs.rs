@@ -6,7 +6,7 @@ use graft::{
     core::{LogId, page::Page},
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
-    trust::{fixtures::RemoteLog, locator::format_anchor},
+    trust::{alg::SigAlg, fixtures::RemoteLog, key_file::SecretKeyFile, locator::format_anchor},
     volume_reader::VolumeRead,
 };
 use graft_test::{GraftSqliteConn, GraftTestRuntime, ensure_test_env};
@@ -257,6 +257,93 @@ fn malformed_locators_are_refused_before_anything_happens() {
     pragma(&conn, &format!("clone = '{}'", fixture.locator())).unwrap();
     let err = pragma(&conn, &format!("pin = '{}'", "0".repeat(64))).unwrap_err();
     assert_eq!(err.sqlite_error_code(), Some(ErrorCode::SystemIoFailure));
+    drop(conn);
+    runtime.shutdown().unwrap();
+}
+
+/// Two people compare the fingerprints that each of them sees when one lets the
+/// other write to a log.
+#[test]
+fn keys_are_enrolled_and_revoked_with_their_fingerprints() {
+    ensure_test_env();
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let key = |label: &str| SecretKeyFile::generate(SigAlg::DEFAULT, label.into()).unwrap();
+    let own = Arc::new(key("own"));
+    let signer = own.clone();
+    let mut runtime =
+        GraftTestRuntime::configured(remote, storage(), |builder| builder.signer(signer));
+    let conn = runtime.open_sqlite("main", None);
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let log = runtime.volume_get(&vid).unwrap().remote;
+
+    // The log has no anchor or keys yet.
+    let locator = pragma(&conn, "locator").unwrap();
+    assert_eq!(locator.lines().next(), Some(log.serialize().as_str()));
+    assert!(
+        pragma(&conn, "keys")
+            .unwrap()
+            .contains("not known to be signed")
+    );
+    let other = key("a\nKey: %s");
+    let public_key = other.public_key();
+    let add = |roles: &str| pragma(&conn, &format!("key_add = '{public_key} {roles}'"));
+    assert_denied(add("writer"));
+
+    let (anchor, _) = runtime.trust_init(&log, None).unwrap();
+    let anchor_fingerprint = runtime.log_trust(&log).unwrap().anchor_fingerprint();
+    assert_eq!(
+        pragma(&conn, "locator").unwrap(),
+        format!(
+            "{log}#{}\nAnchor fingerprint: {}\n",
+            format_anchor(&anchor),
+            anchor_fingerprint.unwrap()
+        )
+    );
+    let id = public_key.key_id().unwrap();
+    let shown = format!("Key: {id}\nFingerprint: {}\n", id.fingerprint());
+    for sql in [
+        "key_add".to_string(),
+        "key_add = 'gk1:x writer'".into(),
+        format!("key_add = '{public_key}'"),
+        format!("key_add = '{public_key} owner'"),
+        "key_revoke".into(),
+        "key_revoke = '12'".into(),
+    ] {
+        pragma(&conn, &sql).unwrap_err();
+    }
+    let out = add("root,writer").unwrap();
+    assert!(
+        out.starts_with("Added a key at LSN 2") && out.ends_with(&shown),
+        "{out}"
+    );
+    let out = add("root,writer").unwrap();
+    assert!(out.contains("already") && out.ends_with(&shown), "{out}");
+    add("root").unwrap_err();
+
+    let keys = pragma(&conn, "keys").unwrap();
+    let own = own.public_key().key_id().unwrap();
+    for id in [id, own] {
+        let shown = format!("Key: {id}\n  Fingerprint: {}\n", id.fingerprint());
+        assert!(keys.contains(&shown), "{keys}");
+    }
+    // A label cannot look like something else.
+    assert_eq!(
+        keys.lines()
+            .filter(|line| line.starts_with("Key: "))
+            .count(),
+        2
+    );
+    assert!(keys.contains(r#"Label: "a\nKey: %s""#), "{keys}");
+
+    let revoke = || pragma(&conn, &format!("key_revoke = '{id}'")).unwrap();
+    let out = revoke();
+    assert!(
+        out.starts_with("Revoked a key at LSN 3") && out.ends_with(&shown),
+        "{out}"
+    );
+    assert!(revoke().contains("already"));
+    let keys = pragma(&conn, "keys").unwrap();
+    assert!(keys.contains("added at 2, revoked at 3"), "{keys}");
     drop(conn);
     runtime.shutdown().unwrap();
 }

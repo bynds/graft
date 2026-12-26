@@ -79,6 +79,42 @@ pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b4
 
 This version reads and verifies signed Logs but cannot push to them.
 
+### `pragma graft_locator`
+
+Shows what someone else needs to clone the current Volume's remote Log: its id, and its anchor if the Log is signed.
+
+```sql
+pragma graft_locator;
+```
+
+Whoever can change the locator on its way can point its receiver to another Log. So unless the channel is safe, compare the anchor fingerprint that is shown below it on both sides before the locator is used.
+
+### `pragma graft_keys`
+
+Lists the keys of a signed remote Log, revoked ones included, with their roles. A label is chosen by whoever made the key and proves nothing.
+
+```sql
+pragma graft_keys;
+```
+
+### `pragma graft_key_add = "public_key roles"`
+
+Lets another key write to a signed remote Log. The roles are `writer`, `root` for a key that may change the keys of the Log, or `root,writer`. The key of this client must have the role `root`. The public key is what `graft-tool key show` prints. Compare the fingerprint with its owner first: someone in between could have replaced the key.
+
+```sql
+pragma graft_key_add = "gk1:... writer";
+```
+
+This commits to the Log at once. If it fails, call it again: a key that was added already is not added twice. Only in builds with the cargo feature `unstable-trust-commits`, like the next one.
+
+### `pragma graft_key_revoke = "key_id"`
+
+Revokes a key of a signed remote Log. No commit that follows can be signed with it, and it cannot be added again. This does not take away its owner's credentials for the remote. Revoke those as well, and first if you do not trust them.
+
+```sql
+pragma graft_key_revoke = "9c1f...";
+```
+
 ### `pragma graft_fork`
 
 Forks the current Volume into a new independent Volume. Updates the current tag to point at the new Volume.

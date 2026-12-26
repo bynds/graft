@@ -13,10 +13,17 @@ use graft::core::{
     lsn::{LSN, LSNRangeExt},
     page::PAGESIZE,
 };
+#[cfg(feature = "unstable-trust-commits")]
+use graft::trust::{
+    key::{KeyId, PublicKeyRecord},
+    payload::Op,
+};
 use graft::{
     rt::runtime::Runtime,
     snapshot::Snapshot,
     trust::{
+        alg::SigAlg,
+        key::Roles,
         locator::{LogLocator, format_anchor, parse_anchor},
         mode::{AnchorSource, LogMode},
     },
@@ -91,6 +98,20 @@ pub enum GraftPragma {
 
     /// `pragma graft_pin = "anchor";`
     Pin { anchor: [u8; 32] },
+
+    /// `pragma graft_locator;`
+    Locator,
+
+    /// `pragma graft_keys;`
+    Keys,
+
+    /// `pragma graft_key_add = "gk1:... roles";`
+    #[cfg(feature = "unstable-trust-commits")]
+    KeyAdd { key: PublicKeyRecord, roles: Roles },
+
+    /// `pragma graft_key_revoke = "key id";`
+    #[cfg(feature = "unstable-trust-commits")]
+    KeyRevoke { id: KeyId },
 
     /// `pragma graft_info;`
     Info,
@@ -176,6 +197,23 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 }
                 "pin" => Ok(GraftPragma::Pin {
                     anchor: parse_anchor(p.require_arg()?).map_err(pragma_fail)?,
+                }),
+                "locator" => Ok(GraftPragma::Locator),
+                "keys" => Ok(GraftPragma::Keys),
+                #[cfg(feature = "unstable-trust-commits")]
+                "key_add" => {
+                    let (key, roles) =
+                        p.require_arg()?.trim().split_once(' ').ok_or_else(|| {
+                            pragma_fail("argument must be in the form: `gk1:... root,writer`")
+                        })?;
+                    Ok(GraftPragma::KeyAdd {
+                        key: parse_or_fail(key)?,
+                        roles: parse_or_fail(roles.trim())?,
+                    })
+                }
+                #[cfg(feature = "unstable-trust-commits")]
+                "key_revoke" => Ok(GraftPragma::KeyRevoke {
+                    id: parse_or_fail(p.require_arg()?.trim())?,
                 }),
                 "info" => Ok(GraftPragma::Info),
                 "status" => Ok(GraftPragma::Status),
@@ -344,6 +382,45 @@ impl GraftPragma {
                 Ok(Some(out))
             }
 
+            GraftPragma::Locator => Ok(Some(format_locator(runtime, file)?)),
+            GraftPragma::Keys => Ok(Some(format_keys(runtime, file)?)),
+            #[cfg(feature = "unstable-trust-commits")]
+            GraftPragma::KeyAdd { key, roles } => {
+                let id = key
+                    .key_id()
+                    .map_err(|err| ErrCtx::PragmaErr(err.to_string().into()))?;
+                let op = Op::AddKey(key.with_roles(roles.bits()));
+                let (log, change) = change_key(runtime, file, op)?;
+                Ok(Some(formatdoc!(
+                    "
+                        {} remote Log {log}: {roles}
+                        Key: {id}
+                        Fingerprint: {}
+                    ",
+                    match change {
+                        Some(lsn) => format!("Added a key at LSN {lsn} of"),
+                        None => "The key is already one of".into(),
+                    },
+                    id.fingerprint(),
+                )))
+            }
+            #[cfg(feature = "unstable-trust-commits")]
+            GraftPragma::KeyRevoke { id } => {
+                let (log, change) = change_key(runtime, file, Op::RevokeKey(id))?;
+                Ok(Some(formatdoc!(
+                    "
+                        {} remote Log {log}
+                        Key: {id}
+                        Fingerprint: {}
+                    ",
+                    match change {
+                        Some(lsn) => format!("Revoked a key at LSN {lsn} of"),
+                        None => "The key was already revoked on".into(),
+                    },
+                    id.fingerprint(),
+                )))
+            }
+
             GraftPragma::Info => Ok(Some(format_volume_info(runtime, file)?)),
             GraftPragma::Status => Ok(Some(format_volume_status(runtime, file)?)),
 
@@ -474,6 +551,75 @@ fn format_volume_info(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCt
             Snapshot size: {snapshot_size}
         "
     ))
+}
+
+/// Carries out one operation on the keys of the remote log. Returns the log and
+/// the LSN of the change, if one was needed.
+#[cfg(feature = "unstable-trust-commits")]
+fn change_key(runtime: &Runtime, file: &VolFile, op: Op) -> Result<(LogId, Option<LSN>), ErrCtx> {
+    let log = runtime.volume_get(&file.vid)?.remote;
+    let outcome = runtime.trust_commit(&log, vec![op], None)?;
+    Ok((log, outcome.committed))
+}
+
+fn format_locator(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {
+    let remote = runtime.volume_get(&file.vid)?.remote;
+    let locator = runtime.log_locator(&remote)?;
+    let info = runtime.log_trust(&remote)?;
+    let Some(fingerprint) = info.anchor_fingerprint() else {
+        return Ok(formatdoc!(
+            "
+                {locator}
+                The remote Log is not known to be signed.
+            "
+        ));
+    };
+    let mut out = formatdoc!(
+        "
+            {locator}
+            Anchor fingerprint: {fingerprint}
+        "
+    );
+    if !info.mode.is_signed() {
+        writeln!(
+            &mut out,
+            "The anchor is not verified yet (use 'pragma graft_pull')."
+        )?;
+    }
+    Ok(out)
+}
+
+fn format_keys(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {
+    let remote = runtime.volume_get(&file.vid)?.remote;
+    let Some(state) = runtime.log_trust(&remote)?.state else {
+        return Ok("The remote Log is not known to be signed.".into());
+    };
+    let mut out = String::new();
+    for (id, key) in &state.keys {
+        let alg = SigAlg::try_from(key.record.alg)
+            .map_or_else(|_| "unknown algorithm".into(), |alg| alg.to_string());
+        let roles =
+            Roles::new(key.record.roles).map_or_else(|_| "none".into(), |roles| roles.to_string());
+        let status = match key.revoked_lsn {
+            Some(revoked) => format!("added at {}, revoked at {revoked}", key.added_lsn),
+            None => format!("added at {}", key.added_lsn),
+        };
+        // Whoever made the key chose the label, so it is escaped.
+        writedoc!(
+            &mut out,
+            "
+                Key: {id}
+                  Fingerprint: {}
+                  Label: {:?}
+                  Algorithm: {alg}
+                  Roles: {roles}
+                  Status: {status}
+            ",
+            id.fingerprint(),
+            key.record.label,
+        )?;
+    }
+    Ok(out)
 }
 
 fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {

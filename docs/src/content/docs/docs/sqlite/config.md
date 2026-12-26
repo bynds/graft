@@ -100,6 +100,25 @@ a client that only pulls never does.
 - **Before you turn it on:** Finish every push, with `pragma graft_push` or `pragma graft_pull`. A push to an unsigned Log that was interrupted cannot be finished while this setting is on, and the anchor of the Log cannot be pinned before it is. Push, pull and pin then fail with an error that says so. Nothing is uploaded or lost: turn the setting off, push or pull once, and turn it on again.
 - **Default:** `false`
 
+### `[signing]`
+
+How this client signs, and what is in the signed Logs it creates. Creating a signed Log and changing its keys needs a build with the cargo feature `unstable-trust-commits`, which releases do not have: nobody can push to a signed Log yet.
+
+- **`mode`** (`GRAFT_SIGNING__MODE`): `off`, or `sign` for a client that creates signed Logs, which needs a key. Default: `off`.
+- **`key_file`** (`GRAFT_SIGNING__KEY_FILE`): Path of the secret key file of this client, made with `graft-tool key generate`. Needs a build with the cargo feature `signer-software`.
+- **`upgrade_existing`** (`GRAFT_SIGNING__UPGRADE_EXISTING`): Whether a Log that has unsigned commits may be made a signed one. This cannot be undone. Cannot be used together with `require_signed`. Default: `false`.
+- **`allowed_algs`**: The numbers of the signature algorithms that a new signed Log allows. Default: `[16, 17]`.
+- **`min_roots`** (`GRAFT_SIGNING__MIN_ROOTS`): How many keys with the role `root` a new signed Log must have at any time. Default: `1`.
+- **`initial_keys`**: Further keys of a new signed Log. Its creator always has both roles. Add a recovery key here, whose secret key file you keep offline: if the only `root` key is lost, nobody can change the keys of the Log any more.
+
+```toml
+[signing]
+key_file = "/etc/graft/key"
+initial_keys = [{ key = "gk1:...", roles = "root" }]
+```
+
+Settings that contradict each other are errors at startup.
+
 ### `log_file`
 
 - **Environment variable:** `GRAFT_LOG_FILE`

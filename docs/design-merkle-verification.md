@@ -171,10 +171,16 @@ hash is made from other bytes than the ones above
 has unsigned commits up to its genesis, and signed ones from there on. A fetch
 verifies each signed commit: its structure, that it follows the commit before
 it, its hash, that its key may sign, and the signature
-(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot write
+(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot push
 signed commits, so it refuses to push to a log that is signed, that has a pinned
 anchor or that is retired, and with `require_signed` to every log without an
 anchor. A push with nothing to upload succeeds in any case.
+
+The signed commits it can write are *trust commits*, which say who may write to
+the log and change no pages (`crates/graft/src/rt/trust_commit.rs`). The first
+one is the genesis. Only builds with the feature `unstable-trust-commits` write
+them. A volume moves past trust commits without a pull, so they do not make a
+volume with unpushed commits diverge.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -581,13 +587,24 @@ a second version of this one. If the store refuses the commit and yet holds
 nothing there, the push fails with `VolumeConcurrentWrite` after a few attempts
 and stays pending.
 
-The anchor of a log cannot be pinned while a push to it is pending, because its
-unsigned commit may still arrive. A client that sets `require_signed` makes no
-request for a log without an anchor. So if it opens a store in which such a
-push is pending, it can neither finish the push nor pin the anchor. Push, pull
-and pin then fail with `UnsignedPushPending`, make no request and leave the
-record and the local commits alone. The way out is to open the store without
-`require_signed` and to push or pull the volume.
+A trust commit is written in the same way, with a record of its own for each log.
+The record is deleted in the batch that stores the commit as part of the log,
+whether its request was answered or a fetch found it, and that batch also notes
+what became of the request that led to it. A caller that repeats a request with
+the same id gets this answer. A log is not made a signed one while a push to it
+is pending. Deleting a volume deletes the record of its push, whose commit may
+still arrive. It cannot follow the genesis: it was built for the first free LSN
+or an earlier one, and the genesis takes the first free LSN. Whichever arrives
+first gets it, and the other is refused.
+
+The anchor of a log cannot be pinned while a push to it is pending, because the
+unsigned commit may still arrive, or while a genesis that this client wrote to
+it is. A client that sets `require_signed` makes no request for a log without
+an anchor. So if it opens a store in which such a push is pending, it can
+neither finish the push nor pin the anchor. Push, pull and pin then fail with
+`UnsignedPushPending`, make no request and leave the record and the local
+commits alone. The way out is to open the store without `require_signed` and to
+push or pull the volume.
 
 A push that an earlier version left pending has no recorded bytes. For such a
 push, recovery
