@@ -642,7 +642,7 @@ jobs:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: >-
           cargo ndk --platform 21 -t arm64-v8a -t x86_64
-          test --no-run --package graft --features testutil
+          test --no-run --package graft --features testutil,signer-software
 
   # Builds the static library for devices and the simulator, as release-prep
   # does, and runs the graft tests in a simulator.
@@ -705,7 +705,7 @@ jobs:
 
       - name: Build the graft tests for the simulator
         run: >-
-          cargo test --no-run --package graft --features testutil
+          cargo test --no-run --package graft --features testutil,signer-software
           --target ${{ matrix.simulator }}
 
       - name: Boot an iPhone simulator
@@ -724,7 +724,7 @@ jobs:
           CARGO_TARGET_X86_64_APPLE_IOS_RUNNER: xcrun simctl spawn booted
           SIMCTL_CHILD_RUST_BACKTRACE: "1"
         run: >-
-          cargo test --package graft --features testutil
+          cargo test --package graft --features testutil,signer-software
           --lib --tests --target ${{ matrix.simulator }}
 
   # Line coverage of the native test suites. The report is an artifact and
@@ -773,7 +773,7 @@ jobs:
           set -euo pipefail
           cargo llvm-cov --no-report \
             --package graft --package fjall-mem --package graft-store-check \
-            --features graft/testutil,graft/fuzzing
+            --features graft/testutil,graft/fuzzing,graft/signer-software
           cargo llvm-cov --no-report --package graft-test
 
       - name: Write the coverage report
