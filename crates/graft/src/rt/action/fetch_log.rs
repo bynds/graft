@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, ops::Bound, sync::Arc};
+use std::{collections::BTreeSet, ops::Bound};
 
 use crate::core::{
     LogId,
@@ -13,7 +13,10 @@ use crate::{
     err::LogicalErr,
     local::fjall_storage::FjallStorage,
     remote::Remote,
-    rt::action::{Action, Result},
+    rt::{
+        action::{Action, Result},
+        ctx::RtCtx,
+    },
 };
 
 /// The most commits one fetch chunk holds before it is verified and stored,
@@ -63,8 +66,9 @@ impl Chunk {
 }
 
 impl Action for FetchLog {
-    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<()> {
-        let limits = chunk_limits(&storage);
+    async fn run(self, ctx: &RtCtx) -> Result<()> {
+        let storage = &ctx.storage;
+        let limits = chunk_limits(storage);
         let end = self.max_lsn.unwrap_or(LSN::LAST);
         // The next LSN after the last chunk this fetch stored.
         let mut resume: Option<LSN> = None;
@@ -92,7 +96,14 @@ impl Action for FetchLog {
 
             let mut chunk = Chunk::default();
             let fetched = self
-                .fetch_chunk(&remote, start, range_end, limits, &mut chunk, &mut carried)
+                .fetch_chunk(
+                    &ctx.remote,
+                    start,
+                    range_end,
+                    limits,
+                    &mut chunk,
+                    &mut carried,
+                )
                 .await;
             let stopped_early = match fetched {
                 Ok(stopped_early) => stopped_early,

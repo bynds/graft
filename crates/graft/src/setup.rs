@@ -6,7 +6,7 @@ use thiserror::Error;
 use crate::{
     local::fjall_storage::{FjallStorage, FjallStorageErr},
     remote::{RemoteConfig, RemoteErr},
-    rt::runtime::Runtime,
+    rt::runtime::{Runtime, RuntimeBuilder},
 };
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -48,10 +48,8 @@ pub fn setup_graft(config: GraftConfig) -> Result<Runtime, InitErr> {
     let remote = Arc::new(config.remote.build()?);
     let storage = Arc::new(FjallStorage::open(config.data_dir)?);
     let autosync = config.autosync.map(|s| Duration::from_secs(s.get()));
-    Ok(Runtime::new(
-        remote,
-        storage,
-        autosync,
-        config.require_leaf_hashes,
-    )?)
+    Ok(RuntimeBuilder::new(remote, storage)
+        .autosync(autosync)
+        .require_leaf_hashes(config.require_leaf_hashes)
+        .build()?)
 }

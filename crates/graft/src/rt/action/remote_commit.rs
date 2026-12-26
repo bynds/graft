@@ -15,10 +15,11 @@ use tryiter::TryIteratorExt;
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::{FjallStorage, ReadGuard},
-    remote::{Remote, RemoteErr, segment::SegmentBuilder},
+    remote::{RemoteErr, segment::SegmentBuilder},
     rt::{
         action::{Action, FetchLog},
         blocking::run_blocking,
+        ctx::RtCtx,
     },
     snapshot::Snapshot,
     volume::PendingCommit,
@@ -28,16 +29,15 @@ use crate::{
 #[derive(Debug)]
 pub struct RemoteCommit {
     pub vid: VolumeId,
-    pub require_leaf_hashes: bool,
 }
 
 impl Action for RemoteCommit {
-    async fn run(self, storage: Arc<FjallStorage>, remote: Arc<Remote>) -> Result<(), GraftErr> {
+    async fn run(self, ctx: &RtCtx) -> Result<(), GraftErr> {
         // One push or pull at a time per volume. The lock is held across
         // every batch, so no pull or delete interleaves with this push.
-        let sync_lock = storage.volume_sync_lock(&self.vid);
+        let sync_lock = ctx.storage.volume_sync_lock(&self.vid);
         let sync_guard = sync_lock.lock_owned().await;
-        self.run_locked(&storage, &remote, sync_guard).await
+        self.run_locked(ctx, sync_guard).await
     }
 }
 
@@ -51,14 +51,14 @@ impl RemoteCommit {
     /// while the commit may still appear.
     pub(crate) async fn run_locked(
         self,
-        storage: &Arc<FjallStorage>,
-        remote: &Arc<Remote>,
+        ctx: &RtCtx,
         sync_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), GraftErr> {
+        let storage = &ctx.storage;
         let sync_guard = Arc::new(sync_guard);
         // first, check if we need to recover from a pending commit
         // we do this *before* plan since this may modify storage
-        attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await?;
+        attempt_recovery(ctx, &self.vid).await?;
 
         // The push covers the local head as it is now. Local writes do not
         // take the sync lock, so they can continue meanwhile; they wait for
@@ -77,7 +77,7 @@ impl RemoteCommit {
         // iteration starts again from storage: recover any pending commit,
         // plan the next batch, push it.
         loop {
-            attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await?;
+            attempt_recovery(ctx, &self.vid).await?;
 
             let Some(plan) = plan_commit(storage, &self.vid, Some(target))? else {
                 // nothing to commit
@@ -85,7 +85,7 @@ impl RemoteCommit {
             };
             let pushed_through = *plan.lsns.end();
 
-            self.push_batch(storage, remote, plan, &sync_guard).await?;
+            self.push_batch(ctx, plan, &sync_guard).await?;
 
             // Continue only if this batch landed. A push that ended in a
             // recovery which found the LSN empty and dropped the pending
@@ -102,11 +102,11 @@ impl RemoteCommit {
     /// Builds, uploads and commits one planned batch of local commits.
     async fn push_batch(
         &self,
-        storage: &Arc<FjallStorage>,
-        remote: &Arc<Remote>,
+        ctx: &RtCtx,
         plan: CommitPlan,
         sync_guard: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), GraftErr> {
+        let (storage, remote) = (&ctx.storage, &ctx.remote);
         tracing::debug!(?plan, "RemoteCommit plan");
 
         // The uploads check this too, but building the segment caches its
@@ -207,7 +207,7 @@ impl RemoteCommit {
                 // The commit already exists on the remote. This could be because:
                 // 1. Someone (including us) pushed the same commit (idempotency)
                 // 2. Someone (including us) pushed a DIFFERENT commit (divergence)
-                attempt_recovery(storage, remote, &self.vid, self.require_leaf_hashes).await
+                attempt_recovery(ctx, &self.vid).await
             }
             Err(err) => {
                 // if any other error occurs, we leave the pending_commit in place and fail the job.
@@ -506,12 +506,8 @@ fn build_segment(
 
 /// Attempts to recover from a remote commit conflict by checking the remote
 /// for the commit we tried to push.
-async fn attempt_recovery(
-    storage: &Arc<FjallStorage>,
-    remote: &Arc<Remote>,
-    vid: &VolumeId,
-    require_leaf_hashes: bool,
-) -> Result<(), GraftErr> {
+async fn attempt_recovery(ctx: &RtCtx, vid: &VolumeId) -> Result<(), GraftErr> {
+    let storage = &ctx.storage;
     let reader = storage.read();
     let volume = reader.volume(vid)?;
 
@@ -528,12 +524,12 @@ async fn attempt_recovery(
         let fetched = FetchLog {
             log: volume.remote.clone(),
             max_lsn: None,
-            leaf_hash_min_lsn: require_leaf_hashes.then_some(LSN::FIRST),
+            leaf_hash_min_lsn: ctx.config.require_leaf_hashes.then_some(LSN::FIRST),
         }
-        .run(storage.clone(), remote.clone())
+        .run(ctx)
         .await;
         if let Err(err) = fetched {
-            return Err(RemoteCommit::diagnose_failed_recovery_fetch(storage, remote, vid, err).await);
+            return Err(RemoteCommit::diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
 
         storage.read_write().recover_pending_commit(vid)?;
@@ -555,19 +551,19 @@ async fn attempt_recovery(
 /// Any other case returns `err` unchanged.
 impl RemoteCommit {
     pub(crate) async fn diagnose_failed_recovery_fetch(
-        storage: &Arc<FjallStorage>,
-        remote: &Arc<Remote>,
+        ctx: &RtCtx,
         vid: &VolumeId,
         err: GraftErr,
     ) -> GraftErr {
-        let Ok(volume) = storage.read().volume(vid) else {
+        let Ok(volume) = ctx.storage.read().volume(vid) else {
             return err;
         };
         let Some(pending) = volume.pending_commit.filter(|pending| !pending.merkle) else {
             return err;
         };
-        match remote.get_commit(&volume.remote, pending.commit).await {
-            Ok(Some(landed)) => match storage
+        match ctx.remote.get_commit(&volume.remote, pending.commit).await {
+            Ok(Some(landed)) => match ctx
+                .storage
                 .read_write()
                 .refuse_landed_legacy_pending(vid, &landed)
             {
@@ -582,7 +578,7 @@ impl RemoteCommit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::page::Page;
+    use crate::{core::page::Page, remote::Remote};
 
     /// A segment over the remote's size limit is refused before any of its
     /// pages are cached under the new segment ID.
