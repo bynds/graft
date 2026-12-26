@@ -16,7 +16,7 @@ use futures::future::{self, BoxFuture};
 use thiserror::Error;
 
 use super::{
-    alg::{AlgErr, Component, SECRET_LEN, SigAlg, SoftwareKey},
+    alg::{SigAlg, SoftwareKey},
     key::{self, KeyErr, PublicKeyRecord},
     signer::{CommitSigner, SignErr},
 };
@@ -49,7 +49,8 @@ struct SecretKeyMessage {
     #[bilrost(2)]
     ml_dsa_seed: Bytes,
 
-    /// A P-256 scalar (big-endian) or an Ed25519 seed.
+    /// The scalar of P-256 or P-384 (big-endian, 32 or 48 bytes) or an
+    /// Ed25519 seed.
     #[bilrost(3)]
     classical: Bytes,
 
@@ -136,15 +137,7 @@ impl SecretKeyFile {
     fn from_text(text: &str) -> Result<Self, KeyErr> {
         let message: SecretKeyMessage = key::decode_text(SECRET_KEY_PREFIX, text)?;
         let alg = SigAlg::try_from(message.alg)?;
-        let classical = match alg {
-            SigAlg::PairMlDsa65P256 => Component::P256,
-            SigAlg::PairMlDsa65Ed25519 => Component::Ed25519,
-        };
-        let key = SoftwareKey::from_secrets(
-            alg,
-            secret(&message.ml_dsa_seed, Component::MlDsa65)?,
-            secret(&message.classical, classical)?,
-        )?;
+        let key = SoftwareKey::from_secret_bytes(alg, &message.ml_dsa_seed, &message.classical)?;
         Self::new(key, message.label)
     }
 }
@@ -161,12 +154,6 @@ impl CommitSigner for SecretKeyFile {
             signature.map_err(|err| SignErr::Failed(err.to_string())),
         ))
     }
-}
-
-fn secret(bytes: &[u8], component: Component) -> Result<[u8; SECRET_LEN], AlgErr> {
-    bytes
-        .try_into()
-        .map_err(|_| AlgErr::InvalidSecretKey(component))
 }
 
 /// Checks the open file, so that it cannot be replaced after the check.

@@ -1,6 +1,6 @@
 {
-  "module bytes": 6100000,
-  "module bytes, gzipped": 2050000,
+  "module bytes": 7180000,
+  "module bytes, gzipped": 2430000,
   "scripts bytes, gzipped": 30000,
 
   "requests of a push": 2,

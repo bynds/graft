@@ -18,6 +18,10 @@ from blake3_ref import blake3, derive_key, self_test
 CONTEXT = "graft 2026-12 "
 ZEROS = bytes(32)
 
+# The length of a public key by algorithm: ML-DSA-65, then P-256, Ed25519 or
+# P-384.
+PUBLIC_KEY_LEN = {16: 1952 + 65, 17: 1952 + 32, 20: 1952 + 97}
+
 
 def be(value, size):
     return int(value).to_bytes(size, "big")
@@ -70,6 +74,7 @@ class Nested:
 
 def key_message(field, label):
     alg, roles, public_key = field.split(":")
+    assert len(public_key) == 2 * PUBLIC_KEY_LEN[int(alg)]
     return Nested(message(
         (1, int(alg)), (2, bytes.fromhex(public_key)), (3, int(roles)), (4, bytes.fromhex(label)),
     ))

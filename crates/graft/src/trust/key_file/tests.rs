@@ -1,7 +1,13 @@
 use assert_matches::assert_matches;
 
 use super::*;
-use crate::testutil::tempdir;
+use crate::{
+    testutil::tempdir,
+    trust::{
+        alg::{AlgErr, Component},
+        testdata,
+    },
+};
 
 fn generate(alg: SigAlg) -> SecretKeyFile {
     SecretKeyFile::generate(alg, "server".into()).unwrap()
@@ -59,10 +65,74 @@ fn key_text_rejected() {
         }),
         invalid(Component::P256)
     );
+    // The secret of a P-384 key is longer than the others.
+    for (len, expected) in [
+        (0, invalid(Component::P384)),
+        (32, invalid(Component::P384)),
+        (47, invalid(Component::P384)),
+        (48, Ok(())),
+        (49, invalid(Component::P384)),
+    ] {
+        assert_eq!(
+            parse(SecretKeyMessage {
+                alg: 20,
+                classical: vec![1; len].into(),
+                ..valid.clone()
+            }),
+            expected
+        );
+    }
+    assert_eq!(
+        parse(SecretKeyMessage {
+            classical: vec![1; 48].into(),
+            ..valid.clone()
+        }),
+        invalid(Component::P256)
+    );
     assert_eq!(
         parse(SecretKeyMessage { alg: 2, ..valid }),
         Err(KeyErr::Alg(AlgErr::Unsupported(2)))
     );
+}
+
+/// Key files of each algorithm, made of the secret keys of published test
+/// vectors: see `alg::tests::software::keys_from_secrets`. Those of algorithms
+/// 16 and 17 were written before components had secrets of different lengths.
+#[test]
+fn key_files_of_every_algorithm_load() {
+    let dir = tempdir().unwrap();
+    for (alg, text, pair) in [
+        (
+            SigAlg::PairMlDsa65P256,
+            include_str!("../testdata/key-file-16.txt"),
+            testdata::PAIR_16,
+        ),
+        (
+            SigAlg::PairMlDsa65Ed25519,
+            include_str!("../testdata/key-file-17.txt"),
+            testdata::PAIR_17,
+        ),
+        (
+            SigAlg::PairMlDsa65P384,
+            include_str!("../testdata/key-file-20.txt"),
+            testdata::PAIR_20,
+        ),
+    ] {
+        let read = SecretKeyFile::from_text(text.trim_end()).unwrap();
+        assert_eq!(read.key().alg(), alg);
+        assert_eq!(read.label, "before");
+        assert_eq!(
+            read.key().public_key()[..],
+            testdata::bytes(pair, "public_key")
+        );
+
+        // It is written as it was.
+        let path = dir.path().join(alg.name());
+        read.create(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        let loaded = SecretKeyFile::load(&path).unwrap();
+        assert_eq!(loaded.public_key(), read.public_key());
+    }
 }
 
 #[test]
