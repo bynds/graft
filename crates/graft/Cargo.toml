@@ -107,9 +107,6 @@ crypto-aws-lc = ["dep:aws-lc-rs"]
 # Generates keys and signs in software, and reads and writes secret key files.
 # Verifying signatures does not need it.
 signer-software = []
-# Lets a client create signed logs and change their keys. Nobody can push to
-# such a log until signed pushes exist, so this is not for release builds.
-unstable-trust-commits = []
 testutil = []
 # Exposes the commit decoder to the fuzz targets in /fuzz and to the
 # `decode_abort` example. Not for production use.

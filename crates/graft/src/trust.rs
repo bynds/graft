@@ -22,8 +22,8 @@
 //! The fields of a signed commit, its hash and the checks that need nothing
 //! else are methods of [`Commit`](crate::core::commit::Commit). The storage
 //! engine verifies the signed commits it fetches and keeps the state of each
-//! signed log. With the feature `unstable-trust-commits` a client can also create
-//! a signed log and change its keys. It cannot write pages to one yet.
+//! signed log. A client with a signer can create a signed log, change its keys and
+//! push to it.
 
 pub mod alg;
 pub mod blocked;

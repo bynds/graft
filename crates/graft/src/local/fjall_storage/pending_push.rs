@@ -5,9 +5,13 @@
 //! So the encoded commit is stored before anything is uploaded, only those
 //! bytes are ever sent, and the record is given up only when the commit is
 //! known never to have been sent, or its LSN is known to be taken.
+//!
+//! That goes for signed commits as well. A signature that was sent is never
+//! made again, as many signers would make a different one.
 
-use std::ops::RangeInclusive;
+use std::{fmt, ops::RangeInclusive};
 
+use bilrost::Message;
 use bytes::Bytes;
 
 use crate::{
@@ -16,6 +20,7 @@ use crate::{
         LogId, PageCount, PageIdx, VolumeId, commit::Commit, commit_hash::CommitHash,
         logref::LogRef, lsn::LSN, page::Page,
     },
+    trust::key::{KeyRecord, PublicKeyRecord, ROLE_WRITER},
     volume::{PendingCommit, SyncPoint, Volume},
 };
 
@@ -66,7 +71,6 @@ pub struct FencedCommit {
 
 impl FencedCommit {
     /// `bytes` is the recorded encoding of `commit`.
-    #[cfg(feature = "unstable-trust-commits")]
     pub(super) fn recorded(commit: Commit, bytes: Bytes) -> Self {
         Self { commit, bytes }
     }
@@ -83,7 +87,6 @@ impl FencedCommit {
     /// Test-only: a commit that no store has recorded.
     #[cfg(any(test, feature = "testutil"))]
     pub fn testonly(commit: &Commit) -> Self {
-        use bilrost::Message;
         Self {
             commit: commit.clone(),
             bytes: commit.encode_to_bytes(),
@@ -105,6 +108,30 @@ pub(crate) struct PushPlan {
     /// The newest stored commit of the remote log.
     pub head: Option<(LSN, Option<CommitHash>)>,
     pub fence: LogWriteFence,
+    /// Present if the log is a signed one, and then the commit must be signed.
+    pub signing: Option<PushSigning>,
+}
+
+/// What the commit of a push to a signed log takes from the log.
+#[derive(Clone)]
+pub(crate) struct PushSigning {
+    /// The key that has to sign. The keys of the log at its newest stored
+    /// commit allow it.
+    pub key: KeyRecord,
+    /// The hash of that commit.
+    pub parent: CommitHash,
+    /// The digest of the keys, which a commit with pages does not change.
+    pub trust_state: [u8; 32],
+}
+
+impl fmt::Debug for PushSigning {
+    /// Leaves out the public key, which is long.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushSigning")
+            .field("key", &self.key.key_id())
+            .field("parent", &self.parent)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PushPlan {
@@ -123,6 +150,14 @@ pub(crate) struct PreparedPush {
     pub commit: FencedCommit,
 }
 
+/// Names the pending push whose commit is being stored.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LandedPush<'a> {
+    pub vid: &'a VolumeId,
+    /// See `PendingCommit::attempt`.
+    pub attempt: &'a Bytes,
+}
+
 /// What became of a pending push once the remote log was fetched.
 #[derive(Debug)]
 pub(crate) enum Settled {
@@ -138,9 +173,12 @@ impl FjallStorage {
     /// store is still as `plan` says. Otherwise nothing is written and the
     /// error is `PlanStale`.
     ///
-    /// `bytes` is the encoding of `commit`. The pages of its segment go to the
+    /// The commit is encoded here, once. The pages of its segment go to the
     /// page cache in the same batch, as new snapshots will read them from the
     /// remote commit instead of the local ones.
+    ///
+    /// If the commit is signed, it is verified first as every reader will
+    /// verify it. Nobody could add to the log after one that they refuse.
     ///
     /// The batch is synced: recovery needs this record after a power loss to
     /// recognise its own commit.
@@ -148,7 +186,6 @@ impl FjallStorage {
         &self,
         plan: &PushPlan,
         commit: Commit,
-        bytes: Bytes,
         pages: Vec<(PageIdx, Page)>,
     ) -> Result<PreparedPush, FjallStorageErr> {
         let commit_ref = plan.commit_ref();
@@ -162,7 +199,15 @@ impl FjallStorage {
             .filter(|hash| **hash != CommitHash::ZERO)
             .cloned()
             .expect("BUG: a built commit has a hash");
-        assert!(!commit.is_v2(), "BUG: only unsigned commits are pushed");
+        assert_eq!(
+            commit.is_v2(),
+            plan.signing.is_some(),
+            "BUG: a commit is signed if and only if that was planned"
+        );
+        let bytes = commit.encode_to_bytes();
+        if commit.is_v2() {
+            self.read().verify_planned_push(plan, &commit, &bytes)?;
+        }
         // Filled before the write lock is taken; it can be large.
         let mut batch = self.batch();
         if let Some(idx) = commit.segment_idx() {
@@ -173,7 +218,7 @@ impl FjallStorage {
 
         let guard = self.read_write();
         let volume = guard.read.volume(&plan.vid)?;
-        guard.check_plan(plan, &volume)?;
+        guard.read.check_plan(plan, &volume)?;
         let attempt = Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
         let stage = if commit.segment_idx().is_some() {
             PendingCommit::STAGE_PREPARED
@@ -197,6 +242,29 @@ impl FjallStorage {
             attempt,
             commit: FencedCommit { commit, bytes },
         })
+    }
+
+    /// Finishes the push `attempt`, whose commit is in the remote log: stores
+    /// the commit if a fetch has not done so and moves the volume's sync point.
+    ///
+    /// Applies to exactly the push it was prepared as. If the volume has moved
+    /// on, that is an error unless this very commit was completed already.
+    ///
+    /// A signed commit is stored by the path of fetched ones, which verifies it
+    /// and moves the trust head of the log with its newest commit. The volume
+    /// changes in the same batch.
+    pub(crate) fn complete_push(
+        &self,
+        vid: &VolumeId,
+        attempt: &Bytes,
+        commit: Commit,
+    ) -> Result<(), FjallStorageErr> {
+        if commit.is_v2() {
+            self.store_landed_push(LandedPush { vid, attempt }, commit)
+        } else {
+            self.read_write()
+                .complete_unsigned_push(vid, attempt, commit)
+        }
     }
 
     /// Test-only: `hook` runs after a push was planned and built and before it
@@ -224,6 +292,72 @@ impl FjallStorage {
 }
 
 impl ReadGuard<'_> {
+    /// Finds out how the next commit of `log`, a signed log, is to be signed.
+    /// Fails if the key of this client may not write to it.
+    pub(crate) fn plan_signing(
+        &self,
+        log: &LogId,
+        signer: Option<PublicKeyRecord>,
+    ) -> Result<PushSigning, FjallStorageErr> {
+        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
+        let head = self.latest_predecessor(log)?;
+        let trust = self.trust_head_at(log, head.as_ref())?;
+        let key = signer
+            .key_id()
+            .ok()
+            .and_then(|id| trust.state.usable_key(&id, signer.alg, ROLE_WRITER))
+            .ok_or_else(|| LogicalErr::SignerNotAuthorised {
+                commit: LogRef::new(log.clone(), trust.lsn.saturating_next()),
+            })?;
+        Ok(PushSigning {
+            key: key.clone(),
+            parent: trust.hash,
+            trust_state: trust.digest,
+        })
+    }
+
+    /// Verifies the signed commit of a push as a fetch would.
+    fn verify_planned_push(
+        &self,
+        plan: &PushPlan,
+        commit: &Commit,
+        bytes: &Bytes,
+    ) -> Result<(), FjallStorageErr> {
+        // The keys belong to the newest commit, so it has to be the planned one.
+        self.check_plan(plan, &self.volume(&plan.vid)?)?;
+        let invalid = || LogicalErr::InvalidSignedCommit { commit: commit.logref() };
+        let read_back =
+            crate::remote::decode_and_validate_commit(bytes.clone()).map_err(|_| invalid())?;
+        if read_back != *commit {
+            return Err(invalid().into());
+        }
+        let log = &plan.remote;
+        let previous = self.latest_predecessor(log)?.ok_or_else(invalid)?;
+        self.trust_head_at(log, Some(&previous))?
+            .advance(commit, &previous, |lsn| self.commit_hash_at(log, lsn))
+    }
+
+    /// Fails with `PlanStale` unless the store is as it was planned with.
+    fn check_plan(&self, plan: &PushPlan, volume: &Volume) -> Result<(), FjallStorageErr> {
+        let head = self.log_head(&plan.remote)?;
+        let fence = self.log_write_fence(&plan.remote)?;
+        // The volume may have been deleted and opened again with other logs,
+        // pulled, or pushed. The log may have been fetched, turned out to be
+        // signed, or got other keys: that takes a commit.
+        if volume.local != plan.local
+            || volume.remote != plan.remote
+            || volume.pending_commit.is_some()
+            || volume.sync != plan.sync
+            || head != plan.head
+            || fence != plan.fence
+            // Planning reports why.
+            || fence.check(&plan.commit_ref(), plan.signing.is_some()).is_err()
+        {
+            return Err(LogicalErr::PlanStale { vid: volume.vid.clone() }.into());
+        }
+        Ok(())
+    }
+
     /// The LSN and hash of the newest stored commit of `log`.
     pub(crate) fn log_head(
         &self,
@@ -275,26 +409,6 @@ impl ReadGuard<'_> {
 }
 
 impl ReadWriteGuard<'_> {
-    fn check_plan(&self, plan: &PushPlan, volume: &Volume) -> Result<(), FjallStorageErr> {
-        let head = self.read.log_head(&plan.remote)?;
-        let fence = self.read.log_write_fence(&plan.remote)?;
-        // The volume may have been deleted and opened again with other logs,
-        // pulled, or pushed. The log may have been fetched, or turned out to
-        // be signed.
-        if volume.local != plan.local
-            || volume.remote != plan.remote
-            || volume.pending_commit.is_some()
-            || volume.sync != plan.sync
-            || head != plan.head
-            || fence != plan.fence
-            // Planning reports why.
-            || fence.check_unsigned(&plan.remote).is_err()
-        {
-            return Err(LogicalErr::PlanStale { vid: volume.vid.clone() }.into());
-        }
-        Ok(())
-    }
-
     /// Records that the segment of the push is stored. From here on its commit
     /// may be sent, so the batch is synced before this returns.
     pub(crate) fn mark_segment_stored(
@@ -342,17 +456,15 @@ impl ReadWriteGuard<'_> {
         batch.write_volume(volume.with_pending_commit(None));
     }
 
-    /// Finishes the push `attempt`, whose commit is in the remote log: stores
-    /// the commit if a fetch has not done so and moves the volume's sync point.
-    ///
-    /// Applies to exactly the push it was prepared as. If the volume has moved
-    /// on, that is an error unless this very commit was completed already.
-    pub(crate) fn complete_push(
+    /// The volume, if the push `attempt` with `commit` is its pending one.
+    /// `None` if this very commit was completed already. If the volume has moved
+    /// on in any other way, that is an error.
+    fn volume_to_complete(
         &self,
         vid: &VolumeId,
         attempt: &Bytes,
-        commit: Commit,
-    ) -> Result<(), FjallStorageErr> {
+        commit: &Commit,
+    ) -> Result<Option<Volume>, FjallStorageErr> {
         let volume = self.read.volume(vid)?;
         let is_this = |pending: &PendingCommit| {
             pending.attempt == *attempt
@@ -365,13 +477,25 @@ impl ReadWriteGuard<'_> {
                 && self
                     .read
                     .get_commit(&commit.log, commit.lsn)?
-                    .is_some_and(|stored| is_same_push(&stored, &commit));
+                    .is_some_and(|stored| is_same_push(&stored, commit));
             return if completed {
-                Ok(())
+                Ok(None)
             } else {
                 Err(LogicalErr::PendingSuperseded { vid: volume.vid }.into())
             };
         }
+        Ok(Some(volume))
+    }
+
+    fn complete_unsigned_push(
+        &self,
+        vid: &VolumeId,
+        attempt: &Bytes,
+        commit: Commit,
+    ) -> Result<(), FjallStorageErr> {
+        let Some(volume) = self.volume_to_complete(vid, attempt, &commit)? else {
+            return Ok(());
+        };
         let stored = self.read.get_commit(&commit.log, commit.lsn)?;
         if let Some(stored) = &stored
             && !is_same_push(stored, &commit)
@@ -381,15 +505,50 @@ impl ReadWriteGuard<'_> {
         self.finish_push(volume, stored.is_none().then_some(commit))
     }
 
-    /// Moves the sync point of `volume` over its pending push and clears the
-    /// record. `commit` is stored in the same batch, if given.
+    /// Completes the push that `landed` names, whose signed commit is `commit`,
+    /// in the batch that stores the commit. If it is stored already, the batch
+    /// has nothing else.
+    pub(super) fn stage_signed_push(
+        &self,
+        batch: &mut WriteBatch<'_>,
+        landed: &LandedPush<'_>,
+        commit: &Commit,
+    ) -> Result<(), FjallStorageErr> {
+        if let Some(volume) = self.volume_to_complete(landed.vid, landed.attempt, commit)?
+            && let Some(pending) = volume.pending_commit.clone()
+        {
+            self.stage_landed_push(batch, volume, pending);
+        }
+        Ok(())
+    }
+
+    /// Notes in `batch` that a push of `volume` is in its remote log: moves the
+    /// sync point over it and clears the record.
+    ///
+    /// Every push of this client passes here once, signed or not, whether its
+    /// request was answered or a fetch found it. The commit is stored already,
+    /// or in the same batch.
+    fn stage_landed_push(
+        &self,
+        batch: &mut WriteBatch<'_>,
+        volume: Volume,
+        pending: PendingCommit,
+    ) {
+        self.stage_volume_without_pending(batch, volume.with_sync(Some(pending.into())));
+    }
+
+    /// Completes the pending push of `volume`. `commit` is stored in the same
+    /// batch, if given.
     ///
     /// `commit` is unsigned, and its log is not known to be signed: a fetch
     /// stores a genesis only together with every commit before it, so then this
-    /// one would be stored. Once signed commits are pushed, they have to go
-    /// through the verified path of `store_fetched_commits` instead, which also
-    /// moves the trust head of the log with its newest commit.
+    /// one would be stored. A signed commit is stored by the path of fetched
+    /// ones, see [`FjallStorage::complete_push`].
     fn finish_push(&self, volume: Volume, commit: Option<Commit>) -> Result<(), FjallStorageErr> {
+        assert!(
+            commit.as_ref().is_none_or(|commit| !commit.is_v2()),
+            "BUG: a signed commit is stored without its keys"
+        );
         let pending = volume
             .pending_commit
             .clone()
@@ -406,7 +565,7 @@ impl ReadWriteGuard<'_> {
             // record was read back.
             batch.store_commit(commit, true);
         }
-        self.stage_volume_without_pending(&mut batch, volume.with_sync(Some(pending.into())));
+        self.stage_landed_push(&mut batch, volume, pending);
         batch.commit()
     }
 
@@ -451,15 +610,11 @@ impl ReadWriteGuard<'_> {
                 #[cfg(feature = "precept")]
                 precept::expect_reachable!("recover pending commit: resend", { "vid": vid });
                 // It was allowed when it was recorded. Ask again: sending it
-                // is a new write.
+                // is a new write. Its key is still allowed to sign it: only a
+                // commit before it could have changed that.
                 self.read
                     .log_write_fence(&volume.remote)?
-                    .check_unsigned(&volume.remote)?;
-                if recorded.commit.is_v2() {
-                    // Recorded by a later version. The fence is not about it.
-                    let log = volume.remote;
-                    return Err(LogicalErr::SignedPushUnsupported { log }.into());
-                }
+                    .check(&recorded.commit.logref(), recorded.commit.is_v2())?;
                 Ok(Settled::Resend(Box::new(PreparedPush {
                     attempt: pending.attempt,
                     commit: recorded,

@@ -192,7 +192,5 @@ impl ReadWriteGuard<'_> {
     }
 }
 
-#[cfg(feature = "unstable-trust-commits")]
 mod write;
-#[cfg(feature = "unstable-trust-commits")]
 pub(crate) use write::{Planned, TrustPlan};

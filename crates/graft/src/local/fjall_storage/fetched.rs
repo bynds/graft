@@ -12,7 +12,7 @@ use std::{borrow::Cow, collections::BTreeSet, sync::atomic::Ordering};
 
 use super::{
     FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, StoredCommit,
-    fjall_typed::ReadableExt, log_trust::LogIntegrity,
+    fjall_typed::ReadableExt, log_trust::LogIntegrity, pending_push::LandedPush,
 };
 use crate::{
     GraftErr, LogicalErr,
@@ -161,7 +161,7 @@ impl FjallStorage {
         required_from: Option<LSN>,
     ) -> Result<StoreOutcome> {
         let stop_at = rejection.as_ref().map(|rejection| rejection.lsn);
-        let (mut outcome, stop) = self.store_step(log, fetched, stop_at, required_from)?;
+        let (mut outcome, stop) = self.store_step(log, fetched, stop_at, required_from, None)?;
         outcome.rejected = match stop {
             None => None,
             Some(Stop::Refused(lsn, err)) => Some(Rejection { lsn, err: err.into() }),
@@ -179,9 +179,23 @@ impl FjallStorage {
         fetched: FetchedCommits,
         required_from: Option<LSN>,
     ) -> Result<StoreOutcome> {
-        match self.store_step(log, fetched, None, required_from)? {
+        match self.store_step(log, fetched, None, required_from, None)? {
             (_, Some(Stop::Refused(_, err))) => Err(err.into()),
             (outcome, _) => Ok(outcome),
+        }
+    }
+
+    /// Stores the signed commit of a push that the remote has, unless a fetch
+    /// has done so, and completes the push in the same batch.
+    pub(super) fn store_landed_push(&self, landed: LandedPush<'_>, commit: Commit) -> Result<()> {
+        let log = commit.log.clone();
+        let fetched = FetchedCommits {
+            commits: vec![commit],
+            ..FetchedCommits::default()
+        };
+        match self.store_step(&log, fetched, None, None, Some(landed))? {
+            (_, Some(Stop::Refused(_, err))) => Err(err.into()),
+            _ => Ok(()),
         }
     }
 
@@ -191,6 +205,7 @@ impl FjallStorage {
         fetched: FetchedCommits,
         stop_at: Option<LSN>,
         required_from: Option<LSN>,
+        landed: Option<LandedPush<'_>>,
     ) -> Result<(StoreOutcome, Option<Stop>)> {
         let FetchedCommits { held, commits, refetched } = fetched;
         #[cfg(feature = "testutil")]
@@ -236,7 +251,7 @@ impl FjallStorage {
             let forgotten = self.forgotten.load(Ordering::SeqCst);
             if writer.read.basis(log, forgotten)? == verified.basis {
                 let stop = verified.stop.take();
-                return Ok((writer.store_verified(log, run, verified)?, stop));
+                return Ok((writer.store_verified(log, run, verified, landed)?, stop));
             }
         }
         Err(LogicalErr::StoreContention { log: log.clone() }.into())
@@ -705,6 +720,7 @@ impl ReadWriteGuard<'_> {
         log: &LogId,
         mut run: Vec<Commit>,
         verified: Verified,
+        landed: Option<LandedPush<'_>>,
     ) -> Result<StoreOutcome> {
         let Verified {
             basis,
@@ -720,6 +736,9 @@ impl ReadWriteGuard<'_> {
         let mut batch = self.read.storage.batch();
         // After the rejected commits are gone: none of those has landed.
         self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;
+        if let (Some(landed), Some(commit)) = (&landed, run.last()) {
+            self.stage_signed_push(&mut batch, landed, commit)?;
+        }
         let new = run.split_off(known.min(run.len()));
         let head = basis.head.map(|(lsn, _)| lsn);
         if matches!(mode, LogMode::Expecting { .. }) {

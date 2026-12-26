@@ -102,17 +102,18 @@ a client that only pulls never does.
 
 ### `[signing]`
 
-How this client signs, and what is in the signed Logs it creates. Creating a signed Log and changing its keys needs a build with the cargo feature `unstable-trust-commits`, which releases do not have: nobody can push to a signed Log yet.
+How this client signs, and what is in the signed Logs it creates. A push to a signed Log is always signed. It needs a key that the Log lets write, see [`pragma graft_key_add`](/docs/sqlite/pragmas/). Without one it fails, and nothing is uploaded.
 
-- **`mode`** (`GRAFT_SIGNING__MODE`): `off`, or `sign` for a client that creates signed Logs, which needs a key. Default: `off`.
+- **`mode`** (`GRAFT_SIGNING__MODE`): `off`, or `sign` for a client that creates signed Logs, which needs a key. With `sign`, the first push to a Log without commits makes it a signed Log, and a push to a Log that has unsigned commits fails unless `upgrade_existing` is set. Default: `off`.
 - **`key_file`** (`GRAFT_SIGNING__KEY_FILE`): Path of the secret key file of this client, made with `graft-tool key generate`. Needs a build with the cargo feature `signer-software`.
-- **`upgrade_existing`** (`GRAFT_SIGNING__UPGRADE_EXISTING`): Whether a Log that has unsigned commits may be made a signed one. This cannot be undone. Cannot be used together with `require_signed`. Default: `false`.
+- **`upgrade_existing`** (`GRAFT_SIGNING__UPGRADE_EXISTING`): Whether a Log that has unsigned commits may be made a signed one, which with `mode = "sign"` the next push does. This cannot be undone, and clients without a key that the Log lets write can then no longer push to it. Cannot be used together with `require_signed`. Default: `false`.
 - **`allowed_algs`**: The numbers of the signature algorithms that a new signed Log allows. Default: `[16, 17]`.
 - **`min_roots`** (`GRAFT_SIGNING__MIN_ROOTS`): How many keys with the role `root` a new signed Log must have at any time. Default: `1`.
 - **`initial_keys`**: Further keys of a new signed Log. Its creator always has both roles. Add a recovery key here, whose secret key file you keep offline: if the only `root` key is lost, nobody can change the keys of the Log any more.
 
 ```toml
 [signing]
+mode = "sign"
 key_file = "/etc/graft/key"
 initial_keys = [{ key = "gk1:...", roles = "root" }]
 ```

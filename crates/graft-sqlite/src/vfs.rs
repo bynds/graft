@@ -132,7 +132,6 @@ impl ErrCtx {
                 | LogicalErr::LogRetired { .. }
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
-                | LogicalErr::SignedPushUnsupported { .. }
                 | LogicalErr::UnsignedPushPending { .. }
                 | LogicalErr::UnsignedLog { .. }
                 | LogicalErr::SignerRequired { .. } => vars::SQLITE_AUTH,

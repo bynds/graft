@@ -77,8 +77,6 @@ This fails while a push of a Volume on this Log is running or was interrupted. F
 pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b45790";
 ```
 
-This version reads and verifies signed Logs but cannot push to them.
-
 ### `pragma graft_locator`
 
 Shows what someone else needs to clone the current Volume's remote Log: its id, and its anchor if the Log is signed.
@@ -105,7 +103,9 @@ Lets another key write to a signed remote Log. The roles are `writer`, `root` fo
 pragma graft_key_add = "gk1:... writer";
 ```
 
-This commits to the Log at once. If it fails, call it again: a key that was added already is not added twice. Only in builds with the cargo feature `unstable-trust-commits`, like the next one.
+This commits to the Log at once. If it fails, call it again: a key that was added already is not added twice.
+
+The owner of the new key has to run `pragma graft_pull` before it can push.
 
 ### `pragma graft_key_revoke = "key_id"`
 

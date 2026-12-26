@@ -291,7 +291,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             false,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(first_use),
         ),
         row(
@@ -299,7 +299,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             false,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(configured),
         ),
         row(
@@ -323,7 +323,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             true,
             Some("AnchorRequired"),
             Some("AnchorRequired"),
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(first_use),
         ),
         row(
@@ -331,7 +331,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             true,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(configured),
         ),
     ];
@@ -912,7 +912,7 @@ fn nothing_is_pushed_over_the_genesis_of_an_upgraded_log() {
     for _ in 0..2 {
         assert_err(
             client.runtime.volume_push(client.volume.vid.clone()),
-            "SignedPushUnsupported",
+            "SignerRequired",
         );
         client.runtime.sync_volumes().unwrap();
     }

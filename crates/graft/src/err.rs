@@ -152,7 +152,9 @@ pub enum LogicalErr {
     #[error("The genesis record of log {log} does not describe the commits before it")]
     PriorHistoryMismatch { log: LogId },
 
-    #[error("The key that signed commit {commit} was not allowed to")]
+    /// The commit was fetched, or it is the one that this client was about to
+    /// sign.
+    #[error("The key for signing commit {commit} is not allowed to sign it")]
     SignerNotAuthorised { commit: crate::core::logref::LogRef },
 
     #[error("Commit {commit} has the wrong trust state digest")]
@@ -195,9 +197,6 @@ pub enum LogicalErr {
     )]
     AnchorPending { log: LogId },
 
-    #[error("Log {log} is signed. This version of Graft cannot write to it")]
-    SignedPushUnsupported { log: LogId },
-
     #[error("Log {log} has a push or a new genesis record that is not finished. Finish it first")]
     PushPending { log: LogId },
 
@@ -230,8 +229,8 @@ pub enum LogicalErr {
     SignerRequired { log: LogId },
 
     #[error(
-        "The signer of this client cannot answer at once, which it must to create log {log} or \
-         to change its keys"
+        "The signer of this client did not answer at once, and nothing that writes to log {log} \
+         can wait for it"
     )]
     SignerCannotWait { log: LogId },
 

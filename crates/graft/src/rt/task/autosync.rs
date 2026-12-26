@@ -1,4 +1,9 @@
-use std::{collections::HashSet, fmt::Debug, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    mem::{Discriminant, discriminant},
+    sync::Arc,
+};
 
 use crate::core::{LogId, VolumeId, lsn::LSN};
 use futures::stream::FuturesUnordered;
@@ -8,21 +13,26 @@ use tokio_stream::StreamExt;
 use tryiter::TryIteratorExt;
 
 use crate::{
-    GraftErr,
+    GraftErr, LogicalErr,
     rt::{
         action::{Action, FetchLog, RemoteCommit, SyncGuard, resolve_pending},
         ctx::RtCtx,
         task::{Result, Task},
     },
+    trust::signer::SignErr,
 };
 
 pub struct AutosyncTask {
     ticker: Interval,
+    standing: StandingFailures,
 }
 
 impl AutosyncTask {
     pub fn new(ticker: Interval) -> Self {
-        Self { ticker }
+        Self {
+            ticker,
+            standing: StandingFailures::default(),
+        }
     }
 }
 
@@ -41,17 +51,79 @@ impl Task for AutosyncTask {
         loop {
             // wait for the next tick
             self.ticker.tick().await;
-            for failure in sync_volumes(ctx).await? {
-                match failure {
-                    SyncFailure::Fetch { .. } | SyncFailure::Volume { .. } => {
-                        tracing::error!("Autosync: {failure}");
-                    }
-                    SyncFailure::Busy { .. } | SyncFailure::Diverged { .. } => {
-                        tracing::debug!("Autosync: {failure}");
-                    }
+            let failures = sync_volumes(ctx).await?;
+            for (failure, is_error) in self.standing.sort_out(failures) {
+                if is_error {
+                    tracing::error!("Autosync: {failure}");
+                } else {
+                    tracing::debug!("Autosync: {failure}");
                 }
             }
         }
+    }
+}
+
+/// The failures of the last round that will come back in every round until
+/// someone changes the settings, the keys or the log. Each is an error once.
+#[derive(Debug, Default)]
+struct StandingFailures(HashMap<Subject, Cause>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Subject {
+    Log(LogId),
+    Volume(VolumeId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cause {
+    Logical(Discriminant<LogicalErr>),
+    Sign(Discriminant<SignErr>),
+}
+
+impl Cause {
+    fn of(err: &GraftErr) -> Option<Self> {
+        match err {
+            GraftErr::Sign(err) => Some(Self::Sign(discriminant(err))),
+            GraftErr::Logical(
+                err @ (LogicalErr::SignerRequired { .. }
+                | LogicalErr::SignerCannotWait { .. }
+                | LogicalErr::SignerNotAuthorised { .. }
+                | LogicalErr::UnsignedLog { .. }
+                | LogicalErr::GenesisConflict { .. }
+                | LogicalErr::AnchorRequired { .. }
+                | LogicalErr::AnchorPending { .. }
+                | LogicalErr::UnsignedPushPending { .. }
+                | LogicalErr::LogRetired { .. }),
+            ) => Some(Self::Logical(discriminant(err))),
+            _ => None,
+        }
+    }
+}
+
+impl StandingFailures {
+    /// Takes the failures of a round. Returns each with whether it is to be
+    /// reported as an error.
+    fn sort_out(&mut self, failures: Vec<SyncFailure>) -> Vec<(SyncFailure, bool)> {
+        let before = std::mem::take(&mut self.0);
+        let mut sorted = Vec::with_capacity(failures.len());
+        for failure in failures {
+            let (subject, err) = match &failure {
+                SyncFailure::Fetch { log, err } => (Subject::Log(log.clone()), Some(err)),
+                SyncFailure::Volume { vid, err } => (Subject::Volume(vid.clone()), Some(err)),
+                SyncFailure::Busy { vid } | SyncFailure::Diverged { vid } => {
+                    (Subject::Volume(vid.clone()), None)
+                }
+            };
+            let known = before.get(&subject);
+            let cause = err.and_then(Cause::of);
+            let is_error = err.is_some() && (cause.is_none() || cause.as_ref() != known);
+            // Nothing was tried with a busy volume, so nothing was learned.
+            if let Some(cause) = cause.or_else(|| known.filter(|_| err.is_none()).cloned()) {
+                self.0.insert(subject, cause);
+            }
+            sorted.push((failure, is_error));
+        }
+        sorted
     }
 }
 
@@ -180,4 +252,53 @@ async fn pull_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Resu
     // interrupted before this got the lock.
     resolve_pending(ctx, &vid, &sync_guard).await?;
     Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failure that nothing but a change of the settings or of the log can
+    /// end is an error once for each volume, and again if it comes back.
+    #[test]
+    fn a_standing_failure_is_reported_once() {
+        let (log, a, b) = (LogId::random(), VolumeId::random(), VolumeId::random());
+        let no_signer = |vid: &VolumeId| SyncFailure::Volume {
+            vid: vid.clone(),
+            err: LogicalErr::SignerRequired { log: log.clone() }.into(),
+        };
+        let not_allowed = |vid: &VolumeId| SyncFailure::Volume {
+            vid: vid.clone(),
+            err: LogicalErr::AnchorRequired { log: log.clone() }.into(),
+        };
+        let stale = |vid: &VolumeId| SyncFailure::Volume {
+            vid: vid.clone(),
+            err: LogicalErr::PlanStale { vid: vid.clone() }.into(),
+        };
+        let locked = || SyncFailure::Fetch {
+            log: log.clone(),
+            err: SignErr::Unavailable("locked".into()).into(),
+        };
+        let mut standing = StandingFailures::default();
+        let mut errors = |failures: Vec<SyncFailure>| -> Vec<bool> {
+            let sorted = standing.sort_out(failures);
+            sorted.into_iter().map(|(_, is_error)| is_error).collect()
+        };
+        assert_eq!(errors(vec![no_signer(&a)]), [true]);
+        assert_eq!(errors(vec![no_signer(&a), no_signer(&b)]), [false, true]);
+        assert_eq!(errors(vec![no_signer(&b), no_signer(&a)]), [false, false]);
+        // For another reason, and for the first one again.
+        assert_eq!(errors(vec![not_allowed(&a)]), [true]);
+        assert_eq!(errors(vec![no_signer(&a)]), [true]);
+        let busy = SyncFailure::Busy { vid: a.clone() };
+        assert_eq!(errors(vec![busy]), [false]);
+        assert_eq!(errors(vec![no_signer(&a)]), [false]);
+        // It went away for a round.
+        assert_eq!(errors(vec![]), [false; 0]);
+        assert_eq!(errors(vec![no_signer(&a), locked()]), [true, true]);
+        assert_eq!(errors(vec![no_signer(&a), locked()]), [false, false]);
+        // Anything else may be different the next time.
+        assert_eq!(errors(vec![stale(&a)]), [true]);
+        assert_eq!(errors(vec![stale(&a)]), [true]);
+    }
 }

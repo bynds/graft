@@ -1,15 +1,11 @@
 //! Creating signed logs and changing their keys, and what other clients make
 //! of that.
-#![cfg(all(
-    feature = "testutil",
-    feature = "signer-software",
-    feature = "unstable-trust-commits"
-))]
+#![cfg(all(feature = "testutil", feature = "signer-software"))]
 
 use std::sync::Arc;
 
 use graft::{
-    GraftErr, LogicalErr,
+    GraftErr,
     core::{LogId, PageIdx, VolumeId, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
@@ -301,8 +297,8 @@ fn a_log_keeps_as_many_roots_as_its_policy_demands() {
     assert_eq!(client.commit([policy, revoke]).unwrap(), Some(2));
 }
 
-/// Trust commits do not make a volume diverge that has something to push. It
-/// cannot push to a signed log yet, and says that instead.
+/// Trust commits do not make a volume diverge that has something to push. Two
+/// clients that both have something to push do diverge.
 #[test]
 fn trust_commits_do_not_make_volumes_diverge() {
     let (remote, log) = (remote(), LogId::random());
@@ -321,19 +317,18 @@ fn trust_commits_do_not_make_volumes_diverge() {
     assert_eq!(other.status(), "+1 r2");
     assert_eq!(other.read(), Page::test_filled(1));
     other.write(2);
-    assert_err(other.push(), "SignedPushUnsupported");
+    other.push().unwrap();
+    assert_eq!(other.status(), "2 r3");
+    // It has not fetched that commit yet, and finds out when it pushes.
+    assert_eq!(client.status(), "+1 r2");
+    assert_err(client.push(), "VolumeDiverged");
     let failures = client.runtime.sync_volumes().unwrap();
     assert!(
-        matches!(
-            failures.as_slice(),
-            [SyncFailure::Volume {
-                err: GraftErr::Logical(LogicalErr::SignedPushUnsupported { .. }),
-                ..
-            }]
-        ),
+        matches!(failures.as_slice(), [SyncFailure::Diverged { .. }]),
         "{failures:?}"
     );
-    assert_eq!(remote_head(&remote, &log), 2);
+    assert_eq!(client.read(), Page::test_filled(1));
+    assert_eq!(remote_head(&remote, &log), 3);
 }
 
 /// What the settings contradict is found out at startup.

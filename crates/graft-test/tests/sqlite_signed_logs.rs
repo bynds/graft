@@ -6,7 +6,13 @@ use graft::{
     core::{LogId, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
-    trust::{alg::SigAlg, fixtures::RemoteLog, key_file::SecretKeyFile, locator::format_anchor},
+    trust::{
+        alg::SigAlg,
+        fixtures::RemoteLog,
+        key_file::SecretKeyFile,
+        locator::format_anchor,
+        signing::{SigningConfig, SigningMode},
+    },
     volume_reader::VolumeRead,
 };
 use graft_test::{GraftSqliteConn, GraftTestRuntime, ensure_test_env};
@@ -379,4 +385,58 @@ fn a_blocked_log_is_reported_and_stays_usable() {
     assert!(status.contains("blocked at LSN 3 since "), "{status}");
     drop(conn);
     runtime.shutdown().unwrap();
+}
+
+/// Two databases on a new signed log. The first push creates the log. The other
+/// client can push as soon as its key was added and it has pulled that.
+#[test]
+fn databases_are_pushed_to_a_signed_log() {
+    ensure_test_env();
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let open = |label: &str| {
+        let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, label.into()).unwrap());
+        let public_key = key.public_key();
+        let signing = SigningConfig {
+            mode: SigningMode::Sign,
+            ..SigningConfig::default()
+        };
+        let mut runtime = GraftTestRuntime::configured(remote.clone(), storage(), |builder| {
+            builder.signer(key).signing(signing).require_signed(true)
+        });
+        let conn = runtime.open_sqlite("main", None);
+        (runtime, conn, public_key)
+    };
+    let (creator, conn, _) = open("creator");
+    // Nothing to push yet, so there is no log either.
+    pragma(&conn, "push").unwrap();
+    assert!(!pragma(&conn, "locator").unwrap().contains('#'));
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2);")
+        .unwrap();
+    pragma(&conn, "push").unwrap();
+    let locator = pragma(&conn, "locator").unwrap();
+    let locator = locator.lines().next().unwrap();
+    assert!(locator.contains('#'), "{locator}");
+
+    let (other, conn2, key) = open("other");
+    pragma(&conn2, &format!("clone = '{locator}'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    assert_denied(pragma(&conn2, "push"));
+    pragma(&conn, &format!("key_add = '{key} writer'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    pragma(&conn2, "push").unwrap();
+
+    pragma(&conn, "pull").unwrap();
+    assert_eq!(count(&conn).unwrap(), 3);
+    conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    pragma(&conn, "push").unwrap();
+    pragma(&conn2, "pull").unwrap();
+    assert_eq!(count(&conn2).unwrap(), 4);
+    conn2.execute_batch("PRAGMA graft_hydrate").unwrap();
+    let audit = pragma(&conn2, "audit").unwrap();
+    assert!(audit.contains("(100%)"), "{audit}");
+    assert!(audit.contains("Keys: 2 usable, 0 revoked"), "{audit}");
+    drop((conn, conn2));
+    creator.shutdown().unwrap();
+    other.shutdown().unwrap();
 }

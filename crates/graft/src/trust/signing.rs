@@ -139,11 +139,6 @@ impl SigningConfig {
         if self.mode == SigningMode::Off {
             return Ok(());
         }
-        if cfg!(not(feature = "unstable-trust-commits")) {
-            return Err(
-                "this build of Graft cannot create signed logs (signing.mode = \"sign\")".into(),
-            );
-        }
         let signer = signer.ok_or("signing.mode = \"sign\" needs a signer or signing.key_file")?;
         let log = LogId::random();
         self.genesis(signer, &log, LSN::FIRST, [0; 32])

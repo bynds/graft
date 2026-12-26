@@ -171,16 +171,30 @@ hash is made from other bytes than the ones above
 has unsigned commits up to its genesis, and signed ones from there on. A fetch
 verifies each signed commit: its structure, that it follows the commit before
 it, its hash, that its key may sign, and the signature
-(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot push
-signed commits, so it refuses to push to a log that is signed, that has a pinned
-anchor or that is retired, and with `require_signed` to every log without an
-anchor. A push with nothing to upload succeeds in any case.
+(`crates/graft/src/local/fjall_storage/fetched.rs`).
 
-The signed commits it can write are *trust commits*, which say who may write to
-the log and change no pages (`crates/graft/src/rt/trust_commit.rs`). The first
-one is the genesis. Only builds with the feature `unstable-trust-commits` write
-them. A volume moves past trust commits without a pull, so they do not make a
-volume with unpushed commits diverge.
+What a push writes depends on what is stored of the log
+(`crates/graft/src/rt/action/remote_commit.rs`). A signed log only gets signed
+commits, and a log that is not known to be signed only unsigned ones. The mode
+of the log is read again in the transaction that records the push, so it cannot
+change in between. A push is refused if there is no signer, if the key of the
+signer may not write to the log, if the log is retired, or if its anchor is
+pinned and the genesis is not verified yet. With `require_signed` it is also
+refused for every log without a known anchor. A push with nothing to upload
+succeeds in any case.
+
+The commit of a push to a signed log is built first, then signed, and then
+verified the way a reader will verify it. Only after that is it recorded, and
+only after that is anything uploaded. If it has to be sent again, the recorded
+bytes are, so a signature is never made twice for one commit. Once the remote has
+it, it is stored by the path that stores fetched commits, together with the new
+sync point of the volume.
+
+*Trust commits* say who may write to the log and change no pages
+(`crates/graft/src/rt/trust_commit.rs`). The first one is the genesis. A client
+with `signing.mode = "sign"` writes it when it first pushes something to a log
+without commits. A volume moves past trust commits without a pull, so they do
+not make a volume with unpushed commits diverge.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -334,8 +348,10 @@ is found to be gone, or together with storing a commit in its place.
 `Runtime::log_events` announces when a log gets blocked and when it no longer
 is. Graft does not remove the object.
 
-If a chunk also holds the genesis, or comes before it, nothing of it is stored
-when one of its commits is rejected, and the log does not count as blocked.
+A chunk that holds the genesis ends with it, so everything after the genesis is
+handled this way, also by a client that had nothing of the log. If a commit up to
+the genesis is rejected, nothing of its chunk is stored, and the log does not
+count as blocked.
 
 A rejected chunk still records the earliest LSN in it whose binding
 verified, so a later fetch cannot accept a commit without one at or above
@@ -509,8 +525,10 @@ nothing, and the delete holds the lock while it runs. The push plan is checked
 again in the transaction that records the push: the volume must still name the
 planned local and remote logs and have the same sync point and no pending push,
 the remote head must still be the planned commit, and the log must still take
-unsigned commits, judging by the trust mode that is stored with it
-(`crates/graft/src/local/fjall_storage/write_fence.rs`). If not, nothing is written and the push plans again, up to
+the kind of commit that was planned, signed or unsigned, judging by the trust
+mode that is stored with it
+(`crates/graft/src/local/fjall_storage/write_fence.rs`). A change of the keys of
+a signed log moves its head, so it counts too. If not, nothing is written and the push plans again, up to
 three times, before it fails with `PlanStale` (`SQLITE_BUSY`). A remote log that
 moved under local changes returns `VolumeDiverged`. A push completes only as the
 attempt it was recorded as; otherwise completion returns `PendingSuperseded`.

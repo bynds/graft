@@ -3,17 +3,13 @@
 
 use std::{
     fmt,
-    sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
-        mpsc,
-    },
+    sync::{atomic::Ordering::SeqCst, mpsc},
     thread,
 };
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use http::Method;
-use parking_lot::Mutex;
 use test_log::test;
 
 use super::*;
@@ -25,55 +21,21 @@ use crate::{
     },
     rt::{
         runtime::{Runtime, RuntimeBuilder},
+        test_signer::{Signer, public_key},
         test_store::{Fault, Store, WAIT, is_store_error},
     },
     testutil::tempdir,
     trust::{
-        alg::{SigAlg, SoftwareKey},
+        alg::SigAlg,
         fixtures::software_key,
         key::{KeyId, KeyRecord, PublicKeyRecord, ROLE_ROOT, ROLE_WRITER},
         mode::AnchorSource,
         payload::TrustPolicy,
+        signer::SignErr,
         signing::SigningConfig,
     },
     volume_writer::VolumeWrite,
 };
-
-type Hook = Box<dyn FnMut() -> std::result::Result<(), SignErr> + Send>;
-
-/// Signs with a software key. `hook` runs first and can fail instead.
-struct Signer {
-    key: SoftwareKey,
-    hook: Mutex<Option<Hook>>,
-    asked: AtomicUsize,
-}
-
-impl fmt::Debug for Signer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Signer")
-    }
-}
-
-impl CommitSigner for Signer {
-    fn public_key(&self) -> PublicKeyRecord {
-        public_key(&self.key)
-    }
-
-    fn sign<'a>(&'a self, message: &'a [u8]) -> BoxFuture<'a, std::result::Result<Bytes, SignErr>> {
-        self.asked.fetch_add(1, SeqCst);
-        let allowed = self.hook.lock().as_mut().map_or(Ok(()), |hook| hook());
-        let signature = allowed.map(|()| self.key.sign(message).unwrap());
-        Box::pin(std::future::ready(signature))
-    }
-}
-
-fn public_key(key: &SoftwareKey) -> PublicKeyRecord {
-    PublicKeyRecord {
-        alg: key.alg().into(),
-        public_key: key.public_key().clone(),
-        label: "test".into(),
-    }
-}
 
 fn key(seed: u8) -> KeyRecord {
     public_key(&software_key(SigAlg::DEFAULT, seed)).with_roles(ROLE_ROOT | ROLE_WRITER)
@@ -124,11 +86,7 @@ impl Client {
         storage: Arc<FjallStorage>,
         configure: impl FnOnce(RuntimeBuilder) -> RuntimeBuilder,
     ) -> Self {
-        let signer = Arc::new(Signer {
-            key: software_key(SigAlg::DEFAULT, seed),
-            hook: Mutex::default(),
-            asked: AtomicUsize::new(0),
-        });
+        let signer = Arc::new(Signer::new(seed));
         let remote = Arc::new(s3_with_transport(store.clone()));
         let builder = RuntimeBuilder::new(remote, storage.clone()).signer(signer.clone());
         let runtime = configure(builder).build().unwrap();
@@ -144,7 +102,7 @@ impl Client {
         &self,
         hook: impl FnMut() -> std::result::Result<(), SignErr> + Send + 'static,
     ) {
-        *self.signer.hook.lock() = Some(Box::new(hook));
+        self.signer.before_signing(hook);
     }
 
     /// The remote cannot be read any more once the next commit is signed, so
@@ -787,9 +745,9 @@ fn a_push_that_loses_its_lsn_to_a_genesis_can_be_planned_again() {
     assert_eq!(volume().pending_commit, None);
     let status = client.runtime.volume_status(&vid).unwrap();
     assert_eq!(status.to_string(), "+1 r1");
-    // Nothing can be pushed to a signed log yet.
+    // It is planned again, but whoever created the log has not let it in.
     let pushed = client.runtime.volume_push(vid.clone());
-    assert_err(pushed, "SignedPushUnsupported");
+    assert_err(pushed, "SignerNotAuthorised");
     assert_eq!(store.commits(), 1);
 }
 

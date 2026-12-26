@@ -1,6 +1,9 @@
 //! Which commits this client may write to a log.
 
-use crate::{LogicalErr, core::LogId};
+use crate::{
+    LogicalErr,
+    core::{LogId, logref::LogRef},
+};
 
 use super::{FjallStorageErr, ReadGuard};
 use crate::trust::mode::LogMode;
@@ -34,15 +37,22 @@ pub(crate) struct LogWriteFence {
 }
 
 impl LogWriteFence {
-    /// Whether an unsigned commit may be written to `log`. One that ends up in
-    /// a signed log takes an LSN that no reader accepts and nobody can free.
-    pub(crate) fn check_unsigned(&self, log: &LogId) -> Result<(), LogicalErr> {
-        let log = log.clone();
+    /// Whether `commit`, which is signed or not, may be written to its log. An
+    /// unsigned one that ends up in a signed log takes an LSN that no reader
+    /// accepts and nobody can free. A signed one without the genesis before it
+    /// does the same.
+    ///
+    /// This is about the kind of commit only. Whether its key may sign is
+    /// decided from the keys of the log.
+    pub(crate) fn check(&self, commit: &LogRef, is_signed: bool) -> Result<(), LogicalErr> {
+        let log = commit.log.clone();
         match &self.mode {
+            WriteMode::Unpinned if is_signed => Err(LogicalErr::UnsignedLog { log }),
             WriteMode::Unpinned => Ok(()),
+            WriteMode::Signed if is_signed => Ok(()),
+            WriteMode::Signed => Err(LogicalErr::MissingSignature { log, lsn: commit.lsn }),
             WriteMode::AnchorRequired => Err(LogicalErr::AnchorRequired { log }),
             WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }),
-            WriteMode::Signed => Err(LogicalErr::SignedPushUnsupported { log }),
             WriteMode::Retired { successor } => {
                 Err(LogicalErr::LogRetired { log, successor: successor.clone() })
             }

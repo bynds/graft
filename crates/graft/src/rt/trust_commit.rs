@@ -14,11 +14,10 @@ use crate::{
     remote::RemoteErr,
     rt::{action::fetch_whole_log, blocking::run_blocking, ctx::RtCtx},
     trust::{
-        self,
         mode::LogMode,
         payload::{DecodedPayload, Op, TrustPayload},
         request::{RequestId, TrustOutcome},
-        signer::{CommitSigner, SignErr},
+        signer::{CommitSigner, sign_sealed},
     },
 };
 
@@ -154,7 +153,8 @@ impl TrustRequest {
                     });
                 }
             };
-            let commit = sign(ctx, &self.log, &plan).await?;
+            let commit = sign_sealed(ctx.signer.as_deref(), plan.commit.clone(), &plan.signer);
+            let commit = commit.await?;
             // The upload asks this too, but by then the commit is recorded, and
             // could never be sent.
             check_sendable(ctx, &commit).await?;
@@ -349,34 +349,6 @@ async fn check_sendable(ctx: &RtCtx, commit: &Commit) -> Result<()> {
         return Err(RemoteErr::CommitTooLarge { commit: commit.logref(), limit }.into());
     }
     Ok(ctx.remote.check_creates().await?)
-}
-
-/// Has the commit of a plan signed, and checks the signature.
-async fn sign(ctx: &RtCtx, log: &LogId, plan: &TrustPlan) -> Result<Commit> {
-    let signer = ctx
-        .signer
-        .as_ref()
-        .ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
-    let mut commit = plan.commit.clone();
-    let failed = |reason: &str| GraftErr::from(SignErr::Failed(reason.into()));
-    let hash = commit
-        .commit_hash
-        .clone()
-        .ok_or_else(|| failed("the commit has no hash"))?;
-    let message = trust::commit_message(&hash.into());
-    let signature = match signer.sign(&message).await {
-        Err(SignErr::Pending) => {
-            return Err(LogicalErr::SignerCannotWait { log: log.clone() }.into());
-        }
-        result => result?,
-    };
-    if let Some(field) = &mut commit.signature {
-        field.sig = signature;
-    }
-    commit
-        .verify_v2_signature(&plan.signer)
-        .map_err(|_| failed("the signer returned a signature that is not valid"))?;
-    Ok(commit)
 }
 
 /// A random part of the pause, but at least half of it, so that clients that

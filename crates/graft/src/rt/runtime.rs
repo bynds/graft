@@ -49,7 +49,6 @@ use crate::{
 use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
-#[cfg(feature = "unstable-trust-commits")]
 use crate::{
     rt::trust_commit::{TrustChange, TrustRequest},
     trust::{
@@ -236,16 +235,27 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Signs trust commits with this key, in builds that can write them (the
-    /// cargo feature `unstable-trust-commits`). Pages cannot be written to a
-    /// signed log yet.
+    /// Signs the commits to signed logs with this key. Whether it may write to
+    /// a log, and change its keys, is up to the keys of the log.
+    ///
+    /// A push asks for a signature for each commit that it writes, and that can
+    /// be several. It must get it at once, see
+    /// [`SignErr::Pending`](crate::trust::signer::SignErr::Pending).
     pub fn signer(mut self, signer: Arc<dyn CommitSigner>) -> Self {
         self.signer = Some(signer);
         self
     }
 
-    /// Sets whether and how this client creates signed logs. `key_file` is not
-    /// read: pass its key to [`Self::signer`].
+    /// Sets whether and how this client creates signed logs. With
+    /// [`SigningMode::Sign`] the first push to a log that has no commits makes
+    /// it a signed one, and a push to a log with unsigned commits either does
+    /// that too (`upgrade_existing`) or fails with
+    /// [`LogicalErr::UnsignedLog`].
+    ///
+    /// A push to a signed log is signed in any case. `key_file` is not read:
+    /// pass its key to [`Self::signer`].
+    ///
+    /// [`SigningMode::Sign`]: crate::trust::signing::SigningMode::Sign
     pub fn signing(mut self, signing: SigningConfig) -> Self {
         self.config.signing = signing;
         self
@@ -651,7 +661,15 @@ impl Runtime {
         })?
     }
 
-    /// Pushes the volume's local commits to the remote.
+    /// Pushes the volume's local commits to the remote, as one commit or
+    /// several.
+    ///
+    /// If the remote log is a signed one, each of them is signed first. If that
+    /// is not possible, because there is no signer
+    /// ([`LogicalErr::SignerRequired`]), its key may not write to the log
+    /// ([`LogicalErr::SignerNotAuthorised`]) or it fails ([`GraftErr::Sign`]),
+    /// nothing of that commit is uploaded. The commits before it stay pushed,
+    /// and the next push goes on from there.
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
         self.run_action(RemoteCommit { vid })
     }
@@ -797,7 +815,6 @@ impl Runtime {
 /// [`RuntimeBuilder::signer`]. If one fails, its commit may still be written
 /// later: call again, with the same request id to learn what became of it. The
 /// next call for the log, whatever it is for, settles it.
-#[cfg(feature = "unstable-trust-commits")]
 impl Runtime {
     /// Makes `log` a signed log, with the key of this client and those in the
     /// signing settings, and returns its anchor.

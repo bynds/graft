@@ -49,9 +49,8 @@ run *args:
 
 # graft-test turns on fault injection in graft. Cargo would do that for graft's
 # own tests as well if it built them together, so they run on their own.
-# The tests of trust commits need a feature that is off in release builds.
 test-rust:
-    cargo nextest run --workspace --exclude graft-test --features graft/testutil,graft/fuzzing,graft/signer-software,graft/unstable-trust-commits
+    cargo nextest run --workspace --exclude graft-test --features graft/testutil,graft/fuzzing,graft/signer-software
     cargo nextest run --package graft-test
 
 test: test-rust

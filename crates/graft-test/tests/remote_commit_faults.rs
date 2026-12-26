@@ -650,9 +650,23 @@ fn autosync_recovers_pending_push_after_fetch() {
 /// push is given up; from then on, exactly that commit ends up in the log.
 #[test]
 fn a_push_that_crashes_at_any_step_is_settled() {
+    pushes_that_crash_are_settled(false);
+}
+
+/// The same for signed pushes. A signature that may have been sent is not made
+/// again: the commit that ends up in the log is the recorded one to the byte.
+#[test]
+fn a_signed_push_that_crashes_at_any_step_is_settled() {
+    pushes_that_crash_are_settled(true);
+}
+
+fn pushes_that_crash_are_settled(signed: bool) {
     use graft::{
-        core::PageCount, local::fjall_storage::FjallStorage, remote::RemoteConfig,
-        rt::runtime::Runtime,
+        core::PageCount,
+        local::fjall_storage::FjallStorage,
+        remote::{Remote, RemoteConfig},
+        rt::runtime::{Runtime, RuntimeBuilder},
+        trust::{alg::SigAlg, key_file::SecretKeyFile},
     };
     use std::sync::Arc;
 
@@ -666,6 +680,11 @@ fn a_push_that_crashes_at_any_step_is_settled() {
         commits: usize,
     }
     let left = |pending, segments, commits| Left { pending, segments, commits };
+    let key =
+        signed.then(|| Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "test".into()).unwrap()));
+    // The genesis, which is there before the push.
+    let earlier = usize::from(signed);
+    let lsn = LSN::new(1 + u64::from(signed));
     let (prepared, sendable) = (
         Some(PendingCommit::STAGE_PREPARED),
         Some(PendingCommit::STAGE_SEGMENT_STORED),
@@ -699,9 +718,14 @@ fn a_push_that_crashes_at_any_step_is_settled() {
                     let root = remote_dir.path().to_str().unwrap().to_owned();
                     Arc::new(RemoteConfig::Fs { root }.build().unwrap())
                 };
-                let open = || {
+                let open = || -> Runtime {
                     let storage = FjallStorage::open(store_dir.path()).unwrap();
-                    Runtime::new(remote(), Arc::new(storage), None, true).unwrap()
+                    let mut builder =
+                        RuntimeBuilder::new(remote(), Arc::new(storage)).require_leaf_hashes(true);
+                    if let Some(key) = &key {
+                        builder = builder.signer(key.clone());
+                    }
+                    builder.build().unwrap()
                 };
                 let files = |dir: &std::path::Path| {
                     std::fs::read_dir(dir).map_or(0, |entries| entries.count())
@@ -716,8 +740,11 @@ fn a_push_that_crashes_at_any_step_is_settled() {
                     .join("commits");
                 let on_remote = || {
                     let segments = files(&remote_dir.path().join("segments"));
-                    (segments, files(&commits_dir))
+                    (segments, files(&commits_dir) - earlier)
                 };
+                if signed {
+                    runtime.trust_init(&volume.remote, None).unwrap();
+                }
                 let mut writer = runtime.volume_writer(vid.clone()).unwrap();
                 if has_pages {
                     writer
@@ -746,7 +773,14 @@ fn a_push_that_crashes_at_any_step_is_settled() {
                     expected,
                     "{case}"
                 );
-                assert_eq!(crashed.sync, None, "{case}");
+                // It moves past the genesis before it plans.
+                let synced = signed.then_some(LSN::FIRST);
+                assert_eq!(crashed.remote_commit(), synced, "{case}");
+                assert_eq!(crashed.local_watermark(), None, "{case}");
+                let object = remote_dir
+                    .path()
+                    .join(Remote::testonly_commit_path(&volume.remote, lsn));
+                let sent = (commits > 0).then(|| std::fs::read(&object).unwrap());
 
                 match settle {
                     "push" => runtime.volume_push(vid.clone()).unwrap(),
@@ -755,20 +789,33 @@ fn a_push_that_crashes_at_any_step_is_settled() {
                 }
                 let settled = runtime.volume_get(&vid).unwrap();
                 assert_eq!(settled.pending_commit, None, "{case}");
-                let landed = runtime.get_commit(&volume.remote, LSN::FIRST).unwrap();
+                let landed = runtime.get_commit(&volume.remote, lsn).unwrap();
                 if expected.pending == sendable {
                     // Whoever settles it, it is this commit that landed.
                     let hash = &pending.unwrap().commit_hash;
-                    assert_eq!(landed.unwrap().commit_hash(), Some(hash), "{case}");
+                    let landed = landed.unwrap();
+                    assert_eq!(landed.commit_hash(), Some(hash), "{case}");
+                    if let Some(sent) = sent {
+                        assert!(sent == std::fs::read(&object).unwrap(), "{case}");
+                    }
+                    // Down to the signature.
+                    let fetched = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(remote().get_commit(&volume.remote, lsn))
+                        .unwrap();
+                    assert_eq!(fetched, Some(landed), "{case}");
                     assert_eq!(on_remote(), (expected.segments, 1), "{case}");
                 } else if settle == "pull" {
-                    assert_eq!((landed, settled.sync), (None, None), "{case}");
+                    assert_eq!(landed, None, "{case}");
+                    assert_eq!(settled.sync, crashed.sync, "{case}");
                 }
 
                 runtime.volume_push(vid.clone()).unwrap();
                 assert_eq!(on_remote().1, 1, "{case}");
                 let status = runtime.volume_status(&vid).unwrap().to_string();
-                assert_eq!(status, "1 r1", "{case}");
+                assert_eq!(status, format!("1 r{lsn}"), "{case}");
                 let peer = GraftTestRuntime::with_remote(remote());
                 let copy = peer
                     .volume_open(None, None, Some(volume.remote.clone()))

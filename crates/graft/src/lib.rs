@@ -11,10 +11,11 @@ pub mod rt {
     mod ctx;
     mod task;
     mod task_set;
+    #[cfg(all(test, feature = "signer-software", not(target_family = "wasm")))]
+    mod test_signer;
     // Uses the native S3 service.
     #[cfg(all(test, not(target_family = "wasm")))]
     mod test_store;
-    #[cfg(feature = "unstable-trust-commits")]
     mod trust_commit;
 }
 

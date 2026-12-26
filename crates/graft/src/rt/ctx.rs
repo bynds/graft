@@ -30,8 +30,7 @@ pub struct RuntimeConfig {
 #[derive(Debug)]
 #[allow(
     dead_code,
-    reason = "notifier, head_source and hints are carried for features to come, and only builds \
-              that can write trust commits use the signer"
+    reason = "notifier, head_source and hints are carried for features to come"
 )]
 pub struct RtCtx {
     pub storage: Arc<FjallStorage>,

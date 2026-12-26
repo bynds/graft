@@ -4,17 +4,14 @@
 use super::*;
 use crate::{
     LogicalErr,
-    core::{
-        PageCount,
-        commit::{CommitSignature, v2_hash_of_preimage},
-        logref::LogRef,
-    },
+    core::{PageCount, logref::LogRef},
     local::fjall_storage::{FencedCommit, FjallStorage, LogWriteFence, write_fence::WriteMode},
     trust::{
         genesis::{PriorHistory, verify_genesis},
         key::{KeyRecord, PublicKeyRecord, ROLE_ROOT},
         payload::{DecodedPayload, MAX_OPS, Op, TrustPayload},
         request::TrustOutcome,
+        signer::seal,
         signing::SigningConfig,
         state::TrustState,
     },
@@ -33,7 +30,7 @@ pub(crate) enum Planned {
 /// A trust commit that lacks only its signature, and what it was built on.
 #[derive(Debug)]
 pub(crate) struct TrustPlan {
-    /// Its signature names the key but is empty.
+    /// It is sealed for `signer`.
     pub commit: Commit,
     /// The key that has to sign.
     pub signer: KeyRecord,
@@ -219,7 +216,7 @@ impl ReadGuard<'_> {
         })))
     }
 
-    fn latest_predecessor(&self, log: &LogId) -> Result<Option<Commit>> {
+    pub(in super::super) fn latest_predecessor(&self, log: &LogId) -> Result<Option<Commit>> {
         Ok(self
             .latest_header(log)?
             .map(|stored| stored.header.as_predecessor()))
@@ -270,16 +267,7 @@ fn unsigned_trust_commit(
     commit.parent = previous.and_then(|commit| commit.commit_hash.clone());
     commit.trust = trust;
     commit.trust_state = Bytes::copy_from_slice(&state.digest());
-    let key_id = signer
-        .key_id()
-        .map_err(|_| LogicalErr::SignerNotAuthorised { commit: commit.logref() })?;
-    commit.signature = Some(CommitSignature {
-        alg: signer.alg,
-        key_id: Bytes::copy_from_slice(key_id.as_bytes()),
-        sig: Bytes::new(),
-    });
-    commit.commit_hash = Some(v2_hash_of_preimage(&commit.v2_preimage()?));
-    Ok(commit)
+    Ok(seal(commit, signer)?)
 }
 
 impl FjallStorage {

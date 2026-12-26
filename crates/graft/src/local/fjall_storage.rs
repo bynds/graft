@@ -48,11 +48,8 @@ mod write_fence;
 
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
-#[cfg(feature = "unstable-trust-commits")]
 pub(crate) use pending_trust::{Planned, TrustPlan};
-pub(crate) use write_fence::LogWriteFence;
-#[cfg(test)]
-pub(crate) use write_fence::WriteMode;
+pub(crate) use write_fence::{LogWriteFence, WriteMode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FjallStorageErr {

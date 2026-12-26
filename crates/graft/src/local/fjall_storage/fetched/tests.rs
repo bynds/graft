@@ -651,7 +651,10 @@ fn the_write_fence_follows_the_stored_mode() {
             fence.generation,
             stored.map_or(0, |record| record.generation)
         );
-        (fence.check_unsigned(id), fence.generation)
+        (
+            fence.check(&LogRef::new(id.clone(), LSN::new(3)), false),
+            fence.generation,
+        )
     };
 
     let (unknown, _) = check(&FjallStorage::open_temporary().unwrap());
@@ -660,12 +663,7 @@ fn the_write_fence_follows_the_stored_mode() {
     unpinned.unwrap();
     for (name, storage, expected, strict) in [
         ("expecting", expecting(), "AnchorPending", "AnchorPending"),
-        (
-            "signed",
-            signed(),
-            "SignedPushUnsupported",
-            "SignedPushUnsupported",
-        ),
+        ("signed", signed(), "MissingSignature", "MissingSignature"),
         ("unpinned", unsigned(), "", "AnchorRequired"),
     ] {
         if !expected.is_empty() {
@@ -678,11 +676,11 @@ fn the_write_fence_follows_the_stored_mode() {
     }
 }
 
-/// A later version may leave a signed commit pending. This one checks the
-/// record in the way of its format, never sends it, and completes the push if
-/// the commit landed.
+/// The record of a signed commit is checked in the way of its format. It is not
+/// sent to a log that is not known to be signed, which only a damaged store can
+/// ask for, and the push is completed if the commit landed.
 #[test]
-fn a_signed_commit_that_was_left_pending_is_not_sent() {
+fn a_pending_signed_commit_is_sent_to_signed_logs_only() {
     let log = signed_log(0, 0);
     let commit = &log.commits[0];
     let storage = FjallStorage::open_temporary().unwrap();
@@ -715,7 +713,7 @@ fn a_signed_commit_that_was_left_pending_is_not_sent() {
     assert_same(&logical(settle()), "VolumeNeedsRecovery", ());
 
     record(bilrost::Message::encode_to_bytes(commit));
-    assert_same(&logical(settle()), "SignedPushUnsupported", ());
+    assert_same(&logical(settle()), "UnsignedLog", ());
     assert_eq!(storage.read().volume(vid).unwrap(), pending);
 
     store(&storage, &log, 0..1).unwrap();
@@ -794,7 +792,9 @@ fn a_retired_log_is_served_and_takes_no_more_commits() {
     reader.check_fetch(&log.log).unwrap();
     let fence = reader.log_write_fence(&log.log).unwrap();
     assert_same(
-        &fence.check_unsigned(&log.log).unwrap_err(),
+        &fence
+            .check(&LogRef::new(log.log.clone(), LSN::new(9)), true)
+            .unwrap_err(),
         "LogRetired",
         (),
     );
