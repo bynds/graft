@@ -13,5 +13,13 @@ graft = { path = "../graft" }
 
 clap = { workspace = true, features = ["derive"] }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default = ["signer-software"]
+# `graft-tool key`.
+signer-software = ["graft/signer-software"]
+
 [lints]
 workspace = true
