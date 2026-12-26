@@ -3,7 +3,7 @@ onlyBuiltDependencies:
   - sharp
   - workerd
 
-minimumReleaseAge: 4320
+minimumReleaseAge: 10080
 minimumReleaseAgeExclude:
   # Renovate security update: wrangler@4.59.1
   - wrangler@4.59.1
