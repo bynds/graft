@@ -38,6 +38,7 @@ mod fjall_repr;
 mod fjall_typed;
 mod keys;
 pub(crate) mod log_trust;
+mod neutral;
 mod pending_push;
 mod values;
 mod write_fence;
@@ -1483,6 +1484,10 @@ impl<'a> ReadWriteGuard<'a> {
         // check for divergence
         let latest_local = self.read.latest_lsn(&volume.local)?;
         if volume.local_changes(latest_local).is_some() {
+            // commits that change no pages do not get in the way of local ones
+            if self.advance_neutral(&vid)? {
+                return Ok(());
+            }
             // the remote and local logs have diverged
             let status = volume.status(latest_local, latest_remote);
             tracing::debug!("volume {} has diverged; status=`{status}`", volume.vid);

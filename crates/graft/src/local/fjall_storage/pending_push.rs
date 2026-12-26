@@ -404,8 +404,9 @@ impl ReadWriteGuard<'_> {
     /// Decides what became of the volume's pending push. The remote log must
     /// have been fetched to its end since the record was read.
     ///
-    /// Fails with `VolumeDiverged`, and drops the record, if another commit has
-    /// the LSN. The local commits stay as they are.
+    /// If another commit has the LSN, drops the record. The local commits stay as
+    /// they are. Fails with `VolumeDiverged` then, unless the remote log has
+    /// only got commits that change no pages, see `advance_neutral`.
     pub(crate) fn settle_pending_push(&self, vid: &VolumeId) -> Result<Settled, FjallStorageErr> {
         let volume = self.read.volume(vid)?;
         let Some(pending) = volume.pending_commit.clone() else {
@@ -434,7 +435,8 @@ impl ReadWriteGuard<'_> {
             Some(stored) => {
                 #[cfg(feature = "precept")]
                 precept::expect_reachable!("recover pending commit: diverged", { "vid": vid });
-                Err(self.lost_to(volume, &stored)?)
+                self.lost_to(volume, &stored)?;
+                Ok(Settled::Done)
             }
             None => {
                 #[cfg(feature = "precept")]
@@ -458,8 +460,10 @@ impl ReadWriteGuard<'_> {
     }
 
     /// Another commit has the LSN of the volume's pending push. Drops the
-    /// record and returns the error to report.
-    fn lost_to(&self, volume: Volume, stored: &Commit) -> Result<FjallStorageErr, FjallStorageErr> {
+    /// record. Fails with `VolumeDiverged` unless the log has only got commits
+    /// that change no pages. Then the volume moves past them, and what was to
+    /// be pushed can be pushed after them.
+    fn lost_to(&self, volume: Volume, stored: &Commit) -> Result<(), FjallStorageErr> {
         tracing::warn!(
             "a push of volume {} lost to another commit at {}: {:?}",
             volume.vid,
@@ -467,8 +471,12 @@ impl ReadWriteGuard<'_> {
             stored.commit_hash
         );
         let vid = volume.vid.clone();
+        let volume = volume.with_pending_commit(None);
+        if let Some(sync) = self.read.neutral_sync(&volume)? {
+            return self.drop_pending(volume.with_sync(Some(sync)));
+        }
         self.drop_pending(volume)?;
-        Ok(LogicalErr::VolumeDiverged(vid).into())
+        Err(LogicalErr::VolumeDiverged(vid).into())
     }
 
     /// Settles a pending push recorded by an earlier version, which kept only
@@ -497,7 +505,7 @@ impl ReadWriteGuard<'_> {
             Some(stored) if is_legacy_landing(pending, &stored) => {
                 Err(self.landed_without_binding(volume, &stored)?)
             }
-            Some(stored) => Err(self.lost_to(volume, &stored)?),
+            Some(stored) => self.lost_to(volume, &stored),
             None => {
                 self.drop_pending(volume)?;
                 tracing::debug!("dropped the record of a push that did not land");

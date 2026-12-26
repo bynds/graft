@@ -179,7 +179,8 @@ impl RemoteCommit {
                 tracing::debug!(?err, "RemoteCommit: the LSN is taken");
                 // By this push, if the answer to an earlier request was lost,
                 // or by another writer. In the first case the push completes
-                // here, in the second this fails.
+                // here. In the second this fails, unless the commit there
+                // changes no pages; then the batch is planned again.
                 resolve_pending(ctx, &self.vid, sync_guard).await?;
                 Ok(true)
             }
@@ -211,6 +212,8 @@ impl RemoteCommit {
             };
             ensure_writable(ctx, &log).await?;
             check_serve_for_push(ctx, &self.vid)?;
+            // A commit that changes no pages is no reason not to push.
+            ctx.storage.read_write().advance_neutral(&self.vid)?;
 
             let Some(plan) = plan_commit(&ctx.storage, &self.vid, Some(through))? else {
                 return Ok(None);
@@ -312,7 +315,9 @@ async fn send_commit(
 /// holds the volume's sync lock. Does nothing if no push is pending.
 ///
 /// After `Ok` no push is pending: it is completed, or was dropped because its
-/// commit was never sent. `VolumeDiverged` means that another commit took its
+/// commit was never sent, or because its LSN went to a commit that changes no
+/// pages. In the last case the volume has moved past that commit and can push
+/// again. `VolumeDiverged` means that another commit took its
 /// place; the record is dropped. After any other error the record remains,
 /// because the commit may still arrive.
 ///

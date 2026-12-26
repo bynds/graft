@@ -102,7 +102,10 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
             let latest_local = reader.latest_lsn(&volume.local)?;
             let latest_remote = reader.latest_lsn(&volume.remote)?;
             let local_changes = volume.local_changes(latest_local).is_some();
-            let remote_changes = volume.remote_changes(latest_remote).is_some();
+            // Commits that change no pages do not count. A push or a pull
+            // moves the volume past them, with its sync lock held.
+            let remote_changes = volume.remote_changes(latest_remote).is_some()
+                && reader.neutral_sync(&volume)?.is_none();
 
             if volume.pending_commit().is_some() {
                 // An interrupted push looks like divergence once its

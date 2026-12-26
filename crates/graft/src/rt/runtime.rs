@@ -639,6 +639,11 @@ impl Runtime {
         let volume = reader.volume(vid)?;
         let latest_local = reader.latest_lsn(&volume.local)?;
         let latest_remote = reader.latest_lsn(&volume.remote)?;
+        // Commits that change no pages are nothing to pull.
+        let volume = match reader.neutral_sync(&volume)? {
+            Some(sync) => volume.with_sync(Some(sync)),
+            None => volume,
+        };
         Ok(volume.status(latest_local, latest_remote))
     }
 

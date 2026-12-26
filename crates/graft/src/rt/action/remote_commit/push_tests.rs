@@ -677,7 +677,12 @@ fn a_push_stops_when_a_fetch_finds_a_genesis() {
     let mode = client.storage.read().log_mode(&client.log).unwrap();
     assert!(matches!(mode, LogMode::Signed { .. }));
     assert_eq!(client.pending(), None);
-    assert_eq!(client.status(), "+1 r+1");
+    // The genesis changes no pages, so the volume has not diverged.
+    assert_eq!(client.status(), "+1 r1");
+    // Nor would it if there was a way to push: that would come next.
+    client.storage.read_write().advance_neutral(&client.vid).unwrap();
+    let plan = plan_commit(&client.storage, &client.vid, None).unwrap().unwrap();
+    assert_eq!(plan.commit_ref(), LogRef::new(client.log.clone(), LSN::new(2)));
     assert!(store.requests(Method::PUT, "").is_empty());
 }
 
