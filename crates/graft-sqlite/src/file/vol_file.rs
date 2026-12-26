@@ -14,6 +14,7 @@ use graft::core::{
     page_count::PageCount,
 };
 use graft::{
+    GraftErr, LogicalErr,
     rt::runtime::Runtime,
     snapshot::Snapshot,
     volume_reader::{VolumeRead, VolumeReadRef, VolumeReader},
@@ -354,8 +355,20 @@ impl VfsFile for VolFile {
                 // sqlite sometimes reads the database header without holding a
                 // lock, in this case we are expected to read from the latest
                 // snapshot
-                let reader = self.runtime.volume_reader(self.vid.clone())?;
-                reader.read_page(pageidx)?
+                match self.runtime.volume_reader(self.vid.clone()) {
+                    Ok(reader) => reader.read_page(pageidx)?,
+                    // It does so to open the database, which has to work, or
+                    // no pragma could pin or pull the log. A header of zeros
+                    // tells nothing. Every statement that uses the database
+                    // takes a lock first, which fails.
+                    Err(GraftErr::Logical(
+                        LogicalErr::AnchorPending { .. } | LogicalErr::AnchorRequired { .. },
+                    )) => {
+                        data.fill(0);
+                        return Ok(data.len());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
             VolFileState::Shared { reader } => reader.read_page(pageidx)?,
             VolFileState::Reserved { writer } => writer.read_page(pageidx)?,

@@ -86,6 +86,12 @@ prefix = "optional/prefix"  # optional
 - **Default:** Not set (no automatic synchronization)
 - **Example:** `autosync = 60` (sync every 60 seconds)
 
+### `require_signed`
+
+- **Environment variable:** `GRAFT_REQUIRE_SIGNED`
+- **Description:** Only use remote Logs that are signed and whose anchor was pinned, for example with [`pragma graft_pin`](/docs/sqlite/pragmas/) or by cloning from `<LogId>#<anchor>`. Any other remote Log is neither fetched nor shown, even if it is already stored locally. A new database whose remote Log is still empty can be used, but not pushed.
+- **Default:** `false`
+
 ### `log_file`
 
 - **Environment variable:** `GRAFT_LOG_FILE`
