@@ -245,7 +245,7 @@ browser package takes care of all of it):
   another instance is alive corrupts the store.
 - **Durability** is what it is natively. A local commit is handed to the host
   before `commit` returns, so it survives the end of the instance; a push syncs
-  its record of the pending commit first. Whether data survives the crash of the
+  its record of the pending commit before it sends anything. Whether data survives the crash of the
   machine depends on what the host does for `fd_sync`.
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.
