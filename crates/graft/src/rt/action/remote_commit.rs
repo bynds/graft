@@ -222,6 +222,11 @@ impl RemoteCommit {
             };
             tracing::debug!(?plan, "RemoteCommit plan");
 
+            // The uploads ask this too, but then the push is recorded already.
+            // Asked only now, as the first time writes an object to the store:
+            // the push must be allowed and have something to upload.
+            ctx.remote.check_creates().await?;
+
             // Build the segment and the exact commit that will be published.
             // The commit's size is checked there.
             let (storage, build_plan) = (ctx.storage.clone(), plan.clone());

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    sync::atomic::AtomicBool,
     time::UNIX_EPOCH,
 };
 
@@ -9,10 +10,10 @@ use test_log::test;
 use super::{credentials::CredentialsNeeded, *};
 use crate::{
     LogicalErr,
-    core::{LogId, PageIdx, SegmentId, lsn::LSN, page::Page},
+    core::{LogId, PageCount, PageIdx, SegmentId, commit::Commit, lsn::LSN, page::Page},
     err::GraftErr,
-    local::fjall_storage::FjallStorage,
-    remote::Remote,
+    local::fjall_storage::{FencedCommit, FjallStorage},
+    remote::{Remote, RemoteErr},
     rt::runtime::Runtime,
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
@@ -238,6 +239,7 @@ fn remote(store: &Arc<FakeS3>) -> Arc<Remote> {
     Arc::new(Remote {
         store: operator(store).0,
         fs_root: None,
+        creates_checked: Arc::default(),
         commit_size_limit: crate::remote::MAX_COMMIT_BYTES,
         #[cfg(feature = "testutil")]
         commit_check: None,
@@ -999,47 +1001,117 @@ async fn requests_say_how_long_an_answer_may_be() {
 
 /// Without a store that refuses to create what exists, the second of two
 /// pushes replaces the commit of the first. That must not go unnoticed.
-#[test]
-fn a_store_that_ignores_create_only_is_refused() {
+#[tokio::test]
+async fn a_store_that_ignores_create_only_is_refused() {
+    let commit = |log: &LogId| {
+        FencedCommit::testonly(&Commit::new(log.clone(), LSN::FIRST, PageCount::ZERO))
+    };
+    let log = LogId::random();
     let store = FakeS3::new();
     store.ignores_conditions.store(true, Ordering::Relaxed);
-    let (op, _) = operator(&store);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let err = op
-            .write_with("object", "data")
-            .if_not_exists(true)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::Unsupported, "{err}");
+    let refused = remote(&store);
+    // every attempt asks again
+    for _ in 0..2 {
+        let err = refused.put_commit(&commit(&log)).await.unwrap_err();
+        assert!(matches!(err, RemoteErr::CreateOnlyNotEnforced), "{err}");
         assert!(err.to_string().contains("If-None-Match"), "{err}");
-        // nothing was written but the probe, and every attempt checks again
-        assert!(op.stat("object").await.is_err());
-        op.write_with("object", "data")
-            .if_not_exists(true)
-            .await
-            .unwrap_err();
-        // other writes do not depend on it
-        op.write("object", "data").await.unwrap();
+        assert_eq!(store.methods(), "PUT PUT");
+    }
+    // nothing was written but the probe
+    let written: Vec<String> = store.objects.lock().keys().cloned().collect();
+    assert_eq!(written, ["/bucket/some/pre%20fix/probe/create-only"]);
 
-        // A store that does it right is asked once, also if the probe exists.
-        for _ in 0..2 {
+    // A store that does it right is asked once, also if the probe exists.
+    let store = FakeS3::new();
+    let first = remote(&store);
+    first.put_commit(&commit(&log)).await.unwrap();
+    assert_eq!(store.methods(), "PUT PUT PUT");
+    first.put_commit(&commit(&LogId::random())).await.unwrap();
+    let err = first.put_commit(&commit(&log)).await.unwrap_err();
+    assert!(err.precondition_failed(), "{err}");
+    assert_eq!(store.methods(), "PUT PUT");
+    let again = remote(&store);
+    again.put_commit(&commit(&LogId::random())).await.unwrap();
+    assert_eq!(store.methods(), "PUT PUT");
+}
+
+/// The probe is not misled by a response that is lost, and what it cannot
+/// tell is neither a pass nor a refusal.
+#[tokio::test]
+async fn the_probe_survives_faults() {
+    let put = async |store: &Arc<FakeS3>| {
+        let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::ZERO);
+        remote(store)
+            .put_commit(&FencedCommit::testonly(&commit))
+            .await
+    };
+    for ignores in [false, true] {
+        for at in 0..2 {
             let store = FakeS3::new();
-            let (op, _) = operator(&store);
-            let create = |name: &'static str| op.write_with(name, "data").if_not_exists(true);
-            create("one").await.unwrap();
-            create("two").await.unwrap();
-            assert_eq!(store.methods(), "PUT PUT PUT PUT");
-            create("one").await.unwrap_err();
-            let (again, _) = operator(&store);
-            again
-                .write_with("three", "data")
-                .if_not_exists(true)
-                .await
-                .unwrap();
-            assert_eq!(store.methods(), "PUT PUT PUT");
+            store.ignores_conditions.store(ignores, Ordering::Relaxed);
+            store.fail_next(std::iter::repeat_n(None, at).chain([Some(Fault::ResponseLost)]));
+            let refused = matches!(put(&store).await, Err(RemoteErr::CreateOnlyNotEnforced));
+            assert_eq!(refused, ignores, "request {at}");
         }
-    });
+    }
+    for (code, attempts, passes) in [
+        ("ConditionalRequestConflict", MAX_ATTEMPTS, true),
+        ("ObjectLockedByBucketPolicy", 1, true),
+        ("OperationAborted", MAX_ATTEMPTS, false),
+        ("Other", 1, false),
+    ] {
+        let store = FakeS3::new();
+        let answers = (0..attempts).map(|_| Some(Fault::Status(409, code)));
+        store.fail_next([None].into_iter().chain(answers));
+        let result = put(&store).await;
+        assert_eq!(result.is_ok(), passes, "{code}: {result:?}");
+        assert!(
+            !matches!(result, Err(RemoteErr::CreateOnlyNotEnforced)),
+            "{code}"
+        );
+        let objects = store.objects.lock();
+        let committed = objects.keys().any(|key| key.contains("/commits/"));
+        assert_eq!(committed, passes, "{code}");
+    }
+}
+
+/// A push to a store that ignores `If-None-Match` ends before it uploads or
+/// records anything, and reading from one writes nothing.
+#[test]
+fn a_refused_push_leaves_nothing_behind() {
+    let (store, log) = (FakeS3::new(), LogId::random());
+    let client = |store: &Arc<FakeS3>| {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let runtime = Runtime::new(remote(store), storage, None, true).unwrap();
+        let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
+        (runtime, volume.vid)
+    };
+    let (writer, vid) = client(&store);
+    let mut tx = writer.volume_writer(vid.clone()).unwrap();
+    tx.write_page(PageIdx::FIRST, Page::test_filled(1)).unwrap();
+    tx.commit().unwrap();
+
+    store.ignores_conditions.store(true, Ordering::Relaxed);
+    let err = writer.volume_push(vid.clone()).unwrap_err();
+    assert!(
+        matches!(err, GraftErr::Remote(RemoteErr::CreateOnlyNotEnforced)),
+        "{err}"
+    );
+    assert_eq!(store.objects.lock().len(), 1, "only the probe");
+    assert_eq!(writer.volume_get(&vid).unwrap().pending_commit, None);
+
+    // The same client can push once the store does it right.
+    store.ignores_conditions.store(false, Ordering::Relaxed);
+    writer.volume_push(vid).unwrap();
+
+    store.methods();
+    let (reader, vid) = client(&store);
+    reader.volume_pull(vid.clone()).unwrap();
+    let page = reader.volume_reader(vid).unwrap().read_page(PageIdx::FIRST);
+    assert_eq!(page.unwrap(), Page::test_filled(1));
+    let methods = store.methods();
+    assert!(
+        methods.contains("GET") && !methods.contains("PUT"),
+        "{methods}"
+    );
 }

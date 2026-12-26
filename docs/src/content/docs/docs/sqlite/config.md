@@ -72,6 +72,13 @@ prefix = "optional/prefix"  # optional
 - **`bucket`**: S3 bucket name.
 - **`prefix`**: Optional path prefix within the bucket.
 
+The store must refuse to create an object that exists when it is sent
+`If-None-Match: *`; otherwise two clients that push at the same time could
+replace each other's commits. Before its first upload, each process checks this by
+creating the object `probe/create-only` below the prefix twice, and fails the push
+if the store allows it. The object stays. The credentials must allow writing it;
+a client that only pulls never does.
+
 **Credentials:** S3 credentials and configuration are loaded from standard AWS environment variables:
 
 - `AWS_ACCESS_KEY_ID`

@@ -25,7 +25,7 @@ use futures::{
 use opendal::{
     BytesRange, ErrorKind, Operator,
     options::{ReaderOptions, WriteOptions},
-    services::Memory,
+    services::{MEMORY_SCHEME, Memory},
 };
 #[cfg(not(target_family = "wasm"))]
 use opendal::{
@@ -43,6 +43,7 @@ use opendal_http_transport_reqwest::ReqwestTransport;
 const S3_SCHEME: &str = "s3";
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 /// The kind of an error in [`RemoteErr::ObjectStore`].
 pub use opendal::ErrorKind as ObjectErrorKind;
@@ -61,6 +62,9 @@ const REMOTE_CONCURRENCY: usize = 5;
 /// Directory under a filesystem remote's root that holds commit objects
 /// while they are written. Nothing reads it; a crash can leave files here.
 const FS_TMP_DIR: &str = ".tmp";
+/// The object that shows whether a store refuses to create what exists. It is
+/// below the remote's prefix, where the credentials allow writes.
+const PROBE_KEY: &str = "probe/create-only";
 pub(crate) const S3_SINGLE_PUT_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
 /// Largest commit object this client reads or writes. A commit holds 36
 /// bytes of leaf index per changed page, so this allows about 7 million
@@ -141,6 +145,12 @@ pub enum RemoteErr {
         commit: LogRef,
         reason: &'static str,
     },
+
+    #[error(
+        "The object store ignores If-None-Match and would let a push replace the commit of \
+         another client; Graft cannot push to it"
+    )]
+    CreateOnlyNotEnforced,
 
     #[error("Failed to decode file: {0}")]
     Decode(#[from] bilrost::DecodeError),
@@ -329,6 +339,31 @@ fn wrong_length(err: &opendal::Error) -> Option<std::io::ErrorKind> {
             Some(std::io::ErrorKind::InvalidData)
         }
         _ => None,
+    }
+}
+
+/// Whether the error of a create-only write says that the store refuses to
+/// replace an object that exists.
+///
+/// That is `ConditionNotMatch`, for status 412. Some answers with status 409
+/// say it too, but neither S3 client has an error kind for them alone:
+///
+/// - `ConditionalRequestConflict`: a store that evaluates the condition found
+///   another write in progress. `OpenDAL` reports `Conflict`, as it does for
+///   `OperationAborted`, which says nothing about conditions. Graft's own
+///   client reports `Unexpected`. Both retry it first.
+/// - `ObjectLockedByBucketPolicy`: R2 checks a bucket lock before the
+///   condition. Both clients report `Unexpected`.
+///
+/// So these are recognised by the code, which both clients put into the text
+/// of the error. The tests hold them to it. Anything else leaves it open what
+/// the store does.
+fn refuses_to_replace(err: &opendal::Error) -> bool {
+    err.kind() == ErrorKind::ConditionNotMatch || {
+        let text = err.to_string();
+        ["ConditionalRequestConflict", "ObjectLockedByBucketPolicy"]
+            .iter()
+            .any(|code| text.contains(code))
     }
 }
 
@@ -538,6 +573,9 @@ pub struct Remote {
     store: Operator,
     /// Set for a filesystem remote, whose commits Graft publishes itself.
     fs_root: Option<Arc<FsRemote>>,
+    /// Set once the store was seen to refuse a create-only write of an object
+    /// that exists. Clones share it.
+    creates_checked: Arc<OnceCell<()>>,
     /// Largest commit object read or written, `MAX_COMMIT_BYTES` unless a
     /// test lowers it.
     commit_size_limit: u64,
@@ -607,6 +645,7 @@ impl Remote {
         Ok(Self {
             store,
             fs_root,
+            creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
             commit_check: None,
@@ -624,6 +663,7 @@ impl Remote {
         Ok(Self {
             store: s3::S3Service::new(config, host, credentials)?.operator(),
             fs_root: None,
+            creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
             commit_check: None,
@@ -721,6 +761,56 @@ impl Remote {
         }
     }
 
+    /// Makes sure that the store refuses to create an object that exists.
+    ///
+    /// Two clients that push to the same log both try to create the commit
+    /// with the next number, and the one that is refused knows that it is
+    /// behind. A store that ignores `If-None-Match` lets the second replace
+    /// the commit of the first, which the first has already reported as
+    /// pushed, and nobody is told. There are stores, gateways and proxies
+    /// that do. So before its first create-only write, which in a push is
+    /// normally the segment, a remote creates `PROBE_KEY` twice and requires a
+    /// refusal. The object stays; Graft deletes nothing.
+    ///
+    /// Only a refusal is remembered. After an error, which leaves it open what
+    /// the store does, or `CreateOnlyNotEnforced`, the next push asks again.
+    pub(crate) async fn check_creates(&self) -> Result<()> {
+        // These need no probe. The filesystem remote publishes commits with a
+        // hard link, which fails if the name is taken (see
+        // `FsRemote::publish_commit`; the same on WASI). The memory remote
+        // looks for the key and inserts it under one lock, in this process.
+        if self.fs_root.is_some() || self.store.info().scheme() == MEMORY_SCHEME {
+            return Ok(());
+        }
+        self.creates_checked
+            .get_or_try_init(|| async {
+                // It exists already if this is not the first time.
+                if self.create_probe().await? || self.create_probe().await? {
+                    Ok(())
+                } else {
+                    Err(RemoteErr::CreateOnlyNotEnforced)
+                }
+            })
+            .await
+            .copied()
+    }
+
+    /// Creates the probe object. Returns whether the store refused to.
+    async fn create_probe(&self) -> Result<bool> {
+        // Never the same content, or Graft's S3 client could take a refusal
+        // for the answer to a repeated request that had arrived the first time.
+        let content = SegmentId::random().serialize();
+        let options = WriteOptions {
+            if_not_exists: true,
+            ..WriteOptions::default()
+        };
+        match self.store.write_options(PROBE_KEY, content, options).await {
+            Ok(_) => Ok(false),
+            Err(err) if refuses_to_replace(&err) => Ok(true),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Atomically write a commit to the remote, returning an error for which
     /// `RemoteErr::precondition_failed` is true if the LSN is already taken.
     ///
@@ -732,6 +822,9 @@ impl Remote {
     /// Only a [`FencedCommit`] can be written: a commit that was recorded in
     /// the local store as a pending push, in a transaction that also checked
     /// that its log may be written to.
+    ///
+    /// Fails with `RemoteErr::CreateOnlyNotEnforced`, and writes no commit, if
+    /// the store would replace one that exists.
     pub async fn put_commit(&self, commit: &FencedCommit) -> Result<()> {
         self.put_commit_holding(commit, ()).await
     }
@@ -777,6 +870,7 @@ impl Remote {
             .await
             .map_err(RemoteErr::from);
         }
+        self.check_creates().await?;
         self.store
             .write_options(
                 &path,
@@ -832,6 +926,7 @@ impl Remote {
         sid: &SegmentId,
         chunks: I,
     ) -> Result<()> {
+        self.check_creates().await?;
         let path = RemotePath::Segment(sid).build();
         if self.store.info().scheme() == S3_SCHEME {
             // Create the segment with one conditional PutObject, not with a
@@ -1099,8 +1194,18 @@ pub(crate) mod tests {
     #[cfg(not(target_family = "wasm"))]
     use opendal::{Buffer, HttpBody, HttpTransport};
 
+    /// A remote that has seen its store refuse to replace an object, so that
+    /// only the requests of the test itself are made.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn s3_with_transport(transport: impl HttpTransport) -> Remote {
+        Remote {
+            creates_checked: Arc::new(OnceCell::new_with(Some(()))),
+            ..unprobed_s3(transport)
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn unprobed_s3(transport: impl HttpTransport) -> Remote {
         let service = S3::default()
             .bucket("segments-test")
             .region("us-east-1")
@@ -1111,6 +1216,7 @@ pub(crate) mod tests {
         Remote {
             store,
             fs_root: None,
+            creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
             commit_check: None,
@@ -2306,6 +2412,175 @@ pub(crate) mod tests {
         }
     }
 
+    /// An empty commit that `put_commit` takes.
+    fn fenced_commit() -> FencedCommit {
+        FencedCommit::testonly(&Commit::new(
+            LogId::random(),
+            LSN::FIRST,
+            crate::core::PageCount::ZERO,
+        ))
+    }
+
+    /// A bucket behind `OpenDAL`'s S3 service that logs its requests.
+    #[cfg(not(target_family = "wasm"))]
+    #[derive(Clone, Default)]
+    struct LoggingS3 {
+        /// Whether it replaces an object that was to be created only.
+        ignores_conditions: bool,
+        objects: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        requests: Arc<std::sync::Mutex<Vec<(http::Method, String)>>>,
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl LoggingS3 {
+        /// How many requests with `method` had `part` in their path.
+        fn count(&self, method: http::Method, part: &str) -> usize {
+            let requests = self.requests.lock().unwrap();
+            let matching = requests
+                .iter()
+                .filter(|(m, path)| *m == method && path.contains(part));
+            matching.count()
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl HttpTransport for LoggingS3 {
+        async fn fetch(
+            &self,
+            req: http::Request<Buffer>,
+        ) -> opendal::Result<http::Response<HttpBody>> {
+            // Lets concurrent requests overlap.
+            tokio::task::yield_now().await;
+            let path = req.uri().path().to_owned();
+            let mut requests = self.requests.lock().unwrap();
+            requests.push((req.method().clone(), path.clone()));
+            let status = if req.method() == http::Method::PUT {
+                assert_eq!(req.headers()[http::header::IF_NONE_MATCH], "*");
+                let created = self.objects.lock().unwrap().insert(path);
+                if created || self.ignores_conditions {
+                    200
+                } else {
+                    412
+                }
+            } else {
+                404
+            };
+            Ok(http::Response::builder()
+                .status(status)
+                .body(HttpBody::new(stream::empty(), Some(0)))
+                .unwrap())
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test]
+    async fn s3_is_probed_once_before_the_first_commit() {
+        let commit = fenced_commit;
+        let store = LoggingS3::default();
+        let remote = unprobed_s3(store.clone());
+
+        // Reading writes nothing.
+        let missing = remote.get_commit(&LogId::random(), LSN::FIRST).await;
+        assert!(missing.unwrap().is_none());
+        let missing = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        assert!(missing.unwrap_err().is_not_found());
+        assert_eq!(store.count(http::Method::PUT, ""), 0);
+
+        // Concurrent commits and clones share one probe, which comes first.
+        let clone = remote.clone();
+        let (one, two) = (commit(), commit());
+        let (one, two) = tokio::join!(remote.put_commit(&one), clone.put_commit(&two));
+        one.unwrap();
+        two.unwrap();
+        remote.put_commit(&commit()).await.unwrap();
+        assert_eq!(store.count(http::Method::PUT, PROBE_KEY), 2);
+        assert_eq!(store.count(http::Method::PUT, "/commits/"), 3);
+        let puts = store.requests.lock().unwrap().clone();
+        let mut puts = puts.iter().filter(|(m, _)| m == http::Method::PUT);
+        assert!(puts.by_ref().take(2).all(|(_, p)| p.ends_with(PROBE_KEY)));
+
+        // The probe object is there already for the next process.
+        unprobed_s3(store.clone())
+            .put_commit(&commit())
+            .await
+            .unwrap();
+        assert_eq!(store.count(http::Method::PUT, PROBE_KEY), 3);
+    }
+
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test]
+    async fn s3_that_ignores_create_only_gets_no_commit() {
+        let store = LoggingS3 {
+            ignores_conditions: true,
+            ..LoggingS3::default()
+        };
+        let remote = unprobed_s3(store.clone());
+        let commit = fenced_commit();
+        for attempt in 1..=2 {
+            let err = remote.put_commit(&commit).await.unwrap_err();
+            assert!(matches!(err, RemoteErr::CreateOnlyNotEnforced), "{err}");
+            assert!(!err.precondition_failed() && !err.is_invalid_data());
+            assert_eq!(store.count(http::Method::PUT, PROBE_KEY), 2 * attempt);
+        }
+        let segment = [Bytes::from_static(b"abc")];
+        let err = remote.put_segment(&SegmentId::random(), segment).await;
+        assert!(matches!(err, Err(RemoteErr::CreateOnlyNotEnforced)));
+        assert_eq!(store.count(http::Method::PUT, "/commits/"), 0);
+        assert_eq!(store.count(http::Method::PUT, "/segments/"), 0);
+    }
+
+    /// What `OpenDAL` makes of each answer to the second write of the probe.
+    /// It retries a `Conflict` three times.
+    #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
+    #[tokio::test(start_paused = true)]
+    async fn s3_probe_tells_refusals_from_failures() {
+        let commit = fenced_commit();
+        let unprobed = |answers: &[(u16, &'static str)]| {
+            let (mut remote, count) = s3_answering(answers);
+            remote.creates_checked = Arc::default();
+            (remote, count)
+        };
+        for (answer, attempts) in [
+            ((412, "PreconditionFailed"), 1),
+            ((412, ""), 1),
+            ((409, "ConditionalRequestConflict"), 4),
+            ((409, "ObjectLockedByBucketPolicy"), 1),
+        ] {
+            let mut answers = vec![(200, "")];
+            answers.extend(std::iter::repeat_n(answer, attempts));
+            answers.push((200, ""));
+            let (remote, count) = unprobed(&answers);
+            remote.put_commit(&commit).await.unwrap();
+            assert_eq!(*count.lock().unwrap(), attempts + 2, "{answer:?}");
+        }
+        for (answer, attempts, kind) in [
+            ((409, "OperationAborted"), 4, ErrorKind::Conflict),
+            ((409, "Other"), 1, ErrorKind::Unexpected),
+            ((409, ""), 1, ErrorKind::Unexpected),
+            ((403, "AccessDenied"), 1, ErrorKind::PermissionDenied),
+            ((501, "NotImplemented"), 1, ErrorKind::Unexpected),
+        ] {
+            let (remote, count) = unprobed(&[(200, ""), answer]);
+            let err = remote.put_commit(&commit).await.unwrap_err();
+            assert_eq!(err.objectstore_err_kind(), Some(kind), "{answer:?}: {err}");
+            // No request for the commit followed.
+            assert_eq!(*count.lock().unwrap(), attempts + 1, "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remotes_that_create_only_themselves_are_not_probed() {
+        let (_dir, fs) = fs_remote();
+        for remote in [RemoteConfig::Memory.build().unwrap(), fs] {
+            let commit = fenced_commit();
+            remote.put_commit(&commit).await.unwrap();
+            let err = remote.put_commit(&commit).await.unwrap_err();
+            assert!(err.precondition_failed(), "{err}");
+            let probe = remote.store.stat(PROBE_KEY).await.unwrap_err();
+            assert_eq!(probe.kind(), ErrorKind::NotFound);
+        }
+    }
+
     /// A passing failure is retried after a pause. The pause needs the
     /// executor that each native operator is given.
     #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
@@ -2387,6 +2662,7 @@ pub(crate) mod tests {
         let remote = Remote {
             store: Operator::new(service).unwrap().with_context(context),
             fs_root: None,
+            creates_checked: Arc::new(OnceCell::new_with(Some(()))),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
             commit_check: None,

@@ -13,7 +13,7 @@ use futures::FutureExt;
 use parking_lot::Mutex;
 
 use super::{
-    HttpRequest, HttpResponse, PROBE_KEY, S3Config, S3Host, S3Service,
+    HttpRequest, HttpResponse, S3Config, S3Host, S3Service,
     credentials::{Credentials, CredentialsNeeded},
     response::ErrorBody,
     sigv4::{Scope, Unsigned, encode_path, encode_query, parse_iso8601, sha256_hex, sign},
@@ -278,15 +278,7 @@ pub fn s3_client(data: &[u8]) {
         // a request each that explains the failure, which counts as a second
         // send here, and a write that finds its object may read it, which is
         // one.
-        //
-        // The first create-only write of a client also probes whether the
-        // store refuses to create what exists: two writes of the probe
-        // object, each of which may read it back. That is four more sends,
-        // once in the life of a client.
-        let probed = requests
-            .iter()
-            .any(|request| request.url.ends_with(PROBE_KEY));
-        let sends: u32 = if probed { 6 } else { 2 };
+        let sends: u32 = 2;
         assert!(
             requests.len() <= 6 * sends as usize,
             "{} requests in {sends} sends",
@@ -410,12 +402,12 @@ fn percent_decode(text: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// Found by the fuzzer: the probe before the first create-only write
-    /// retries like any request, so that write makes more requests and
-    /// pauses for longer than one that does not probe
-    /// (`fuzz/seeds/s3_client/probe-retries` and `probe-requests`).
+    /// Found by the fuzzer when this client itself probed for create-only
+    /// writes, which made its first such write exceed the bounds of an
+    /// ordinary one. The probe is now made by `Remote`, and every write has to
+    /// stay within them.
     #[test]
-    fn a_write_that_probes_stays_within_its_bounds() {
+    fn a_create_only_write_stays_within_its_bounds() {
         s3_client(include_bytes!(
             "../../../../../fuzz/seeds/s3_client/probe-retries"
         ));
