@@ -40,11 +40,13 @@ jobs:
       checks: write
     if: needs.skip-check.outputs.should_skip != 'true'
     steps:
+      # Installed directly. A caching action used to do this; when its own
+      # download failed it installed nothing, reported success, and saved an
+      # empty cache that then broke every later run.
       - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: clang libclang-dev llvm libncurses-dev build-essential libreadline-dev
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm libncurses-dev build-essential libreadline-dev
 
       - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
         with:
@@ -147,10 +149,9 @@ jobs:
       CFLAGS_wasm32_wasip1: --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi
     steps:
       - name: system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: clang libclang-dev llvm wasi-libc build-essential
-          version: 1.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc build-essential
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
@@ -302,10 +303,10 @@ jobs:
       AR_wasm32_wasip1: llvm-ar
       CFLAGS_wasm32_wasip1: --target=wasm32-wasi -nostdlibinc -isystem /usr/include/wasm32-wasi
     steps:
-      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: clang libclang-dev llvm wasi-libc build-essential libncurses-dev libreadline-dev
-          version: 1.0
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm wasi-libc build-essential libncurses-dev libreadline-dev
 
       - uses: extractions/setup-just@e33e0265a09d6d736e2ee1e0eb685ef1de4669ff # v3
         with:
@@ -403,10 +404,10 @@ jobs:
       contents: read
     if: needs.skip-check.outputs.should_skip != 'true'
     steps:
-      - uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
-        with:
-          packages: clang libclang-dev llvm build-essential
-          version: 1.0
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm build-essential
 
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
