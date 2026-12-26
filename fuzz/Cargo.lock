@@ -920,6 +920,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tracing",
  "tryiter",
  "webpki-roots",
