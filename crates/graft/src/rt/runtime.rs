@@ -719,8 +719,9 @@ impl Runtime {
         }
     }
 
-    /// Deletes the local copy of a remote log: its commits, and what is known
-    /// about its anchor and keys. This is the only way to remove an anchor.
+    /// Makes this store forget a remote log: the commits it holds of it, and
+    /// what it knows of its anchor and keys. An anchor cannot be removed in any
+    /// other way.
     ///
     /// Fails with [`LogicalErr::LogInUse`] if a volume uses the log. Snapshots
     /// of deleted volumes that are still around must not be read any more.

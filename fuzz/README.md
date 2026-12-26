@@ -17,10 +17,9 @@ The targets call `graft::remote::fuzzing::decode_and_validate`, the body of
 It is exposed only with the `fuzzing` feature of `graft`. After a commit
 passes, the targets also run the reads production makes on it
 (`graft::remote::fuzzing::exercise`: leaf index verification, frame lookup)
-and check that it re-encodes to the same valid commit. A signed commit, which
-production refuses after decoding it, also goes through the checks of
-signed commits: its hash, its trust payload, and whether it is the genesis of a
-log. If its hash is wrong, as after most changes, they run again with the
+and check that it re-encodes to the same valid commit. A signed commit
+also goes through the checks that need nothing else of its log: its hash, its
+trust payload, and whether it is a genesis. If its hash is wrong, as after most changes, they run again with the
 right one.
 
 | Target | Input |

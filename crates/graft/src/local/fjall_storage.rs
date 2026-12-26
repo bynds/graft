@@ -1372,7 +1372,7 @@ impl<'a> ReadWriteGuard<'a> {
                 return Err(conflict(remote, "local", "remote"));
             }
         }
-        // Commits of a log that is no volume's local log were fetched. An
+        // If no volume writes to a log directly, its commits were fetched. An
         // anchor is only pinned for a log that is to be fetched.
         if let Some(local) = &local
             && !local_elsewhere
