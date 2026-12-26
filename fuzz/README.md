@@ -149,7 +149,9 @@ Found, and fixed:
   write makes more requests and pauses for longer than the bounds for an
   ordinary operation allowed. CI found it on 2026-12-22. The bounds now count
   the probe (`seeds/s3_client/probe-retries`, `probe-requests`); a run of 10
-  minutes on three cores (8.6 million executions) found nothing more.
+  minutes on three cores (8.6 million executions) found nothing more. Since
+  then `Remote` makes the probe, for every S3 client, and this target no longer
+  covers it: every write has to stay within the ordinary bounds.
 - `web_requests`: an empty volume name made the storage engine panic
   (`seeds/web_requests/empty-tag`).
 

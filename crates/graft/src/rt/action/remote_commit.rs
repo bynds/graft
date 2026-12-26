@@ -109,6 +109,11 @@ impl RemoteCommit {
     ) -> Result<(), GraftErr> {
         tracing::debug!(?plan, "RemoteCommit plan");
 
+        // The uploads check this too, but building the segment caches its
+        // pages: a store that can never be pushed to would leave a copy behind
+        // on every attempt.
+        remote.check_creates().await?;
+
         // Build the segment and the exact commit that will be published. The
         // commit's size is checked there, before anything is uploaded.
         let (commit, segment_chunks) = {

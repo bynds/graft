@@ -747,6 +747,7 @@ mod tests {
         let remote = Remote {
             store: fx.operator(),
             fs_root: None,
+            creates_checked: Arc::default(),
             commit_size_limit: limit,
         };
         let err = remote.get_commit(&log, lsn).await.unwrap_err();
