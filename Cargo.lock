@@ -1097,6 +1097,7 @@ name = "graft"
 version = "0.2.1"
 dependencies = [
  "assert_matches",
+ "aws-lc-rs",
  "bilrost",
  "blake3",
  "bs58",
@@ -1214,6 +1215,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "graft",
+ "tempfile",
 ]
 
 [[package]]

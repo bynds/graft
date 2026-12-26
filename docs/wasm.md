@@ -254,7 +254,7 @@ browser package takes care of all of it):
 ## Building
 
 - Rust with the target: `rustup target add wasm32-wasip1`.
-- A C compiler and archiver that target `wasm32-wasi`, for zstd and SQLite:
+- A C compiler and archiver that target `wasm32-wasi`, for zstd, AWS-LC and SQLite:
   either an extracted [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases)
   (tested with 33.0), or distribution packages for clang, LLVM and wasi-libc.
 

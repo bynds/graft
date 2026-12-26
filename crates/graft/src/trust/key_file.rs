@@ -1,0 +1,173 @@
+//! The secret key file of the software signer.
+//!
+//! The file is plaintext: `gs1:` followed by the base58 of the encoded secrets
+//! and a newline. It is meant for servers, tests, and a recovery key that its
+//! owner keeps somewhere safe.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::Path,
+};
+
+use bilrost::Message;
+use bytes::Bytes;
+use thiserror::Error;
+
+use super::{
+    alg::{AlgErr, Component, SECRET_LEN, SigAlg, SoftwareKey},
+    key::{self, KeyErr, PublicKeyRecord},
+};
+
+const SECRET_KEY_PREFIX: &str = "gs1:";
+
+#[derive(Debug, Error)]
+pub enum KeyFileErr {
+    #[error(transparent)]
+    Key(#[from] KeyErr),
+
+    #[error("key file: {0}")]
+    Io(#[from] io::Error),
+
+    #[error(
+        "the key file can be accessed by its group or by others (mode {mode:04o}); \
+         restrict it to its owner, for example with `chmod 600`"
+    )]
+    InsecureMode { mode: u32 },
+}
+
+/// No `Debug`, because it would show the secrets.
+#[derive(Clone, Message, PartialEq, Eq)]
+#[bilrost(distinguished)]
+struct SecretKeyMessage {
+    #[bilrost(1)]
+    alg: u32,
+
+    /// The FIPS 204 key generation seed.
+    #[bilrost(2)]
+    ml_dsa_seed: Bytes,
+
+    /// A P-256 scalar (big-endian) or an Ed25519 seed.
+    #[bilrost(3)]
+    classical: Bytes,
+
+    #[bilrost(4)]
+    label: String,
+}
+
+/// A software key and its label, as a secret key file holds them.
+#[derive(Debug)]
+pub struct SecretKeyFile {
+    key: SoftwareKey,
+    label: String,
+}
+
+impl SecretKeyFile {
+    pub fn new(key: SoftwareKey, label: String) -> Result<Self, KeyErr> {
+        let file = Self { key, label };
+        file.public_key().validate()?;
+        Ok(file)
+    }
+
+    /// Generates a key. Nothing is written.
+    pub fn generate(alg: SigAlg, label: String) -> Result<Self, KeyErr> {
+        Self::new(SoftwareKey::generate(alg)?, label)
+    }
+
+    pub fn key(&self) -> &SoftwareKey {
+        &self.key
+    }
+
+    /// The public key and the label.
+    pub fn public_key(&self) -> PublicKeyRecord {
+        PublicKeyRecord {
+            alg: self.key.alg().into(),
+            public_key: self.key.public_key().clone(),
+            label: self.label.clone(),
+        }
+    }
+
+    /// Writes the key to a new file. Fails if `path` exists.
+    ///
+    /// On Unix only the owner can access the file. On other systems it gets
+    /// the access rights that new files have in its directory.
+    pub fn create(&self, path: &Path) -> Result<(), KeyFileErr> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        let written = writeln!(file, "{}", self.to_text()).and_then(|()| file.sync_all());
+        if let Err(err) = written {
+            // This call created the file, and it holds part of a key at most.
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Reads a key file. On Unix it is refused if its mode gives its group or
+    /// others any access.
+    pub fn load(path: &Path) -> Result<Self, KeyFileErr> {
+        let file = File::open(path)?;
+        check_mode(&file)?;
+        let mut text = String::new();
+        let limit = SECRET_KEY_PREFIX.len() + key::MAX_BASE58_LEN;
+        file.take(limit as u64).read_to_string(&mut text)?;
+        Ok(Self::from_text(text.trim_end())?)
+    }
+
+    fn to_text(&self) -> String {
+        let message = SecretKeyMessage {
+            alg: self.key.alg().into(),
+            ml_dsa_seed: Bytes::copy_from_slice(self.key.ml_dsa_seed()),
+            classical: Bytes::copy_from_slice(self.key.classical_secret()),
+            label: self.label.clone(),
+        };
+        key::encode_text(SECRET_KEY_PREFIX, &message)
+    }
+
+    fn from_text(text: &str) -> Result<Self, KeyErr> {
+        let message: SecretKeyMessage = key::decode_text(SECRET_KEY_PREFIX, text)?;
+        let alg = SigAlg::try_from(message.alg)?;
+        let classical = match alg {
+            SigAlg::PairMlDsa65P256 => Component::P256,
+            SigAlg::PairMlDsa65Ed25519 => Component::Ed25519,
+        };
+        let key = SoftwareKey::from_secrets(
+            alg,
+            secret(&message.ml_dsa_seed, Component::MlDsa65)?,
+            secret(&message.classical, classical)?,
+        )?;
+        Self::new(key, message.label)
+    }
+}
+
+fn secret(bytes: &[u8], component: Component) -> Result<[u8; SECRET_LEN], AlgErr> {
+    bytes
+        .try_into()
+        .map_err(|_| AlgErr::InvalidSecretKey(component))
+}
+
+/// Checks the open file, so that it cannot be replaced after the check.
+#[cfg(unix)]
+fn check_mode(file: &File) -> Result<(), KeyFileErr> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = file.metadata()?.permissions().mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        return Err(KeyFileErr::InsecureMode { mode });
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_mode(_file: &File) -> Result<(), KeyFileErr> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

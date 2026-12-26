@@ -2,7 +2,9 @@
 extend-exclude = [
  "context7.json",
  # third-party sources, kept as upstream wrote them
- "vendor/"
+ "vendor/",
+ # test vectors: keys and signatures in base58 and hex
+ "crates/graft/src/trust/testdata/"
 ]
 
 [default]

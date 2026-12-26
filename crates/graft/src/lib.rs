@@ -13,17 +13,13 @@ pub mod rt {
     mod task_set;
 }
 
-pub mod trust {
-    pub mod head_source;
-    pub mod signer;
-}
-
 pub mod core;
 pub mod err;
 pub mod oracle;
 pub mod remote;
 pub mod setup;
 pub mod snapshot;
+pub mod trust;
 pub mod volume;
 pub mod volume_reader;
 pub mod volume_writer;
