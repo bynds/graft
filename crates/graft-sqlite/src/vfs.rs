@@ -113,14 +113,7 @@ impl ErrCtx {
                 | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. }
                 | LogicalErr::LogRoleConflict { .. }
-                | LogicalErr::UnsupportedSignedCommit { .. }
-                | LogicalErr::InvalidSignedCommit { .. }
-                | LogicalErr::BrokenChain { .. }
-                | LogicalErr::InvalidTrustPayload { .. }
-                | LogicalErr::AnchorMismatch { .. }
-                | LogicalErr::PriorHistoryMismatch { .. }
-                | LogicalErr::TrustStateMismatch { .. }
-                | LogicalErr::BadSignature { .. } => SQLITE_INTERNAL,
+                | LogicalErr::UnsupportedSignedCommit { .. } => SQLITE_INTERNAL,
                 LogicalErr::SignerNotAuthorised { .. } | LogicalErr::LogRetired { .. } => {
                     vars::SQLITE_AUTH
                 }
@@ -133,7 +126,15 @@ impl ErrCtx {
                 | LogicalErr::StoredCommitMismatch { .. }
                 | LogicalErr::UnverifiedLeafIndex { .. }
                 | LogicalErr::InvalidCheckpoint { .. }
-                | LogicalErr::CommitHashMismatch { .. } => vars::SQLITE_IOERR_DATA,
+                | LogicalErr::CommitHashMismatch { .. }
+                // A signed commit that fails a check is the same kind of fault.
+                | LogicalErr::InvalidSignedCommit { .. }
+                | LogicalErr::BrokenChain { .. }
+                | LogicalErr::InvalidTrustPayload { .. }
+                | LogicalErr::AnchorMismatch { .. }
+                | LogicalErr::PriorHistoryMismatch { .. }
+                | LogicalErr::TrustStateMismatch { .. }
+                | LogicalErr::BadSignature { .. } => vars::SQLITE_IOERR_DATA,
                 LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
                 // The embedder called Graft from inside the runtime it runs on.
                 LogicalErr::BlockingCallInsideRuntime => vars::SQLITE_MISUSE,
