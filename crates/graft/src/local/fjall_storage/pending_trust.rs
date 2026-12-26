@@ -99,6 +99,12 @@ impl ReadGuard<'_> {
         self.snapshot.get(&self.ks().pending_trust, log)
     }
 
+    pub(super) fn latest_predecessor(&self, log: &LogId) -> Result<Option<Commit>> {
+        Ok(self
+            .latest_header(log)?
+            .map(|stored| stored.header.as_predecessor()))
+    }
+
     /// Whether `run` is just the trust commit that this client is writing.
     pub(super) fn is_own_trust_commit(&self, log: &LogId, run: &[Commit]) -> Result<bool> {
         let [commit] = run else {
@@ -192,5 +198,7 @@ impl ReadWriteGuard<'_> {
     }
 }
 
+#[cfg(feature = "trust-changes")]
 mod write;
+#[cfg(feature = "trust-changes")]
 pub(crate) use write::{Planned, TrustPlan};

@@ -173,6 +173,7 @@ impl FjallStorage {
     /// [`Self::store_valid_prefix`], for a caller that expects every commit to
     /// be valid. If one is not, that is the error, also if commits before it
     /// were stored.
+    #[cfg(feature = "trust-changes")]
     pub(crate) fn store_fetched_commits(
         &self,
         log: &LogId,

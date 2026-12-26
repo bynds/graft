@@ -13,15 +13,19 @@ use graft::core::{
     lsn::{LSN, LSNRangeExt},
     page::PAGESIZE,
 };
+#[cfg(feature = "trust-changes")]
+use graft::trust::{
+    key::{KeyId, PublicKeyRecord},
+    payload::Op,
+};
 use graft::{
     rt::runtime::Runtime,
     snapshot::Snapshot,
     trust::{
         alg::SigAlg,
-        key::{KeyId, PublicKeyRecord, Roles},
+        key::Roles,
         locator::{LogLocator, format_anchor, parse_anchor},
         mode::{AnchorSource, LogMode},
-        payload::Op,
     },
     volume::AheadStatus,
     volume_reader::VolumeRead,
@@ -102,9 +106,11 @@ pub enum GraftPragma {
     Keys,
 
     /// `pragma graft_key_add = "gk1:... roles";`
+    #[cfg(feature = "trust-changes")]
     KeyAdd { key: PublicKeyRecord, roles: Roles },
 
     /// `pragma graft_key_revoke = "key id";`
+    #[cfg(feature = "trust-changes")]
     KeyRevoke { id: KeyId },
 
     /// `pragma graft_info;`
@@ -194,6 +200,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 }),
                 "locator" => Ok(GraftPragma::Locator),
                 "keys" => Ok(GraftPragma::Keys),
+                #[cfg(feature = "trust-changes")]
                 "key_add" => {
                     let (key, roles) =
                         p.require_arg()?.trim().split_once(' ').ok_or_else(|| {
@@ -204,9 +211,14 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                         roles: parse_or_fail(roles.trim())?,
                     })
                 }
+                #[cfg(feature = "trust-changes")]
                 "key_revoke" => Ok(GraftPragma::KeyRevoke {
                     id: parse_or_fail(p.require_arg()?.trim())?,
                 }),
+                #[cfg(not(feature = "trust-changes"))]
+                "key_add" | "key_revoke" => Err(pragma_fail(
+                    "this build of Graft cannot change the keys of a Log",
+                )),
                 "info" => Ok(GraftPragma::Info),
                 "status" => Ok(GraftPragma::Status),
                 "snapshot" => Ok(GraftPragma::Snapshot),
@@ -376,6 +388,7 @@ impl GraftPragma {
 
             GraftPragma::Locator => Ok(Some(format_locator(runtime, file)?)),
             GraftPragma::Keys => Ok(Some(format_keys(runtime, file)?)),
+            #[cfg(feature = "trust-changes")]
             GraftPragma::KeyAdd { key, roles } => {
                 let id = key
                     .key_id()
@@ -395,6 +408,7 @@ impl GraftPragma {
                     id.fingerprint(),
                 )))
             }
+            #[cfg(feature = "trust-changes")]
             GraftPragma::KeyRevoke { id } => {
                 let (log, change) = change_key(runtime, file, Op::RevokeKey(id))?;
                 Ok(Some(formatdoc!(
@@ -545,6 +559,7 @@ fn format_volume_info(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCt
 
 /// Carries out one operation on the keys of the remote log. Returns the log and
 /// the LSN of the change, if one was needed.
+#[cfg(feature = "trust-changes")]
 fn change_key(runtime: &Runtime, file: &VolFile, op: Op) -> Result<(LogId, Option<LSN>), ErrCtx> {
     let log = runtime.volume_get(&file.vid)?.remote;
     let outcome = runtime.trust_commit(&log, vec![op], None)?;

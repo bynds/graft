@@ -14,6 +14,11 @@ use thin_vec::thin_vec;
 use tokio::sync::OwnedMutexGuard;
 use tryiter::TryIteratorExt;
 
+#[cfg(feature = "trust-changes")]
+use crate::{
+    rt::trust_commit::{TrustChange, TrustRequest},
+    trust::request::RequestId,
+};
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::{
@@ -25,12 +30,10 @@ use crate::{
         action::{Action, FetchLog},
         blocking::run_blocking,
         ctx::RtCtx,
-        trust_commit::{TrustChange, TrustRequest},
     },
     snapshot::Snapshot,
     trust::{
         key::PublicKeyRecord,
-        request::RequestId,
         signer::{CommitSigner, seal, sign_sealed},
         signing::SigningMode,
     },
@@ -472,6 +475,7 @@ async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(),
 ///
 /// Not for a volume that has diverged. Its push would fail right after, and a
 /// log cannot be made an unsigned one again.
+#[cfg(feature = "trust-changes")]
 async fn create_signed_log(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
     let is_signed = || ctx.storage.read().log_mode(log).map(|mode| mode.is_signed());
     if is_signed()? {
@@ -491,6 +495,15 @@ async fn create_signed_log(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(
         Err(GraftErr::Logical(LogicalErr::GenesisConflict { .. })) if is_signed()? => Ok(()),
         result => result.map(|_| ()),
     }
+}
+
+/// This build cannot. [`RuntimeBuilder::build`] has refused the settings that
+/// lead here.
+///
+/// [`RuntimeBuilder::build`]: crate::rt::runtime::RuntimeBuilder::build
+#[cfg(not(feature = "trust-changes"))]
+async fn create_signed_log(_: &RtCtx, _: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
+    Err(LogicalErr::AnchorRequired { log: log.clone() }.into())
 }
 
 /// Fails unless what is stored of the volume's remote log may be used at all. A

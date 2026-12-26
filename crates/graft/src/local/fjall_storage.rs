@@ -48,6 +48,7 @@ mod write_fence;
 
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
+#[cfg(feature = "trust-changes")]
 pub(crate) use pending_trust::{Planned, TrustPlan};
 pub(crate) use write_fence::{LogWriteFence, WriteMode};
 

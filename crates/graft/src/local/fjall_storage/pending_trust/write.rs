@@ -216,12 +216,6 @@ impl ReadGuard<'_> {
         })))
     }
 
-    pub(in super::super) fn latest_predecessor(&self, log: &LogId) -> Result<Option<Commit>> {
-        Ok(self
-            .latest_header(log)?
-            .map(|stored| stored.header.as_predecessor()))
-    }
-
     /// Verifies the signed commit of a plan the way a reader of the log will.
     fn verify_planned(&self, plan: &TrustPlan, commit: &Commit) -> Result<()> {
         let log = &commit.log;

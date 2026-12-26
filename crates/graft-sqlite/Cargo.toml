@@ -14,7 +14,7 @@ description = "A SQLite extension which uses Graft to replicate to and from obje
 workspace = true
 
 [dependencies]
-graft = { path = "../graft", version = "0.2.1" }
+graft = { path = "../graft", version = "0.2.1", default-features = false, features = ["crypto-aws-lc"] }
 
 bytes = { workspace = true }
 enum_dispatch = { workspace = true }
@@ -28,7 +28,9 @@ tryiter = { workspace = true }
 zerocopy = { workspace = true }
 
 [features]
-default = []
+default = ["trust-changes"]
+# `pragma graft_key_add` and `pragma graft_key_revoke`. Without it they fail.
+trust-changes = ["graft/trust-changes"]
 # export a register_static method allowing the Graft SQLite extension to be
 # statically setup in a Rust project
 register-static = ["sqlite-plugin/static"]
