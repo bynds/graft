@@ -5,9 +5,11 @@
 //! `signer-software`, the secret key file of the software signer.
 
 pub mod alg;
+pub mod head_source;
 pub mod key;
 #[cfg(feature = "signer-software")]
 pub mod key_file;
+pub mod signer;
 
 #[cfg(test)]
 mod testdata;
