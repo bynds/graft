@@ -107,16 +107,24 @@ impl ErrCtx {
                 LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
                 LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
-                LogicalErr::VolumeBusy(_) => SQLITE_BUSY,
+                LogicalErr::VolumeBusy(_)
+                | LogicalErr::PushPending { .. }
+                | LogicalErr::PlanStale { .. }
+                | LogicalErr::LogInUse { .. }
+                | LogicalErr::StoreContention { .. } => SQLITE_BUSY,
                 LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_)
                 | LogicalErr::LegacyPendingCommit { .. }
                 | LogicalErr::VolumeRemoteMismatch { .. }
                 | LogicalErr::LogRoleConflict { .. }
-                | LogicalErr::UnsupportedSignedCommit { .. } => SQLITE_INTERNAL,
-                LogicalErr::SignerNotAuthorised { .. } | LogicalErr::LogRetired { .. } => {
-                    vars::SQLITE_AUTH
-                }
+                | LogicalErr::PendingSuperseded { .. } => SQLITE_INTERNAL,
+                // The configuration or the state of the log forbids it.
+                LogicalErr::SignerNotAuthorised { .. }
+                | LogicalErr::LogRetired { .. }
+                | LogicalErr::AnchorRequired { .. }
+                | LogicalErr::AnchorPending { .. }
+                | LogicalErr::SignedPushUnsupported { .. }
+                | LogicalErr::UnsignedPushPending { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
                 LogicalErr::PageIntegrity { .. }
@@ -129,6 +137,10 @@ impl ErrCtx {
                 | LogicalErr::CommitHashMismatch { .. }
                 // A signed commit that fails a check is the same kind of fault.
                 | LogicalErr::InvalidSignedCommit { .. }
+                | LogicalErr::MissingSignature { .. }
+                | LogicalErr::NonContiguousFetch { .. }
+                | LogicalErr::GenesisNotFound { .. }
+                | LogicalErr::BootstrapTooLarge { .. }
                 | LogicalErr::BrokenChain { .. }
                 | LogicalErr::InvalidTrustPayload { .. }
                 | LogicalErr::AnchorMismatch { .. }

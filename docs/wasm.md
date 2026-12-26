@@ -190,7 +190,7 @@ with a server on the same machine:
 | Fetch and verify 16 MiB | 0.6 s | 1.3 s | 0.6 s |
 | 100 SQL transactions | 110 ms | 180 ms | 60 ms |
 
-The module has 5.8 MB, 1.9 MB compressed. Serve it compressed. A push takes two
+The module has 7.1 MB, 2.4 MB compressed. Serve it compressed. A push takes two
 requests for each volume, and a pull one for each new commit and one more, one
 after the other, so latency counts. The first push of a client takes one or two
 more, see "What the bucket must do".
@@ -246,7 +246,7 @@ browser package takes care of all of it):
   another instance is alive corrupts the store.
 - **Durability** is what it is natively. A local commit is handed to the host
   before `commit` returns, so it survives the end of the instance; a push syncs
-  its record of the pending commit first. Whether data survives the crash of the
+  its record of the pending commit before it sends anything. Whether data survives the crash of the
   machine depends on what the host does for `fd_sync`.
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.

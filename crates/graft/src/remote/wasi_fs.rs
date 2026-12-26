@@ -749,6 +749,8 @@ mod tests {
             fs_root: None,
             creates_checked: Arc::default(),
             commit_size_limit: limit,
+            #[cfg(feature = "testutil")]
+            commit_check: None,
         };
         let err = remote.get_commit(&log, lsn).await.unwrap_err();
         assert!(

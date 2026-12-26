@@ -7,9 +7,22 @@ use std::{
 };
 
 use graft::core::{
-    LogId, PageIdx, VolumeId, commit::Commit, logref::LogRef, lsn::LSNRangeExt, page::PAGESIZE,
+    LogId, PageIdx, VolumeId,
+    commit::Commit,
+    logref::LogRef,
+    lsn::{LSN, LSNRangeExt},
+    page::PAGESIZE,
 };
-use graft::{rt::runtime::Runtime, volume::AheadStatus, volume_reader::VolumeRead};
+use graft::{
+    rt::runtime::Runtime,
+    snapshot::Snapshot,
+    trust::{
+        locator::{LogLocator, format_anchor, parse_anchor},
+        mode::{AnchorSource, LogMode},
+    },
+    volume::AheadStatus,
+    volume_reader::VolumeRead,
+};
 use indoc::{formatdoc, indoc, writedoc};
 use sqlite_plugin::{
     vars::SQLITE_ERROR,
@@ -60,21 +73,24 @@ pub enum GraftPragma {
     /// `pragma graft_tags;`
     Tags,
 
-    /// `pragma graft_switch = "local_vid[:local[:remote]]";`
+    /// `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]";`
     Switch {
         vid: VolumeId,
         local: Option<LogId>,
-        remote: Option<LogId>,
+        remote: Option<LogLocator>,
     },
 
-    /// `pragma graft_clone [= "remote"];`
-    Clone { remote: Option<LogId> },
+    /// `pragma graft_clone [= "remote[#anchor]"];`
+    Clone { remote: Option<LogLocator> },
 
     /// `pragma graft_fork;`
     Fork,
 
-    /// `pragma graft_checkout = "remote:LSN";`
-    Checkout { logref: LogRef },
+    /// `pragma graft_checkout = "remote[#anchor]:LSN";`
+    Checkout { log: LogLocator, lsn: LSN },
+
+    /// `pragma graft_pin = "anchor";`
+    Pin { anchor: [u8; 32] },
 
     /// `pragma graft_info;`
     Info,
@@ -132,7 +148,13 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 }
                 "fork" => Ok(GraftPragma::Fork),
                 "checkout" => {
-                    Ok(GraftPragma::Checkout { logref: parse_or_fail(p.require_arg()?)? })
+                    let (log, lsn) = p.require_arg()?.split_once(':').ok_or_else(|| {
+                        pragma_fail("argument must be in the form: `log[#anchor]:lsn`")
+                    })?;
+                    Ok(GraftPragma::Checkout {
+                        log: parse_or_fail(log)?,
+                        lsn: parse_or_fail(lsn)?,
+                    })
                 }
                 "new" => Ok(GraftPragma::Switch {
                     vid: VolumeId::random(),
@@ -143,7 +165,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                     let parts: Vec<&str> = p.require_arg()?.split(':').collect();
                     if parts.is_empty() || parts.len() > 3 {
                         return Err(pragma_fail(
-                            "argument must be in the form: `local_vid[:local[:remote]]`",
+                            "argument must be in the form: `local_vid[:local[:remote[#anchor]]]`",
                         ));
                     }
                     Ok(GraftPragma::Switch {
@@ -152,6 +174,9 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                         remote: parse_optional(parts.get(2))?,
                     })
                 }
+                "pin" => Ok(GraftPragma::Pin {
+                    anchor: parse_anchor(p.require_arg()?).map_err(pragma_fail)?,
+                }),
                 "info" => Ok(GraftPragma::Info),
                 "status" => Ok(GraftPragma::Status),
                 "snapshot" => Ok(GraftPragma::Snapshot),
@@ -229,7 +254,10 @@ impl GraftPragma {
                 }
 
                 let remote = match remote {
-                    Some(remote) => remote,
+                    Some(remote) => {
+                        runtime.pin_locator(&remote)?;
+                        remote.log
+                    }
                     None => runtime.volume_get(&file.vid)?.remote,
                 };
                 let volume = runtime.volume_open(None, None, Some(remote))?;
@@ -261,11 +289,13 @@ impl GraftPragma {
                 }
             }
 
-            GraftPragma::Checkout { logref } => {
+            GraftPragma::Checkout { log, lsn } => {
                 if !file.is_idle() {
                     return pragma_err!("cannot checkout while there is an open transaction");
                 }
 
+                runtime.pin_locator(&log)?;
+                let logref = LogRef::new(log.log, lsn);
                 let Some(volume) = runtime.volume_from_logref(logref.clone())? else {
                     return pragma_err!("logref not found");
                 };
@@ -282,13 +312,36 @@ impl GraftPragma {
                     return pragma_err!("cannot switch while there is an open transaction");
                 }
 
-                let volume = runtime.volume_open(Some(vid), local, remote)?;
+                if let Some(remote) = &remote {
+                    runtime.pin_locator(remote)?;
+                }
+                let volume =
+                    runtime.volume_open(Some(vid), local, remote.map(|remote| remote.log))?;
                 file.switch_volume(&volume.vid)?;
 
                 Ok(Some(format!(
                     "Switched to Volume {} with local Log {} and remote Log {}",
                     volume.vid, volume.local, volume.remote,
                 )))
+            }
+
+            GraftPragma::Pin { anchor } => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot pin an anchor while there is an open transaction");
+                }
+
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                runtime.pin_anchor(&remote, anchor)?;
+
+                let info = runtime.log_trust(&remote)?;
+                let mut out = format!(
+                    "Pinned anchor {} of remote Log {remote}",
+                    info.anchor_fingerprint().unwrap_or_default(),
+                );
+                if !info.mode.is_signed() {
+                    write!(&mut out, "\n  (use 'pragma graft_pull' to verify it)")?;
+                }
+                Ok(Some(out))
             }
 
             GraftPragma::Info => Ok(Some(format_volume_info(runtime, file)?)),
@@ -349,13 +402,12 @@ impl GraftPragma {
                         checkpoints,
                         leaf_hashes: _,
                         leaf_hashes_required: _,
-                        // `get_commit` returns no signed commits.
-                        parent: _,
-                        trust: _,
+                        parent,
+                        trust,
                         trust_state: _,
-                        signature: _,
+                        signature,
                     } = commit;
-                    Ok(Some(formatdoc!(
+                    let mut out = formatdoc!(
                         "
                             Commit @ {log}:{lsn}
                             page_count: {page_count}
@@ -363,7 +415,24 @@ impl GraftPragma {
                             segment_idx: {segment_idx:#?}
                             checkpoints: {checkpoints:?}
                         "
-                    )))
+                    );
+                    if let Some(signature) = signature {
+                        let key_id: String = signature
+                            .key_id
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect();
+                        writedoc!(
+                            &mut out,
+                            "
+                                parent: {parent:?}
+                                trust payload: {} bytes
+                                signed by: {key_id}
+                            ",
+                            trust.len(),
+                        )?;
+                    }
+                    Ok(Some(out))
                 } else {
                     pragma_err!("commit not found")
                 }
@@ -472,6 +541,8 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
     let snapshot = file.snapshot_or_latest()?;
     let missing_pages = runtime.snapshot_missing_pages(&snapshot)?;
     let pages = file.page_count()?.to_usize();
+    // Needs no pages, so it runs on a partly hydrated volume as well.
+    let trust = format_trust_audit(runtime, &snapshot)?;
     if missing_pages.is_empty() {
         // Volume is fully hydrated — verify commit hashes
         runtime.verify_snapshot_commit_hashes(&snapshot)?;
@@ -481,7 +552,7 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
             "
                 Cached {pages} of {pages} {} (100%) from the remote Log.
                 Checksum: {checksum}
-            ",
+                {trust}",
             pluralize!(pages, "page"),
         ))
     } else {
@@ -492,10 +563,37 @@ fn format_volume_audit(runtime: &Runtime, file: &VolFile) -> Result<String, ErrC
             "
                 Cached {have} of {pages} {} ({pct:.02}%) from the remote Log.
                   (use 'pragma graft_hydrate' to fetch missing pages)
-            ",
+                {trust}",
             pluralize!(pages, "page"),
         ))
     }
+}
+
+/// Verifies the signatures of a signed log, and says nothing about any other.
+fn format_trust_audit(runtime: &Runtime, snapshot: &Snapshot) -> Result<String, ErrCtx> {
+    let Some(audit) = runtime.verify_snapshot_trust(snapshot)? else {
+        return Ok(String::new());
+    };
+    let LogMode::Signed { anchor, source, .. } = &audit.mode else {
+        return Ok(String::new());
+    };
+    let source = match source {
+        AnchorSource::Configured => "configured",
+        AnchorSource::FirstUse => "trusted on first use",
+        AnchorSource::LocalGenesis => "created here",
+    };
+    let commits = audit.signed_commits;
+    Ok(formatdoc!(
+        "
+            Verified {commits} signed {} of the remote Log.
+            Anchor: {} ({source})
+            Keys: {} usable, {} revoked
+        ",
+        pluralize!(commits, "commit"),
+        format_anchor(anchor),
+        audit.keys_usable,
+        audit.keys_revoked,
+    ))
 }
 
 fn fetch_or_pull(runtime: &Runtime, file: &mut VolFile, pull: bool) -> Result<String, ErrCtx> {

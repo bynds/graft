@@ -24,6 +24,11 @@ pub struct GraftConfig {
     /// if true, all commits must include leaf hashes — the TOFU grace period is eliminated
     #[serde(default)]
     pub require_leaf_hashes: bool,
+
+    /// if true, only signed logs whose anchor was pinned or that were created
+    /// here are fetched, served and written to
+    #[serde(default)]
+    pub require_signed: bool,
 }
 
 #[derive(Debug, Error)]
@@ -51,5 +56,6 @@ pub fn setup_graft(config: GraftConfig) -> Result<Runtime, InitErr> {
     Ok(RuntimeBuilder::new(remote, storage)
         .autosync(autosync)
         .require_leaf_hashes(config.require_leaf_hashes)
+        .require_signed(config.require_signed)
         .build()?)
 }

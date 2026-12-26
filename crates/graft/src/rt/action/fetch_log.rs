@@ -6,17 +6,17 @@ use crate::core::{
     logref::LogRef,
     lsn::{LSN, LSNRangeExt},
 };
-use bilrost::Message;
 use tokio_stream::StreamExt;
 
 use crate::{
     err::LogicalErr,
-    local::fjall_storage::FjallStorage,
-    remote::Remote,
+    local::fjall_storage::{FjallStorage, fetched::FetchedCommits},
+    remote::{CommitObject, Remote},
     rt::{
         action::{Action, Result},
         ctx::RtCtx,
     },
+    trust::mode::LogMode,
 };
 
 /// The most commits one fetch chunk holds before it is verified and stored,
@@ -24,9 +24,13 @@ use crate::{
 /// commit from the log.
 pub const FETCH_CHUNK_COMMITS: usize = 256;
 
-/// A fetch chunk closes once its encoded commits, including re-fetched
+/// A fetch chunk closes once the objects of its commits, including re-fetched
 /// checkpoints, reach this many bytes. A single commit may exceed it.
 pub const FETCH_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most bytes of unsigned commits that a fetch keeps in memory while it
+/// looks for the genesis that a pinned anchor belongs to.
+pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Fetches new commits and metadata from a remote.
 ///
@@ -36,6 +40,11 @@ pub const FETCH_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// batch before the next is fetched. If a commit is invalid, the chunks
 /// before it stay stored and nothing from its own chunk is. The fetch only
 /// returns `Ok` once the remote has no further commit up to `max_lsn`.
+///
+/// If the anchor of the log is pinned but its genesis has not been verified,
+/// the unsigned commits before the genesis are kept in memory and stored with
+/// it. A fetch that does not find it stores nothing and fails. It must not
+/// have a `max_lsn`, which could end it early.
 #[derive(Debug)]
 pub struct FetchLog {
     pub log: LogId,
@@ -45,48 +54,84 @@ pub struct FetchLog {
     pub leaf_hash_min_lsn: Option<LSN>,
 }
 
+/// What a fetch did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchOutcome {
+    /// How many commits it stored.
+    pub stored: usize,
+    /// The newest commit of the log that is stored now, if there is any.
+    pub head: Option<LSN>,
+}
+
 /// One chunk of a fetch: commits from the log in LSN order, then the older
 /// checkpoints they refer to.
 #[derive(Default)]
 struct Chunk {
     commits: Vec<Commit>,
     refetched: Vec<Commit>,
+    /// The size of the objects of `commits`.
+    commit_bytes: u64,
+    /// The size of all objects.
+    bytes: u64,
 }
 
 impl Chunk {
     fn len(&self) -> usize {
         self.commits.len() + self.refetched.len()
     }
+}
 
-    fn into_batch(self) -> Vec<Commit> {
-        let mut batch = self.commits;
-        batch.extend(self.refetched);
-        batch
-    }
+/// A commit the last chunk had no room for, and the size of its object. The
+/// next chunk starts with it instead of requesting the LSN again, so the copy
+/// that was read is the copy that is verified.
+type Carried = Option<(Commit, u64)>;
+
+/// How large the unsigned commits before a genesis may get.
+struct Bootstrap {
+    /// The size of those that earlier chunks hold.
+    held_bytes: u64,
+    limit: u64,
 }
 
 impl Action for FetchLog {
     async fn run(self, ctx: &RtCtx) -> Result<()> {
+        self.fetch(ctx).await.map(|_| ())
+    }
+}
+
+impl FetchLog {
+    /// Runs the fetch, and tells what it did.
+    pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
         let storage = &ctx.storage;
+        storage.read().check_fetch(&self.log)?;
         let limits = chunk_limits(storage);
         let end = self.max_lsn.unwrap_or(LSN::LAST);
-        // The next LSN after the last chunk this fetch stored.
+        let mut stored = 0;
+        // Unsigned commits that wait for the genesis.
+        let mut held: Vec<Commit> = Vec::new();
+        let mut bootstrap = Bootstrap {
+            held_bytes: 0,
+            limit: bootstrap_limit(storage),
+        };
+        // The next LSN after the last chunk this fetch handed to storage.
         let mut resume: Option<LSN> = None;
-        // A commit the last chunk had no room for. The next chunk starts
-        // with it instead of requesting the LSN again, so the copy that was
-        // read is the copy that is verified.
-        let mut carried: Option<Commit> = None;
+        let mut carried: Carried = None;
         loop {
-            let start = match &carried {
-                Some(commit) => commit.lsn,
-                None => {
-                    let stored_next = storage
-                        .read()
-                        .latest_lsn(&self.log)?
-                        .map_or(LSN::FIRST, |lsn| lsn.next());
-                    resume.map_or(stored_next, |resume| resume.max(stored_next))
-                }
+            let (expecting, start) = {
+                let reader = storage.read();
+                let mode = reader.log_mode(&self.log)?;
+                let stored_next = reader
+                    .latest_lsn(&self.log)?
+                    .map_or(LSN::FIRST, |lsn| lsn.saturating_next());
+                let start = match &carried {
+                    Some((commit, _)) => commit.lsn,
+                    None => resume.map_or(stored_next, |resume| resume.max(stored_next)),
+                };
+                (matches!(mode, LogMode::Expecting { .. }), start)
             };
+            if expecting && self.max_lsn.is_some() {
+                return Err(LogicalErr::AnchorPending { log: self.log.clone() }.into());
+            }
             // The LSNs this chunk may hold at most. With `start` past `end`
             // the range is empty and the chunk only records the boundary.
             let range_end = start
@@ -101,6 +146,7 @@ impl Action for FetchLog {
                     start,
                     range_end,
                     limits,
+                    expecting.then_some(&bootstrap),
                     &mut chunk,
                     &mut carried,
                 )
@@ -111,9 +157,11 @@ impl Action for FetchLog {
                     // The chunk failed before anything in it could be stored.
                     // A binding that checked out earlier in it has still been
                     // observed, so the log keeps that boundary.
-                    if let Err(boundary_err) = storage.read_write().record_verified_boundary(
+                    let mut commits = chunk.commits;
+                    commits.extend(chunk.refetched);
+                    if let Err(boundary_err) = storage.record_verified_boundary(
                         &self.log,
-                        &chunk.into_batch(),
+                        &commits,
                         self.leaf_hash_min_lsn,
                     ) {
                         tracing::warn!(?boundary_err, "failed to record the observed boundary");
@@ -123,14 +171,28 @@ impl Action for FetchLog {
             };
             let last = chunk.commits.last().map(|commit| commit.lsn);
 
-            // Take the write lock only after network I/O. A concurrent push or
+            // Verify and store only after network I/O. A concurrent push or
             // fetch may have stored one of these commits or established a
             // boundary.
-            storage.read_write().store_fetched_commits(
+            let outcome = storage.store_fetched_commits(
                 &self.log,
-                chunk.into_batch(),
+                FetchedCommits {
+                    held: std::mem::take(&mut held),
+                    commits: chunk.commits,
+                    refetched: chunk.refetched,
+                },
                 self.leaf_hash_min_lsn,
             )?;
+            stored += outcome.stored;
+            held = outcome.held;
+            // Whatever is held now was held before or came with this chunk.
+            // Checked again here in case the anchor was pinned meanwhile.
+            bootstrap.held_bytes = if held.is_empty() {
+                0
+            } else {
+                bootstrap.held_bytes.saturating_add(chunk.commit_bytes)
+            };
+            bootstrap.check(&self.log, 0)?;
 
             // Continue while the chunk was cut short by a limit or ended at
             // its range, and the log may have more before `end`.
@@ -138,51 +200,88 @@ impl Action for FetchLog {
                 Some(last) if last < end && (stopped_early || last == range_end) => {
                     resume = Some(last.next());
                 }
-                _ => return Ok(()),
+                _ => {
+                    self.check_genesis_found(ctx, held.last(), outcome.head)?;
+                    return Ok(FetchOutcome { stored, head: outcome.head });
+                }
             }
         }
     }
-}
 
-impl FetchLog {
+    /// At the end of the log, its genesis must have been found if the log has
+    /// one.
+    fn check_genesis_found(
+        &self,
+        ctx: &RtCtx,
+        last_held: Option<&Commit>,
+        head: Option<LSN>,
+    ) -> Result<()> {
+        if !matches!(
+            ctx.storage.read().log_mode(&self.log)?,
+            LogMode::Expecting { .. }
+        ) {
+            return Ok(());
+        }
+        let log = self.log.clone();
+        if self.max_lsn.is_some() {
+            return Err(LogicalErr::AnchorPending { log }.into());
+        }
+        let scanned_through = last_held.map(|commit| commit.lsn).or(head);
+        Err(LogicalErr::GenesisNotFound { log, scanned_through }.into())
+    }
+
     /// Fetches the commits from `start` to at most `range_end` into `chunk`,
     /// with every older checkpoint they refer to. Returns whether the chunk
     /// was closed by a limit rather than by the end of the range or the log.
     /// On error, `chunk` holds what was fetched before it.
     ///
+    /// With `bootstrap`, the commits before the first signed one are limited
+    /// in size. A commit counts as soon as it is read, before it is decoded.
+    ///
     /// A commit in `carried` (at `start`) was read by the previous chunk and
     /// is used instead of requesting its LSN again. A commit read that this
     /// chunk has no room for is left in `carried` for the next chunk.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_chunk(
         &self,
         remote: &Remote,
         start: LSN,
         range_end: LSN,
         (max_commits, max_bytes): (usize, usize),
+        bootstrap: Option<&Bootstrap>,
         chunk: &mut Chunk,
-        carried: &mut Option<Commit>,
+        carried: &mut Carried,
     ) -> Result<bool> {
         let invalid = |lsn| LogicalErr::InvalidCheckpoint {
             checkpoint: LogRef::new(self.log.clone(), lsn),
         };
         let mut targets = BTreeSet::new();
-        let mut bytes = 0usize;
+        let mut signed = false;
         let mut next = carried.take();
-        debug_assert!(next.as_ref().is_none_or(|commit| commit.lsn == start));
+        debug_assert!(next.as_ref().is_none_or(|(commit, _)| commit.lsn == start));
         let first = match &next {
-            Some(commit) => Bound::Excluded(commit.lsn),
+            Some((commit, _)) => Bound::Excluded(commit.lsn),
             None => Bound::Included(start),
         };
-        let mut commits =
-            remote.stream_commits_ordered(&self.log, (first, Bound::Included(range_end)).iter());
+        let mut objects =
+            remote.stream_commit_objects(&self.log, (first, Bound::Included(range_end)).iter());
         loop {
-            let commit = match next.take() {
-                Some(commit) => commit,
-                None => match commits.try_next().await? {
-                    Some(commit) => commit,
+            let (commit, size) = match next.take() {
+                Some(carried) => carried,
+                None => match objects.try_next().await? {
+                    Some(object) => {
+                        let size = object.len() as u64;
+                        if let Some(bootstrap) = bootstrap
+                            && !signed
+                        {
+                            bootstrap.check(&self.log, chunk.commit_bytes.saturating_add(size))?;
+                        }
+                        (object.decode()?, size)
+                    }
                     None => break,
                 },
             };
+            signed |= commit.is_v2();
             let mut new_targets = Vec::new();
             for &lsn in commit.checkpoints() {
                 if lsn > commit.lsn {
@@ -198,27 +297,39 @@ impl FetchLog {
             // Re-fetched checkpoints count toward the limit. Carry this
             // commit into the next chunk if it would take this one past it.
             if !chunk.commits.is_empty() && chunk.len() + 1 + new_targets.len() > max_commits {
-                *carried = Some(commit);
+                *carried = Some((commit, size));
                 return Ok(true);
             }
-            bytes = bytes.saturating_add(commit.encoded_len());
+            chunk.commit_bytes = chunk.commit_bytes.saturating_add(size);
+            chunk.bytes = chunk.bytes.saturating_add(size);
             chunk.commits.push(commit);
 
             // Resolve the references before the chunk is stored, so a lower
             // boundary set by a re-fetched commit applies to this chunk.
-            let mut refetch = remote.stream_commits_ordered(&self.log, new_targets.iter().copied());
+            let mut refetch = remote.stream_commit_objects(&self.log, new_targets.iter().copied());
             for &lsn in &new_targets {
-                let target = refetch.try_next().await?.ok_or_else(|| invalid(lsn))?;
-                bytes = bytes.saturating_add(target.encoded_len());
+                let target: CommitObject = refetch.try_next().await?.ok_or_else(|| invalid(lsn))?;
+                chunk.bytes = chunk.bytes.saturating_add(target.len() as u64);
                 targets.insert(lsn);
-                chunk.refetched.push(target);
+                chunk.refetched.push(target.decode()?);
             }
 
-            if chunk.len() >= max_commits || bytes >= max_bytes {
+            if chunk.len() >= max_commits || chunk.bytes >= max_bytes as u64 {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+
+impl Bootstrap {
+    /// Fails if `more` bytes are too many.
+    fn check(&self, log: &LogId, more: u64) -> Result<()> {
+        let held_bytes = self.held_bytes.saturating_add(more);
+        if held_bytes > self.limit {
+            return Err(LogicalErr::BootstrapTooLarge { log: log.clone(), held_bytes }.into());
+        }
+        Ok(())
     }
 }
 
@@ -237,5 +348,18 @@ fn chunk_limits(storage: &FjallStorage) -> (usize, usize) {
     {
         let _ = storage;
         (FETCH_CHUNK_COMMITS, FETCH_CHUNK_BYTES)
+    }
+}
+
+fn bootstrap_limit(storage: &FjallStorage) -> u64 {
+    #[cfg(feature = "testutil")]
+    match storage.bootstrap_limit_for_test() {
+        0 => MAX_BOOTSTRAP_BYTES,
+        limit => limit,
+    }
+    #[cfg(not(feature = "testutil"))]
+    {
+        let _ = storage;
+        MAX_BOOTSTRAP_BYTES
     }
 }

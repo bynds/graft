@@ -12,7 +12,7 @@ use crate::{
     LogicalErr,
     core::{LogId, PageCount, PageIdx, SegmentId, commit::Commit, lsn::LSN, page::Page},
     err::GraftErr,
-    local::fjall_storage::FjallStorage,
+    local::fjall_storage::{FencedCommit, FjallStorage},
     remote::{Remote, RemoteErr},
     rt::runtime::Runtime,
     volume_reader::VolumeRead,
@@ -241,6 +241,8 @@ fn remote(store: &Arc<FakeS3>) -> Arc<Remote> {
         fs_root: None,
         creates_checked: Arc::default(),
         commit_size_limit: crate::remote::MAX_COMMIT_BYTES,
+        #[cfg(feature = "testutil")]
+        commit_check: None,
     })
 }
 
@@ -1001,7 +1003,9 @@ async fn requests_say_how_long_an_answer_may_be() {
 /// pushes replaces the commit of the first. That must not go unnoticed.
 #[tokio::test]
 async fn a_store_that_ignores_create_only_is_refused() {
-    let commit = |log: &LogId| Commit::new(log.clone(), LSN::FIRST, PageCount::ZERO);
+    let commit = |log: &LogId| {
+        FencedCommit::testonly(&Commit::new(log.clone(), LSN::FIRST, PageCount::ZERO))
+    };
     let log = LogId::random();
     let store = FakeS3::new();
     store.ignores_conditions.store(true, Ordering::Relaxed);
@@ -1037,7 +1041,9 @@ async fn a_store_that_ignores_create_only_is_refused() {
 async fn the_probe_survives_faults() {
     let put = async |store: &Arc<FakeS3>| {
         let commit = Commit::new(LogId::random(), LSN::FIRST, PageCount::ZERO);
-        remote(store).put_commit(&commit).await
+        remote(store)
+            .put_commit(&FencedCommit::testonly(&commit))
+            .await
     };
     for ignores in [false, true] {
         for at in 0..2 {

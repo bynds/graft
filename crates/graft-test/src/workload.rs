@@ -32,6 +32,7 @@ impl WorkloadErr {
         match self {
             WorkloadErr::GraftErr(GraftErr::Logical(
                 LogicalErr::VolumeConcurrentWrite(_)
+                | LogicalErr::PlanStale { .. }
                 | LogicalErr::VolumeNeedsRecovery(_)
                 | LogicalErr::VolumeDiverged(_),
             )) => true,

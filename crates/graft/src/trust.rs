@@ -9,13 +9,16 @@
 //! - [`payload`]: the genesis record and the operations of trust commits.
 //! - [`state`]: which keys may sign at a point in the log.
 //! - [`genesis`]: accepts the genesis of a log.
+//! - [`verify`]: accepts the signed commits after it.
+//! - [`mode`]: what a client knows about a log and its anchor.
+//! - [`locator`]: the text that names a log and its anchor.
 //! - `key_file`, with the feature `signer-software`: the secret key file of
 //!   the software signer.
 //!
 //! The fields of a signed commit, its hash and the checks that need nothing
 //! else are methods of [`Commit`](crate::core::commit::Commit). The storage
-//! engine does not use any of this yet: a commit that is signed is refused
-//! when it is fetched.
+//! engine verifies the signed commits it fetches and keeps the state of each
+//! signed log. It cannot write to a signed log yet.
 
 pub mod alg;
 pub mod genesis;
@@ -23,9 +26,12 @@ pub mod head_source;
 pub mod key;
 #[cfg(feature = "signer-software")]
 pub mod key_file;
+pub mod locator;
+pub mod mode;
 pub mod payload;
 pub mod signer;
 pub mod state;
+pub mod verify;
 
 #[cfg(any(test, feature = "testutil", feature = "fuzzing"))]
 pub mod fixtures;

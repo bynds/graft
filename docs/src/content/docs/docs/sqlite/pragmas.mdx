@@ -41,7 +41,7 @@ pragma graft_new;
 
 This is a convenience shortcut for `pragma graft_switch` with a randomly generated VolumeId. It creates a fresh, empty database.
 
-### `pragma graft_switch = "local_vid[:local[:remote]]"`
+### `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]"`
 
 Switches the current connection to a different Volume. You may optionally specify local and remote log ids. If any of the ids don't exist they will be created. Updates the current tag to point at the Volume.
 
@@ -53,7 +53,7 @@ pragma graft_switch = "5rMJkfqcEt-2ei3bXFrcteHv";
 pragma graft_switch="5rMJkf2zHE-2xMqqKcN8RLZh:74ggc1B6R4-2kkvcy9fi4CHJ:74ggc1B6jg-2udz14pbDayZC";
 ```
 
-### `pragma graft_clone = "remote_log_id"`
+### `pragma graft_clone = "remote_log_id[#anchor]"`
 
 Creates a new local Volume that tracks the specified remote Log. Like `git clone`. Updates the current tag to point at the new Volume.
 
@@ -64,6 +64,20 @@ pragma graft_clone = "74ggc2H6PL-39NEcP8ybwTiB";
 -- Clone from the current Volume's remote Log
 pragma graft_clone;
 ```
+
+If the remote Log is signed, add its anchor after a `#`: 64 lowercase hexadecimal digits. The database can then not be used until `pragma graft_pull` has verified that the Log really has this anchor. `graft_switch` and `graft_checkout` accept an anchor in the same place.
+
+### `pragma graft_pin = "anchor"`
+
+Requires the current Volume's remote Log to be signed and to have this anchor. Nothing of the Log is shown any more, not even what is stored locally, until `pragma graft_pull` has verified it. A pinned anchor cannot be replaced.
+
+This fails while a push of a Volume on this Log is running or was interrupted. Finish the push first, with `pragma graft_push` or `pragma graft_pull`.
+
+```sql
+pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b45790";
+```
+
+This version reads and verifies signed Logs but cannot push to them.
 
 ### `pragma graft_fork`
 
@@ -118,6 +132,8 @@ Shows the snapshot structure, which may span LSN ranges on multiple logs.
 ### `pragma graft_audit`
 
 Scans the current volume. Reports how many pages are cached locally versus the total number of pages. If fully hydrated, shows a checksum. Otherwise, suggests using `pragma graft_hydrate`.
+
+If the remote Log is signed, also verifies every signature again, whether the pages are cached or not, and reports the anchor and the number of keys.
 
 ```sql
 pragma graft_audit;

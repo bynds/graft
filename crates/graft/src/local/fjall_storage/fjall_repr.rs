@@ -39,6 +39,9 @@ pub enum DecodeErr {
 
     #[error("Expected empty value; got value of size {0}")]
     NonemptyValue(usize),
+
+    #[error("Invalid record: {0}")]
+    InvalidRecord(&'static str),
 }
 
 pub trait FjallReprRef {

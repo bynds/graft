@@ -47,6 +47,10 @@ pub struct ExtensionConfig {
     /// if true, all commits must include leaf hashes
     #[serde(default)]
     require_leaf_hashes: bool,
+
+    /// if true, only signed logs with a pinned anchor are used
+    #[serde(default)]
+    require_signed: bool,
 }
 
 impl ExtensionConfig {
@@ -56,6 +60,7 @@ impl ExtensionConfig {
             data_dir: self.data_dir.clone(),
             autosync: self.autosync,
             require_leaf_hashes: self.require_leaf_hashes,
+            require_signed: self.require_signed,
         }
     }
 }

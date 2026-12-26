@@ -110,6 +110,10 @@ impl PageVersion {
     }
 }
 
+impl FjallKeyPrefix for PageVersion {
+    type Prefix = LogId;
+}
+
 #[derive(IntoBytes, TryFromBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 struct SerializedPageVersion {

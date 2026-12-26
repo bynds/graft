@@ -1,4 +1,4 @@
-use std::{collections::HashSet, fmt::Debug};
+use std::{collections::HashSet, fmt::Debug, sync::Arc};
 
 use crate::core::{LogId, VolumeId, lsn::LSN};
 use futures::stream::FuturesUnordered;
@@ -10,7 +10,7 @@ use tryiter::TryIteratorExt;
 use crate::{
     GraftErr,
     rt::{
-        action::{Action, FetchLog, RemoteCommit},
+        action::{Action, FetchLog, RemoteCommit, SyncGuard, resolve_pending},
         ctx::RtCtx,
         task::{Result, Task},
     },
@@ -157,13 +157,10 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
             let Ok(sync_guard) = storage.volume_sync_lock(&vid).try_lock_owned() else {
                 return Err(SyncFailure::Busy { vid });
             };
+            let sync_guard = Arc::new(sync_guard);
             let result = match action {
                 Subtask::Push { vid } => RemoteCommit { vid }.run_locked(ctx, sync_guard).await,
-                Subtask::Pull { vid } => {
-                    let result = storage.read_write().sync_remote_to_local(vid);
-                    drop(sync_guard);
-                    result.map_err(GraftErr::from)
-                }
+                Subtask::Pull { vid } => pull_fetched(ctx, vid, sync_guard).await,
             };
             result.map_err(|err| SyncFailure::Volume { vid, err })
         })
@@ -172,4 +169,12 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
         failures.extend(result.err());
     }
     Ok(failures)
+}
+
+/// Moves a volume to the newest commit that is stored of its remote log.
+async fn pull_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Result<()> {
+    // None was pending when the volume was looked at, but a push may have been
+    // interrupted before this got the lock.
+    resolve_pending(ctx, &vid, &sync_guard).await?;
+    Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
 }
