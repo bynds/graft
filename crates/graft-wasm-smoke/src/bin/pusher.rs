@@ -13,7 +13,8 @@
 //!
 //! `run` continues the volume in the store until it has made `rounds` local
 //! commits, and pushes after each. It prints `committed N` and `pushed N` once
-//! the call has returned.
+//! the call has returned. After each push it also makes another volume, deletes
+//! it, and reclaims its pages, which must not touch the first one.
 //!
 //! `recover` opens the store of a run that was stopped after it printed the
 //! two numbers. Every commit it acknowledged must be in the store, and every
@@ -145,6 +146,16 @@ fn commit_round(runtime: &Runtime, vid: &VolumeId, round: u32) {
     writer.commit().unwrap();
 }
 
+/// Makes a volume, forgets it and reclaims its pages.
+fn reclaim_another_volume(runtime: &Runtime) {
+    let volume = runtime.volume_open(None, None, None).unwrap();
+    commit_round(runtime, &volume.vid, 1);
+    runtime.volume_delete(&volume.vid).unwrap();
+    runtime.log_forget(&volume.local).unwrap();
+    let removed = runtime.reclaim().unwrap().pages;
+    assert!(removed >= written_by(1).count() as u64);
+}
+
 /// The round a new client gets from the remote. If the log is to be a signed
 /// one, it must have been from its first commit on.
 fn remote_round(remote: &str, signed: bool) -> u32 {
@@ -171,6 +182,7 @@ fn run(remote: &str, store: &str, rounds: u32, key: Key) {
         println!("committed {round}");
         runtime.volume_push(vid.clone()).unwrap();
         println!("pushed {round}");
+        reclaim_another_volume(&runtime);
     }
 }
 
@@ -184,6 +196,10 @@ fn recover(remote: &str, store: &str, committed: u32, pushed: u32, key: Key) {
     let runtime = client(remote, FjallStorage::open(store).unwrap(), key);
     let vid = open_volume(&runtime);
     let local = check_volume(&runtime, &vid);
+    // Also what an interrupted push or sweep left. A push that is pending keeps
+    // its pages.
+    runtime.reclaim().unwrap();
+    assert_eq!(check_volume(&runtime, &vid), local);
     assert!(
         local >= committed && local >= published,
         "the store holds round {local}, but {committed} was committed and {published} published"

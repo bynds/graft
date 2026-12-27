@@ -570,11 +570,13 @@ impl ReadGuard<'_> {
         .into())
     }
 
-    /// [`Self::check_serve`] for everything that a snapshot refers to.
+    /// [`Self::check_serve`] for everything that a snapshot refers to, which
+    /// must still be stored.
     pub(crate) fn check_serve_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         snapshot
             .iter()
-            .try_for_each(|range| self.check_serve(Serve::Range(range)))
+            .try_for_each(|range| self.check_serve(Serve::Range(range)))?;
+        self.check_not_forgotten(snapshot)
     }
 
     /// Changes `record`, the record of `log`, so that the log is required to
@@ -839,8 +841,9 @@ impl ReadWriteGuard<'_> {
         batch.commit_synced()
     }
 
-    /// Deletes everything that is stored of a remote log except its pages,
-    /// which other logs may share. Fails if a volume uses the log.
+    /// Deletes everything that is stored of a log, remote or local, except its
+    /// pages, which other logs may share: see [`FjallStorage::reclaim`]. Fails if
+    /// a volume uses the log.
     pub(crate) fn log_forget(self, log: &LogId) -> Result<()> {
         for volume in self.read.iter_volumes() {
             let volume = volume?;

@@ -237,6 +237,11 @@ pub enum LogicalErr {
     #[error("Log {log} is in use by a volume")]
     LogInUse { log: LogId },
 
+    /// The volume of the snapshot was deleted, and then what was stored of its
+    /// logs.
+    #[error("Log {log} was forgotten, and a snapshot that needs it cannot be used any more")]
+    SnapshotForgotten { log: LogId },
+
     #[error("Log {log} kept changing while fetched commits were stored. Try again")]
     StoreContention { log: LogId },
 
@@ -295,6 +300,39 @@ pub enum LogicalErr {
 
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Volume {vid} has changes that are not pushed. Push them first")]
+    UnpushedChanges { vid: VolumeId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Volume {vid} is behind its remote log {log}. Pull it first")]
+    VolumeBehind { vid: VolumeId, log: LogId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Log {log} does not continue another log")]
+    NoPredecessor { log: LogId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Log {log} is tied to log {recorded} already, and cannot be to log {offered}")]
+    SuccessionConflict {
+        log: LogId,
+        recorded: LogId,
+        offered: LogId,
+    },
+
+    #[cfg(feature = "trust-changes")]
+    /// Retiring the log would give up the commits that its successor lacks.
+    #[error(
+        "Log {successor} continues log {log} from LSN {through}, but the log ends at LSN {head}. \
+         Make a new successor"
+    )]
+    SuccessorOutdated {
+        log: LogId,
+        successor: LogId,
+        through: LSN,
+        head: LSN,
+    },
 
     #[error(
         "A synchronous Graft call was made from inside the current-thread Tokio runtime that \

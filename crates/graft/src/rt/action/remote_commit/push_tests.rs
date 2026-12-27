@@ -993,3 +993,74 @@ fn a_push_that_is_cancelled_stays_pending() {
 mod blocked;
 #[cfg(all(feature = "testutil", feature = "signer-software"))]
 mod signed;
+
+/// Pages of a push that is not finished are referred to by nothing but its
+/// record. They stay wherever it is stopped, also while its requests are on the
+/// way, and go once it is given up.
+#[test]
+fn a_pending_push_keeps_its_pages() {
+    let check = |client: &Client, stage: Option<i32>, removed: u64, case: &str| {
+        let pending = client.pending().map(|pending| pending.stage as i32);
+        assert_eq!(pending, stage, "{case}");
+        let before = client.storage.cached_pages_for_test() as u64;
+        let stats = client.runtime.reclaim().unwrap();
+        assert_eq!(stats.pages, removed, "{case}");
+        let after = client.storage.cached_pages_for_test() as u64;
+        assert_eq!(after, before - removed, "{case}");
+        let snapshot = client.runtime.volume_snapshot(&client.vid).unwrap();
+        client
+            .runtime
+            .verify_snapshot_commit_hashes(&snapshot)
+            .unwrap();
+        assert_eq!(client.read(1), Page::test_filled(1), "{case}");
+    };
+    // The pages are here: the store need not be asked for them.
+    let finished = |store: &Store, client: &Client, case: &str| {
+        assert_eq!(client.status(), "1 r1", "{case}");
+        store.0.reads_fail.store(true, SeqCst);
+        check(client, None, 0, case);
+    };
+    let prepared = Some(PendingCommit::STAGE_PREPARED as i32);
+    let sent = Some(PendingCommit::STAGE_SEGMENT_STORED as i32);
+
+    // While a request is on the way.
+    for (stage, case) in [(prepared, "segment"), (sent, "commit")] {
+        let store = Store::new();
+        let client = Client::new(&store, &LogId::random());
+        client.write(1, 1);
+        if stage == prepared {
+            store.fail_segments([Fault::Held]);
+        } else {
+            store.fail_commits([Fault::Held]);
+        }
+        let push = client.start(CALLERS[0].1);
+        store.wait_until_holding();
+        check(&client, stage, 0, case);
+        store.release();
+        push.recv_timeout(WAIT).unwrap().unwrap();
+        finished(&store, &client, case);
+    }
+
+    // After one was not answered, whether it arrived or not.
+    for fault in [Fault::Lost, Fault::AnswerLost, Fault::Late] {
+        let case = format!("{fault:?}");
+        let store = Store::new();
+        let client = Client::new(&store, &LogId::random());
+        client.write(1, 1);
+        store.fail_commits([fault]);
+        client.push().unwrap_err();
+        check(&client, sent, 0, &case);
+        client.push().unwrap();
+        finished(&store, &client, &case);
+    }
+
+    // Given up, as its segment was not stored.
+    let store = Store::new();
+    let client = Client::new(&store, &LogId::random());
+    client.write(1, 1);
+    store.fail_segments([Fault::Lost]);
+    client.push().unwrap_err();
+    check(&client, None, 1, "given up");
+    client.push().unwrap();
+    finished(&store, &client, "given up");
+}

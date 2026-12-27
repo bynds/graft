@@ -107,7 +107,9 @@ impl ErrCtx {
             GraftErr::Sign(SignErr::Failed(_)) => SQLITE_INTERNAL,
             GraftErr::Sign(SignErr::Pending) => SQLITE_BUSY,
             GraftErr::Logical(err) => match err {
-                LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
+                LogicalErr::VolumeNotFound(_) | LogicalErr::SnapshotForgotten { .. } => {
+                    SQLITE_IOERR
+                }
                 LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeBusy(_)
@@ -166,6 +168,20 @@ impl ErrCtx {
                 // Its signer does not suit this operation.
                 | LogicalErr::SignerCannotWait { .. } => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,
+                // Push or pull first, then try again.
+                #[cfg(feature = "trust-changes")]
+                LogicalErr::UnpushedChanges { .. } | LogicalErr::VolumeBehind { .. } => SQLITE_BUSY,
+                #[cfg(feature = "trust-changes")]
+                LogicalErr::SuccessionConflict { .. } | LogicalErr::SuccessorOutdated { .. } => {
+                    vars::SQLITE_CONSTRAINT
+                }
+                #[cfg(feature = "trust-changes")]
+                LogicalErr::NoPredecessor { .. } => vars::SQLITE_AUTH,
+                // Another crate can turn the feature on in graft alone. Nothing
+                // here makes the errors that come with it.
+                #[cfg(not(feature = "trust-changes"))]
+                #[allow(unreachable_patterns)]
+                _ => SQLITE_INTERNAL,
             },
         }
     }

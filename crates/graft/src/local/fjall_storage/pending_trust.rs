@@ -201,4 +201,4 @@ impl ReadWriteGuard<'_> {
 #[cfg(feature = "trust-changes")]
 mod write;
 #[cfg(feature = "trust-changes")]
-pub(crate) use write::{Planned, TrustPlan};
+pub(crate) use write::{Planned, TrustPlan, check_same_succession};

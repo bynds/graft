@@ -124,6 +124,14 @@ pub enum GraftPragma {
     #[cfg(feature = "trust-changes")]
     KeyRevoke { id: KeyId },
 
+    /// `pragma graft_succeed;`
+    #[cfg(feature = "trust-changes")]
+    Succeed,
+
+    /// `pragma graft_retire;`
+    #[cfg(feature = "trust-changes")]
+    Retire,
+
     /// `pragma graft_info;`
     Info,
 
@@ -147,6 +155,9 @@ pub enum GraftPragma {
 
     /// `pragma graft_hydrate;`
     Hydrate,
+
+    /// `pragma graft_reclaim;`
+    Reclaim,
 
     /// `pragma graft_version;`
     Version,
@@ -235,8 +246,12 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 "key_revoke" => Ok(GraftPragma::KeyRevoke {
                     id: parse_or_fail(p.require_arg()?.trim())?,
                 }),
+                #[cfg(feature = "trust-changes")]
+                "succeed" => Ok(GraftPragma::Succeed),
+                #[cfg(feature = "trust-changes")]
+                "retire" => Ok(GraftPragma::Retire),
                 #[cfg(not(feature = "trust-changes"))]
-                "key_add" | "key_revoke" => Err(pragma_fail(
+                "key_add" | "key_revoke" | "succeed" | "retire" => Err(pragma_fail(
                     "this build of Graft cannot change the keys of a Log",
                 )),
                 "info" => Ok(GraftPragma::Info),
@@ -247,6 +262,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 "push" => Ok(GraftPragma::Push),
                 "audit" => Ok(GraftPragma::Audit),
                 "hydrate" => Ok(GraftPragma::Hydrate),
+                "reclaim" => Ok(GraftPragma::Reclaim),
                 "version" => Ok(GraftPragma::Version),
                 "import" => Ok(GraftPragma::Import(PathBuf::from(p.require_arg()?))),
                 "export" => Ok(GraftPragma::Export(PathBuf::from(p.require_arg()?))),
@@ -495,6 +511,31 @@ impl GraftPragma {
                 )))
             }
 
+            #[cfg(feature = "trust-changes")]
+            GraftPragma::Succeed => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot succeed while there is an open transaction");
+                }
+
+                let succeeded = runtime.log_succeed(&file.vid)?;
+                file.switch_volume(&succeeded.volume.vid)?;
+                Ok(Some(succeeded.locator.to_string()))
+            }
+            #[cfg(feature = "trust-changes")]
+            GraftPragma::Retire => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot retire while there is an open transaction");
+                }
+
+                let successor = runtime.volume_get(&file.vid)?.remote;
+                runtime.log_retire(&successor)?;
+                let state = runtime.log_trust(&successor)?.state;
+                Ok(state.and_then(|state| state.succeeds).map(|retired| {
+                    let retired = retired.log.log;
+                    format!("Retired Log {retired}. It continues in Log {successor}")
+                }))
+            }
+
             GraftPragma::Info => Ok(Some(format_volume_info(runtime, file)?)),
             GraftPragma::Status => Ok(Some(format_volume_status(runtime, file)?)),
 
@@ -514,6 +555,16 @@ impl GraftPragma {
                 let snapshot = file.snapshot_or_latest()?;
                 runtime.snapshot_hydrate(snapshot)?;
                 Ok(None)
+            }
+
+            GraftPragma::Reclaim => {
+                let stats = runtime.reclaim()?;
+                Ok(Some(format!(
+                    "Removed {} pages of {} segments ({} bytes)",
+                    stats.pages,
+                    stats.segments,
+                    stats.bytes(),
+                )))
             }
 
             GraftPragma::Version => {

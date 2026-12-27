@@ -138,6 +138,44 @@ Revokes a key of a signed remote Log. No commit that follows can be signed with 
 pragma graft_key_revoke = "9c1f...";
 ```
 
+### `pragma graft_succeed`
+
+Copies the current Volume into a new signed remote Log, without its history, and updates the current tag to point at a new Volume on it. Use it, together with `pragma graft_retire`, when a Log has grown much larger than the database in it.
+
+```sql
+pragma graft_succeed;
+```
+
+Prints the locator of the new Log with its newest commit, as `pragma graft_locator = "head"` does. The new Log has the policy of the old one, and the same keys except those that were revoked.
+
+The Volume must have been pushed and must be up to date. The key of this client must have the roles `root` and `writer` in the old Log. This downloads the pages that are not cached, verifies every page, and uploads the whole database as one segment. Do not write to the database until it is done, and close other connections to it: they stay on the old Volume.
+
+The old Log and the old Volume are not changed. If this fails or is interrupted, the old Log can still be used, and you can call it again. That starts over with another Log, and what was already uploaded stays in the object store.
+
+### `pragma graft_retire`
+
+Ends the Log that the current Volume's remote Log continues. Run it on the new Volume after `pragma graft_succeed`.
+
+```sql
+-- 1. Prints a locator. Store it where the next host will find it.
+pragma graft_succeed;
+
+-- 2. Only once the locator is stored
+pragma graft_retire;
+```
+
+<Aside type="caution">
+  This cannot be undone. Nobody can push to the old Log any more. Its other clients are not moved to
+  the new Log: their pushes fail with `SQLITE_AUTH` and a message that names it. Give them the new
+  locator, for `pragma graft_clone`.
+</Aside>
+
+The key of this client must have the role `root` in the old Log. If the old Log has ended with this successor already, this does nothing, so it can be repeated. That also works on another machine that has cloned the new Log.
+
+Nothing is given up without notice. This fails if someone pushed to the old Log after `pragma graft_succeed`, or if a Volume here has changes for it that were not pushed. In the first case, switch back to the old Volume, pull, and call `pragma graft_succeed` again.
+
+This deletes nothing from the object store.
+
 ### `pragma graft_fork`
 
 Forks the current Volume into a new independent Volume. Updates the current tag to point at the new Volume.
@@ -222,6 +260,18 @@ If the remote Log is signed, also verifies every signature again, whether the pa
 ```sql
 pragma graft_audit;
 ```
+
+### `pragma graft_reclaim`
+
+Removes the pages that nothing in the local store refers to any more, and reports how many there were. These are pages of pushes that were given up, and of Logs that the application has made the store forget. Pages of any Volume, or of any Log that is still stored, are kept. Nothing is removed from the remote.
+
+```sql
+pragma graft_reclaim;
+```
+
+This applies to the whole local store, not only to the current Volume. Transactions that only read go on meanwhile; writes to any Volume wait until it is done. It can be interrupted and run again.
+
+There is no pragma to delete a Volume or to forget its Logs. Applications do that through the Rust API: `Runtime::volume_delete`, then `Runtime::log_forget` for the Volume's local Log, and for its remote Log if no other Volume uses it. The file size on disk goes down later, when the storage engine compacts its files.
 
 ### `pragma graft_version`
 

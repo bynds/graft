@@ -18,6 +18,7 @@ use crate::{
         payload::{DecodedPayload, Op, TrustPayload},
         request::{RequestId, TrustOutcome},
         signer::{CommitSigner, sign_sealed},
+        signing::InitialTrust,
     },
 };
 
@@ -39,23 +40,45 @@ type TrustGuard = Arc<OwnedMutexGuard<()>>;
 
 #[derive(Debug, Clone)]
 pub(crate) enum TrustChange {
-    /// Make the log a signed one.
+    /// Make the log a signed one, as the signing settings say.
     Init,
+    /// Make the log a signed one with these keys. The first is that of this
+    /// client.
+    InitWith(InitialTrust),
     /// Change its keys or its policy.
     Ops(Vec<Op>),
+    /// End the log, or say which one it continues. Only [`log_succeed`] and
+    /// [`log_retire`] do this.
+    ///
+    /// [`log_succeed`]: crate::rt::runtime::Runtime::log_succeed
+    /// [`log_retire`]: crate::rt::runtime::Runtime::log_retire
+    Succession(Op),
 }
 
 impl TrustChange {
     /// Identifies what is asked for, not what will be written because of it.
     fn digest(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new_derive_key(CTX_TRUST_REQ);
-        match self {
-            Self::Init => hasher.update(&[1]),
-            Self::Ops(ops) => hasher
-                .update(&[2])
-                .update(&TrustPayload::from_ops(ops.iter().cloned()).encode_to_bytes()),
+        let (kind, ops) = match self {
+            Self::Init => (1, None),
+            Self::Ops(ops) => (2, Some(ops.clone())),
+            Self::InitWith(InitialTrust { policy, keys }) => {
+                let keys = keys.iter().cloned().map(Op::AddKey);
+                let policy = Op::SetPolicy(policy.clone());
+                (3, Some(std::iter::once(policy).chain(keys).collect()))
+            }
+            Self::Succession(op) => (4, Some(vec![op.clone()])),
         };
+        let mut hasher = blake3::Hasher::new_derive_key(CTX_TRUST_REQ);
+        hasher.update(&[kind]);
+        if let Some(ops) = ops {
+            hasher.update(&TrustPayload::from_ops(ops).encode_to_bytes());
+        }
         hasher.finalize().into()
+    }
+
+    /// Whether this makes a log a signed one.
+    fn creates(&self) -> bool {
+        matches!(self, Self::Init | Self::InitWith(_))
     }
 }
 
@@ -230,7 +253,7 @@ impl TrustRequest {
     /// only and does not know this one to be signed, but may create it.
     fn is_unfetchable(&self, storage: &FjallStorage) -> Result<bool> {
         let reader = storage.read();
-        let creates = matches!(self.change, TrustChange::Init)
+        let creates = self.change.creates()
             || reader
                 .pending_trust(&self.log)?
                 .is_some_and(|pending| pending.is_genesis());
@@ -281,12 +304,18 @@ impl TrustRequest {
         let signer = ctx.signer.as_deref().map(CommitSigner::public_key);
         let planned = run_blocking(move || {
             let reader = storage.read();
+            let required_from = config.require_leaf_hashes.then_some(LSN::FIRST);
             match change {
                 TrustChange::Init => {
-                    let required_from = config.require_leaf_hashes.then_some(LSN::FIRST);
-                    reader.plan_genesis(&log, &config.signing, signer, required_from)
+                    let initial = signer.map(|signer| config.signing.initial_trust(signer));
+                    let upgrade = config.signing.upgrade_existing;
+                    reader.plan_genesis(&log, initial, upgrade, required_from)
+                }
+                TrustChange::InitWith(initial) => {
+                    reader.plan_genesis(&log, Some(initial), false, required_from)
                 }
                 TrustChange::Ops(ops) => reader.plan_trust_ops(&log, &ops, signer),
+                TrustChange::Succession(op) => reader.plan_succession(&log, op, signer),
             }
         });
         Ok(planned.await?)
@@ -311,7 +340,22 @@ impl TrustRequest {
 
     /// Sends a recorded trust commit and stores it if the remote created it.
     async fn send(&self, ctx: &RtCtx, guard: &TrustGuard, fenced: &FencedCommit) -> Result<Sent> {
+        #[cfg(feature = "precept")]
+        precept::sometimes_fault!(
+            "TrustRequest: before commit",
+            crate::fault::fault_crash(),
+            { "log": self.log }
+        );
+
         let sent = ctx.remote.put_commit_holding(fenced, guard.clone()).await;
+
+        #[cfg(feature = "precept")]
+        precept::sometimes_fault!(
+            "TrustRequest: after commit",
+            crate::fault::fault_crash(),
+            { "log": self.log }
+        );
+
         match sent {
             Ok(()) => {
                 self.store(ctx, fenced.commit().clone())?;
