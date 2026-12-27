@@ -48,6 +48,7 @@ pub(crate) mod log_trust;
 mod neutral;
 mod pending_push;
 mod pending_trust;
+mod reclaim;
 mod values;
 mod write_fence;
 
@@ -55,6 +56,7 @@ pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
 #[cfg(feature = "trust-changes")]
 pub(crate) use pending_trust::{Planned, TrustPlan};
+pub use reclaim::ReclaimStats;
 pub(crate) use write_fence::{LogWriteFence, WriteMode};
 
 #[derive(Debug, thiserror::Error)]
@@ -251,8 +253,8 @@ pub struct FjallStorage {
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
 
-    /// Test-only: runs each time fetched commits have been verified, before
-    /// the store is locked to write them.
+    /// Test-only: runs each time fetched commits have been verified, or those of
+    /// a fork copied, before the store is locked to write them.
     #[cfg(test)]
     before_store: Mutex<Option<BeforeStoreHook>>,
 
@@ -266,6 +268,10 @@ pub struct FjallStorage {
 
     #[cfg(test)]
     push_test_hooks: PushTestHooks,
+
+    /// Test-only: runs between two batches that remove pages.
+    #[cfg(test)]
+    during_sweep: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Locks that are held while waiting for the network, by what they protect.
@@ -407,6 +413,8 @@ impl FjallStorage {
             local_syncs: Default::default(),
             #[cfg(test)]
             push_test_hooks: Default::default(),
+            #[cfg(test)]
+            during_sweep: Default::default(),
         };
         storage.migrate_inline_leaf_indexes()?;
         Ok(storage)
@@ -730,6 +738,11 @@ impl FjallStorage {
 
     /// Copies the commits of a snapshot into a new volume. The caller has
     /// checked that they may be served.
+    ///
+    /// The copies name the segments of the originals and share their pages. The
+    /// originals were read without the write lock, so they are looked up again
+    /// before the copies are written: once a log is forgotten, nothing keeps its
+    /// pages from being reclaimed.
     fn fork(
         &self,
         reader: &ReadGuard<'_>,
@@ -740,7 +753,9 @@ impl FjallStorage {
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
+        let mut sources = Vec::with_capacity(commits.len());
         for commit in commits {
+            sources.push((commit.logref(), reclaim::segment_of(&commit)));
             lsn = lsn.checked_prev().unwrap();
             commit.verify_binding(reader.required_from(
                 snapshot,
@@ -755,6 +770,11 @@ impl FjallStorage {
             batch.store_commit(commit, verified);
         }
         batch.write_volume(volume.clone());
+
+        #[cfg(test)]
+        self.run_before_store_hook();
+        let writer = self.read_write();
+        writer.check_sources(&sources)?;
         batch.commit()?;
         Ok(volume)
     }

@@ -237,6 +237,11 @@ pub enum LogicalErr {
     #[error("Log {log} is in use by a volume")]
     LogInUse { log: LogId },
 
+    /// The volume of the snapshot was deleted, and then what was stored of its
+    /// logs.
+    #[error("Log {log} was forgotten, and a snapshot that needs it cannot be used any more")]
+    SnapshotForgotten { log: LogId },
+
     #[error("Log {log} kept changing while fetched commits were stored. Try again")]
     StoreContention { log: LogId },
 

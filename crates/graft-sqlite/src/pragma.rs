@@ -164,6 +164,9 @@ pub enum GraftPragma {
     /// `pragma graft_hydrate;`
     Hydrate,
 
+    /// `pragma graft_reclaim;`
+    Reclaim,
+
     /// `pragma graft_version;`
     Version,
 
@@ -273,6 +276,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 }),
                 "audit" => Ok(GraftPragma::Audit),
                 "hydrate" => Ok(GraftPragma::Hydrate),
+                "reclaim" => Ok(GraftPragma::Reclaim),
                 "version" => Ok(GraftPragma::Version),
                 "import" => Ok(GraftPragma::Import(PathBuf::from(p.require_arg()?))),
                 "export" => Ok(GraftPragma::Export(PathBuf::from(p.require_arg()?))),
@@ -558,6 +562,16 @@ impl GraftPragma {
                 let snapshot = file.snapshot_or_latest()?;
                 runtime.snapshot_hydrate(snapshot)?;
                 Ok(None)
+            }
+
+            GraftPragma::Reclaim => {
+                let stats = runtime.reclaim()?;
+                Ok(Some(format!(
+                    "Removed {} pages of {} segments ({} bytes)",
+                    stats.pages,
+                    stats.segments,
+                    stats.bytes(),
+                )))
             }
 
             GraftPragma::Version => {
