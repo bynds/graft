@@ -33,6 +33,10 @@ pub struct GraftConfig {
     #[serde(default)]
     pub require_signed: bool,
 
+    /// if true, local commits are synced to disk before they are acknowledged
+    #[serde(default)]
+    pub sync_local_commits: bool,
+
     /// how this client signs, and whether it creates signed logs
     #[serde(default)]
     pub signing: SigningConfig,
@@ -69,6 +73,7 @@ pub fn setup_graft(config: GraftConfig) -> Result<Runtime, InitErr> {
         .autosync(autosync)
         .require_leaf_hashes(config.require_leaf_hashes)
         .require_signed(config.require_signed)
+        .sync_local_commits(config.sync_local_commits)
         .signing(config.signing);
     if let Some(signer) = signer {
         builder = builder.signer(signer);

@@ -105,7 +105,9 @@ fn storage_code(err: &FjallStorageErr) -> Code {
 
 fn logical_code(err: &LogicalErr) -> Code {
     match err {
-        LogicalErr::VolumeNotFound(_) | LogicalErr::PageNotFound { .. } => Code::NotFound,
+        LogicalErr::VolumeNotFound(_)
+        | LogicalErr::PageNotFound { .. }
+        | LogicalErr::SnapshotForgotten { .. } => Code::NotFound,
         LogicalErr::VolumeConcurrentWrite(_)
         | LogicalErr::VolumeBusy(_)
         | LogicalErr::PushPending { .. }

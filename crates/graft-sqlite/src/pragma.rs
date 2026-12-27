@@ -64,6 +64,16 @@ where
     s.map(|s| parse_or_fail(s)).transpose()
 }
 
+/// Parses a boolean as the pragmas of `SQLite` do, but refuses anything else
+/// instead of taking it for `off`.
+fn parse_switch(arg: &str) -> Result<bool, PragmaErr> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(pragma_fail("argument must be `on` or `off`")),
+    }
+}
+
 /// Extension trait for Pragma to get required arguments
 trait PragmaExt<'a> {
     fn require_arg(&self) -> Result<&'a str, PragmaErr>;
@@ -142,11 +152,20 @@ pub enum GraftPragma {
     /// `pragma graft_push;`
     Push,
 
+    /// `pragma graft_sync_local;`
+    SyncLocal,
+
+    /// `pragma graft_sync_local_commits [= on|off];`
+    SyncLocalCommits { set: Option<bool> },
+
     /// `pragma graft_audit;`
     Audit,
 
     /// `pragma graft_hydrate;`
     Hydrate,
+
+    /// `pragma graft_reclaim;`
+    Reclaim,
 
     /// `pragma graft_version;`
     Version,
@@ -245,8 +264,19 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 "fetch" => Ok(GraftPragma::Fetch),
                 "pull" => Ok(GraftPragma::Pull),
                 "push" => Ok(GraftPragma::Push),
+                "sync_local" => match p.arg {
+                    None => Ok(GraftPragma::SyncLocal),
+                    // Someone who takes it for the setting would get one sync.
+                    Some(_) => Err(pragma_fail(
+                        "takes no argument; the setting is `graft_sync_local_commits`",
+                    )),
+                },
+                "sync_local_commits" => Ok(GraftPragma::SyncLocalCommits {
+                    set: p.arg.map(parse_switch).transpose()?,
+                }),
                 "audit" => Ok(GraftPragma::Audit),
                 "hydrate" => Ok(GraftPragma::Hydrate),
+                "reclaim" => Ok(GraftPragma::Reclaim),
                 "version" => Ok(GraftPragma::Version),
                 "import" => Ok(GraftPragma::Import(PathBuf::from(p.require_arg()?))),
                 "export" => Ok(GraftPragma::Export(PathBuf::from(p.require_arg()?))),
@@ -508,12 +538,40 @@ impl GraftPragma {
 
             GraftPragma::Push => Ok(Some(push(runtime, file)?)),
 
+            GraftPragma::SyncLocal => {
+                // What the transaction wrote so far is not in the store.
+                if file.is_writing() {
+                    return pragma_err!("cannot sync while there is an open write transaction");
+                }
+
+                runtime.sync_local()?;
+                Ok(None)
+            }
+
+            GraftPragma::SyncLocalCommits { set } => {
+                if let Some(sync) = set {
+                    runtime.set_sync_local_commits(sync);
+                }
+                let on = runtime.syncs_local_commits();
+                Ok(Some(if on { "on" } else { "off" }.into()))
+            }
+
             GraftPragma::Audit => Ok(Some(format_volume_audit(runtime, file)?)),
 
             GraftPragma::Hydrate => {
                 let snapshot = file.snapshot_or_latest()?;
                 runtime.snapshot_hydrate(snapshot)?;
                 Ok(None)
+            }
+
+            GraftPragma::Reclaim => {
+                let stats = runtime.reclaim()?;
+                Ok(Some(format!(
+                    "Removed {} pages of {} segments ({} bytes)",
+                    stats.pages,
+                    stats.segments,
+                    stats.bytes(),
+                )))
             }
 
             GraftPragma::Version => {

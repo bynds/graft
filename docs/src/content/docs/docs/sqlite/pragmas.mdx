@@ -223,6 +223,18 @@ If the remote Log is signed, also verifies every signature again, whether the pa
 pragma graft_audit;
 ```
 
+### `pragma graft_reclaim`
+
+Removes the pages that nothing in the local store refers to any more, and reports how many there were. These are pages of pushes that were given up, and of Logs that the application has made the store forget. Pages of any Volume, or of any Log that is still stored, are kept. Nothing is removed from the remote.
+
+```sql
+pragma graft_reclaim;
+```
+
+This applies to the whole local store, not only to the current Volume. Transactions that only read go on meanwhile; writes to any Volume wait until it is done. It can be interrupted and run again.
+
+There is no pragma to delete a Volume or to forget its Logs. Applications do that through the Rust API: `Runtime::volume_delete`, then `Runtime::log_forget` for the Volume's local Log, and for its remote Log if no other Volume uses it. The file size on disk goes down later, when the storage engine compacts its files.
+
 ### `pragma graft_version`
 
 Displays Graft's version and commit hash. Useful for debugging and support.
@@ -265,6 +277,36 @@ Downloads all missing pages for the current snapshot.
 ```sql
 pragma graft_hydrate;
 ```
+
+## Durability
+
+By default a transaction survives a crash of the process as soon as it is committed, but the newest ones can be lost if the machine loses power. These two pragmas change that. See [Durability](/docs/sqlite/compatibility/#durability).
+
+### `pragma graft_sync_local`
+
+Syncs the local store to disk. Everything that was committed before, by any connection of this process and to any Volume, then survives power loss. Use it before doing something outside of the database that cannot be undone and relies on a commit. It does not push anything.
+
+```sql
+pragma graft_sync_local;
+```
+
+Returns nothing if it worked. Fails with `SQLITE_IOERR_FSYNC` if the data could not be synced, and with an error while this connection has an open write transaction, which would not be covered.
+
+<Aside type="caution">
+  SQLite runs this pragma when the statement is prepared, not when it is
+  stepped. Prepare it after the commit that it is for.
+</Aside>
+
+### `pragma graft_sync_local_commits [= on | off]`
+
+Shows or changes whether each transaction is synced to disk before `COMMIT` returns. Starts with the value of [`sync_local_commits`](/docs/sqlite/config/) and is not stored.
+
+```sql
+pragma graft_sync_local_commits;
+pragma graft_sync_local_commits = on;
+```
+
+This applies to all connections of the process that use the extension, not only to this one, from their next commit on. Earlier commits are not synced by turning it on.
 
 ## Data Import/Export
 

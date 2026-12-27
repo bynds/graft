@@ -218,4 +218,12 @@ pragma graft_info;
 | Snapshot size: 56 KB                      |
 +-------------------------------------------+
 
+-- everything that is stored is in use
+pragma graft_reclaim;
++-----------------------------------------+
+| Removed 0 pages of 0 segments (0 bytes) |
++-----------------------------------------+
+| Removed 0 pages of 0 segments (0 bytes) |
++-----------------------------------------+
+
 SQLite Exit Code = 0

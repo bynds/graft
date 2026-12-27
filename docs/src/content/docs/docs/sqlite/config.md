@@ -93,6 +93,14 @@ a client that only pulls never does.
 - **Default:** Not set (no automatic synchronization)
 - **Example:** `autosync = 60` (sync every 60 seconds)
 
+### `sync_local_commits`
+
+- **Environment variable:** `GRAFT_SYNC_LOCAL_COMMITS`
+- **Description:** Sync each transaction to disk before `COMMIT` returns, so that it survives power loss. This costs an fsync for each transaction that writes. It does not depend on `PRAGMA synchronous`. See [Durability](/docs/sqlite/compatibility/#durability) for what is guaranteed with and without it, and for what happens when a sync fails.
+- **At runtime:** [`pragma graft_sync_local_commits`](/docs/sqlite/pragmas/) shows and changes it. To sync only when it matters, leave it off and use `pragma graft_sync_local`.
+- **Several databases:** A transaction that writes to more than one attached database needs `PRAGMA journal_mode = MEMORY` on all but one of them. SQLite does not report a failed sync otherwise, so `COMMIT` fails and the transaction is rolled back. Graft cannot do that if the main database of the connection is not a Graft one: a failed sync then goes unnoticed, until the next write or `pragma graft_sync_local` fails.
+- **Default:** `false`
+
 ### `require_signed`
 
 - **Environment variable:** `GRAFT_REQUIRE_SIGNED`

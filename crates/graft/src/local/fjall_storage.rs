@@ -48,6 +48,7 @@ pub(crate) mod log_trust;
 mod neutral;
 mod pending_push;
 mod pending_trust;
+mod reclaim;
 mod values;
 mod write_fence;
 
@@ -55,6 +56,7 @@ pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
 #[cfg(feature = "trust-changes")]
 pub(crate) use pending_trust::{Planned, TrustPlan};
+pub use reclaim::ReclaimStats;
 pub(crate) use write_fence::{LogWriteFence, WriteMode};
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +69,15 @@ pub enum FjallStorageErr {
 
     #[error("I/O Error: {0}")]
     IoErr(#[from] std::io::Error),
+
+    /// A local commit or [`FjallStorage::sync_local`] could not get the journal
+    /// to disk. The store refuses every write from then on, until it is opened
+    /// again.
+    #[error(
+        "the local store could not be synced to disk, and accepts no more writes until it is \
+         opened again: {0}"
+    )]
+    SyncErr(#[source] fjall::Error),
 
     #[error("batch commit precondition failed")]
     BatchPreconditionErr,
@@ -211,17 +222,25 @@ pub struct FjallStorage {
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
 
-    /// Test-only: runs each time fetched commits have been verified, before
-    /// the store is locked to write them.
+    /// Test-only: runs each time fetched commits have been verified, or those of
+    /// a fork copied, before the store is locked to write them.
     #[cfg(test)]
     before_store: Mutex<Option<BeforeStoreHook>>,
 
     /// Test-only: how many batches were committed with synced durability.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testutil"))]
     synced_batches: std::sync::atomic::AtomicUsize,
+
+    /// Test-only: how often `sync_local` ran.
+    #[cfg(any(test, feature = "testutil"))]
+    local_syncs: std::sync::atomic::AtomicUsize,
 
     #[cfg(test)]
     push_test_hooks: PushTestHooks,
+
+    /// Test-only: runs between two batches that remove pages.
+    #[cfg(test)]
+    during_sweep: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 /// Locks that are held while waiting for the network, by what they protect.
@@ -380,10 +399,14 @@ impl FjallStorage {
             fetch_test_hooks: Default::default(),
             #[cfg(test)]
             before_store: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testutil"))]
             synced_batches: Default::default(),
+            #[cfg(any(test, feature = "testutil"))]
+            local_syncs: Default::default(),
             #[cfg(test)]
             push_test_hooks: Default::default(),
+            #[cfg(test)]
+            during_sweep: Default::default(),
         };
         storage.migrate_inline_leaf_indexes()?;
         Ok(storage)
@@ -492,13 +515,6 @@ impl FjallStorage {
         self.fetch_test_hooks.bootstrap_bytes.store(bytes, Relaxed);
     }
 
-    /// Test-only: how many batches were synced since the store was opened.
-    #[cfg(test)]
-    pub(crate) fn synced_batches_for_test(&self) -> usize {
-        self.synced_batches
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     #[cfg(test)]
     fn run_before_store_hook(&self) {
         // The hook may store fetched commits itself.
@@ -541,6 +557,44 @@ impl FjallStorage {
     /// will block.
     pub(crate) fn read_write(&self) -> ReadWriteGuard<'_> {
         ReadWriteGuard::open(self)
+    }
+
+    /// Syncs the journal, so that every write that was acknowledged before this
+    /// was called survives power loss once it returns `Ok`.
+    ///
+    /// An error is final, see [`FjallStorageErr::SyncErr`]: after a failed
+    /// fsync Linux may drop what was not written and report success the next
+    /// time, so trying again proves nothing.
+    pub fn sync_local(&self) -> Result<(), FjallStorageErr> {
+        // fjall marks the store as failed after it has released the journal.
+        // Every synced batch of Graft is committed under this lock, so none
+        // can get in between and take its own sync for a good one.
+        let _permit = self.lock.lock();
+        #[cfg(any(test, feature = "testutil"))]
+        self.local_syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.db
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(FjallStorageErr::SyncErr)?;
+        // The store may have failed while this waited for the journal, and
+        // the sync above then says nothing about the writes before it. This
+        // checks that again and has nothing to write.
+        self.db
+            .persist(fjall::PersistMode::Buffer)
+            .map_err(FjallStorageErr::SyncErr)
+    }
+
+    /// Test-only: how many batches were committed with synced durability.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn synced_batches_for_test(&self) -> usize {
+        self.synced_batches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: how often [`Self::sync_local`] ran.
+    #[cfg(feature = "testutil")]
+    pub fn local_syncs_for_test(&self) -> usize {
+        self.local_syncs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn write_page(
@@ -676,6 +730,11 @@ impl FjallStorage {
 
     /// Copies the commits of a snapshot into a new volume. The caller has
     /// checked that they may be served.
+    ///
+    /// The copies name the segments of the originals and share their pages. The
+    /// originals were read without the write lock, so they are looked up again
+    /// before the copies are written: once a log is forgotten, nothing keeps its
+    /// pages from being reclaimed.
     fn fork(
         &self,
         reader: &ReadGuard<'_>,
@@ -686,7 +745,9 @@ impl FjallStorage {
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
+        let mut sources = Vec::with_capacity(commits.len());
         for commit in commits {
+            sources.push((commit.logref(), reclaim::segment_of(&commit)));
             lsn = lsn.checked_prev().unwrap();
             commit.verify_binding(reader.required_from(
                 snapshot,
@@ -701,6 +762,11 @@ impl FjallStorage {
             batch.store_commit(commit, verified);
         }
         batch.write_volume(volume.clone());
+
+        #[cfg(test)]
+        self.run_before_store_hook();
+        let writer = self.read_write();
+        writer.check_sources(&sources)?;
         batch.commit()?;
         Ok(volume)
     }
@@ -1304,7 +1370,7 @@ pub struct WriteBatch<'a> {
     /// Announced once the batch is committed.
     log_events: Vec<LogEvent>,
     announce_to: &'a tokio::sync::broadcast::Sender<LogEvent>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testutil"))]
     synced_batches: &'a std::sync::atomic::AtomicUsize,
 }
 
@@ -1317,7 +1383,7 @@ impl<'a> WriteBatch<'a> {
             batch,
             log_events: Vec::new(),
             announce_to: &storage.log_events,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testutil"))]
             synced_batches: &storage.synced_batches,
         }
     }
@@ -1397,7 +1463,7 @@ impl<'a> WriteBatch<'a> {
     /// cost about the same; fsync does not depend on how a filesystem
     /// interprets fdatasync.
     pub fn commit_synced(self) -> Result<(), FjallStorageErr> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testutil"))]
         self.synced_batches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.batch
@@ -1563,6 +1629,24 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
     ) -> Result<Snapshot, FjallStorageErr> {
+        self.commit_with(vid, snapshot, page_count, pages, false)
+    }
+
+    /// Like [`Self::commit`]. With `synced` the commit, and everything written
+    /// before it, survives power loss once this returns `Ok`. Nobody can read
+    /// the commit before it is synced.
+    ///
+    /// If the sync fails ([`FjallStorageErr::SyncErr`]), the commit is not
+    /// visible, but it can be in the journal, and then it is there when the
+    /// store is opened again.
+    pub fn commit_with(
+        self,
+        vid: &VolumeId,
+        snapshot: Snapshot,
+        page_count: PageCount,
+        pages: BTreeMap<PageIdx, Page>,
+        synced: bool,
+    ) -> Result<Snapshot, FjallStorageErr> {
         // Verify that the commit was constructed using the latest snapshot for
         // the volume.
         if !self.read.is_latest_snapshot(vid, &snapshot)? {
@@ -1603,7 +1687,14 @@ impl<'a> ReadWriteGuard<'a> {
             batch.write_page(sid.clone(), pageidx, page);
         }
         batch.write_commit(commit);
-        batch.commit()?;
+        if synced {
+            batch.commit_synced().map_err(|err| match err {
+                FjallStorageErr::FjallErr(err) => FjallStorageErr::SyncErr(err),
+                err => err,
+            })?;
+        } else {
+            batch.commit()?;
+        }
 
         // open a new ReadGuard to read an updated snapshot
         // since we are holding a read_write lock, we know that no other thread
