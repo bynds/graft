@@ -51,3 +51,6 @@ commit;
 pragma graft_snapshot;
 pragma graft_audit;
 pragma graft_info;
+
+-- everything that is stored is in use
+pragma graft_reclaim;
