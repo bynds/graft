@@ -180,8 +180,8 @@ that, in the browser:
   `name` without `log`. Its statements fail with `diverged`, but `pragma
   graft_salvage` copies it, with its local changes, into a new volume.
 - The module cannot make a log a signed one or change its keys. It leaves out what
-  that takes (the feature `trust-changes`), and `pragma graft_key_add` and
-  `pragma graft_key_revoke` fail. It verifies signed logs, and `pragma graft_keys`
+  that takes (the feature `trust-changes`), and `pragma graft_key_add`,
+  `graft_key_revoke`, `graft_succeed` and `graft_retire` fail. It verifies signed logs, and `pragma graft_keys`
   works.
 - The names `:memory:` and those that start with `file:` are refused.
 - Files of the page cannot be attached or imported. Use `query` with parameters.

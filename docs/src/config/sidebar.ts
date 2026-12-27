@@ -50,6 +50,11 @@ export const sidebar = [
     ],
   },
   {
+    label: "Operations",
+    collapsed: true,
+    items: [{ label: "Deleting old Logs", slug: "docs/operations/cleaner" }],
+  },
+  {
     label: "Internals",
     collapsed: true,
     items: [{ autogenerate: { directory: "docs/internals" } }],

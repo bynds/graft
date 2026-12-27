@@ -48,6 +48,8 @@ use tokio::sync::OnceCell;
 /// The kind of an error in [`RemoteErr::ObjectStore`].
 pub use opendal::ErrorKind as ObjectErrorKind;
 
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+pub(crate) mod cleaner_store;
 pub mod credentials;
 #[cfg(any(test, feature = "fuzzing"))]
 pub mod fuzzing;
@@ -179,7 +181,7 @@ pub enum RemoteErr {
 /// before anything reads it. As defence in depth, decoding and validation
 /// still run under `catch_unwind`, which reports a panic as an invalid commit
 /// where panics unwind.
-fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<Commit> {
+pub(crate) fn decode_untrusted_commit(bytes: Bytes, logref: impl Fn() -> LogRef) -> Result<Commit> {
     let invalid = |reason| RemoteErr::InvalidCommit { commit: logref(), reason };
     contain_panic(|| decode_and_validate_commit(bytes))
         .unwrap_or_else(|| Err(invalid("decoding panicked")))
@@ -276,6 +278,25 @@ fn native_context() -> OperationContext {
     OperationContext::new().with_executor(Executor::with(TokioExecutor::default()))
 }
 
+/// The native S3 service for a bucket, which the environment configures further.
+#[cfg(not(target_family = "wasm"))]
+fn native_s3(
+    bucket: &str,
+    prefix: Option<&str>,
+    transport: HttpTransporter,
+) -> opendal::Result<Operator> {
+    let mut builder = S3::default().bucket(bucket);
+    if let Some(prefix) = prefix {
+        builder = builder.root(prefix);
+    }
+    if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
+        builder = builder.endpoint(&endpoint);
+    }
+    Ok(Operator::new(builder)?
+        .with_context(native_context().with_http_transport(transport))
+        .layer(RetryLayer::new()))
+}
+
 /// The HTTP client of the native S3 remote.
 #[cfg(not(target_family = "wasm"))]
 fn http_client() -> reqwest::Result<reqwest::Client> {
@@ -325,6 +346,23 @@ fn tls_config() -> rustls::ClientConfig {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
+}
+
+/// Reads an object as a stream and stops as soon as it exceeds `limit`, so that
+/// an oversized one is never buffered whole. Returns `None` for such an object.
+async fn read_at_most(store: &Operator, path: &str, limit: u64) -> opendal::Result<Option<Bytes>> {
+    let mut stream = store.reader(path).await?.into_stream(..).await?;
+    let mut parts = Vec::new();
+    let mut size = 0u64;
+    while let Some(part) = stream.try_next().await? {
+        size = size.saturating_add(part.len() as u64);
+        if size > limit {
+            return Ok(None);
+        }
+        parts.push(part);
+    }
+    let buffer = parts.into_iter().flatten().collect::<opendal::Buffer>();
+    Ok(Some(buffer.to_bytes()))
 }
 
 /// The offset and size of the range that a service is asked for. A range
@@ -466,7 +504,7 @@ impl FsRemote {
         Ok(())
     }
 
-    /// Publishes a commit object, atomically and only if no object exists at
+    /// Publishes an object such as a commit, atomically and only if no object exists at
     /// `path` (relative to the root).
     ///
     /// The bytes are written and synced to a temporary file under the root,
@@ -646,19 +684,8 @@ impl Remote {
             }
             #[cfg(not(target_family = "wasm"))]
             RemoteConfig::S3Compatible { bucket, prefix } => {
-                let mut builder = S3::default().bucket(&bucket);
-                if let Some(prefix) = prefix {
-                    builder = builder.root(&prefix);
-                }
-                if let Ok(endpoint) = std::env::var("AWS_ENDPOINT_URL") {
-                    builder = builder.endpoint(&endpoint);
-                }
                 let transport = ReqwestTransport::new(http_client()?);
-                Operator::new(builder)?
-                    .with_context(
-                        native_context().with_http_transport(HttpTransporter::new(transport)),
-                    )
-                    .layer(RetryLayer::new())
+                native_s3(&bucket, prefix.as_deref(), HttpTransporter::new(transport))?
             }
         };
 
@@ -746,30 +773,12 @@ impl Remote {
     async fn get_commit_object(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitObject>> {
         let path = RemotePath::Commit(log, lsn).build();
         let logref = LogRef::new(log.clone(), lsn);
-        // Read the object as a stream and stop as soon as it exceeds the
-        // limit, so an oversized object is never buffered whole.
-        let read = async {
-            let mut stream = self.store.reader(&path).await?.into_stream(..).await?;
-            let mut parts = Vec::new();
-            let mut size = 0u64;
-            while let Some(part) = stream.try_next().await? {
-                size = size.saturating_add(part.len() as u64);
-                if size > self.commit_size_limit {
-                    return Ok(None);
-                }
-                parts.push(part);
-            }
-            Ok::<_, opendal::Error>(Some(
-                parts.into_iter().flatten().collect::<opendal::Buffer>(),
-            ))
-        };
-        match read.await {
+        match read_at_most(&self.store, &path, self.commit_size_limit).await {
             Ok(None) => Err(RemoteErr::CommitTooLarge {
                 commit: logref,
                 limit: self.commit_size_limit,
             }),
-            Ok(Some(res)) => {
-                let bytes = res.to_bytes();
+            Ok(Some(bytes)) => {
                 #[cfg(feature = "testutil")]
                 if let Some(check) = self.commit_check {
                     check(&bytes)?;
