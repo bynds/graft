@@ -40,6 +40,10 @@ pub fn record(name: &str, work: &Path) -> Result<Trace> {
     let trace = record_command(&root, &plan, &mut command)?;
     if name != "key-file" {
         check_seen(&trace)?;
+        check_deletions(&trace)?;
+        if name == "rotate" {
+            check_rotated(&trace)?;
+        }
     }
     Ok(trace)
 }
@@ -118,7 +122,7 @@ fn check_seen(trace: &Trace) -> Result {
             Base::Dir(_) => None,
         })
         .collect();
-    let in_store = |path: &Path| path.starts_with("data/store");
+    let in_store = |path: &Path| path.starts_with("data/app/store");
     let is_journal =
         |path: &Path| in_store(path) && path.extension().is_some_and(|end| end == "jnl");
     let mut seen = std::collections::BTreeSet::new();
@@ -149,5 +153,49 @@ fn check_seen(trace: &Trace) -> Result {
     if seen.len() < 4 {
         return Err(format!("the recorder is blind, it only saw {seen:?}").into());
     }
+    Ok(())
+}
+
+/// How soon after a deletion its sync must follow. Other threads do something in
+/// between, too.
+const PROMPTLY: usize = 20;
+
+/// Fails unless the deletion of each journal is synced at once. If an old one came
+/// back and its successor did not, items could come back that the successor
+/// removed. That takes a compaction in between that drops every table of a
+/// keyspace, which no workload does, so no power cut shows it.
+fn check_deletions(trace: &Trace) -> Result {
+    for (index, event) in trace.events.iter().enumerate() {
+        let Event::Unlink { path } = event else {
+            continue;
+        };
+        let Some((folder, name)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if !name.ends_with(".jnl") {
+            continue;
+        }
+        let is_sync = |event: &Event| matches!(event, Event::SyncBegin { target: crate::trace::Target::Dir(path), .. } if path == folder);
+        if !trace.events[index..].iter().take(PROMPTLY).any(is_sync) {
+            return Err(format!("the deletion of {path} was not synced").into());
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless a journal was started and one was deleted.
+fn check_rotated(trace: &Trace) -> Result {
+    let has = |what: &str, wanted: &dyn Fn(&Event) -> bool| {
+        let found = trace.events.iter().any(wanted);
+        found.then_some(()).ok_or(format!("no journal was {what}"))
+    };
+    has(
+        "started",
+        &|event| matches!(event, Event::Create { path, .. } if path.ends_with(".jnl")),
+    )?;
+    has(
+        "deleted",
+        &|event| matches!(event, Event::Unlink { path } if path.ends_with(".jnl")),
+    )?;
     Ok(())
 }

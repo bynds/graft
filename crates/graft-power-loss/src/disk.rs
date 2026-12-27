@@ -49,7 +49,8 @@ pub enum Survival {
     AllBut(usize),
     /// Nothing but one.
     Only(usize),
-    /// As `Random`, but each block of a write survives or not by itself.
+    /// As `Random`, but each block of a write survives or not by itself, as the
+    /// blocks of a file are written in any order.
     Blocks(u64),
 }
 
@@ -246,9 +247,6 @@ enum Unit {
 /// What the harness changes about the disk, apart from its choices.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Rules {
-    /// What is new in a directory of this name is found again once it was
-    /// synced itself, in spite of [`Metadata::Strict`].
-    pub assume_named: Vec<String>,
     /// Syncs of these files or directories do nothing, though they report
     /// success: the test of the harness itself. Matches a part of the path, or
     /// its end if this ends with `$`. The path of a directory ends with `/`.
@@ -435,11 +433,8 @@ impl Disk {
             (Metadata::Strict, Target::Dir(path)) => {
                 let dir = self.paths[path];
                 self.settle_entries(begin, |other| other == dir);
-                self.assume_named(path, Node::Dir(dir), begin);
             }
-            (Metadata::Strict, Target::File(file)) => {
-                self.assume_named(&path, Node::File(*file), begin);
-            }
+            (Metadata::Strict, Target::File(_)) => {}
         }
     }
 
@@ -455,30 +450,6 @@ impl Disk {
                 !done
             });
         }
-    }
-
-    fn assume_named(&mut self, path: &str, synced: Node, begin: usize) {
-        let (parent, _) = split(path);
-        if !self
-            .rules
-            .assume_named
-            .iter()
-            .any(|name| split(parent).1 == name)
-        {
-            return;
-        }
-        let Some(&id) = self.paths.get(parent) else {
-            return;
-        };
-        let dir = &mut self.dirs[id];
-        dir.pending.retain(|pending| {
-            let names_it = matches!(&pending.change.add, Some((_, node)) if *node == synced);
-            let done = names_it && pending.event < begin;
-            if done {
-                pending.change.apply(&mut dir.durable);
-            }
-            !done
-        });
     }
 
     fn units(&self) -> Vec<Unit> {

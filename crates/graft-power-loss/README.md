@@ -12,8 +12,9 @@ target/debug/graft-power-loss selftest           # are broken promises noticed?
 ```
 
 `--exhaustive` takes every crash point of each workload but `rotate`, whose images
-are so large that it takes 600. It runs on Linux and needs no privileges. `CARGO_PROFILE_DEV_OPT_LEVEL=1` makes it
-several times faster and keeps the assertions.
+are so large that it takes 600. The harness runs on Linux and needs no privileges.
+`CARGO_PROFILE_DEV_OPT_LEVEL=1` makes it several times faster and keeps the
+assertions.
 
 ## How it works
 
@@ -44,7 +45,7 @@ began. Everything else is open:
 | `nothing`, `everything` | none of it, or all of it |
 | `random-<seed>` | of each file the first writes, and perhaps the beginning of the next one; of the changes to directories some |
 | `only-<n>`, `all-but-<n>` | one file or one change to a directory, or everything else |
-| `blocks-<seed>` | as `random`, but each 4 KiB block of a write by itself (only with `--blocks`) |
+| `blocks-<seed>` | as `random`, but each 4 KiB block of a write by itself, as the blocks of a file are written in any order |
 
 Changes to directories (new files, renames, unlinks) follow one of two rules, and
 both are tried:
@@ -71,12 +72,13 @@ The bucket loses nothing. Clients other than the one under test have no power cu
   client reads what the store has. The remote log has each change once, in order.
 - The rest of the workload leads to the same volumes and logs as without the cut.
 - The same after a second power cut during the recovery from the first.
+- With `RuntimeBuilder::sync_local_commits`, every acknowledged commit is there.
+  After `Runtime::sync_local`, everything that was acknowledged before it is. The
+  workloads `sync-commits` and `sync-local` use them directly, and `sync-sql`
+  through the pragmas.
 
-`Step::promise` in `src/script.rs` says what each step promises. **To add a
-promise, change it there.** Two places are marked in `script.rs` and
-`workload.rs` for `RuntimeBuilder::sync_local_commits` and
-`Runtime::sync_local`: a `Write` of a script that uses the first is `Durable`, and
-so is a step that calls the second. The checks follow from that.
+`Script::promise` in `src/script.rs` says what each step promises, and the checks
+follow from that. To add a promise, change it there.
 
 ## When it fails
 
@@ -98,29 +100,32 @@ and with `--keep <dir>` it writes the image out, whose store any tool can open.
 
 `--seed` chooses other crash points and other random states.
 
-## Known failures
+## What it found
 
-The harness counts these, but does not fail for them.
+Nothing fails and nothing is assumed beyond the two rules above. These faults were
+found and fixed; `selftest` or a test brings back each of those that a lost sync
+stands for.
 
-- **A torn journal can keep the store from opening.** fjall drops the unfinished
-  end of its journal. But if a write was torn between the two lengths in the header
-  of an item, it takes the end for damage, and the store never opens again, though
-  nothing is lost. The same goes for a block that is missing within one large value
-  (seen with `--blocks` only). `tests/torn_journal.rs` shows both.
-- **Names that nobody syncs.** `lsm-tree` syncs a new blob file, but not the
-  directory `blobs` that names it, and `fjall` does not sync the directory
-  `keyspaces` when it makes a keyspace. With `strict` and nothing else, pages can be
-  lost for good once the journal that held them is deleted, and a cut while a store
-  is created can leave one that opens once and then never again. The harness assumes
-  by default that such a name survives once the new file or directory was synced
-  itself (`ASSUME_NAMED`), which ext4, XFS and Btrfs do in practice. `--posix` drops
-  the assumption. Graft itself syncs `keyspaces` when it opens a store, so for that
-  directory nothing is assumed after the first open.
+- In Graft: the result of a trust commit was reported before it was synced, and
+  the names of the store, its keyspaces and a new key file were not synced.
+- In fjall and lsm-tree, fixed by patches in `vendor/patches`: a journal that was torn
+  within the header of an item (`tests/torn_journal.rs`), or lacked a block within a
+  long value, kept the store from ever opening again; and the directories of blob
+  files and keyspaces, and of deleted journals, were not synced.
+
+One of them no power cut shows, as it takes a compaction at the right moment:
+that the deletion of a journal is synced is checked in the trace itself
+(`check_deletions`).
+
+The harness does not damage data that was synced. That such damage is reported and
+not dropped with the end of the journal is tested in
+`vendor/fjall/src/journal/test.rs`.
 
 ## What this does not show
 
 - **Hardware.** A drive that reports a sync before its cache is safe, or that
   damages data that was synced long ago, breaks promises that no program can keep.
+  The store then refuses to open if it can tell.
 - **Real file systems.** The two rules are a model. No file system is mounted and
   no machine is reset. Errors of a sync, a full disk and bit rot are not simulated.
 - **macOS and iOS.** There `fsync` does not empty the cache of the drive;

@@ -58,6 +58,24 @@ impl Sql {
         self.pragma("graft_pull")
     }
 
+    pub fn sync_local(&mut self) -> Result {
+        self.pragma("graft_sync_local")
+    }
+
+    pub fn sync_commits(&mut self, on: bool) -> Result {
+        let name = "graft_sync_local_commits";
+        let set = if on { "on" } else { "off" };
+        let mut is = String::new();
+        self.connection.pragma(None, name, set, |row| {
+            is = row.get(0)?;
+            Ok(())
+        })?;
+        if is != set {
+            return Err(format!("{name} is {is} after it was set to {set}").into());
+        }
+        Ok(())
+    }
+
     /// The remote log of the database.
     pub fn log(&self) -> Result<LogId> {
         let vid = self.runtime.tag_get(VOLUME)?.ok_or("the tag is missing")?;

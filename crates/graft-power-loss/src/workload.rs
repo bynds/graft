@@ -41,10 +41,10 @@ pub type Result<T = ()> = std::result::Result<T, Error>;
 
 const PAGE_LEN: usize = 4096;
 
-/// Where things are under the root of a run. `data` is there before the store
-/// is, as the directory would be in which an application keeps it.
+/// Where things are under the root of a run. Only `data` is there before the
+/// store is, so two directories are missing when that is opened.
 pub fn store_dir(root: &Path) -> PathBuf {
-    root.join("data/store")
+    root.join("data/app/store")
 }
 
 fn key_file(root: &Path) -> PathBuf {
@@ -84,18 +84,25 @@ pub fn bucket(root: &Path) -> Result<Arc<Remote>> {
     Ok(Arc::new(RemoteConfig::Fs { root }.build()?))
 }
 
-pub fn runtime(remote: Arc<Remote>, storage: Arc<FjallStorage>) -> Result<Runtime> {
+pub fn runtime(
+    remote: Arc<Remote>,
+    storage: Arc<FjallStorage>,
+    sync_commits: bool,
+) -> Result<Runtime> {
     // The same key each time, as a key file would give.
     let key = SecretKeyFile::new(software_key(SigAlg::DEFAULT, 1), "test".into())?;
-    // PLACE FOR `sync_local_commits(true)`, for scripts that ask for it.
     Ok(RuntimeBuilder::new(remote, storage)
         .signer(Arc::new(key))
+        .sync_local_commits(sync_commits)
         .build()?)
 }
 
 pub struct Client {
     root: PathBuf,
     pub plan: Plan,
+    /// See [`Script`].
+    sync_commits: bool,
+    broken: bool,
     pub remote: Arc<Remote>,
     runtime: Option<Runtime>,
     sql: Option<Sql>,
@@ -105,11 +112,18 @@ pub struct Client {
 
 impl Client {
     /// Opens the store with the volumes that `outcomes` tells of.
-    pub fn open(root: &Path, plan: &Plan, volumes: BTreeMap<Name, VolumeId>) -> Result<Self> {
+    pub fn open(
+        root: &Path,
+        script: &Script,
+        plan: &Plan,
+        volumes: BTreeMap<Name, VolumeId>,
+    ) -> Result<Self> {
         let remote = bucket(root)?;
         let mut client = Self {
             root: root.to_path_buf(),
             plan: plan.clone(),
+            sync_commits: script.sync_commits && !script.broken,
+            broken: script.broken,
             remote,
             runtime: None,
             sql: None,
@@ -124,7 +138,7 @@ impl Client {
             runtime.shutdown()?;
         }
         let storage = open_store(&self.root)?;
-        self.runtime = Some(runtime(self.remote.clone(), storage)?);
+        self.runtime = Some(runtime(self.remote.clone(), storage, self.sync_commits)?);
         Ok(())
     }
 
@@ -224,9 +238,12 @@ impl Client {
                     SecretKeyFile::new(key, "file".into())?.create(&path)?;
                 }
             }
-            Step::FalseBarrier => {}
+            Step::SyncLocal | Step::SqlSyncCommits { .. } | Step::SqlSyncLocal if self.broken => {}
+            Step::SyncLocal => self.runtime().sync_local()?,
             Step::SqlInsert { row } => self.sql()?.insert(*row)?,
             Step::SqlPush => self.sql()?.push()?,
+            Step::SqlSyncCommits { on } => self.sql()?.sync_commits(*on)?,
+            Step::SqlSyncLocal => self.sql()?.sync_local()?,
         }
         Ok(outcome)
     }
@@ -344,7 +361,7 @@ pub fn prepare(root: &Path, script: &Script, plan: &Plan) -> Result {
     if script.before.is_empty() && script.journal_filler == 0 {
         return Ok(());
     }
-    let mut client = Client::open(root, plan, BTreeMap::new())?;
+    let mut client = Client::open(root, script, plan, BTreeMap::new())?;
     for step in &script.before {
         client.run(step)?;
     }
@@ -420,7 +437,7 @@ pub fn run(root: &Path, script: &Script, plan: &Plan) -> Result {
         .append(true)
         .create(true)
         .open(root.join(MARKS))?;
-    let mut client = Client::open(root, plan, known_volumes(plan))?;
+    let mut client = Client::open(root, script, plan, known_volumes(plan))?;
     for (index, step) in script.steps.iter().enumerate() {
         mark(&mut marks, &Mark::Begin { step: index })?;
         let outcome = client.run(step)?;
@@ -467,7 +484,7 @@ pub struct Reader {
 impl Reader {
     pub fn new(remote: &Arc<Remote>, log: &LogId) -> Result<Self> {
         let storage = Arc::new(FjallStorage::open_temporary()?);
-        let runtime = runtime(remote.clone(), storage)?;
+        let runtime = runtime(remote.clone(), storage, false)?;
         let vid = runtime.volume_open(None, None, Some(log.clone()))?.vid;
         runtime.volume_pull(vid.clone())?;
         Ok(Self { runtime, vid, log: log.clone() })

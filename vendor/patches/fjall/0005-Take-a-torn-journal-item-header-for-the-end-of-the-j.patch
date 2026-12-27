@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 01:41:19 -0800
+Subject: [PATCH] Take a torn journal item header for the end of the journal
+
+An item whose two lengths contradict each other is reported as InvalidData,
+where the release had a debug assertion. The reader passed that on as an I/O
+error, so a last write that a power loss tore between the two lengths kept the
+database from being opened, for good. Every other place in which an item can
+be torn already ends the journal at the batch before it. This one does now.
+
+diff --git a/src/journal/reader.rs b/src/journal/reader.rs
+index e1cb6eb3bd8fc2c955cb61dd4795303d3776dc44..c8b769d939ecd12e35cad2e30b75fbfb0e509bd4 100644
+--- a/src/journal/reader.rs
++++ b/src/journal/reader.rs
+@@ -62,7 +62,11 @@ impl Iterator for JournalReader {
+             Err(e) => {
+                 if let crate::Error::Io(e) = e {
+                     match e.kind() {
+-                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => {
++                        // `InvalidData` is an item that contradicts itself, as
++                        // one whose header was not written whole does.
++                        std::io::ErrorKind::UnexpectedEof
++                        | std::io::ErrorKind::InvalidData
++                        | std::io::ErrorKind::Other => {
+                             fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
+                             None
+                         }
+diff --git a/src/journal/test.rs b/src/journal/test.rs
+index 3d51e4dcb8d9148bdde209540c5941476f79ba39..fed0a809e7b072cd4c938bc187f5b5a4427a227d 100644
+--- a/src/journal/test.rs
++++ b/src/journal/test.rs
+@@ -486,3 +486,57 @@ fn journal_truncation_repeating_item_marker() -> crate::Result<()> {
+ 
+     Ok(())
+ }
++
++/// A power loss can end the last write at any byte. What follows is the zeroes
++/// that the journal was preallocated with.
++#[test]
++#[expect(clippy::unwrap_used, clippy::redundant_clone)]
++fn journal_truncation_torn_at_every_byte() -> crate::Result<()> {
++    let dir1 = tempdir()?;
++    let db = crate::Database::builder(&dir1).open()?;
++    let keyspace = db.keyspace("default", Default::default)?;
++
++    let dir2 = tempdir()?;
++    let path = dir2.path().join("0.jnl");
++
++    let whole = [BatchItem::new(
++        keyspace.clone(),
++        *b"abc",
++        *b"def",
++        ValueType::Value,
++    )];
++    // Both bytes of its length are not zero, so that it can be torn.
++    let torn = [
++        BatchItem::new(keyspace.clone(), *b"xyz", [7; 1_000], ValueType::Value),
++        BatchItem::new(keyspace.clone(), *b"yxc", *b"ghj", ValueType::Value),
++    ];
++
++    let (start, end) = {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        writer.write_batch(whole.iter(), whole.len(), 0)?;
++        let start = writer.pos()? as usize;
++        writer.write_batch(torn.iter(), torn.len(), 1)?;
++        (start, writer.pos()? as usize)
++    };
++    let bytes = std::fs::read(&path)?;
++
++    for len in start..=end {
++        let path = dir2.path().join("torn.jnl");
++        std::fs::write(&path, &bytes[..len])?;
++        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
++        file.set_len(end as u64 + 10_000)?;
++        drop(file);
++
++        let batches = JournalBatchReader::new(JournalReader::new(&path)?)
++            .collect::<crate::Result<Vec<_>>>()?;
++        assert_eq!(whole.to_vec(), batches.first().unwrap().items);
++        // The other one is there as a whole or not at all.
++        assert_eq!(1 + usize::from(len == end), batches.len(), "{len}");
++        if len < end {
++            assert_eq!(start as u64, path.metadata()?.len(), "{len}");
++        }
++    }
++
++    Ok(())
++}

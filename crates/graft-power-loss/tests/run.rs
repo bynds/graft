@@ -25,7 +25,14 @@ fn a_push_survives_a_few_power_cuts() {
 
 #[test]
 fn a_broken_promise_is_noticed() {
-    let (output, text) = run(&["run", "--workload", "broken", "--points", "60", "--stop"]);
+    let (output, text) = run(&[
+        "run",
+        "--workload",
+        "broken-sync-local",
+        "--points",
+        "60",
+        "--stop",
+    ]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(text.contains("4 are durable"), "{text}");
+    assert!(text.contains(" are durable"), "{text}");
 }

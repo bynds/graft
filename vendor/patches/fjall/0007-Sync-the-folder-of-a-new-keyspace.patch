@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 02:41:34 -0800
+Subject: [PATCH] Sync the folder of a new keyspace
+
+A new keyspace was synced, and then its name and options in the meta keyspace,
+but not the folder that names its directory. A power loss could take that name
+and keep the options. The next open made the keyspace again under a new id,
+and the ids that were lost went to other keyspaces, which got what was left of
+the old options. One without key-value separation could then be opened as one
+with it, which failed at every open after the first. Of a keyspace that was in
+use, everything was lost without an error.
+
+diff --git a/src/keyspace/mod.rs b/src/keyspace/mod.rs
+index ab66dbdcfaf628d8be80c17783819b7464cdb5a1..1629261f084ec9779a5e1c1fff2dab2278dcf419 100644
+--- a/src/keyspace/mod.rs
++++ b/src/keyspace/mod.rs
+@@ -11,7 +11,7 @@ mod write_delay;
+ mod test;
+ 
+ use crate::{
+-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
++    file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
+     flush::Task as FlushTask,
+     ingestion::Ingestion,
+     locked_file::LockedFileGuard,
+@@ -354,6 +354,13 @@ impl Keyspace {
+         let base_config = apply_to_base_config(base_config, &config);
+         let tree = base_config.open()?;
+ 
++        // IMPORTANT: fsync folder on Unix
++        //
++        // The keyspace gets its name and options in the meta keyspace next. If
++        // those were durable and the folder was not, the id would be given to
++        // another keyspace later, which would get what is left of the options.
++        fsync_directory(&db.config.path.join(KEYSPACES_FOLDER))?;
++
+         Ok(Self(Arc::new(KeyspaceInner {
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),

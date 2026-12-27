@@ -7,17 +7,12 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     check,
     disk::{Metadata, Rules},
-    explore::{Cut, Report, Settings, explore, known_reasons, replay},
+    explore::{Cut, Report, Settings, explore, replay},
     record::record,
     script::{Plan, SCRIPTS, script},
     trace::Trace,
     workload::{self, Result},
 };
-
-/// Directories of which the vendored crates sync a new entry, but not the
-/// directory itself. POSIX lets the entry vanish then; the usual file systems
-/// do not.
-const ASSUME_NAMED: [&str; 2] = ["blobs", "keyspaces"];
 
 #[derive(Parser)]
 #[command(about = "Simulates power cuts of the native local store")]
@@ -77,16 +72,9 @@ struct Options {
     /// Only `strict` or only `ordered` metadata.
     #[arg(long, value_parser = parse_metadata)]
     metadata: Option<Metadata>,
-    /// Also lose single blocks of a write.
-    #[arg(long)]
-    blocks: bool,
     /// Random states for each crash point, instead of what the mode has.
     #[arg(long)]
     randoms: Option<u64>,
-    /// With strict metadata, do not assume anything beyond POSIX. Fails: see
-    /// the README.
-    #[arg(long)]
-    posix: bool,
     /// Make syncs of paths that contain this do nothing.
     #[arg(long)]
     ignore_syncs: Vec<String>,
@@ -124,20 +112,11 @@ impl Options {
             seed: self.seed,
             points: self.points.or((!exhaustive).then_some(60)),
             randoms: self.randoms.unwrap_or(if exhaustive { 2 } else { 1 }),
-            once_open: false,
             recoveries: if exhaustive { 12 } else { 2 },
             recovery_points: if exhaustive { 100 } else { 10 },
             jobs: self.jobs,
             metadata: self.metadata.map_or(all, |only| vec![only]),
-            blocks: self.blocks,
-            rules: Rules {
-                assume_named: if self.posix {
-                    vec![]
-                } else {
-                    ASSUME_NAMED.map(String::from).into()
-                },
-                ignore_syncs: self.ignore_syncs.clone(),
-            },
+            rules: Rules { ignore_syncs: self.ignore_syncs.clone() },
             stop: self.stop,
             work,
             out: self.out.clone(),
@@ -200,11 +179,7 @@ fn run(only: &[String], settings: &Settings) -> Result<bool> {
         };
         let settings = if name == "rotate" { &sampled } else { settings };
         let recorded = start.elapsed();
-        let mut report = explore(&trace, settings)?;
-        if settings.metadata.contains(&Metadata::Strict) && !settings.rules.assume_named.is_empty()
-        {
-            report.add(explore(&trace, &once_open(settings))?);
-        }
+        let report = explore(&trace, settings)?;
         print_report(name, &trace, &report);
         println!(
             "  recorded in {:.1} s, explored in {:.1} s",
@@ -214,14 +189,9 @@ fn run(only: &[String], settings: &Settings) -> Result<bool> {
         total.add(report);
     }
     println!(
-        "total: {} crash points, {} disk states, {} checks, {} failed, {} failed for known reasons",
-        total.points, total.states, total.checked, total.failed, total.known
+        "total: {} crash points, {} disk states, {} checks, {} failed",
+        total.points, total.states, total.checked, total.failed
     );
-    if total.known > 0 {
-        for reason in known_reasons() {
-            println!("known: {reason}");
-        }
-    }
     Ok(total.failed == 0)
 }
 
@@ -230,38 +200,35 @@ struct Fault {
     name: &'static str,
     workload: &'static str,
     ignored: &'static str,
-    /// Look only at points after the store was opened, and assume nothing of
-    /// the directory of the keyspaces.
-    once_open: bool,
 }
 
-const FAULTS: [Fault; 14] = {
+const FAULTS: [Fault; 21] = {
     const fn fault(name: &'static str, workload: &'static str, ignored: &'static str) -> Fault {
-        Fault {
-            name,
-            workload,
-            ignored,
-            once_open: false,
-        }
-    }
-    const fn named(name: &'static str, workload: &'static str, ignored: &'static str) -> Fault {
-        Fault { name, workload, ignored, once_open: true }
+        Fault { name, workload, ignored }
     }
     [
-        fault("a barrier that does nothing", "broken", ""),
+        // The calls are not made, but the promises of the workload stay.
+        fault("the option, ignored", "broken-sync-commits", ""),
+        fault("a barrier that does nothing", "broken-sync-local", ""),
+        fault("both pragmas, ignored", "broken-sync-sql", ""),
         // As if every `commit_synced` was a `commit`.
         fault("journal syncs, in pushes", "push", ".jnl"),
         fault("journal syncs, in pins", "fetch", ".jnl"),
         fault("journal syncs, in trust commits", "signed", ".jnl"),
         fault("journal syncs, through SQLite", "sql", ".jnl"),
         fault("journal syncs, before a rotation", "rotate", ".jnl"),
+        fault("journal syncs, in synced commits", "sync-commits", ".jnl"),
+        fault("journal syncs, in barriers", "sync-local", ".jnl"),
+        fault("journal syncs, in both through SQLite", "sync-sql", ".jnl"),
         fault("tables", "flush", "/tables/"),
         fault("blob files", "flush", "/blobs/"),
+        fault("the names of blob files", "flush", "/blobs/$"),
         fault("version files", "flush", "/v"),
         fault("the pointer to the version", "flush", "/.tmp"),
-        named("the name of the store", "push", "data/$"),
-        named("the names of the keyspaces", "push", "store/keyspaces/$"),
-        fault("the names in the store", "rotate", "data/store/$"),
+        fault("the name of the store", "push", "data/app/$"),
+        fault("the name of the directory above it", "push", "data/$"),
+        fault("the names of the keyspaces", "push", "store/keyspaces/$"),
+        fault("the names in the store", "rotate", "data/app/store/$"),
         fault("the name of a key file", "key-file", "data/$"),
     ]
 };
@@ -269,11 +236,7 @@ const FAULTS: [Fault; 14] = {
 fn selftest(settings: &Settings) -> Result<bool> {
     let mut missed = 0;
     for fault in FAULTS {
-        let mut settings = if fault.once_open {
-            once_open(settings)
-        } else {
-            settings.clone()
-        };
+        let mut settings = settings.clone();
         settings.stop = true;
         settings.points = settings.points.map(|points| points.max(100));
         if !fault.ignored.is_empty() {
@@ -302,44 +265,17 @@ fn selftest(settings: &Settings) -> Result<bool> {
         FAULTS.len() - missed,
         FAULTS.len()
     );
-    // What `ASSUME_NAMED` hides. If nothing fails here, it hides nothing.
-    let mut settings = settings.clone();
-    settings.rules.assume_named.clear();
-    settings.stop = true;
-    let trace = record("flush", &settings.work)?;
-    let still_there = explore(&trace, &settings)?.failed > 0;
-    if still_there {
-        println!("known: if a name is lost that nobody synced, so is the store (flush)");
-    } else {
-        println!("MISSED: nothing fails without ASSUME_NAMED, so remove it");
-    }
-    Ok(missed == 0 && still_there)
-}
-
-/// Once the store was opened, Graft itself has synced the directory of the
-/// keyspaces, so nothing has to be assumed of it.
-fn once_open(settings: &Settings) -> Settings {
-    let mut settings = settings.clone();
-    settings.once_open = true;
-    settings.metadata = vec![Metadata::Strict];
-    settings.recoveries = 0;
-    settings.points = settings.points.map(|points| points / 2);
-    settings
-        .rules
-        .assume_named
-        .retain(|name| name != "keyspaces");
-    settings
+    Ok(missed == 0)
 }
 
 fn print_report(name: &str, trace: &Trace, report: &Report) {
     println!(
-        "{name}: {} events, {} crash points, {} disk states, {} checks, {} failed, {} known",
+        "{name}: {} events, {} crash points, {} disk states, {} checks, {} failed",
         trace.events.len(),
         report.points,
         report.states,
         report.checked,
-        report.failed,
-        report.known
+        report.failed
     );
     for failure in &report.failures {
         println!("  FAILED at {}", failure.cut);

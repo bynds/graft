@@ -93,6 +93,28 @@ fn a_store_can_be_created_below_missing_directories() {
     assert_eq!(read(&runtime(&path, true), &vid), Page::test_filled(7));
 }
 
+/// A relative path has other parents than the ones it names.
+#[cfg(unix)]
+#[test]
+fn a_store_can_be_created_at_a_relative_path() {
+    let dir = tempdir().unwrap();
+    let current = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let to_root: std::path::PathBuf = current.components().skip(1).map(|_| "..").collect();
+    let absolute = dir.path().canonicalize().unwrap();
+    let path = to_root.join(absolute.strip_prefix("/").unwrap());
+    for path in [path.join("store"), path.join("one/two/store")] {
+        assert!(path.is_relative());
+        let vid = {
+            let runtime = runtime(&path, true);
+            let vid = runtime.volume_open(None, None, None).unwrap().vid;
+            commit(&runtime, &vid, 7).unwrap();
+            vid
+        };
+        assert_eq!(read(&runtime(&path, true), &vid), Page::test_filled(7));
+    }
+    assert!(absolute.join("one/two/store").is_dir());
+}
+
 #[cfg(target_os = "linux")]
 mod failure {
     use super::*;

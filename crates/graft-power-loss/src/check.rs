@@ -88,6 +88,15 @@ fn context<T, E: std::fmt::Display>(what: &str, result: std::result::Result<T, E
 }
 
 impl Checker {
+    fn client(&self) -> Result<Client> {
+        Client::open(
+            &self.root,
+            &self.script,
+            &self.case.plan,
+            self.volumes.clone(),
+        )
+    }
+
     fn new(root: &Path, case: Case, script: Script) -> Self {
         let (mut begun, mut acknowledged) = (0, 0);
         let mut volumes = known_volumes(&case.plan);
@@ -123,9 +132,9 @@ impl Checker {
                 _ => Ok(()),
             };
         }
-        let open = Client::open(&self.root, &self.case.plan, self.volumes.clone());
+        let open = self.client();
         let client = context("the store does not open", open)?;
-        if self.case.plan.script == "sql" {
+        if self.script.is_sql() {
             return self.run_sql(client);
         }
         let seen = self.look(&client)?;
@@ -133,7 +142,7 @@ impl Checker {
         self.check_pins(&client)?;
         self.audit(&client, &seen)?;
         client.close()?;
-        let open = Client::open(&self.root, &self.case.plan, self.volumes.clone());
+        let open = self.client();
         let mut client = context("the store does not open a second time", open)?;
         if self.look(&client)? != seen {
             return Err("the store changed when it was opened again".into());
@@ -447,7 +456,7 @@ impl Checker {
         }
         let log = sql.log()?;
         let storage = Arc::new(FjallStorage::open_temporary()?);
-        let mut reader = Sql::open(workload::runtime(remote, storage)?, "reader")?;
+        let mut reader = Sql::open(workload::runtime(remote, storage, false)?, "reader")?;
         context("clone", reader.clone_log(&log))?;
         context("pull of another client", reader.pull())?;
         let rows = context("another client", reader.rows())?;

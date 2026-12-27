@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::writer::Writer;
-use crate::Keyspace;
+use crate::{file::fsync_directory, Keyspace};
 use lsm_tree::{AbstractTree, SeqNo};
 use std::{path::PathBuf, sync::MutexGuard};
 
@@ -160,6 +160,14 @@ impl JournalManager {
                     item.path.display(),
                 );
             })?;
+
+            // IMPORTANT: fsync folder on Unix
+            //
+            // Journals have to go from oldest to newest. If one came back whose
+            // successor is gone, it could bring back what that one removed.
+            if let Some(folder) = item.path.parent() {
+                fsync_directory(folder)?;
+            }
 
             self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);
             self.items.remove(0);

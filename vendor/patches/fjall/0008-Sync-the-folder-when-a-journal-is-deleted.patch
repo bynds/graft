@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 02:41:36 -0800
+Subject: [PATCH] Sync the folder when a journal is deleted
+
+Deleted journals can come back after a power loss, in any combination. What
+an older one inserted and a newer one removed is skipped, as it was flushed,
+but only as long as a table still knows how far that went. If compaction has
+dropped all of it, an old journal without its successor would bring removed
+items back.
+
+diff --git a/src/journal/manager.rs b/src/journal/manager.rs
+index 3fad1b533ccca7f9148448312e57e292c74b7c97..01f6dc51346208f36c4b2ff7a69d08cd224c4aed 100644
+--- a/src/journal/manager.rs
++++ b/src/journal/manager.rs
+@@ -3,7 +3,7 @@
+ // (found in the LICENSE-* files in the repository)
+ 
+ use super::writer::Writer;
+-use crate::Keyspace;
++use crate::{file::fsync_directory, Keyspace};
+ use lsm_tree::{AbstractTree, SeqNo};
+ use std::{path::PathBuf, sync::MutexGuard};
+ 
+@@ -161,6 +161,14 @@ impl JournalManager {
+                 );
+             })?;
+ 
++            // IMPORTANT: fsync folder on Unix
++            //
++            // Journals have to go from oldest to newest. If one came back whose
++            // successor is gone, it could bring back what that one removed.
++            if let Some(folder) = item.path.parent() {
++                fsync_directory(folder)?;
++            }
++
+             self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);
+             self.items.remove(0);
+         }

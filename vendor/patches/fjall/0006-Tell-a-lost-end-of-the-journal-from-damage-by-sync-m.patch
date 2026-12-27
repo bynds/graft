@@ -1,0 +1,1072 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 02:41:32 -0800
+Subject: [PATCH] Tell a lost end of the journal from damage by sync markers
+
+After a power loss the end of the journal that was not synced can be on disk
+in part, and out of order: a file's blocks are written in any order. If a
+block was missing within one long value, the batch had its end marker and a
+wrong checksum. That was reported as damage, and the database could never be
+opened again, though nothing that was synced was lost. If a block was missing
+elsewhere, the rest was dropped without a word, even if it had been synced.
+
+A sync marker is now written after each sync of the journal. It is a batch
+without items, which the release reads and skips, with its own position as
+seqno. What follows the last valid batch is dropped if no marker comes after
+it, and an error (DamagedAfterSync) if one does. A sealed journal is synced
+before the next one is started, so a batch in a later journal counts as well.
+
+No sync marker is written after a write or a sync that failed. In journals of
+older versions, without markers, a batch with a wrong checksum stays an error.
+
+diff --git a/src/db.rs b/src/db.rs
+index 641e4f33c6209158a97a0bab3390bdc4cfad538e..74a5c4297219ad3e43867bdd3d36a7d7fe58090d 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -8,7 +8,11 @@ use crate::{
+     db_config::Config,
+     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
+     flush::manager::FlushManager,
+-    journal::{manager::JournalManager, writer::PersistMode, Journal},
++    journal::{
++        manager::JournalManager,
++        writer::{sync_marker, PersistMode},
++        Journal,
++    },
+     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
+     locked_file::LockedFileGuard,
+     meta_keyspace::MetaKeyspace,
+@@ -76,10 +80,17 @@ fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
+     };
+ 
+     // A journal may be preallocated: zeroes up to its size. Entries start
+-    // with a non-zero tag.
++    // with a non-zero tag. A new journal has a sync marker, which can be torn.
++    let marker = sync_marker(0).map_err(std::io::Error::other)?;
+     let mut start = Vec::new();
+     file.take(4_096).read_to_end(&mut start)?;
+-    if start.iter().any(|&byte| byte != 0) {
++    let is_unused = start.iter().enumerate().all(|(position, &byte)| {
++        byte == 0
++            || marker
++                .get(position)
++                .is_some_and(|&expected| byte == expected)
++    });
++    if !is_unused {
+         return Ok(());
+     }
+ 
+@@ -704,6 +715,7 @@ impl Database {
+                 .into_iter()
+                 .map(|(_, x)| x)
+                 .collect::<Vec<_>>(),
++            &db.supervisor.journal.path()?,
+         )?;
+ 
+         {
+@@ -726,11 +738,11 @@ impl Database {
+             if !journal_recovery.was_active_created {
+                 log::trace!("Replaying active journal");
+ 
+-                let reader = db.supervisor.journal.get_reader()?;
++                let mut reader = db.supervisor.journal.get_reader()?;
+ 
+                 let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
+ 
+-                for batch in reader {
++                for batch in reader.by_ref() {
+                     let batch = batch?;
+ 
+                     for item in batch.items {
+@@ -789,6 +801,12 @@ impl Database {
+                     }
+                 }
+ 
++                // What was read is synced, by whoever wrote it or above.
++                db.supervisor
++                    .journal
++                    .get_writer()?
++                    .resume(reader.ends_with_marker())?;
++
+                 for keyspace in keyspaces.values() {
+                     let size = keyspace.tree.active_memtable().size();
+ 
+diff --git a/src/journal/batch_reader.rs b/src/journal/batch_reader.rs
+index 4b858d8f4e3ac87c7421e5fe9d38bfe6340dd3e8..0a78058c7e3835edb7f2da68e676ba9666cca640 100644
+--- a/src/journal/batch_reader.rs
++++ b/src/journal/batch_reader.rs
+@@ -2,10 +2,18 @@
+ // This source code is licensed under both the Apache 2.0 and MIT License
+ // (found in the LICENSE-* files in the repository)
+ 
+-use super::reader::JournalReader;
++use super::{
++    reader::JournalReader,
++    writer::{sync_marker, SYNC_MARKER_LEN},
++};
+ use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
+ use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
+-use std::{fs::OpenOptions, hash::Hasher};
++use std::{
++    fs::{File, OpenOptions},
++    hash::Hasher,
++    io::{Read, Seek, SeekFrom},
++    path::{Path, PathBuf},
++};
+ 
+ #[derive(Debug)]
+ pub struct ReadBatchItem {
+@@ -29,9 +37,73 @@ pub struct JournalBatchReader {
+     cleared_keyspaces: Vec<InternalKeyspaceId>,
+     is_in_batch: bool,
+     batch_counter: u32,
++    batch_items: u32,
+     batch_seqno: SeqNo,
+     last_valid_pos: u64,
+     checksum_builder: xxhash_rust::xxh3::Xxh3,
++
++    /// Whether the journal has sync markers. Those of older versions have none.
++    has_markers: bool,
++    /// The end of the last marker.
++    marked_to: Option<u64>,
++    /// The journals after this one.
++    later_journals: Vec<PathBuf>,
++    is_done: bool,
++}
++
++/// What a journal has after its last valid batch.
++#[derive(Debug, Eq, PartialEq)]
++enum Tail {
++    /// Nothing, or the zeroes it was preallocated with.
++    Empty,
++    /// Something, and no sign that it was synced.
++    NotSynced,
++    /// Something that was synced: a sync marker follows.
++    Synced,
++}
++
++impl Tail {
++    fn read(path: &Path, from: u64) -> crate::Result<Self> {
++        // The end of a chunk is kept, as a marker can lie across two.
++        const CHUNK: usize = 64 * 1_024;
++        const KEEP: usize = SYNC_MARKER_LEN - 1;
++
++        let mut file = File::open(path)?;
++        file.seek(SeekFrom::Start(from))?;
++
++        let pattern = sync_marker(0)?;
++        // Without the position, which is in between
++        let (start, end) = (&pattern[..5], &pattern[13..]);
++
++        // Comparing with these is fast. A new journal is 64 MiB of them, and no
++        // marker ends in them.
++        let zeroes = vec![0; CHUNK];
++
++        let mut tail = Self::Empty;
++        let mut position = from;
++        let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + KEEP);
++        loop {
++            let kept = buf.len();
++            if file.by_ref().take(CHUNK as u64).read_to_end(&mut buf)? == 0 {
++                return Ok(tail);
++            }
++            if buf[kept..] != zeroes[..buf.len() - kept] {
++                tail = Self::NotSynced;
++                for (at, window) in buf.windows(SYNC_MARKER_LEN).enumerate() {
++                    if window[0] == start[0]
++                        && window.starts_with(start)
++                        && window.ends_with(end)
++                        && window[5..13] == (position + at as u64).to_le_bytes()
++                    {
++                        return Ok(Self::Synced);
++                    }
++                }
++            }
++            let done = buf.len().saturating_sub(KEEP);
++            position += done as u64;
++            buf.drain(..done);
++        }
++    }
+ }
+ 
+ impl JournalBatchReader {
+@@ -45,9 +117,26 @@ impl JournalBatchReader {
+             batch_seqno: 0,
+             last_valid_pos: 0,
+             batch_counter: 0,
++            batch_items: 0,
++            has_markers: false,
++            marked_to: None,
++            later_journals: Vec::new(),
++            is_done: false,
+         }
+     }
+ 
++    /// Names the journals that were started after this one, and so only once
++    /// this one was synced.
++    pub fn followed_by(mut self, later_journals: Vec<PathBuf>) -> Self {
++        self.later_journals = later_journals;
++        self
++    }
++
++    /// Whether a sync marker is the last thing in the journal.
++    pub fn ends_with_marker(&self) -> bool {
++        self.marked_to == Some(self.last_valid_pos)
++    }
++
+     // TODO: reallocate space
+     fn truncate_to(&self, last_valid_pos: u64) -> crate::Result<()> {
+         log::trace!("Truncating journal to {last_valid_pos}");
+@@ -61,16 +150,77 @@ impl JournalBatchReader {
+         Ok(())
+     }
+ 
+-    fn on_close(&self) -> crate::Result<()> {
+-        if self.is_in_batch {
+-            log::debug!("Invalid batch: missing terminator, but last batch, so probably incomplete, discarding to keep atomicity");
++    /// Decides what becomes of the bytes after the last valid batch, which are
++    /// either the unused rest of the file or damaged. `error` is what is wrong
++    /// with them if they look like a whole batch.
++    ///
++    /// They can be what a power loss left of batches that were not synced. That
++    /// may be the beginning of a batch, or later batches without an earlier one,
++    /// as the blocks of a file reach the disk in any order. Nobody was told that
++    /// those are durable, so they are dropped, all of them: what is kept has to
++    /// be a prefix of what was written.
++    ///
++    /// If any of them was synced, that is not it, and dropping them would hide
++    /// the loss. So this is an error then, and the file is left as it is. That
++    /// they were synced shows by
++    ///
++    /// - a sync marker after the damage, or
++    /// - a batch in a later journal, as a journal is synced before the next one
++    ///   is started.
++    ///
++    /// Damage in what was synced last, by which the marker behind it is lost as
++    /// well, cannot be told from a power loss.
++    fn finish(&mut self, error: Option<JournalRecoveryError>) -> crate::Result<()> {
++        self.is_done = true;
++
++        let path = &self.reader.path;
++        match Tail::read(path, self.last_valid_pos)? {
++            Tail::Empty => {}
++            Tail::Synced => {
++                log::error!("Journal {} is damaged after a sync", path.display());
++                return Err(crate::Error::JournalRecovery(
++                    JournalRecoveryError::DamagedAfterSync,
++                ));
++            }
++            Tail::NotSynced => {
++                // An older version wrote no markers, so that there is none proves
++                // nothing. A torn batch is still dropped, but one that is whole
++                // and has the wrong content is an error, as it was there.
++                if let Some(error) = error.filter(|_| !self.has_markers) {
++                    return Err(crate::Error::JournalRecovery(error));
++                }
++                for later in &self.later_journals {
++                    if Self::has_batches(later)? {
++                        log::error!("Sealed journal {} is damaged", path.display());
++                        return Err(crate::Error::JournalRecovery(
++                            JournalRecoveryError::DamagedAfterSync,
++                        ));
++                    }
++                }
++                log::warn!(
++                    "Dropping the end of journal {} from {}, which was not synced",
++                    path.display(),
++                    self.last_valid_pos,
++                );
++            }
++        }
+ 
+-            // Discard batch
++        if path.metadata()?.len() > self.last_valid_pos {
+             self.truncate_to(self.last_valid_pos)?;
+         }
+-
+         Ok(())
+     }
++
++    /// Whether a journal begins with a batch that has items. Changes nothing.
++    fn has_batches(path: &Path) -> crate::Result<bool> {
++        for entry in JournalReader::new(path)? {
++            match entry? {
++                Entry::Item { .. } | Entry::Clear { .. } => return Ok(true),
++                Entry::Start { .. } | Entry::End(_) => {}
++            }
++        }
++        Ok(false)
++    }
+ }
+ 
+ impl Iterator for JournalBatchReader {
+@@ -78,11 +228,13 @@ impl Iterator for JournalBatchReader {
+ 
+     #[expect(clippy::too_many_lines)]
+     fn next(&mut self) -> Option<Self::Item> {
+-        use crate::Error::JournalRecovery;
++        if self.is_done {
++            return None;
++        }
+ 
+         loop {
+             let Some(item) = self.reader.next() else {
+-                fail_iter!(self.on_close());
++                fail_iter!(self.finish(None));
+                 return None;
+             };
+             let item = fail_iter!(item);
+@@ -95,28 +247,28 @@ impl Iterator for JournalBatchReader {
+                         log::debug!("Invalid batch: found batch start inside batch");
+ 
+                         // Discard batch
+-                        fail_iter!(self.truncate_to(self.last_valid_pos));
++                        fail_iter!(self.finish(None));
+ 
+                         return None;
+                     }
+ 
+                     self.is_in_batch = true;
+                     self.batch_counter = item_count;
++                    self.batch_items = item_count;
+                     self.batch_seqno = seqno;
+                 }
+                 Entry::End(expected_checksum) => {
+                     if self.batch_counter > 0 {
+                         log::error!("Invalid batch: insufficient length");
+-                        return Some(Err(JournalRecovery(
+-                            JournalRecoveryError::InsufficientLength,
+-                        )));
++                        fail_iter!(self.finish(Some(JournalRecoveryError::InsufficientLength)));
++                        return None;
+                     }
+ 
+                     if !self.is_in_batch {
+                         log::error!("Invalid batch: found end marker without start marker");
+ 
+                         // Discard batch
+-                        fail_iter!(self.truncate_to(self.last_valid_pos));
++                        fail_iter!(self.finish(None));
+ 
+                         return None;
+                     }
+@@ -126,15 +278,24 @@ impl Iterator for JournalBatchReader {
+ 
+                     if got_checksum != expected_checksum {
+                         log::error!("Invalid batch: checksum check failed, expected: {expected_checksum}, got: {got_checksum}");
+-                        return Some(Err(JournalRecovery(JournalRecoveryError::ChecksumMismatch)));
++                        fail_iter!(self.finish(Some(JournalRecoveryError::ChecksumMismatch)));
++                        return None;
+                     }
+ 
++                    let start = self.last_valid_pos;
++
+                     // Reset all variables
+                     self.is_in_batch = false;
+                     self.batch_counter = 0;
+ 
+                     self.last_valid_pos = journal_file_pos;
+ 
++                    if self.batch_items == 0 && self.batch_seqno == start {
++                        self.has_markers = true;
++                        self.marked_to = Some(journal_file_pos);
++                        continue;
++                    }
++
+                     let items = std::mem::take(&mut self.items);
+                     let cleared_keyspaces = std::mem::take(&mut self.cleared_keyspaces);
+                     return Some(Ok(Batch {
+@@ -166,14 +327,15 @@ impl Iterator for JournalBatchReader {
+                         log::debug!("Invalid batch: found end marker without start marker");
+ 
+                         // Discard batch
+-                        fail_iter!(self.truncate_to(self.last_valid_pos));
++                        fail_iter!(self.finish(None));
+ 
+                         return None;
+                     }
+ 
+                     if self.batch_counter == 0 {
+                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
+-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
++                        fail_iter!(self.finish(Some(JournalRecoveryError::TooManyItems)));
++                        return None;
+                     }
+ 
+                     self.batch_counter -= 1;
+@@ -196,14 +358,15 @@ impl Iterator for JournalBatchReader {
+                         log::debug!("Invalid batch: found clear marker without start marker");
+ 
+                         // Discard batch
+-                        fail_iter!(self.truncate_to(self.last_valid_pos));
++                        fail_iter!(self.finish(None));
+ 
+                         return None;
+                     }
+ 
+                     if self.batch_counter == 0 {
+                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
+-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
++                        fail_iter!(self.finish(Some(JournalRecoveryError::TooManyItems)));
++                        return None;
+                     }
+ 
+                     self.batch_counter -= 1;
+diff --git a/src/journal/error.rs b/src/journal/error.rs
+index 4cd56c5a2dd9329a3112bff4d215720be5df7a68..f11cdb46a88ca6047f47cf5eff09bb38f6342ebc 100644
+--- a/src/journal/error.rs
++++ b/src/journal/error.rs
+@@ -39,6 +39,10 @@ pub enum RecoveryError {
+     /// The checksum value does not match the expected value
+     ChecksumMismatch,
+ 
++    /// A journal is damaged before a point up to which it was synced, so this is
++    /// not what a power loss leaves behind, and what is lost was durable
++    DamagedAfterSync,
++
+     /// An unparseable journal file name was encountered
+     InvalidFileName,
+ }
+diff --git a/src/journal/reader.rs b/src/journal/reader.rs
+index c8b769d939ecd12e35cad2e30b75fbfb0e509bd4..2b40016d4880c2fa442a5fb72d6c3e7a7db5d5c8 100644
+--- a/src/journal/reader.rs
++++ b/src/journal/reader.rs
+@@ -12,8 +12,8 @@ use std::{
+ /// Reads and emits through the entries in a journal file, but doesn't
+ /// check the validity of batches
+ ///
+-/// Will truncate the file to the last valid position to prevent corrupt
+-/// bytes at the end of the file, which would jeopardize future writes into the file.
++/// Ends at the first bytes that are no entry. What to make of those is up to
++/// [`JournalBatchReader`](super::batch_reader::JournalBatchReader).
+ #[expect(clippy::module_name_repetitions)]
+ pub struct JournalReader {
+     pub(crate) path: PathBuf,
+@@ -31,23 +31,6 @@ impl JournalReader {
+             last_valid_pos: 0,
+         })
+     }
+-
+-    fn truncate_file(&mut self, pos: u64) -> crate::Result<()> {
+-        log::debug!("truncating journal to {pos}");
+-        self.reader.get_mut().set_len(pos)?;
+-        self.reader.get_mut().sync_all()?;
+-        Ok(())
+-    }
+-
+-    fn maybe_truncate_file_to_last_valid_pos(&mut self) -> crate::Result<()> {
+-        let stream_pos = self.reader.stream_position()?;
+-
+-        if stream_pos > self.last_valid_pos {
+-            self.truncate_file(self.last_valid_pos)?;
+-        }
+-
+-        Ok(())
+-    }
+ }
+ 
+ impl Iterator for JournalReader {
+@@ -59,24 +42,15 @@ impl Iterator for JournalReader {
+                 self.last_valid_pos = fail_iter!(self.reader.stream_position());
+                 Some(Ok(item))
+             }
+-            Err(e) => {
+-                if let crate::Error::Io(e) = e {
+-                    match e.kind() {
+-                        // `InvalidData` is an item that contradicts itself, as
+-                        // one whose header was not written whole does.
+-                        std::io::ErrorKind::UnexpectedEof
+-                        | std::io::ErrorKind::InvalidData
+-                        | std::io::ErrorKind::Other => {
+-                            fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
+-                            None
+-                        }
+-                        _ => Some(Err(crate::Error::Io(e))),
+-                    }
+-                } else {
+-                    fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
+-                    None
+-                }
+-            }
++            Err(crate::Error::Io(e)) => match e.kind() {
++                // `InvalidData` is an item that contradicts itself, as
++                // one whose header was not written whole does.
++                std::io::ErrorKind::UnexpectedEof
++                | std::io::ErrorKind::InvalidData
++                | std::io::ErrorKind::Other => None,
++                _ => Some(Err(crate::Error::Io(e))),
++            },
++            Err(_) => None,
+         }
+     }
+ }
+diff --git a/src/journal/test.rs b/src/journal/test.rs
+index fed0a809e7b072cd4c938bc187f5b5a4427a227d..53ee77c321337dd1499d41936b9821008e534180 100644
+--- a/src/journal/test.rs
++++ b/src/journal/test.rs
+@@ -1,5 +1,6 @@
+ use super::*;
+ use crate::batch::item::Item as BatchItem;
++use crate::JournalRecoveryError;
+ use entry::Entry;
+ use lsm_tree::ValueType;
+ use std::io::Write;
+@@ -540,3 +541,256 @@ fn journal_truncation_torn_at_every_byte() -> crate::Result<()> {
+ 
+     Ok(())
+ }
++
++/// A journal with four batches: two that are synced and two that are
++/// not. Returns the bytes, and where each batch starts and the last one ends.
++fn half_synced_journal(dir: &Path) -> crate::Result<(Vec<u8>, Vec<usize>)> {
++    let dir1 = tempdir()?;
++    let db = crate::Database::builder(&dir1).open()?;
++    let keyspace = db.keyspace("default", Default::default)?;
++
++    // More than two blocks that do not compress and have no zeroes
++    let value = |seed: u8| -> Vec<u8> {
++        let mut state = u32::from(seed) + 1;
++        (0..10_000)
++            .map(|_| {
++                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++                (state >> 24) as u8 | 1
++            })
++            .collect()
++    };
++
++    let path = dir.join("0.jnl");
++    let journal = Journal::create_new(&path)?;
++    let mut writer = journal.get_writer()?;
++    let mut starts = vec![];
++    for seqno in 0..4u8 {
++        starts.push(writer.pos()? as usize);
++        let item = BatchItem::new(keyspace.clone(), [seqno], value(seqno), ValueType::Value);
++        writer.write_batch([item].iter(), 1, seqno.into())?;
++        writer.persist(if seqno < 2 {
++            PersistMode::SyncAll
++        } else {
++            PersistMode::Buffer
++        })?;
++    }
++    starts.push(writer.pos()? as usize);
++    let bytes = std::fs::read(&path)?;
++    Ok((bytes, starts))
++}
++
++fn read_seqnos(path: &Path) -> crate::Result<Vec<u64>> {
++    JournalBatchReader::new(JournalReader::new(path)?)
++        .map(|batch| batch.map(|batch| batch.seqno))
++        .collect()
++}
++
++fn damaged(result: crate::Result<Vec<u64>>) -> bool {
++    matches!(
++        result,
++        Err(crate::Error::JournalRecovery(
++            JournalRecoveryError::DamagedAfterSync
++        ))
++    )
++}
++
++/// Every block that a power loss can keep from the disk, alone.
++#[test]
++fn journal_lost_block() -> crate::Result<()> {
++    const BLOCK: usize = 4_096;
++
++    let dir = tempdir()?;
++    let (bytes, starts) = half_synced_journal(dir.path())?;
++    let path = dir.path().join("lost.jnl");
++    let end = starts[4];
++
++    for block in 0..end.div_ceil(BLOCK) {
++        let lost = block * BLOCK..(block + 1) * BLOCK;
++        let mut bytes = bytes.clone();
++        bytes[lost.clone()].fill(0);
++        std::fs::write(&path, &bytes)?;
++        let result = read_seqnos(&path);
++
++        // The marker after the second batch says that both are synced, unless it
++        // is lost as well.
++        if lost.end <= starts[2] - writer::SYNC_MARKER_LEN {
++            assert!(damaged(result), "block {block}");
++            assert!(damaged(read_seqnos(&path)), "nothing was changed");
++            assert_eq!(bytes, std::fs::read(&path)?);
++            continue;
++        }
++        let expected: Vec<u64> = (0..4)
++            .take_while(|&seqno| starts[seqno as usize + 1] <= lost.start)
++            .collect();
++        assert_eq!(expected, result?, "block {block}");
++        // All that came after it is gone for good.
++        assert_eq!(expected, read_seqnos(&path)?, "block {block}");
++    }
++
++    Ok(())
++}
++
++/// Any byte that changes in what was synced is reported, whatever it is part of,
++/// except the seqno of a batch, which nothing checks.
++#[test]
++fn journal_damage_is_reported() -> crate::Result<()> {
++    let dir = tempdir()?;
++    let (bytes, starts) = half_synced_journal(dir.path())?;
++    let path = dir.path().join("damaged.jnl");
++
++    let marker = starts[1] - writer::SYNC_MARKER_LEN;
++    let seqnos = [0, starts[0], marker, starts[1]].map(|start| start + 5..start + 13);
++    let headers = (0..80)
++        .chain(starts[1] - 60..starts[1] + 80)
++        .filter(|position| !seqnos.iter().any(|seqno| seqno.contains(position)));
++    for position in headers.chain((starts[1] + 80..starts[2] - 40).step_by(997)) {
++        let mut bytes = bytes.clone();
++        bytes[position] ^= 0x41;
++        std::fs::write(&path, &bytes)?;
++        assert!(damaged(read_seqnos(&path)), "byte {position}");
++    }
++
++    Ok(())
++}
++
++/// The journal is searched for markers in chunks. One that lies across two of
++/// them is found.
++#[test]
++fn journal_marker_across_chunks() -> crate::Result<()> {
++    let dir1 = tempdir()?;
++    let db = crate::Database::builder(&dir1).open()?;
++    let keyspace = db.keyspace("default", Default::default)?;
++
++    let dir2 = tempdir()?;
++    for len in 65_430..65_530 {
++        let path = dir2.path().join("0.jnl");
++        let (start, end) = {
++            let journal = Journal::create_new(&path)?;
++            let mut writer = journal.get_writer()?;
++            let start = writer.pos()?;
++            let item = BatchItem::new(keyspace.clone(), *b"a", vec![7; len], ValueType::Value);
++            writer.write_batch([item].iter(), 1, 0)?;
++            writer.persist(PersistMode::SyncAll)?;
++            (start, writer.pos()?)
++        };
++        // Short, so that the test is fast
++        let mut bytes = std::fs::read(&path)?;
++        std::fs::remove_file(&path)?;
++        bytes.truncate(end as usize);
++        bytes[start as usize] ^= 0x41;
++        let path = dir2.path().join("damaged.jnl");
++        std::fs::write(&path, &bytes)?;
++        assert!(damaged(read_seqnos(&path)), "{len}");
++    }
++
++    Ok(())
++}
++
++/// A marker that is part of a value is not one, as it names another position.
++#[test]
++fn journal_marker_in_value() -> crate::Result<()> {
++    let dir1 = tempdir()?;
++    let db = crate::Database::builder(&dir1).open()?;
++    let keyspace = db.keyspace("default", Default::default)?;
++
++    let dir2 = tempdir()?;
++    let path = dir2.path().join("0.jnl");
++    let position = {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        let position = writer.pos()?;
++        let marker = writer::sync_marker(position)?;
++        let items = [
++            BatchItem::new(keyspace.clone(), *b"a", [7; 100], ValueType::Value),
++            BatchItem::new(keyspace, *b"b", marker, ValueType::Value),
++        ];
++        writer.write_batch(items.iter(), 2, 0)?;
++        writer.persist(PersistMode::Buffer)?;
++        position as usize
++    };
++
++    // Without the marker that closing the journal wrote
++    let mut bytes = std::fs::read(&path)?;
++    let end = bytes.iter().rposition(|&byte| byte != 0).unwrap_or(0) + 1;
++    bytes[end - writer::SYNC_MARKER_LEN..end].fill(0);
++    bytes[position + 60] ^= 1;
++    std::fs::write(&path, &bytes)?;
++    assert_eq!(Vec::<u64>::new(), read_seqnos(&path)?);
++
++    Ok(())
++}
++
++/// A sealed journal was synced as a whole before the next one was started.
++#[test]
++fn sealed_journal_damage() -> crate::Result<()> {
++    let dir = tempdir()?;
++    let (bytes, starts) = half_synced_journal(dir.path())?;
++    let sealed = dir.path().join("sealed.jnl");
++    let mut torn = bytes.clone();
++    torn[starts[3] + 5_000..].fill(0);
++
++    let empty = dir.path().join("empty.jnl");
++    drop(Journal::create_new(&empty)?);
++    let used = dir.path().join("0.jnl");
++
++    let read = |later: &Path| -> crate::Result<Vec<u64>> {
++        JournalBatchReader::new(JournalReader::new(&sealed)?)
++            .followed_by(vec![empty.clone(), later.to_path_buf()])
++            .map(|batch| batch.map(|batch| batch.seqno))
++            .collect()
++    };
++
++    std::fs::write(&sealed, &torn)?;
++    assert!(damaged(read(&used)));
++    assert_eq!(torn, std::fs::read(&sealed)?);
++    // Nothing was written after it, for example because the disk was full.
++    assert_eq!(vec![0, 1, 2], read(&empty)?);
++    assert_eq!(vec![0, 1, 2], read(&used)?);
++
++    Ok(())
++}
++
++/// Journals of older versions have no markers.
++#[test]
++fn journal_without_markers() -> crate::Result<()> {
++    let dir1 = tempdir()?;
++    let db = crate::Database::builder(&dir1).open()?;
++    let keyspace = db.keyspace("default", Default::default)?;
++
++    let dir2 = tempdir()?;
++    let path = dir2.path().join("0.jnl");
++    std::fs::write(&path, [])?;
++    let first = {
++        let journal = Journal::from_file(&path)?;
++        let mut writer = journal.get_writer()?;
++        let mut first = 0;
++        for seqno in 0..2 {
++            let item = BatchItem::new(keyspace.clone(), *b"a", [7; 100], ValueType::Value);
++            writer.write_batch([item].iter(), 1, seqno)?;
++            if seqno == 0 {
++                first = writer.pos()? as usize;
++            }
++        }
++        first
++    };
++    let mut bytes = std::fs::read(&path)?;
++    bytes.truncate(bytes.len() - writer::SYNC_MARKER_LEN);
++    std::fs::write(&path, &bytes)?;
++    assert_eq!(vec![0, 1], read_seqnos(&path)?);
++
++    // The end of a batch is missing.
++    std::fs::write(&path, &bytes[..bytes.len() - 20])?;
++    assert_eq!(vec![0], read_seqnos(&path)?);
++
++    // It is there, but something else is wrong.
++    bytes[first + 60] ^= 1;
++    std::fs::write(&path, &bytes)?;
++    assert!(matches!(
++        read_seqnos(&path),
++        Err(crate::Error::JournalRecovery(
++            JournalRecoveryError::ChecksumMismatch
++        ))
++    ));
++
++    Ok(())
++}
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index e1069744f733d326568c34476aecef99c7dee57a..305cd3f1a0120ac3e6abf077e91814e7f49be5d9 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -26,12 +26,43 @@ pub const PRE_ALLOCATED_BYTES: u64 = 0;
+ 
+ pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
+ 
++/// The length of a [`sync_marker`].
++pub const SYNC_MARKER_LEN: usize = 13 + 13;
++
++/// Says that everything before it in the journal was synced when it was written.
++///
++/// It is a batch without items, which older versions read and skip, whose seqno
++/// is its own position in the file. So it is not one if it is found elsewhere,
++/// for example in a value.
++///
++/// Recovery needs it to tell two things apart that look the same: the end of the
++/// journal that a power loss kept from the disk, in part or out of order, which
++/// was never promised to anyone, and damage to what was.
++pub fn sync_marker(position: u64) -> crate::Result<Vec<u8>> {
++    let mut marker = Vec::with_capacity(SYNC_MARKER_LEN);
++    Entry::Start {
++        item_count: 0,
++        seqno: position,
++    }
++    .encode_into(&mut marker)?;
++    Entry::End(xxhash_rust::xxh3::Xxh3::default().finish()).encode_into(&mut marker)?;
++    debug_assert_eq!(SYNC_MARKER_LEN, marker.len());
++    Ok(marker)
++}
++
+ pub struct Writer {
+     pub(crate) path: PathBuf,
+     file: BufWriter<File>,
+     buf: Vec<u8>,
+     is_buffer_dirty: bool,
+ 
++    /// Whether anything was written since the last sync marker.
++    is_unmarked: bool,
++
++    /// Set while a batch is written, and for good if that or a sync fails. What
++    /// is in the file is not known then, so no marker may vouch for it.
++    is_torn: bool,
++
+     compression: CompressionType,
+     compression_threshold: usize,
+ }
+@@ -70,6 +101,10 @@ impl Writer {
+     }
+ 
+     pub fn rotate(&mut self) -> crate::Result<(PathBuf, PathBuf)> {
++        // Whatever is in the next journal says that this one is synced. A marker
++        // would not be synced itself, and could be torn.
++        self.is_unmarked = false;
++
+         self.persist(PersistMode::SyncAll)?;
+ 
+         log::debug!(
+@@ -130,7 +165,7 @@ impl Writer {
+     pub fn create_new<P: Into<PathBuf>>(path: P) -> crate::Result<Self> {
+         let path = path.into();
+ 
+-        let file = File::create_new(&path).inspect_err(|e| {
++        let mut file = File::create_new(&path).inspect_err(|e| {
+             log::error!("Failed to create journal file at {}: {e:?}", path.display());
+         })?;
+ 
+@@ -141,6 +176,9 @@ impl Writer {
+             );
+         })?;
+ 
++        // Marks the journal as one that has markers.
++        file.write_all(&sync_marker(0)?)?;
++
+         file.sync_all().inspect_err(|e| {
+             log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
+         })?;
+@@ -150,6 +188,8 @@ impl Writer {
+             file: BufWriter::new(file),
+             buf: Vec::new(),
+             is_buffer_dirty: false,
++            is_unmarked: false,
++            is_torn: false,
+             compression: CompressionType::None,
+             compression_threshold: 0,
+         })
+@@ -159,33 +199,7 @@ impl Writer {
+         let path = path.as_ref();
+ 
+         if !path.try_exists()? {
+-            let file = OpenOptions::new()
+-                .create_new(true)
+-                .write(true)
+-                .open(path)
+-                .inspect_err(|e| {
+-                    log::error!("Failed to create journal file at {}: {e:?}", path.display());
+-                })?;
+-
+-            file.set_len(PRE_ALLOCATED_BYTES).inspect_err(|e| {
+-                log::error!(
+-                    "Failed to set journal file size to {PRE_ALLOCATED_BYTES}B at {}: {e:?}",
+-                    path.display(),
+-                );
+-            })?;
+-
+-            file.sync_all().inspect_err(|e| {
+-                log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
+-            })?;
+-
+-            return Ok(Self {
+-                path: path.into(),
+-                file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
+-                buf: Vec::new(),
+-                is_buffer_dirty: false,
+-                compression: CompressionType::None,
+-                compression_threshold: 0,
+-            });
++            return Self::create_new(path);
+         }
+ 
+         let file = OpenOptions::new()
+@@ -200,6 +214,8 @@ impl Writer {
+             file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
+             buf: Vec::new(),
+             is_buffer_dirty: false,
++            is_unmarked: false,
++            is_torn: false,
+             compression: CompressionType::None,
+             compression_threshold: 0,
+         })
+@@ -212,16 +228,13 @@ impl Writer {
+             self.path.display(),
+         );
+ 
+-        if self.is_buffer_dirty {
+-            self.file.flush().inspect_err(|e| {
+-                log::error!(
+-                    "Failed to flush journal IO buffers at {}: {e:?}",
+-                    self.path.display(),
+-                );
+-            })?;
+-            self.is_buffer_dirty = false;
++        if mode == PersistMode::Buffer {
++            return self.flush_buffer();
+         }
+ 
++        let was_torn = std::mem::replace(&mut self.is_torn, true);
++        self.flush_buffer()?;
++
+         match mode {
+             PersistMode::SyncAll => self.file.get_mut().sync_all().inspect_err(|e| {
+                 log::error!(
+@@ -236,7 +249,50 @@ impl Writer {
+                 );
+             }),
+             PersistMode::Buffer => Ok(()),
++        }?;
++        self.is_torn = was_torn;
++
++        if self.is_unmarked && !self.is_torn {
++            self.mark_synced()?;
++        }
++        Ok(())
++    }
++
++    fn flush_buffer(&mut self) -> std::io::Result<()> {
++        if self.is_buffer_dirty {
++            self.file.flush().inspect_err(|e| {
++                log::error!(
++                    "Failed to flush journal IO buffers at {}: {e:?}",
++                    self.path.display(),
++                );
++            })?;
++            self.is_buffer_dirty = false;
+         }
++        Ok(())
++    }
++
++    /// Writes a sync marker. The caller has synced the whole file. The marker
++    /// itself is not synced: if it is lost, so is only the knowledge.
++    fn mark_synced(&mut self) -> std::io::Result<()> {
++        let position = self.file.stream_position()?;
++        let marker = sync_marker(position).map_err(std::io::Error::other)?;
++
++        self.is_torn = true;
++        self.file.write_all(&marker)?;
++        self.file.flush()?;
++        self.is_torn = false;
++        self.is_unmarked = false;
++        Ok(())
++    }
++
++    /// Continues a journal that was recovered. Its file ends with the last batch,
++    /// and is synced.
++    pub(crate) fn resume(&mut self, is_marked: bool) -> std::io::Result<()> {
++        self.file.seek(std::io::SeekFrom::End(0))?;
++        if !is_marked {
++            self.mark_synced()?;
++        }
++        Ok(())
+     }
+ 
+     /// Writes a batch start marker to the journal
+@@ -270,6 +326,8 @@ impl Writer {
+         seqno: u64,
+     ) -> crate::Result<usize> {
+         self.is_buffer_dirty = true;
++        self.is_unmarked = true;
++        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
+         let mut byte_count = 0;
+@@ -300,6 +358,8 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
++        self.is_torn = was_torn;
++
+         Ok(byte_count)
+     }
+ 
+@@ -309,6 +369,8 @@ impl Writer {
+         seqno: SeqNo,
+     ) -> crate::Result<usize> {
+         self.is_buffer_dirty = true;
++        self.is_unmarked = true;
++        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
+         let mut byte_count = 0;
+@@ -326,6 +388,8 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
++        self.is_torn = was_torn;
++
+         Ok(byte_count)
+     }
+ 
+@@ -340,6 +404,8 @@ impl Writer {
+         }
+ 
+         self.is_buffer_dirty = true;
++        self.is_unmarked = true;
++        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         self.buf.clear();
+ 
+@@ -381,6 +447,8 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
++        self.is_torn = was_torn;
++
+         Ok(byte_count)
+     }
+ }
+diff --git a/src/recovery.rs b/src/recovery.rs
+index 09bd3b02f592022f01c21d1ee1f68cad073b5260..130a890ea0dc9438852cfc17b23211ebedbe3196 100644
+--- a/src/recovery.rs
++++ b/src/recovery.rs
+@@ -14,7 +14,7 @@ use crate::{
+     Database, HashMap, Keyspace,
+ };
+ use lsm_tree::AbstractTree;
+-use std::path::PathBuf;
++use std::path::{Path, PathBuf};
+ 
+ /// Recovers keyspaces
+ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
+@@ -125,6 +125,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
+ pub fn recover_sealed_memtables(
+     db: &Database,
+     sealed_journal_paths: &[PathBuf],
++    active_journal_path: &Path,
+ ) -> crate::Result<()> {
+     let mut highest_encountered_keyspace_id = 0;
+ 
+@@ -140,7 +141,7 @@ pub fn recover_sealed_memtables(
+ 
+     let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
+ 
+-    for journal_path in sealed_journal_paths {
++    for (idx, journal_path) in sealed_journal_paths.iter().enumerate() {
+         log::debug!("Recovering sealed journal: {}", journal_path.display());
+ 
+         let journal_size = journal_path.metadata()?.len();
+@@ -148,7 +149,12 @@ pub fn recover_sealed_memtables(
+         log::debug!("Replaying sealed journal at {}", journal_path.display());
+ 
+         let raw_reader = JournalReader::new(journal_path)?;
+-        let reader = JournalBatchReader::new(raw_reader);
++        let later_journals = sealed_journal_paths[idx + 1..]
++            .iter()
++            .cloned()
++            .chain([active_journal_path.to_path_buf()])
++            .collect();
++        let reader = JournalBatchReader::new(raw_reader).followed_by(later_journals);
+ 
+         let mut watermarks: HashMap<_, EvictionWatermark> = HashMap::default();
+ 

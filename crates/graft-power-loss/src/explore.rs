@@ -7,11 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     str::FromStr,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 
@@ -26,38 +22,6 @@ use crate::{
 
 /// A check that takes longer hangs.
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// A failure of a vendored crate that is known. It is counted, but does not make
-/// a run fail. `tests/torn_journal.rs` shows each by itself.
-struct Known {
-    /// What the check says.
-    text: &'static str,
-    /// It happens only if single blocks of a write are lost.
-    blocks: bool,
-    reason: &'static str,
-}
-
-const KNOWN: [Known; 2] = [
-    Known {
-        text: "journal item has two different lengths",
-        blocks: false,
-        reason: "fjall takes a write that was torn between the two lengths of a journal item for \
-                 damage, and never opens the store again",
-    },
-    Known {
-        text: "JournalRecovery(ChecksumMismatch)",
-        blocks: true,
-        reason: "fjall takes a block that is missing in the unsynced end of the journal for \
-                 damage if it lies within one value, and never opens the store again",
-    },
-];
-
-impl Known {
-    fn explains(&self, cut: &Cut, finding: &str) -> bool {
-        let applies = !self.blocks || matches!(cut.survival, Survival::Blocks(_));
-        applies && finding.contains(self.text)
-    }
-}
-
 /// How many failures of one exploration are kept in full.
 const KEPT_FAILURES: usize = 20;
 
@@ -74,10 +38,6 @@ pub struct Settings {
     pub recovery_points: usize,
     pub jobs: usize,
     pub metadata: Vec<Metadata>,
-    /// Only points after the store was opened for the first time.
-    pub once_open: bool,
-    /// Also states in which the blocks of one write survive or not.
-    pub blocks: bool,
     pub rules: Rules,
     /// Stops at the first failure.
     pub stop: bool,
@@ -172,8 +132,6 @@ pub struct Report {
     pub states: usize,
     pub checked: usize,
     pub failed: usize,
-    /// How many checks failed for one of the reasons in [`KNOWN`].
-    pub known: usize,
     pub failures: Vec<Failure>,
 }
 
@@ -183,7 +141,6 @@ impl Report {
         self.states += other.states;
         self.checked += other.checked;
         self.failed += other.failed;
-        self.known += other.known;
         self.failures.extend(other.failures);
     }
 }
@@ -216,7 +173,7 @@ impl Progress {
                     Mark::Begin { step } => self.running = Some(*step),
                     Mark::Ack { step, .. } => {
                         self.running = None;
-                        let durable = match script.steps[*step].promise() {
+                        let durable = match script.promise(*step) {
                             Promise::Buffered => 0,
                             Promise::EarlierDurable => *step,
                             Promise::Durable => step + 1,
@@ -228,7 +185,7 @@ impl Progress {
             // Nothing may be on the remote whose origin can still be lost.
             Event::Link { to, .. } if to.starts_with("bucket/") && to.contains("/commits/") => {
                 if let Some(step) = self.running
-                    && script.steps[step].promise() == Promise::EarlierDurable
+                    && script.promise(step) == Promise::EarlierDurable
                 {
                     self.durable = self.durable.max(step);
                 }
@@ -236,16 +193,6 @@ impl Progress {
             _ => {}
         }
     }
-}
-
-fn is_known(cut: &Cut, findings: &[String]) -> bool {
-    let explained = |finding: &String| KNOWN.iter().any(|known| known.explains(cut, finding));
-    findings.iter().all(explained)
-}
-
-/// Why known failures happen.
-pub fn known_reasons() -> impl Iterator<Item = &'static str> {
-    KNOWN.iter().map(|known| known.reason)
 }
 
 /// What the steps of a script were when the store was left as it is.
@@ -312,9 +259,6 @@ fn explore_recovery(
             if findings.is_empty() {
                 findings.push(format!("recovery cannot be recorded: {err}"));
             }
-            if is_known(&cut, &findings) {
-                return Ok(Report { known: 1, ..Report::default() });
-            }
             let kept = keep_trace(trace, None, settings)?;
             return Ok(Report {
                 failed: 1,
@@ -324,7 +268,6 @@ fn explore_recovery(
         }
     };
     let settings = Settings {
-        once_open: false,
         points: Some(settings.recovery_points),
         randoms: 1,
         metadata: vec![metadata],
@@ -362,9 +305,6 @@ fn choose_points(trace: &Trace, script: &Script, settings: &Settings) -> HashSet
             .running
             .is_some_and(|step| script.steps[step].is_peer())
         {
-            continue;
-        }
-        if settings.once_open && progress.marks.is_empty() {
             continue;
         }
         match event {
@@ -409,9 +349,7 @@ fn survivals(disk: &Disk, point: usize, settings: &Settings) -> Vec<Survival> {
     let seed = |random: &mut Random| random.next() >> 40;
     for _ in 0..settings.randoms {
         all.push(Survival::Random(seed(&mut random)));
-        if settings.blocks {
-            all.push(Survival::Blocks(seed(&mut random)));
-        }
+        all.push(Survival::Blocks(seed(&mut random)));
     }
     let units = disk.undecided();
     if settings.points.is_none() {
@@ -444,7 +382,6 @@ fn explore_trace(
     let (jobs, queue) = mpsc::sync_channel::<Job>(settings.jobs);
     let queue = Mutex::new(queue);
     let failures = Mutex::new(Vec::new());
-    let known = AtomicUsize::new(0);
     let result = std::thread::scope(|scope| {
         for _ in 0..settings.jobs {
             scope.spawn(|| {
@@ -458,11 +395,7 @@ fn explore_trace(
                     if findings.is_empty() {
                         continue;
                     }
-                    if is_known(&job.cut, &findings) {
-                        known.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        failures.lock().expect("no panic").push((job.cut, findings));
-                    }
+                    failures.lock().expect("no panic").push((job.cut, findings));
                 }
             });
         }
@@ -512,7 +445,6 @@ fn explore_trace(
     let mut failures = failures.into_inner().expect("no panic");
     failures.sort_by_key(|(cut, _)| cut.point);
     report.failed = failures.len();
-    report.known = known.into_inner();
     if !failures.is_empty() {
         let kept = keep_trace(trace, parent.as_ref(), settings)?;
         let failures = failures.into_iter().take(KEPT_FAILURES);

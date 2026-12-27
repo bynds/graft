@@ -12,8 +12,8 @@ use std::{
 /// Reads and emits through the entries in a journal file, but doesn't
 /// check the validity of batches
 ///
-/// Will truncate the file to the last valid position to prevent corrupt
-/// bytes at the end of the file, which would jeopardize future writes into the file.
+/// Ends at the first bytes that are no entry. What to make of those is up to
+/// [`JournalBatchReader`](super::batch_reader::JournalBatchReader).
 #[expect(clippy::module_name_repetitions)]
 pub struct JournalReader {
     pub(crate) path: PathBuf,
@@ -31,23 +31,6 @@ impl JournalReader {
             last_valid_pos: 0,
         })
     }
-
-    fn truncate_file(&mut self, pos: u64) -> crate::Result<()> {
-        log::debug!("truncating journal to {pos}");
-        self.reader.get_mut().set_len(pos)?;
-        self.reader.get_mut().sync_all()?;
-        Ok(())
-    }
-
-    fn maybe_truncate_file_to_last_valid_pos(&mut self) -> crate::Result<()> {
-        let stream_pos = self.reader.stream_position()?;
-
-        if stream_pos > self.last_valid_pos {
-            self.truncate_file(self.last_valid_pos)?;
-        }
-
-        Ok(())
-    }
 }
 
 impl Iterator for JournalReader {
@@ -59,20 +42,15 @@ impl Iterator for JournalReader {
                 self.last_valid_pos = fail_iter!(self.reader.stream_position());
                 Some(Ok(item))
             }
-            Err(e) => {
-                if let crate::Error::Io(e) = e {
-                    match e.kind() {
-                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => {
-                            fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
-                            None
-                        }
-                        _ => Some(Err(crate::Error::Io(e))),
-                    }
-                } else {
-                    fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
-                    None
-                }
-            }
+            Err(crate::Error::Io(e)) => match e.kind() {
+                // `InvalidData` is an item that contradicts itself, as
+                // one whose header was not written whole does.
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::Other => None,
+                _ => Some(Err(crate::Error::Io(e))),
+            },
+            Err(_) => None,
         }
     }
 }

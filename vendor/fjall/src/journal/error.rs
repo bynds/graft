@@ -39,6 +39,10 @@ pub enum RecoveryError {
     /// The checksum value does not match the expected value
     ChecksumMismatch,
 
+    /// A journal is damaged before a point up to which it was synced, so this is
+    /// not what a power loss leaves behind, and what is lost was durable
+    DamagedAfterSync,
+
     /// An unparseable journal file name was encountered
     InvalidFileName,
 }

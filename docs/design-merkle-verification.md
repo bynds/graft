@@ -982,7 +982,7 @@ Signed commits and independently pinned log heads are future work.
   client (`packages/graft-web/test/session.test.ts`) and for the native store on
   Linux (`crates/graft-power-loss`), from a record of its system calls. Real file
   systems and drives, and the other platforms, are not tested; the README of that
-  crate says what the simulation covers and which failures are known.
+  crate says what the simulation covers and what it found.
   Dropping the `Runtime` while an autosync push is publishing on
   the filesystem remote is tested: the volume stays locked until the
   publication ends, and a new runtime on the same store recovers the

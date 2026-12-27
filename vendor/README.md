@@ -199,6 +199,24 @@ not have, and do not compile for it.
   allocated what a damaged length said: on a 32-bit target that ends the
   process, at every start. Two lengths that contradict each other are an
   error instead of a debug assertion.
+- The end of the journal that a power loss kept from the disk, in part or out of
+  order, no longer keeps a database from being opened. A *sync marker* is written
+  after each sync of the journal: a batch without items, which the release reads and
+  skips, with its own position in the file as sequence number. What follows the last
+  valid batch is dropped if no marker comes after it, and an error
+  (`DamagedAfterSync`) if one does. In a journal that is not the newest, damage is an
+  error as well if a later one holds a batch, as a journal is synced before the
+  next one is started. The release dropped the rest without a word in some cases,
+  also if it had been synced, and refused to open the database in others, also if
+  it had not. What markers cannot tell is damage in what was synced last that takes
+  the marker behind it along. Journals of older versions have no markers. In those a
+  torn batch is dropped, and one that is whole but wrong is an error, as in the
+  release; opening a store adds the first marker. A write of 26 bytes follows each
+  sync of the journal; it is not synced itself.
+- Each directory is synced after a file or directory is added to it. The release
+  left out the directories of blob files (`lsm-tree`) and of keyspaces. It is also
+  synced after a journal is deleted, so that an old journal cannot come back
+  without its successor.
 - `rotate_memtable_and_wait`, a helper for tests, also waits until the flush
   worker has freed the flushed bytes in the write buffer count. The release
   returned as soon as no sealed memtable was left, a moment earlier, which made

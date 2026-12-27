@@ -101,14 +101,19 @@ pub enum Step {
     Reopen,
     /// Writes a new secret key file next to the store.
     KeyFile,
-    /// Claims that everything before it is durable, and does nothing for it.
-    /// Only for the test of the harness itself.
-    FalseBarrier,
+    /// Calls `Runtime::sync_local`.
+    SyncLocal,
     /// One transaction through `SQLite`, which inserts row `row`.
     SqlInsert {
         row: u32,
     },
     SqlPush,
+    /// `PRAGMA graft_sync_local_commits = on` or `off`.
+    SqlSyncCommits {
+        on: bool,
+    },
+    /// `PRAGMA graft_sync_local`.
+    SqlSyncLocal,
 }
 
 /// What the code promises about a step that it has acknowledged.
@@ -123,7 +128,8 @@ pub enum Promise {
 }
 
 impl Step {
-    pub fn promise(&self) -> Promise {
+    /// The promise if local commits are not synced, see [`Script::promise`].
+    fn promise(&self) -> Promise {
         match self {
             // See `commit_synced` in graft's store. Both record what they are
             // about to send in a synced batch.
@@ -132,14 +138,8 @@ impl Step {
             }
             Self::PinLocator { .. } | Self::PinHead { .. } => Promise::Durable,
             // Dropping the store syncs its journal.
-            Self::Reopen | Self::FalseBarrier | Self::KeyFile => Promise::Durable,
-            // PLACE FOR `RuntimeBuilder::sync_local_commits` AND
-            // `Runtime::sync_local`, which are being added elsewhere:
-            // - `Write` and `SqlInsert` of a script whose runtime is built
-            //   with `sync_local_commits(true)` promise `Durable`;
-            // - a new step `SyncLocal`, which calls `sync_local`, promises
-            //   `Durable`, like `FalseBarrier` above.
-            // Everything else follows from the promise. See the README.
+            Self::Reopen | Self::KeyFile => Promise::Durable,
+            Self::SyncLocal | Self::SqlSyncLocal => Promise::Durable,
             _ => Promise::Buffered,
         }
     }
@@ -180,9 +180,43 @@ pub struct Script {
     pub memtable: Option<u64>,
     /// How much is written to the journal before the trace begins.
     pub journal_filler: u64,
+    /// Builds the runtime with `sync_local_commits(true)`.
+    pub sync_commits: bool,
+    /// Does not set what the script says about syncing local commits, and makes
+    /// no barrier, while the promises stay. For the test of the harness itself.
+    pub broken: bool,
 }
 
 impl Script {
+    pub fn promise(&self, index: usize) -> Promise {
+        let step = &self.steps[index];
+        match step {
+            Step::Write { .. } | Step::SqlInsert { .. } if self.syncs_commits(index) => {
+                Promise::Durable
+            }
+            _ => step.promise(),
+        }
+    }
+
+    /// Whether local commits are synced at this step. The pragma counts from the
+    /// step after it.
+    fn syncs_commits(&self, index: usize) -> bool {
+        let set = self.steps[..index]
+            .iter()
+            .rev()
+            .find_map(|step| match step {
+                Step::SqlSyncCommits { on } => Some(*on),
+                _ => None,
+            });
+        set.unwrap_or(self.sync_commits)
+    }
+
+    pub fn is_sql(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step, Step::SqlInsert { .. }))
+    }
+
     pub fn plan(&self, name: &str) -> Plan {
         let mut plan = Plan { script: name.into(), ..Plan::default() };
         for step in self.before.iter().chain(&self.steps) {
@@ -319,8 +353,10 @@ impl World {
             | Step::AddKey { .. }
             | Step::Reopen
             | Step::KeyFile
-            | Step::FalseBarrier
-            | Step::SqlPush => {}
+            | Step::SyncLocal
+            | Step::SqlPush
+            | Step::SqlSyncCommits { .. }
+            | Step::SqlSyncLocal => {}
         }
     }
 }
@@ -345,12 +381,27 @@ pub fn history(states: &[World], log: &Name) -> Vec<Content> {
     history
 }
 
-/// The names of all workloads. There is one more, `broken`, which must fail.
-pub const SCRIPTS: [&str; 9] = [
-    "local", "push", "fetch", "signed", "diverge", "flush", "rotate", "sql", "key-file",
+/// The names of all workloads. Those that sync local commits also exist with
+/// `broken-` before their name, and must fail then.
+pub const SCRIPTS: [&str; 12] = [
+    "local",
+    "push",
+    "fetch",
+    "signed",
+    "diverge",
+    "flush",
+    "rotate",
+    "sql",
+    "key-file",
+    "sync-commits",
+    "sync-local",
+    "sync-sql",
 ];
 
 pub fn script(name: &str) -> Option<Script> {
+    if let Some(name) = name.strip_prefix("broken-") {
+        return Some(Script { broken: true, ..script(name)? });
+    }
     let mut build = Builder::default();
     match name {
         "local" => local(&mut build),
@@ -364,12 +415,9 @@ pub fn script(name: &str) -> Option<Script> {
         "key-file" => {
             build.steps([Step::KeyFile]);
         }
-        // Acknowledges a barrier that it does not carry out.
-        "broken" => {
-            build.open("a", "a").write("a", 1..=2).write("a", 1..=1);
-            build.steps([Step::FalseBarrier]);
-            build.write("a", 2..=3);
-        }
+        "sync-commits" => sync_commits(&mut build),
+        "sync-local" => sync_local(&mut build),
+        "sync-sql" => sync_sql(&mut build),
         _ => return None,
     }
     Some(build.script)
@@ -525,7 +573,7 @@ fn flush(build: &mut Builder) {
 /// are deleted.
 fn rotate(build: &mut Builder) {
     build.script.memtable = Some(64 * 1024);
-    build.script.journal_filler = 62_500_000;
+    build.script.journal_filler = 61_000_000;
     build.open("w", "w").write("w", 1..=40);
     build.script.before = std::mem::take(&mut build.script.steps);
     for round in 0..14u32 {
@@ -534,7 +582,12 @@ fn rotate(build: &mut Builder) {
             build.push("w");
         }
     }
-    build.reopen().write("w", 1..=10);
+    // Recovery flushes what the old journal has, which is then deleted.
+    build.reopen();
+    for _ in 0..4 {
+        build.write("w", 1..=10);
+    }
+    build.push("w").write("w", 1..=10);
 }
 
 fn sql(build: &mut Builder) {
@@ -546,9 +599,79 @@ fn sql(build: &mut Builder) {
     }
 }
 
+/// Every local commit is synced, also while the store flushes, rotates its
+/// memtables and is opened again.
+fn sync_commits(build: &mut Builder) {
+    build.script.memtable = Some(8 * 1024);
+    build.script.sync_commits = true;
+    build.open("a", "a").write("a", 1..=3).write("a", [2]);
+    // Not a commit, so only the next one makes it durable.
+    build.steps([Step::Fork { from: "a".into(), to: "b".into() }]);
+    build.write("b", [1, 4]).push("a").write("a", 1..=6);
+    build.truncate("a", 2, []);
+    build.reopen().write("a", 3..=6).write("b", [2]);
+    build.steps([Step::Delete { volume: "b".into() }]);
+    build.write("a", [1]).push("a").write("a", [5]);
+}
+
+/// Barriers after one and after several writes of every kind.
+fn sync_local(build: &mut Builder) {
+    build.open("a", "a");
+    build.steps([Step::SyncLocal]);
+    build.write("a", 1..=3).write("a", [2]);
+    build.steps([Step::SyncLocal]);
+    build.write("a", [1]);
+    build.steps([
+        Step::Fork { from: "a".into(), to: "b".into() },
+        Step::SyncLocal,
+    ]);
+    build.write("b", [4]).push("b").open("c", "c");
+    build.write("c", 1..=2);
+    build.steps([Step::Delete { volume: "a".into() }, Step::SyncLocal]);
+    build.reopen().write("c", [3]);
+    build.steps([Step::SyncLocal]);
+    build.write("c", [1]);
+}
+
+/// Both through `SQLite`, where pragmas ask for them.
+fn sync_sql(build: &mut Builder) {
+    let insert = |row| Step::SqlInsert { row };
+    build.steps([insert(1), Step::SqlSyncCommits { on: true }]);
+    build.steps((2..=5).map(insert));
+    build.steps([Step::SqlPush, insert(6), Step::SqlSyncCommits { on: false }]);
+    build.steps((7..=8).map(insert));
+    build.steps([
+        Step::SqlSyncLocal,
+        insert(9),
+        insert(10),
+        Step::SqlSyncLocal,
+    ]);
+    build.steps([insert(11)]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commits_are_durable_while_they_are_synced() {
+        let durable = |name: &str| -> Vec<usize> {
+            let script = script(name).unwrap();
+            (0..script.steps.len())
+                .filter(|&index| script.promise(index) == Promise::Durable)
+                .collect()
+        };
+        assert_eq!(durable("sql"), [0; 0]);
+        // Rows 2 to 5 and 6, and the two barriers.
+        assert_eq!(durable("sync-sql"), [2, 3, 4, 5, 7, 11, 14]);
+        assert_eq!(durable("broken-sync-sql"), durable("sync-sql"));
+        let script = script("sync-commits").unwrap();
+        for (index, step) in script.steps.iter().enumerate() {
+            if matches!(step, Step::Write { .. }) {
+                assert_eq!(script.promise(index), Promise::Durable);
+            }
+        }
+    }
 
     #[test]
     fn every_content_of_a_log_is_in_its_history_once() {

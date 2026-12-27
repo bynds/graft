@@ -26,11 +26,42 @@ pub const PRE_ALLOCATED_BYTES: u64 = 0;
 
 pub const JOURNAL_BUFFER_BYTES: usize = 8 * 1_024;
 
+/// The length of a [`sync_marker`].
+pub const SYNC_MARKER_LEN: usize = 13 + 13;
+
+/// Says that everything before it in the journal was synced when it was written.
+///
+/// It is a batch without items, which older versions read and skip, whose seqno
+/// is its own position in the file. So it is not one if it is found elsewhere,
+/// for example in a value.
+///
+/// Recovery needs it to tell two things apart that look the same: the end of the
+/// journal that a power loss kept from the disk, in part or out of order, which
+/// was never promised to anyone, and damage to what was.
+pub fn sync_marker(position: u64) -> crate::Result<Vec<u8>> {
+    let mut marker = Vec::with_capacity(SYNC_MARKER_LEN);
+    Entry::Start {
+        item_count: 0,
+        seqno: position,
+    }
+    .encode_into(&mut marker)?;
+    Entry::End(xxhash_rust::xxh3::Xxh3::default().finish()).encode_into(&mut marker)?;
+    debug_assert_eq!(SYNC_MARKER_LEN, marker.len());
+    Ok(marker)
+}
+
 pub struct Writer {
     pub(crate) path: PathBuf,
     file: BufWriter<File>,
     buf: Vec<u8>,
     is_buffer_dirty: bool,
+
+    /// Whether anything was written since the last sync marker.
+    is_unmarked: bool,
+
+    /// Set while a batch is written, and for good if that or a sync fails. What
+    /// is in the file is not known then, so no marker may vouch for it.
+    is_torn: bool,
 
     compression: CompressionType,
     compression_threshold: usize,
@@ -70,6 +101,10 @@ impl Writer {
     }
 
     pub fn rotate(&mut self) -> crate::Result<(PathBuf, PathBuf)> {
+        // Whatever is in the next journal says that this one is synced. A marker
+        // would not be synced itself, and could be torn.
+        self.is_unmarked = false;
+
         self.persist(PersistMode::SyncAll)?;
 
         log::debug!(
@@ -130,7 +165,7 @@ impl Writer {
     pub fn create_new<P: Into<PathBuf>>(path: P) -> crate::Result<Self> {
         let path = path.into();
 
-        let file = File::create_new(&path).inspect_err(|e| {
+        let mut file = File::create_new(&path).inspect_err(|e| {
             log::error!("Failed to create journal file at {}: {e:?}", path.display());
         })?;
 
@@ -141,6 +176,9 @@ impl Writer {
             );
         })?;
 
+        // Marks the journal as one that has markers.
+        file.write_all(&sync_marker(0)?)?;
+
         file.sync_all().inspect_err(|e| {
             log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
         })?;
@@ -150,6 +188,8 @@ impl Writer {
             file: BufWriter::new(file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            is_unmarked: false,
+            is_torn: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -159,33 +199,7 @@ impl Writer {
         let path = path.as_ref();
 
         if !path.try_exists()? {
-            let file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path)
-                .inspect_err(|e| {
-                    log::error!("Failed to create journal file at {}: {e:?}", path.display());
-                })?;
-
-            file.set_len(PRE_ALLOCATED_BYTES).inspect_err(|e| {
-                log::error!(
-                    "Failed to set journal file size to {PRE_ALLOCATED_BYTES}B at {}: {e:?}",
-                    path.display(),
-                );
-            })?;
-
-            file.sync_all().inspect_err(|e| {
-                log::error!("Failed to fsync journal file at {}: {e:?}", path.display());
-            })?;
-
-            return Ok(Self {
-                path: path.into(),
-                file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
-                buf: Vec::new(),
-                is_buffer_dirty: false,
-                compression: CompressionType::None,
-                compression_threshold: 0,
-            });
+            return Self::create_new(path);
         }
 
         let file = OpenOptions::new()
@@ -200,6 +214,8 @@ impl Writer {
             file: BufWriter::with_capacity(JOURNAL_BUFFER_BYTES, file),
             buf: Vec::new(),
             is_buffer_dirty: false,
+            is_unmarked: false,
+            is_torn: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -212,15 +228,12 @@ impl Writer {
             self.path.display(),
         );
 
-        if self.is_buffer_dirty {
-            self.file.flush().inspect_err(|e| {
-                log::error!(
-                    "Failed to flush journal IO buffers at {}: {e:?}",
-                    self.path.display(),
-                );
-            })?;
-            self.is_buffer_dirty = false;
+        if mode == PersistMode::Buffer {
+            return self.flush_buffer();
         }
+
+        let was_torn = std::mem::replace(&mut self.is_torn, true);
+        self.flush_buffer()?;
 
         match mode {
             PersistMode::SyncAll => self.file.get_mut().sync_all().inspect_err(|e| {
@@ -236,7 +249,50 @@ impl Writer {
                 );
             }),
             PersistMode::Buffer => Ok(()),
+        }?;
+        self.is_torn = was_torn;
+
+        if self.is_unmarked && !self.is_torn {
+            self.mark_synced()?;
         }
+        Ok(())
+    }
+
+    fn flush_buffer(&mut self) -> std::io::Result<()> {
+        if self.is_buffer_dirty {
+            self.file.flush().inspect_err(|e| {
+                log::error!(
+                    "Failed to flush journal IO buffers at {}: {e:?}",
+                    self.path.display(),
+                );
+            })?;
+            self.is_buffer_dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Writes a sync marker. The caller has synced the whole file. The marker
+    /// itself is not synced: if it is lost, so is only the knowledge.
+    fn mark_synced(&mut self) -> std::io::Result<()> {
+        let position = self.file.stream_position()?;
+        let marker = sync_marker(position).map_err(std::io::Error::other)?;
+
+        self.is_torn = true;
+        self.file.write_all(&marker)?;
+        self.file.flush()?;
+        self.is_torn = false;
+        self.is_unmarked = false;
+        Ok(())
+    }
+
+    /// Continues a journal that was recovered. Its file ends with the last batch,
+    /// and is synced.
+    pub(crate) fn resume(&mut self, is_marked: bool) -> std::io::Result<()> {
+        self.file.seek(std::io::SeekFrom::End(0))?;
+        if !is_marked {
+            self.mark_synced()?;
+        }
+        Ok(())
     }
 
     /// Writes a batch start marker to the journal
@@ -270,6 +326,8 @@ impl Writer {
         seqno: u64,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_unmarked = true;
+        let was_torn = std::mem::replace(&mut self.is_torn, true);
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
         let mut byte_count = 0;
@@ -300,6 +358,8 @@ impl Writer {
         let checksum = hasher.finish();
         byte_count += self.write_end(checksum)?;
 
+        self.is_torn = was_torn;
+
         Ok(byte_count)
     }
 
@@ -309,6 +369,8 @@ impl Writer {
         seqno: SeqNo,
     ) -> crate::Result<usize> {
         self.is_buffer_dirty = true;
+        self.is_unmarked = true;
+        let was_torn = std::mem::replace(&mut self.is_torn, true);
 
         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
         let mut byte_count = 0;
@@ -326,6 +388,8 @@ impl Writer {
         let checksum = hasher.finish();
         byte_count += self.write_end(checksum)?;
 
+        self.is_torn = was_torn;
+
         Ok(byte_count)
     }
 
@@ -340,6 +404,8 @@ impl Writer {
         }
 
         self.is_buffer_dirty = true;
+        self.is_unmarked = true;
+        let was_torn = std::mem::replace(&mut self.is_torn, true);
 
         self.buf.clear();
 
@@ -380,6 +446,8 @@ impl Writer {
 
         let checksum = hasher.finish();
         byte_count += self.write_end(checksum)?;
+
+        self.is_torn = was_torn;
 
         Ok(byte_count)
     }

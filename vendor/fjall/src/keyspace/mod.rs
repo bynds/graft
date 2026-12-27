@@ -11,7 +11,7 @@ mod write_delay;
 mod test;
 
 use crate::{
-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
+    file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     flush::Task as FlushTask,
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
@@ -353,6 +353,13 @@ impl Keyspace {
 
         let base_config = apply_to_base_config(base_config, &config);
         let tree = base_config.open()?;
+
+        // IMPORTANT: fsync folder on Unix
+        //
+        // The keyspace gets its name and options in the meta keyspace next. If
+        // those were durable and the folder was not, the id would be given to
+        // another keyspace later, which would get what is left of the options.
+        fsync_directory(&db.config.path.join(KEYSPACES_FOLDER))?;
 
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),

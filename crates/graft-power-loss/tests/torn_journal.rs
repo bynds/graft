@@ -1,8 +1,6 @@
-//! What fjall makes of a journal whose end did not reach the disk whole.
-//!
-//! The first two tests show bugs of the vendored crate and pass because they
-//! panic. If one starts to fail, the bug is gone: remove `should_panic`, and the
-//! entry in `KNOWN` of `explore.rs`.
+//! What fjall makes of a journal whose end did not reach the disk whole. Both
+//! kept a store from ever being opened again before the vendored crate was
+//! patched.
 #![cfg(target_os = "linux")]
 
 use std::{fs, path::Path};
@@ -40,12 +38,13 @@ fn journal(dir: &Path, items: u32, len: usize) -> (Vec<u8>, usize) {
     (bytes[..end].to_vec(), synced)
 }
 
-/// Opens the store with another journal, which is as long as a new one.
+/// Opens the store with another journal, which has zeros after its end as one that
+/// is preallocated does.
 fn open(dir: &Path, journal: &[u8]) -> Result<(), String> {
     let path = dir.join("0.jnl");
     fs::write(&path, journal).unwrap();
     let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(64 * 1024 * 1024).unwrap();
+    file.set_len(journal.len() as u64 + (1 << 20)).unwrap();
     let db = Database::builder(dir)
         .open()
         .map_err(|err| format!("{err:?}"))?;
@@ -58,10 +57,9 @@ fn open(dir: &Path, journal: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Every store whose journal ends at any byte after the last sync must open.
-/// It does not if the end lies between the two lengths of an item.
+/// Every store whose journal ends at any byte after the last sync must open, also
+/// if the end lies between the two lengths of an item.
 #[test]
-#[should_panic(expected = "two different lengths")]
 fn a_journal_that_ends_anywhere_can_be_opened() {
     let dir = tempfile::tempdir().unwrap();
     let (journal, synced) = journal(dir.path(), 1, 1000);
@@ -80,11 +78,10 @@ fn a_journal_that_ends_anywhere_can_be_opened() {
 }
 
 /// The blocks of a file reach the disk in any order. If one is missing before
-/// others that are there, none of this was synced, and it can be dropped. It is
-/// taken for damage if the block lies within one value. Graft has such values:
-/// the encoded commits of large pushes.
+/// others that are there, none of this was synced, and it can be dropped, also if
+/// the block lies within one value. Graft has such values: the encoded commits of
+/// large pushes.
 #[test]
-#[should_panic(expected = "ChecksumMismatch")]
 fn a_journal_that_lacks_a_block_can_be_opened() {
     let dir = tempfile::tempdir().unwrap();
     let (journal, synced) = journal(dir.path(), 2, 3 * BLOCK);

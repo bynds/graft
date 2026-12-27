@@ -8,7 +8,11 @@ use crate::{
     db_config::Config,
     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
     flush::manager::FlushManager,
-    journal::{manager::JournalManager, writer::PersistMode, Journal},
+    journal::{
+        manager::JournalManager,
+        writer::{sync_marker, PersistMode},
+        Journal,
+    },
     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
@@ -76,10 +80,17 @@ fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
     };
 
     // A journal may be preallocated: zeroes up to its size. Entries start
-    // with a non-zero tag.
+    // with a non-zero tag. A new journal has a sync marker, which can be torn.
+    let marker = sync_marker(0).map_err(std::io::Error::other)?;
     let mut start = Vec::new();
     file.take(4_096).read_to_end(&mut start)?;
-    if start.iter().any(|&byte| byte != 0) {
+    let is_unused = start.iter().enumerate().all(|(position, &byte)| {
+        byte == 0
+            || marker
+                .get(position)
+                .is_some_and(|&expected| byte == expected)
+    });
+    if !is_unused {
         return Ok(());
     }
 
@@ -704,6 +715,7 @@ impl Database {
                 .into_iter()
                 .map(|(_, x)| x)
                 .collect::<Vec<_>>(),
+            &db.supervisor.journal.path()?,
         )?;
 
         {
@@ -726,11 +738,11 @@ impl Database {
             if !journal_recovery.was_active_created {
                 log::trace!("Replaying active journal");
 
-                let reader = db.supervisor.journal.get_reader()?;
+                let mut reader = db.supervisor.journal.get_reader()?;
 
                 let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-                for batch in reader {
+                for batch in reader.by_ref() {
                     let batch = batch?;
 
                     for item in batch.items {
@@ -788,6 +800,12 @@ impl Database {
                         persisted_seqnos.remove(keyspace_id);
                     }
                 }
+
+                // What was read is synced, by whoever wrote it or above.
+                db.supervisor
+                    .journal
+                    .get_writer()?
+                    .resume(reader.ends_with_marker())?;
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();
