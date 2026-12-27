@@ -278,6 +278,36 @@ Downloads all missing pages for the current snapshot.
 pragma graft_hydrate;
 ```
 
+## Durability
+
+By default a transaction survives a crash of the process as soon as it is committed, but the newest ones can be lost if the machine loses power. These two pragmas change that. See [Durability](/docs/sqlite/compatibility/#durability).
+
+### `pragma graft_sync_local`
+
+Syncs the local store to disk. Everything that was committed before, by any connection of this process and to any Volume, then survives power loss. Use it before doing something outside of the database that cannot be undone and relies on a commit. It does not push anything.
+
+```sql
+pragma graft_sync_local;
+```
+
+Returns nothing if it worked. Fails with `SQLITE_IOERR_FSYNC` if the data could not be synced, and with an error while this connection has an open write transaction, which would not be covered.
+
+<Aside type="caution">
+  SQLite runs this pragma when the statement is prepared, not when it is
+  stepped. Prepare it after the commit that it is for.
+</Aside>
+
+### `pragma graft_sync_local_commits [= on | off]`
+
+Shows or changes whether each transaction is synced to disk before `COMMIT` returns. Starts with the value of [`sync_local_commits`](/docs/sqlite/config/) and is not stored.
+
+```sql
+pragma graft_sync_local_commits;
+pragma graft_sync_local_commits = on;
+```
+
+This applies to all connections of the process that use the extension, not only to this one, from their next commit on. Earlier commits are not synced by turning it on.
+
 ## Data Import/Export
 
 ### `pragma graft_import = "PATH"`

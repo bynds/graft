@@ -1,6 +1,9 @@
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Debug, sync::Arc};
 
-use graft::{GraftErr, LogicalErr, rt::runtime::Runtime, trust::signer::SignErr};
+use graft::{
+    GraftErr, LogicalErr, local::fjall_storage::FjallStorageErr, rt::runtime::Runtime,
+    trust::signer::SignErr,
+};
 use parking_lot::Mutex;
 use sqlite_plugin::{
     flags::{AccessFlags, CreateMode, LockLevel, OpenKind, OpenMode, OpenOpts},
@@ -100,6 +103,7 @@ impl ErrCtx {
 
     fn map_graft_err(err: &GraftErr) -> SqliteErr {
         match err {
+            GraftErr::Storage(FjallStorageErr::SyncErr(_)) => vars::SQLITE_IOERR_FSYNC,
             GraftErr::Storage(_) => SQLITE_IOERR,
             GraftErr::Remote(err) if err.is_invalid_data() => vars::SQLITE_IOERR_DATA,
             GraftErr::Remote(_) => SQLITE_IOERR,
@@ -254,6 +258,18 @@ impl Vfs for GraftVfs {
                 .into());
             }
 
+            // SQLite makes a super-journal to commit to several databases, and
+            // then drops the error of each. A commit that was not synced
+            // would pass for one that was.
+            if opts.kind() == OpenKind::SuperJournal && self.runtime.syncs_local_commits() {
+                tracing::error!(
+                    "sync_local_commits needs journal_mode=MEMORY to commit to several databases"
+                );
+                return Err(ErrCtx::Unsupported(
+                    "synced transactions over several databases, except with journal_mode=MEMORY",
+                ));
+            }
+
             // all other files use in-memory storage
             Ok(MemFile::default().into())
         })
@@ -354,6 +370,15 @@ impl Vfs for GraftVfs {
             data.len()
         );
         ErrCtx::wrap(move || handle.write(offset, data))
+    }
+
+    /// Does nothing. `SQLite` asks for this before it releases the lock, and
+    /// only then is there a commit that could be synced. With the default of
+    /// `pragma synchronous` it asks at every commit, so this must not turn on
+    /// what `sync_local_commits` does for those who never asked for it.
+    fn sync(&self, handle: &mut Self::Handle) -> VfsResult<()> {
+        tracing::trace!("sync: handle={handle:?}");
+        Ok(())
     }
 
     fn read(&self, handle: &mut Self::Handle, offset: usize, data: &mut [u8]) -> VfsResult<usize> {

@@ -74,3 +74,42 @@ impl PageIdx {
         Self::try_new(n).expect("page index must be non-zero")
     }
 }
+
+/// Makes every fsync of the journal of the open store at `path` fail, as a
+/// broken disk would. Writes to it still succeed, and are lost.
+///
+/// fjall has no hook for this. What it holds open is replaced by `/dev/null`,
+/// which takes all writes and which the kernel refuses to sync.
+#[cfg(target_os = "linux")]
+pub fn break_journal_sync(path: &std::path::Path) {
+    use std::{ffi::c_int, os::fd::AsRawFd};
+
+    unsafe extern "C" {
+        fn dup2(old: c_int, new: c_int) -> c_int;
+    }
+
+    let path = path.canonicalize().unwrap();
+    let null = std::fs::File::options()
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    assert!(null.sync_all().is_err(), "/dev/null can be synced");
+    let mut replaced = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let entry = entry.unwrap();
+        // The descriptor of this listing is gone by the end of it.
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if target.parent() != Some(&path) || target.extension().is_none_or(|ext| ext != "jnl") {
+            continue;
+        }
+        let journal: c_int = entry.file_name().to_str().unwrap().parse().unwrap();
+        // SAFETY: both descriptors are open. The store keeps owning `journal`,
+        // which refers to another file from here on.
+        let result = unsafe { dup2(null.as_raw_fd(), journal) };
+        assert_eq!(result, journal);
+        replaced += 1;
+    }
+    assert_eq!(replaced, 1, "the store at {path:?} has one open journal");
+}
