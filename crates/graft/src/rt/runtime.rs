@@ -47,6 +47,7 @@ use crate::{
     volume_writer::VolumeWriter,
 };
 
+pub use crate::local::fjall_storage::ReclaimStats;
 use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
@@ -511,6 +512,8 @@ impl Runtime {
         }
         let reader = self.storage().read();
         let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
+            // It was never written, or it is not known any more that it was.
+            reader.check_not_forgotten(snapshot)?;
             return Ok(Page::EMPTY);
         };
         if let Some(sid) = &leaf.sid
@@ -658,6 +661,10 @@ impl Runtime {
     }
 
     /// removes a volume but leaves the underlying logs in place
+    ///
+    /// To get back the space they take, call [`Self::log_forget`] for its local
+    /// log, and for its remote log if no other volume uses it, and then
+    /// [`Self::reclaim`].
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<()> {
         Ok(self.storage().volume_delete(vid)?)
     }
@@ -876,14 +883,42 @@ impl Runtime {
         Ok(self.storage().read().head_mark(log)?)
     }
 
-    /// Makes this store forget a remote log: the commits it holds of it, and
-    /// what it knows of its anchor, its keys and its pinned head. An anchor
-    /// cannot be removed in any other way.
+    /// Makes this store forget a log: the commits it holds of it, and what it
+    /// knows of its anchor, its keys and its pinned head. An anchor cannot be
+    /// removed in any other way.
+    ///
+    /// This also works for the local log of a deleted volume. What was not
+    /// pushed from it is lost then, unless a fork has it.
+    ///
+    /// The pages of the log stay in the store until [`Self::reclaim`].
     ///
     /// Fails with [`LogicalErr::LogInUse`] if a volume uses the log. Snapshots
-    /// of deleted volumes that are still around must not be read any more.
+    /// and readers of deleted volumes that are still around cannot be used any
+    /// more, and fail with [`LogicalErr::SnapshotForgotten`]. Until then they
+    /// work.
     pub fn log_forget(&self, log: &LogId) -> Result<()> {
         Ok(self.storage().read_write().log_forget(log)?)
+    }
+
+    /// Removes the pages that nothing in this store refers to: those of logs
+    /// that were forgotten, unless a fork shares them, and those of pushes that
+    /// were given up.
+    ///
+    /// Can be called at any time, and by any thread. Other calls that write to
+    /// the store wait until it is done, which takes a look at every stored commit
+    /// and at the key of every stored page; readers do not wait. If it is
+    /// interrupted, it has removed some of the pages, and the next call removes
+    /// the others.
+    ///
+    /// Readers and snapshots keep working, also those of deleted volumes, whose
+    /// logs are still there. See [`Self::log_forget`] for what ends them.
+    ///
+    /// The space on disk is freed later, when the storage engine compacts its
+    /// files. Fails, and removes nothing, if a stored commit cannot be decoded.
+    pub fn reclaim(&self) -> Result<ReclaimStats> {
+        let stats = self.storage().reclaim()?;
+        tracing::debug!(?stats, "reclaimed pages");
+        Ok(stats)
     }
 
     /// Returns the anchor of a log, who may sign its next commit, and whether
@@ -980,11 +1015,8 @@ impl Runtime {
     /// returns the total number of pages in the snapshot
     pub fn snapshot_pages(&self, snapshot: &Snapshot) -> Result<PageCount> {
         if let Some((log, lsn)) = snapshot.head() {
-            Ok(self
-                .storage()
-                .read()
-                .page_count(log, lsn)?
-                .expect("BUG: missing head commit for snapshot"))
+            let page_count = self.storage().read().page_count(log, lsn)?;
+            Ok(page_count.ok_or_else(|| LogicalErr::SnapshotForgotten { log: log.clone() })?)
         } else {
             Ok(PageCount::ZERO)
         }

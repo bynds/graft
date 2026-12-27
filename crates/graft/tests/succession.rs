@@ -650,3 +650,44 @@ fn retire_idempotent_and_conflict() {
         None
     );
 }
+
+/// Once the old log is retired, the old volume and both of its logs can go
+/// from the local store, and their pages with them. The new volume keeps all
+/// of its own.
+#[test]
+fn the_old_log_is_reclaimed_locally() {
+    let (bucket, key) = (Bucket::new(), new_key());
+    let old = Client::owner(&bucket, &key);
+    old.write(&[(1, 5), (7, 5)]);
+    old.push().unwrap();
+    let expected = content(&old.runtime, old.vid());
+
+    let Succeeded { volume, locator } = old.succeed().unwrap();
+    old.runtime.log_retire(&volume.remote).unwrap();
+    let runtime = &old.runtime;
+    runtime.volume_delete(old.vid()).unwrap();
+    runtime.log_forget(&old.volume.local).unwrap();
+    runtime.log_forget(old.log()).unwrap();
+    let stats = runtime.reclaim().unwrap();
+    assert!(stats.pages > 0, "{stats:?}");
+    assert_eq!(runtime.reclaim().unwrap().pages, 0);
+
+    // Nothing of the new volume has to be downloaded again.
+    let snapshot = runtime.volume_snapshot(&volume.vid).unwrap();
+    let missing = runtime.snapshot_missing_pages(&snapshot).unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    let objects = bucket.objects();
+    assert_eq!(content(runtime, &volume.vid), expected);
+    audit(runtime, &volume.vid);
+    assert_eq!(bucket.objects(), objects);
+
+    // It is used like any other volume.
+    write(runtime, &volume.vid, &[(2, 8)]);
+    runtime.volume_push(volume.vid.clone()).unwrap();
+    let host = resume(&bucket, &runtime.log_locator(&volume.remote).unwrap(), &key);
+    assert_eq!(locator.log, *host.log());
+    assert_eq!(
+        content(&host.runtime, host.vid()),
+        content(runtime, &volume.vid)
+    );
+}

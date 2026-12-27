@@ -261,6 +261,18 @@ If the remote Log is signed, also verifies every signature again, whether the pa
 pragma graft_audit;
 ```
 
+### `pragma graft_reclaim`
+
+Removes the pages that nothing in the local store refers to any more, and reports how many there were. These are pages of pushes that were given up, and of Logs that the application has made the store forget. Pages of any Volume, or of any Log that is still stored, are kept. Nothing is removed from the remote.
+
+```sql
+pragma graft_reclaim;
+```
+
+This applies to the whole local store, not only to the current Volume. Transactions that only read go on meanwhile; writes to any Volume wait until it is done. It can be interrupted and run again.
+
+There is no pragma to delete a Volume or to forget its Logs. Applications do that through the Rust API: `Runtime::volume_delete`, then `Runtime::log_forget` for the Volume's local Log, and for its remote Log if no other Volume uses it. The file size on disk goes down later, when the storage engine compacts its files.
+
 ### `pragma graft_version`
 
 Displays Graft's version and commit hash. Useful for debugging and support.

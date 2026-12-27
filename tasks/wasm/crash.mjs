@@ -9,7 +9,8 @@
 // - `store` runs `graft-store-check`: the store must hold the state after the
 //   last acknowledged write, or after the one that was in progress.
 // - `push` runs `pusher` of `graft-wasm-smoke` on a store and a filesystem
-//   remote: no acknowledged commit or push may be lost, the volume must sync,
+//   remote, and reclaims the pages of a volume it deleted after each push: no
+//   acknowledged commit or push may be lost, the volume must sync,
 //   and a new client must read what the store holds. It does so twice, with an
 //   unsigned log and with one that the first push makes a signed one.
 //

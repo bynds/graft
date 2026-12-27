@@ -1,7 +1,7 @@
 //! Moving the content of a volume to a new log: what it takes, and the copy
 //! that is pushed to the new log.
 
-use super::{FjallStorage, FjallStorageErr, ReadGuard, fjall_typed::WriteBatchExt};
+use super::{FjallStorage, FjallStorageErr, ReadGuard, fjall_typed::WriteBatchExt, reclaim};
 use crate::{
     LogicalErr,
     core::{LogId, VolumeId, commit::Commit, logref::LogRef, lsn::LSN, pageset::PageSet},
@@ -141,6 +141,7 @@ impl FjallStorage {
         let mut remaining = PageSet::from_range(page_count.pageidxs());
         let mut batch = self.batch();
         let mut lsn = LSN::FIRST;
+        let mut sources = Vec::new();
         // The excerpts have no page in common, so their order does not matter.
         for stored in reader.commit_headers(snapshot) {
             if remaining.is_empty() {
@@ -156,6 +157,7 @@ impl FjallStorage {
             }
             stored.refuse_inline_index()?;
             let commit = reader.full_commit(stored)?;
+            sources.push((commit.logref(), reclaim::segment_of(&commit)));
             commit.verify_binding(reader.required_from(
                 snapshot,
                 &commit.log,
@@ -172,6 +174,10 @@ impl FjallStorage {
             batch.write_commit(Commit::new(volume.local.clone(), lsn, page_count));
         }
         batch.write_volume(volume.clone());
+        // The excerpts name the segments of commits that were read without the
+        // write lock. If their log was forgotten since, the pages may be gone.
+        let writer = self.read_write();
+        writer.check_sources(&sources)?;
         batch.commit()
     }
 

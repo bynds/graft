@@ -107,7 +107,9 @@ impl ErrCtx {
             GraftErr::Sign(SignErr::Failed(_)) => SQLITE_INTERNAL,
             GraftErr::Sign(SignErr::Pending) => SQLITE_BUSY,
             GraftErr::Logical(err) => match err {
-                LogicalErr::VolumeNotFound(_) => SQLITE_IOERR,
+                LogicalErr::VolumeNotFound(_) | LogicalErr::SnapshotForgotten { .. } => {
+                    SQLITE_IOERR
+                }
                 LogicalErr::InvalidTag(_) => SQLITE_CANTOPEN,
                 LogicalErr::VolumeConcurrentWrite(_) => SQLITE_BUSY_SNAPSHOT,
                 LogicalErr::VolumeBusy(_)
