@@ -9,8 +9,11 @@ use crate::{
     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
     flush::manager::FlushManager,
     journal::{
+        error::RecoveryMode,
         manager::JournalManager,
-        writer::{sync_marker, PersistMode},
+        recovery::list_journals,
+        tail::{self, DroppedTail},
+        writer::PersistMode,
         Journal,
     },
     keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
@@ -31,7 +34,7 @@ use lsm_tree::{AbstractTree, SequenceNumberCounter};
 use std::{
     fs::remove_dir_all,
     path::Path,
-    sync::{atomic::AtomicUsize, Arc, Mutex, RwLock},
+    sync::{atomic::AtomicUsize, Arc, Mutex, OnceLock, RwLock},
 };
 
 pub type Keyspaces = HashMap<KeyspaceKey, Keyspace>;
@@ -62,40 +65,9 @@ pub struct DatabaseInner {
     pub worker_pool: WorkerPool,
 
     pub(crate) lock_file: LockedFileGuard,
-}
 
-/// Removes the journal that an interrupted creation of a database left behind,
-/// if there is one. Without it, creating the database again would fail.
-///
-/// A database without a version marker was never opened, so its journal cannot
-/// hold anything. This checks that instead of relying on it, and leaves the
-/// journal alone if it does, in which case creating the database fails.
-fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
-    use std::io::Read;
-
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-
-    // A journal may be preallocated: zeroes up to its size. Entries start
-    // with a non-zero tag. A new journal has a sync marker, which can be torn.
-    let marker = sync_marker(0).map_err(std::io::Error::other)?;
-    let mut start = Vec::new();
-    file.take(4_096).read_to_end(&mut start)?;
-    let is_unused = start.iter().enumerate().all(|(position, &byte)| {
-        byte == 0
-            || marker
-                .get(position)
-                .is_some_and(|&expected| byte == expected)
-    });
-    if !is_unused {
-        return Ok(());
-    }
-
-    log::warn!("Replacing the empty journal of a database whose creation was interrupted");
-    std::fs::remove_file(path)
+    /// What recovery dropped of the journals.
+    pub(crate) dropped_tails: OnceLock<Vec<DroppedTail>>,
 }
 
 impl Drop for DatabaseInner {
@@ -385,11 +357,14 @@ impl Database {
     ///
     /// Returns error, if an IO error occurred.
     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
+        let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);
         }
 
-        self.supervisor.journal.persist(mode).inspect_err(|e| {
+        journal_writer.persist(mode).inspect_err(|e| {
             log::error!(
                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
             );
@@ -397,6 +372,15 @@ impl Database {
         })?;
 
         Ok(())
+    }
+
+    /// Returns what was dropped from the end of the journals when this database was
+    /// opened, because nothing says that it was synced.
+    ///
+    /// Empty after a clean close, and mostly also after a crash of the process.
+    #[must_use]
+    pub fn dropped_tails(&self) -> &[DroppedTail] {
+        self.dropped_tails.get().map_or(&[], Vec::as_slice)
     }
 
     #[doc(hidden)]
@@ -621,8 +605,13 @@ impl Database {
 
         let lock_file = LockedFileGuard::try_acquire(&config.path.join(LOCK_FILE))?;
 
-        // TODO:
-        // let recovery_mode = config.journal_recovery_mode;
+        // IMPORTANT: Everything below changes files, so a damaged journal has to be
+        // found before.
+        let mut dropped_tails = match config.journal_recovery_mode {
+            RecoveryMode::Salvage => tail::salvage(&list_journals(&config.path)?)?,
+            RecoveryMode::TolerateCorruptTail => vec![],
+        };
+        let checked_journals = tail::check(&list_journals(&config.path)?)?;
 
         // Reload active journal
         let journal_recovery = Journal::recover(
@@ -636,6 +625,16 @@ impl Database {
         active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
 
         let sealed_journals = journal_recovery.sealed;
+
+        // A process that was killed can have left journals, or their names, that
+        // are not synced. What is written next relies on them.
+        for (_, path) in &sealed_journals {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)?
+                .sync_all()?;
+        }
+        fsync_directory(&config.path)?;
 
         let journal_manager = JournalManager::new();
 
@@ -701,6 +700,7 @@ impl Database {
             is_poisoned: PoisonSignal::default(),
             stats,
             lock_file,
+            dropped_tails: OnceLock::new(),
         };
 
         let db = Self(Arc::new(inner));
@@ -715,7 +715,6 @@ impl Database {
                 .into_iter()
                 .map(|(_, x)| x)
                 .collect::<Vec<_>>(),
-            &db.supervisor.journal.path()?,
         )?;
 
         {
@@ -738,11 +737,11 @@ impl Database {
             if !journal_recovery.was_active_created {
                 log::trace!("Replaying active journal");
 
-                let mut reader = db.supervisor.journal.get_reader()?;
+                let reader = db.supervisor.journal.get_reader()?;
 
                 let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-                for batch in reader.by_ref() {
+                for batch in reader {
                     let batch = batch?;
 
                     for item in batch.items {
@@ -801,11 +800,26 @@ impl Database {
                     }
                 }
 
-                // What was read is synced, by whoever wrote it or above.
-                db.supervisor
-                    .journal
-                    .get_writer()?
-                    .resume(reader.ends_with_marker())?;
+                // All journals were replayed. What was read of them is synced, by whoever
+                // wrote it or above.
+                for journal in &checked_journals {
+                    dropped_tails.extend(journal.truncate()?);
+                }
+                db.dropped_tails.set(dropped_tails).ok();
+
+                if let Some(active) = checked_journals.last() {
+                    db.supervisor
+                        .journal
+                        .get_writer()?
+                        .resume(active.secret, active.ends_with_marker)?;
+                }
+                if let Some(oldest) = checked_journals.first() {
+                    tail::remove_kept_before(&oldest.path)
+                        .inspect_err(|e| {
+                            log::warn!("Failed to remove what was kept of old journals: {e:?}");
+                        })
+                        .ok();
+                }
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();
@@ -938,7 +952,7 @@ impl Database {
         std::fs::create_dir_all(&keyspaces_folder_path)?;
 
         let active_journal_path = journal_folder_path.join("0.jnl");
-        remove_unused_journal(&active_journal_path)?;
+        tail::remove_unused_journal(&active_journal_path)?;
         let journal = Journal::create_new(&active_journal_path)?.with_compression(
             config.journal_compression_type,
             config.journal_compression_threshold,
@@ -1022,6 +1036,7 @@ impl Database {
             is_poisoned: PoisonSignal::default(),
             stats,
             lock_file,
+            dropped_tails: OnceLock::new(),
         };
 
         let db = Self(Arc::new(inner));

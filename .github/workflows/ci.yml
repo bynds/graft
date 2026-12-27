@@ -262,7 +262,7 @@ jobs:
         run: |
           set -euo pipefail
           vendor/test-vendored.sh splinter-rs --features testutil --lib --release --target wasm32-wasip1
-          vendor/test-vendored.sh fjall --lib --target wasm32-wasip1 -- stale_owner journal::entry
+          vendor/test-vendored.sh fjall --lib --target wasm32-wasip1 -- stale_owner journal::entry damage_test
 
       - name: SQL tests on wasm (wasmtime)
         run: |

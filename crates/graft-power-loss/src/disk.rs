@@ -49,8 +49,8 @@ pub enum Survival {
     AllBut(usize),
     /// Nothing but one.
     Only(usize),
-    /// As `Random`, but each block of a write survives or not by itself, as the
-    /// blocks of a file are written in any order.
+    /// As `Random`, but each sector or block of a file is as it was at some time
+    /// since the last sync, as they are written in any order.
     Blocks(u64),
 }
 
@@ -658,24 +658,38 @@ impl FileState {
         bytes
     }
 
+    /// Each unit of the file, a sector or a block, as it was after some of the
+    /// changes. The system writes a unit as a whole, with all that was written to
+    /// it by then, so a unit has no later change without an earlier one.
     fn blocks(&self, trace: &Trace, random: &mut Random) -> Bytes {
         let mut bytes = self.durable.clone();
         let odds = 1 + random.below(9);
-        for pending in &self.pending {
+        let unit = if random.below(2) == 0 {
+            SECTOR
+        } else {
+            BLOCK as u64
+        };
+        let all = self.pending.len() as u64;
+        let mut cuts: HashMap<u64, u64> = HashMap::new();
+        for (index, pending) in self.pending.iter().enumerate() {
             match &pending.change {
                 DataChange::SetLen(len) => bytes.set_len(*len),
                 DataChange::Write { offset, data } => {
-                    let all = trace.bytes(*data);
-                    let end = offset + all.len() as u64;
+                    let data = trace.bytes(*data);
+                    let end = offset + data.len() as u64;
                     let mut at = *offset;
                     while at < end {
-                        let next = (at / BLOCK as u64 + 1) * BLOCK as u64;
-                        let range = (at - offset) as usize..(next.min(end) - offset) as usize;
-                        if random.below(10) < odds {
-                            bytes.write(at, &all[range]);
+                        let next = ((at / unit + 1) * unit).min(end);
+                        let cut = *cuts.entry(at / unit).or_insert_with(|| {
+                            let is_last = random.below(10) < odds;
+                            if is_last { all } else { random.below(all + 1) }
+                        });
+                        if (index as u64) < cut {
+                            let range = (at - offset) as usize..(next - offset) as usize;
+                            bytes.write(at, &data[range]);
                         } else {
                             // The length may be there without the bytes.
-                            bytes.len = bytes.len.max(next.min(end));
+                            bytes.len = bytes.len.max(next);
                         }
                         at = next;
                     }
@@ -861,6 +875,33 @@ mod tests {
             seen.insert(bytes.len);
         }
         assert!(seen.len() > 50 && seen.contains(&0) && seen.contains(&6000));
+    }
+
+    #[test]
+    fn a_sector_has_no_later_write_without_an_earlier_one() {
+        let mut events = vec![create("data/a", 0)];
+        events.extend(sync(Target::Dir("data".into())));
+        // Three writes to the first sector, and one that goes on into others.
+        events.extend([write(0, 0, 100), write(0, 100, 100), write(0, 200, 100)]);
+        events.push(write(0, 300, 5000));
+        let trace = trace(events);
+        let disk = disk(&trace, Metadata::Strict);
+        let mut first = std::collections::BTreeSet::new();
+        let mut has_hole = false;
+        for seed in 0..500 {
+            let image = disk.image(&trace, Survival::Blocks(seed));
+            let block = |index| image.files["data/a"].blocks.get(&index);
+            let bytes = block(0).map_or([0; BLOCK], |block| block.bytes);
+            let written = bytes[..512].iter().take_while(|&&byte| byte != 0).count();
+            assert!(bytes[written..512].iter().all(|&byte| byte == 0));
+            first.insert(written);
+            has_hole |= written == 0 && block(1).is_some();
+        }
+        assert_eq!(
+            first.into_iter().collect::<Vec<_>>(),
+            [0, 100, 200, 300, 512]
+        );
+        assert!(has_hole);
     }
 
     #[test]

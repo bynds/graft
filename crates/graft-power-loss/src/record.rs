@@ -199,3 +199,71 @@ fn check_rotated(trace: &Trace) -> Result {
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trace::Target;
+
+    /// Set for the process that is recorded: this test program again.
+    const DATABASE: &str = "POWER_LOSS_DATABASE";
+
+    /// Not a test by itself: what the recorded process does.
+    #[test]
+    fn database_child() {
+        let Ok(path) = std::env::var(DATABASE) else {
+            return;
+        };
+        let db = fjall::Database::builder(path).open().unwrap();
+        let options = fjall::KeyspaceCreateOptions::default;
+        db.keyspace("items", options)
+            .unwrap()
+            .insert("a", "b")
+            .unwrap();
+    }
+
+    /// A process that is killed can leave journals whose names are not synced. The
+    /// next one has to do that before it writes to them. Graft syncs the directory
+    /// as well, so this looks at the engine alone.
+    #[test]
+    fn opening_a_database_syncs_all_journals_and_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("db");
+        {
+            let db = fjall::Database::builder(&path).open().unwrap();
+            let options = fjall::KeyspaceCreateOptions::default;
+            db.keyspace("items", options).unwrap();
+        }
+        // An empty journal after an empty journal.
+        fs::copy(path.join("0.jnl"), path.join("1.jnl")).unwrap();
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "record::tests::database_child"])
+            .env(DATABASE, &path)
+            .stdout(std::process::Stdio::null());
+        let trace = record_command(&root, &Plan::default(), &mut command).unwrap();
+
+        let journals = trace.base.iter().filter_map(|entry| match entry {
+            Base::File { path, file, .. } if path.ends_with(".jnl") => Some(Target::File(*file)),
+            _ => None,
+        });
+        let mut wanted: Vec<Target> = journals.chain([Target::Dir("db".into())]).collect();
+        assert_eq!(wanted.len(), 3);
+        for event in &trace.events {
+            match event {
+                Event::Write { file, .. } if trace_has_journal(&trace, *file) => break,
+                Event::SyncBegin { target, .. } => wanted.retain(|other| other != target),
+                _ => {}
+            }
+        }
+        assert_eq!(wanted, [], "not synced before the first write");
+    }
+
+    fn trace_has_journal(trace: &Trace, wanted: u32) -> bool {
+        trace.base.iter().any(|entry| {
+            matches!(entry, Base::File { path, file, .. } if *file == wanted && path.ends_with(".jnl"))
+        })
+    }
+}

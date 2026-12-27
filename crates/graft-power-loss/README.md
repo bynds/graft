@@ -45,7 +45,7 @@ began. Everything else is open:
 | `nothing`, `everything` | none of it, or all of it |
 | `random-<seed>` | of each file the first writes, and perhaps the beginning of the next one; of the changes to directories some |
 | `only-<n>`, `all-but-<n>` | one file or one change to a directory, or everything else |
-| `blocks-<seed>` | as `random`, but each 4 KiB block of a write by itself, as the blocks of a file are written in any order |
+| `blocks-<seed>` | of each file any sectors (or 4 KiB blocks), as they are written in any order; each as it was at some time since the last sync, so none has a later write without an earlier one |
 
 Changes to directories (new files, renames, unlinks) follow one of two rules, and
 both are tried:
@@ -117,9 +117,15 @@ One of them no power cut shows, as it takes a compaction at the right moment:
 that the deletion of a journal is synced is checked in the trace itself
 (`check_deletions`).
 
-The harness does not damage data that was synced. That such damage is reported and
-not dropped with the end of the journal is tested in
-`vendor/fjall/src/journal/test.rs`.
+The harness does not damage data that was synced. What the store makes of that is
+tested in `vendor/fjall/src/journal/damage_test.rs`, together with random power
+losses over several journals. Damage is an error, with one exception that no store
+without checks by the drive can avoid. If a power loss took the note that the last
+commit was synced, and that commit is damaged so that it looks like a write that was
+not finished (a sector of zeros, or a damaged end), it is dropped. The engine as
+released reported some of these cases, at the price of refusing to open after many
+ordinary power losses. What is dropped is kept in a file, logged, and listed by
+`Runtime::dropped_tails`. See "What this cannot detect" in `vendor/README.md`.
 
 ## What this does not show
 

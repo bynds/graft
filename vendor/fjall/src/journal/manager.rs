@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::writer::Writer;
+use super::{tail, writer::Writer};
 use crate::{file::fsync_directory, Keyspace};
 use lsm_tree::{AbstractTree, SeqNo};
 use std::{path::PathBuf, sync::MutexGuard};
@@ -154,12 +154,16 @@ impl JournalManager {
             // IMPORTANT: On recovery, the journals need to be flushed from oldest to newest.
             log::trace!("Removing fully flushed journal at {}", item.path.display());
 
-            std::fs::remove_file(&item.path).inspect_err(|e| {
-                log::error!(
-                    "Failed to clean up stale journal file at {}: {e:?}",
-                    item.path.display(),
-                );
-            })?;
+            match std::fs::remove_file(&item.path) {
+                // An earlier call removed it, and then could not sync the folder.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                removed => removed.inspect_err(|e| {
+                    log::error!(
+                        "Failed to clean up stale journal file at {}: {e:?}",
+                        item.path.display(),
+                    );
+                })?,
+            }
 
             // IMPORTANT: fsync folder on Unix
             //
@@ -167,6 +171,11 @@ impl JournalManager {
             // successor is gone, it could bring back what that one removed.
             if let Some(folder) = item.path.parent() {
                 fsync_directory(folder)?;
+            }
+
+            if let Err(e) = tail::remove_kept(&item.path) {
+                // The next recovery removes it.
+                log::warn!("Failed to remove what was kept of a journal: {e:?}");
             }
 
             self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);

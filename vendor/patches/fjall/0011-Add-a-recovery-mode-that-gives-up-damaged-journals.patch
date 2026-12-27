@@ -1,0 +1,483 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 03:47:30 -0800
+Subject: [PATCH] Add a recovery mode that gives up damaged journals
+
+A database with a damaged journal could not be opened by any means. The new
+JournalRecoveryMode::Salvage, which has to be asked for, recovers what the
+journals have up to the damage. The rest, including later journals, is set
+aside in files next to them and listed by Database::dropped_tails.
+
+diff --git a/src/builder.rs b/src/builder.rs
+index fc3a46e041d72a9c469209b072ccf385d049bdd1..15d77c14b83484d30b6914f1880690c7e460fb54 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -2,7 +2,7 @@
+ // This source code is licensed under both the Apache 2.0 and MIT License
+ // (found in the LICENSE-* files in the repository)
+ 
+-use crate::{db_config::CompactionFilterAssigner, Config};
++use crate::{db_config::CompactionFilterAssigner, journal::error::RecoveryMode, Config};
+ use lsm_tree::{Cache, CompressionType, DescriptorTable};
+ use std::{marker::PhantomData, path::Path, sync::Arc};
+ 
+@@ -57,6 +57,13 @@ impl<O: Openable> Builder<O> {
+         self
+     }
+ 
++    /// Sets what to do if the journals are damaged when the database is opened.
++    #[must_use]
++    pub fn journal_recovery_mode(mut self, mode: RecoveryMode) -> Self {
++        self.inner.journal_recovery_mode = mode;
++        self
++    }
++
+     /// If `false`, write batches or transactions automatically flush data to the operating system.
+     ///
+     /// Default = false
+diff --git a/src/db.rs b/src/db.rs
+index 6a693b6ce61b4159b04d43946299bf698d6fa390..f836091d3a689b599b23b5875bf2b81c115652ce 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -9,6 +9,7 @@ use crate::{
+     file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
+     flush::manager::FlushManager,
+     journal::{
++        error::RecoveryMode,
+         manager::JournalManager,
+         recovery::list_journals,
+         tail::{self, DroppedTail},
+@@ -606,13 +607,11 @@ impl Database {
+ 
+         // IMPORTANT: Everything below changes files, so a damaged journal has to be
+         // found before.
+-        let journals = list_journals(&config.path)?;
+-        let checked_journals = tail::check(
+-            &journals
+-                .into_iter()
+-                .map(|(_, path)| path)
+-                .collect::<Vec<_>>(),
+-        )?;
++        let mut dropped_tails = match config.journal_recovery_mode {
++            RecoveryMode::Salvage => tail::salvage(&list_journals(&config.path)?)?,
++            RecoveryMode::TolerateCorruptTail => vec![],
++        };
++        let checked_journals = tail::check(&list_journals(&config.path)?)?;
+ 
+         // Reload active journal
+         let journal_recovery = Journal::recover(
+@@ -803,7 +802,6 @@ impl Database {
+ 
+                 // All journals were replayed. What was read of them is synced, by whoever
+                 // wrote it or above.
+-                let mut dropped_tails = vec![];
+                 for journal in &checked_journals {
+                     dropped_tails.extend(journal.truncate()?);
+                 }
+diff --git a/src/db_config.rs b/src/db_config.rs
+index ec1708119f90816fe658c214d470c0c4fc5039b3..9a56f5f69bcb347179a60ce6e707212673041674 100644
+--- a/src/db_config.rs
++++ b/src/db_config.rs
+@@ -2,6 +2,7 @@
+ // This source code is licensed under both the Apache 2.0 and MIT License
+ // (found in the LICENSE-* files in the repository)
+ 
++use crate::journal::error::RecoveryMode;
+ use crate::path::absolute_path;
+ use lsm_tree::{Cache, CompressionType, DescriptorTable};
+ use std::{
+@@ -49,8 +50,8 @@ pub struct Config {
+ 
+     pub(crate) journal_compression_threshold: usize,
+ 
+-    // pub(crate) journal_recovery_mode: RecoveryMode,
+-    //
++    pub(crate) journal_recovery_mode: RecoveryMode,
++
+     pub(crate) compaction_filter_factory_assigner: Option<CompactionFilterAssigner>,
+ }
+ 
+@@ -91,7 +92,7 @@ impl Config {
+             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
+             worker_threads,
+             inline_maintenance,
+-            // journal_recovery_mode: RecoveryMode::default(),
++            journal_recovery_mode: RecoveryMode::default(),
+             manual_journal_persist: false,
+ 
+             #[cfg(not(feature = "lz4"))]
+diff --git a/src/journal/damage_test.rs b/src/journal/damage_test.rs
+index bf48311588aa51b116a7112dd6487baa3c7522e7..00e0e7f607ed8dc74b7584decb4dc83053d6ddbc 100644
+--- a/src/journal/damage_test.rs
++++ b/src/journal/damage_test.rs
+@@ -84,16 +84,13 @@ impl Journals {
+     /// Checks and truncates all journals as a recovery does, and returns the
+     /// seqnos that they have then.
+     fn recover(&self) -> crate::Result<(Vec<u64>, Vec<tail::DroppedTail>)> {
+-        let paths: Vec<_> = recovery::list_journals(self.folder.path())?
+-            .into_iter()
+-            .map(|(_, path)| path)
+-            .collect();
++        let paths = recovery::list_journals(self.folder.path())?;
+         let mut dropped = vec![];
+         for journal in tail::check(&paths)? {
+             dropped.extend(journal.truncate()?);
+         }
+         let mut seqnos = vec![];
+-        for path in paths {
++        for (_, path) in paths {
+             for batch in JournalBatchReader::new(JournalReader::new(path)?) {
+                 seqnos.push(batch?.seqno);
+             }
+@@ -740,6 +737,75 @@ fn dropped_tail_is_kept_and_reported() -> crate::Result<()> {
+     Ok(())
+ }
+ 
++/// Damage in the middle of one of three journals.
++#[test]
++fn salvage() -> crate::Result<()> {
++    for damaged in 0..3u8 {
++        let folder = tempdir()?;
++        let path = |id: u8| folder.path().join(format!("{id}.jnl"));
++        {
++            let (db, keyspace) = open(folder.path())?;
++            for id in 0..3 {
++                fill(&keyspace, id * 10..id * 10 + 10)?;
++                if id < 2 {
++                    db.supervisor.journal.get_writer()?.rotate()?;
++                }
++            }
++        }
++        let at = used(&path(damaged))?.len() / 2;
++        damage(&path(damaged), at)?;
++        let bytes: Vec<_> = (0..3)
++            .map(|id| used(&path(id)))
++            .collect::<std::io::Result<_>>()?;
++        assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++
++        let salvage = || {
++            Database::builder(&folder)
++                .worker_threads_unchecked(0)
++                .journal_recovery_mode(error::RecoveryMode::Salvage)
++                .open()
++        };
++        let keys = {
++            let db = salvage()?;
++            let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            let keys: Vec<u8> = keyspace
++                .iter()
++                .map(|item| Ok(item.key()?[0]))
++                .collect::<crate::Result<_>>()?;
++            // A prefix, which ends in the damaged journal
++            assert_eq!((0..keys.len() as u8).collect::<Vec<_>>(), keys);
++            assert_eq!(damaged as usize, keys.len() / 10);
++            assert!(!keys.is_empty());
++
++            // Every byte is still there.
++            let dropped = db.dropped_tails();
++            assert_eq!(3 - damaged as usize, dropped.len());
++            for (dropped, bytes) in dropped.iter().zip(&bytes[damaged as usize..]) {
++                assert_eq!(DroppedTailKind::Salvaged, dropped.kind);
++                let rest = &bytes[dropped.position as usize..];
++                assert_eq!(rest.len() as u64, dropped.len);
++                assert!(rest == used(dropped.kept.as_ref().expect("kept"))?);
++            }
++            assert!(dropped[1..].iter().all(|dropped| dropped.position == 0));
++
++            // It goes on as any other.
++            keyspace.insert("new", "x")?;
++            keys
++        };
++        for salvages in [false, true] {
++            let db = if salvages {
++                salvage()?
++            } else {
++                open(folder.path())?.0
++            };
++            assert!(db.dropped_tails().is_empty());
++            let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            assert_eq!(keys.len() + 1, keyspace.iter().count());
++        }
++    }
++    Ok(())
++}
++
+ /// The folder could not be synced after a journal was deleted, so it is still
+ /// listed.
+ #[test]
+diff --git a/src/journal/error.rs b/src/journal/error.rs
+index edf30ee3bf26b93080de21e273b2137747b321f1..dc7ef8eb187c1603339184dd1fd6db5b74954383 100644
+--- a/src/journal/error.rs
++++ b/src/journal/error.rs
+@@ -17,6 +17,20 @@ pub enum RecoveryMode {
+     /// This is the default mode.
+     #[default]
+     TolerateCorruptTail,
++
++    /// Opens a database whose journals are damaged.
++    ///
++    /// What the journals have up to the damage is recovered, and everything after
++    /// it is given up, including later journals and including what was durable. It
++    /// is set aside in files next to the journals, and listed by
++    /// [`Database::dropped_tails`](crate::Database::dropped_tails).
++    ///
++    /// What was flushed to tables before stays, also what is newer than the
++    /// damage. So a keyspace can have a write and another lack an older one, even
++    /// one of the same batch.
++    ///
++    /// Without damage this is the same as the default mode.
++    Salvage,
+     // TODO: in the future?
+     /*  /// Skips corrupt (invalid checksum) batches. This may violate
+     /// consistency, but will recover as much data as possible.
+diff --git a/src/journal/tail.rs b/src/journal/tail.rs
+index 63d7418ed662dd144f2d7d21e70ea8d91303c14b..657884b1e1483efd714a6291d1a055caf0fe8ff5 100644
+--- a/src/journal/tail.rs
++++ b/src/journal/tail.rs
+@@ -55,6 +55,11 @@ pub enum DroppedTailKind {
+     /// writes them in any order. But it can also be damage to the last batches
+     /// that were synced: see [`DroppedTail`].
+     Damaged,
++
++    /// A journal was damaged, and the database was opened with
++    /// [`JournalRecoveryMode::Salvage`](crate::JournalRecoveryMode::Salvage). This
++    /// may have been durable.
++    Salvaged,
+ }
+ 
+ /// The end of a journal that was dropped when a database was opened, as nothing
+@@ -94,7 +99,10 @@ enum Tail {
+     /// Something that may not have been synced.
+     Dropped { len: u64, kind: DroppedTailKind },
+     /// Something that no power loss explains.
+-    Fatal(JournalRecoveryError),
++    Fatal {
++        len: u64,
++        error: JournalRecoveryError,
++    },
+ }
+ 
+ /// A journal that can be replayed.
+@@ -205,7 +213,10 @@ impl End {
+             return Ok(Tail::Empty);
+         }
+         if scan.has_marker {
+-            return Ok(Tail::Fatal(JournalRecoveryError::DamagedAfterSync));
++            return Ok(Tail::Fatal {
++                len: scan.len,
++                error: JournalRecoveryError::DamagedAfterSync,
++            });
+         }
+ 
+         let mut file = File::open(path)?;
+@@ -219,9 +230,10 @@ impl End {
+         }
+ 
+         if !scan.has_gap && Self::is_batch_end(&mut file, self.position + scan.len)? {
+-            return Ok(Tail::Fatal(
+-                self.error.unwrap_or(JournalRecoveryError::Damaged),
+-            ));
++            return Ok(Tail::Fatal {
++                len: scan.len,
++                error: self.error.unwrap_or(JournalRecoveryError::Damaged),
++            });
+         }
+ 
+         Ok(Tail::Dropped {
+@@ -255,34 +267,87 @@ impl End {
+ /// Fails if one is damaged. Also if anything has to be dropped from one that is
+ /// followed by another with data, as a journal is synced before the next one is
+ /// started.
+-pub fn check(journals: &[PathBuf]) -> crate::Result<Vec<CheckedJournal>> {
++pub fn check(journals: &[(JournalId, PathBuf)]) -> crate::Result<Vec<CheckedJournal>> {
++    let (checked, damaged) = check_until_damage(journals)?;
++
++    if let Some((journal, error)) = damaged {
++        log::error!(
++            "Journal {} is damaged at {}: {error}",
++            journal.path.display(),
++            journal.valid_to,
++        );
++        return Err(crate::Error::JournalRecovery(error));
++    }
++
++    Ok(checked)
++}
++
++type Damaged = (CheckedJournal, JournalRecoveryError);
++
++/// The journals before the first damaged one, and that one, of which everything
++/// is dropped from the damage on.
++fn check_until_damage(
++    journals: &[(JournalId, PathBuf)],
++) -> crate::Result<(Vec<CheckedJournal>, Option<Damaged>)> {
+     let mut checked = Vec::with_capacity(journals.len());
+ 
+-    for (idx, path) in journals.iter().enumerate() {
+-        let (journal, tail) = check_one(path)?;
+-        let error = match tail {
+-            Tail::Empty => None,
+-            Tail::Fatal(error) => Some(error),
+-            Tail::Dropped { .. } => {
++    for (idx, (_, path)) in journals.iter().enumerate() {
++        let (mut journal, tail) = check_one(path)?;
++        let (len, error) = match tail {
++            Tail::Empty => (0, None),
++            Tail::Fatal { len, error } => (len, Some(error)),
++            Tail::Dropped { len, .. } => {
+                 let mut is_followed = false;
+-                for later in &journals[idx + 1..] {
++                for (_, later) in &journals[idx + 1..] {
+                     is_followed |= has_data(later)?;
+                 }
+-                is_followed.then_some(JournalRecoveryError::DamagedAfterSync)
++                let error = is_followed.then_some(JournalRecoveryError::DamagedAfterSync);
++                (len, error)
+             }
+         };
+         if let Some(error) = error {
+-            log::error!(
+-                "Journal {} is damaged at {}: {error}",
+-                path.display(),
+-                journal.valid_to,
+-            );
+-            return Err(crate::Error::JournalRecovery(error));
++            journal.dropped = Some((len, DroppedTailKind::Salvaged));
++            return Ok((checked, Some((journal, error))));
+         }
+         checked.push(journal);
+     }
+ 
+-    Ok(checked)
++    Ok((checked, None))
++}
++
++/// Sets aside what is in the journals from the first damage on, so that they pass
++/// [`check`].
++pub fn salvage(journals: &[(JournalId, PathBuf)]) -> crate::Result<Vec<DroppedTail>> {
++    let (checked, damaged) = check_until_damage(journals)?;
++    let Some((journal, error)) = damaged else {
++        return Ok(vec![]);
++    };
++    log::warn!(
++        "Journal {} is damaged at {}, and everything after that is given up: {error}",
++        journal.path.display(),
++        journal.valid_to,
++    );
++
++    // From the newest on, so that there is never one missing between two others.
++    let mut dropped = vec![];
++    for (_, path) in journals[checked.len() + 1..].iter().rev() {
++        let len = written_len(path)?;
++        remove_kept(path)?;
++        let kept = kept_path(path, 0);
++        std::fs::rename(path, &kept)?;
++        fsync_directory(path.parent().expect("should have parent"))?;
++        dropped.push(DroppedTail {
++            journal: path.clone(),
++            position: 0,
++            len,
++            kind: DroppedTailKind::Salvaged,
++            kept: Some(kept),
++        });
++    }
++    dropped.extend(journal.truncate()?);
++    dropped.reverse();
++
++    Ok(dropped)
+ }
+ 
+ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+@@ -313,13 +378,18 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+ 
+ /// Whether anything was written to a journal after it was created.
+ fn has_data(path: &Path) -> crate::Result<bool> {
++    let len = written_len(path)?;
++    Ok(len > 0 && !is_unused(path, len)?)
++}
++
++/// The length of a journal without the zeroes at its end.
++fn written_len(path: &Path) -> crate::Result<u64> {
+     let end = End {
+         position: 0,
+         secret: None,
+         error: None,
+     };
+-    let len = Scan::read(path, &end)?.len;
+-    Ok(len > 0 && !is_unused(path, len)?)
++    Ok(Scan::read(path, &end)?.len)
+ }
+ 
+ /// Whether the `len` bytes that a journal has are no more than its first marker,
+@@ -371,7 +441,7 @@ impl CheckedJournal {
+             return Ok(None);
+         };
+ 
+-        let kept = match self.copy_dropped(len) {
++        let kept = match self.copy_dropped(len, kind) {
+             Ok(path) => Some(path),
+             // There is nothing in a torn write that anyone was promised, so this
+             // must not keep a database from being opened, on a full disk.
+@@ -398,20 +468,31 @@ impl CheckedJournal {
+         }))
+     }
+ 
+-    fn copy_dropped(&self, len: u64) -> crate::Result<PathBuf> {
++    fn copy_dropped(&self, len: u64, kind: DroppedTailKind) -> crate::Result<PathBuf> {
+         remove_kept(&self.path)?;
+ 
+-        let path = self
+-            .path
+-            .with_extension(format!("{}.{KEPT_EXTENSION}", self.valid_to));
++        let path = kept_path(&self.path, self.valid_to);
++        let max_len = match kind {
++            // Someone asked for this, and may look for what is in it.
++            DroppedTailKind::Salvaged => len,
++            _ => len.min(MAX_KEPT_BYTES),
++        };
+ 
+         let mut journal = File::open(&self.path)?;
+         journal.seek(SeekFrom::Start(self.valid_to))?;
+ 
+         let copy = || -> std::io::Result<()> {
+             let mut file = File::create(&path)?;
+-            std::io::copy(&mut journal.take(len.min(MAX_KEPT_BYTES)), &mut file)?;
+-            file.flush()?;
++            // In a loop, as `std::io::copy` lets the system copy, and that may
++            // share the blocks of the damaged file.
++            let mut rest = journal.take(max_len);
++            let mut buf = vec![0; 64 * 1_024];
++            loop {
++                match rest.read(&mut buf)? {
++                    0 => break,
++                    len => file.write_all(&buf[..len])?,
++                }
++            }
+             file.sync_all()
+         };
+         if let Err(e) = copy() {
+@@ -426,6 +507,11 @@ impl CheckedJournal {
+     }
+ }
+ 
++/// Where to keep what is dropped of a journal from `position` on.
++fn kept_path(journal: &Path, position: u64) -> PathBuf {
++    journal.with_extension(format!("{position}.{KEPT_EXTENSION}"))
++}
++
+ /// The journal that a file with dropped bytes belongs to.
+ fn kept_for(path: &Path) -> Option<JournalId> {
+     let name = path.file_name()?.to_str()?;
+diff --git a/src/lib.rs b/src/lib.rs
+index 1f8a7f2ec9e203b67bb57ed912fb818cce515305..ef9bfa9590462d558101f6f49f805a15f7ddd92a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -152,7 +152,7 @@ pub use {
+     guard::Guard,
+     iter::Iter,
+     journal::{
+-        error::RecoveryError as JournalRecoveryError,
++        error::{RecoveryError as JournalRecoveryError, RecoveryMode as JournalRecoveryMode},
+         tail::{DroppedTail, DroppedTailKind},
+         writer::PersistMode,
+     },

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: vendor <vendor@localhost>
-Date: Sun, 27 Dec 2026 02:41:36 -0800
+Date: Sun, 27 Dec 2026 03:44:46 -0800
 Subject: [PATCH] Sync the folder when a journal is deleted
 
 Deleted journals can come back after a power loss, in any combination. What
@@ -9,23 +9,72 @@ but only as long as a table still knows how far that went. If compaction has
 dropped all of it, an old journal without its successor would bring removed
 items back.
 
+diff --git a/src/journal/damage_test.rs b/src/journal/damage_test.rs
+index be93c23219f679f03b09a7e76c5aa52ff33ce063..ca571a8d820ddf2b07031fadcbed6dfdea0139c0 100644
+--- a/src/journal/damage_test.rs
++++ b/src/journal/damage_test.rs
+@@ -738,6 +738,27 @@ fn dropped_tail_is_kept_and_reported() -> crate::Result<()> {
+     Ok(())
+ }
+ 
++/// The folder could not be synced after a journal was deleted, so it is still
++/// listed.
++#[test]
++fn journal_that_was_deleted_before() -> crate::Result<()> {
++    let folder = tempdir()?;
++    let (db, _) = open(folder.path())?;
++    let mut manager = db
++        .supervisor
++        .journal_manager
++        .write()
++        .expect("lock is poisoned");
++    manager.enqueue(manager::Item {
++        path: folder.path().join("77.jnl"),
++        size_in_bytes: 5,
++        watermarks: vec![],
++    });
++    manager.maintenance()?;
++    assert_eq!(0, manager.sealed_journal_count());
++    Ok(())
++}
++
+ /// Nothing is said to be dropped after a clean close, or after a crash between
+ /// two batches or within a marker.
+ #[test]
 diff --git a/src/journal/manager.rs b/src/journal/manager.rs
-index 3fad1b533ccca7f9148448312e57e292c74b7c97..01f6dc51346208f36c4b2ff7a69d08cd224c4aed 100644
+index 7e0ddd10a70e32bdb94d542c92a4cabe3d98ac38..da5efbf1b4321cf5400984b4ff447dcaa465def5 100644
 --- a/src/journal/manager.rs
 +++ b/src/journal/manager.rs
 @@ -3,7 +3,7 @@
  // (found in the LICENSE-* files in the repository)
  
- use super::writer::Writer;
+ use super::{tail, writer::Writer};
 -use crate::Keyspace;
 +use crate::{file::fsync_directory, Keyspace};
  use lsm_tree::{AbstractTree, SeqNo};
  use std::{path::PathBuf, sync::MutexGuard};
  
-@@ -161,6 +161,14 @@ impl JournalManager {
-                 );
-             })?;
+@@ -154,12 +154,24 @@ impl JournalManager {
+             // IMPORTANT: On recovery, the journals need to be flushed from oldest to newest.
+             log::trace!("Removing fully flushed journal at {}", item.path.display());
  
+-            std::fs::remove_file(&item.path).inspect_err(|e| {
+-                log::error!(
+-                    "Failed to clean up stale journal file at {}: {e:?}",
+-                    item.path.display(),
+-                );
+-            })?;
++            match std::fs::remove_file(&item.path) {
++                // An earlier call removed it, and then could not sync the folder.
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++                removed => removed.inspect_err(|e| {
++                    log::error!(
++                        "Failed to clean up stale journal file at {}: {e:?}",
++                        item.path.display(),
++                    );
++                })?,
++            }
++
 +            // IMPORTANT: fsync folder on Unix
 +            //
 +            // Journals have to go from oldest to newest. If one came back whose
@@ -33,7 +82,6 @@ index 3fad1b533ccca7f9148448312e57e292c74b7c97..01f6dc51346208f36c4b2ff7a69d08cd
 +            if let Some(folder) = item.path.parent() {
 +                fsync_directory(folder)?;
 +            }
-+
-             self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);
-             self.items.remove(0);
-         }
+ 
+             if let Err(e) = tail::remove_kept(&item.path) {
+                 // The next recovery removes it.

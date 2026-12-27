@@ -155,7 +155,9 @@ CORS was the reason. Their console does.
 - **Requests** to the bucket block the worker: a request that gets no answer is
   tried four times, each for `requestTimeout` and a second more for every 128 KiB
   of data, and local queries wait meanwhile.
-- `Graft.delete(name)` deletes a store.
+- `Graft.delete(name)` deletes a store. That is also the only way out if its journal
+  is damaged and it cannot be opened (`FjallStorage::open_salvaging` is not
+  available here). What was not pushed is lost then.
 
 ### SQLite
 
@@ -267,6 +269,9 @@ browser package takes care of all of it):
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.
 - **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.
+  Each sync adds 77 bytes to them. If the end of a journal is dropped after a power
+  loss, up to 256 KiB of it are kept in a file until the journal is deleted
+  (`Runtime::dropped_tails`).
 
 ## Building
 

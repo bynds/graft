@@ -6,10 +6,14 @@ pub mod batch_reader;
 pub mod entry;
 pub mod error;
 pub mod manager;
+pub mod marker;
 pub mod reader;
-mod recovery;
+pub mod recovery;
+pub mod tail;
 pub mod writer;
 
+#[cfg(test)]
+mod damage_test;
 #[cfg(test)]
 mod test;
 
@@ -45,7 +49,11 @@ impl Drop for Journal {
     fn drop(&mut self) {
         log::trace!("Dropping journal, trying to flush");
 
-        match self.persist(PersistMode::SyncAll) {
+        let closed = self
+            .get_writer()
+            .and_then(|mut writer| writer.persist_with_marker().map_err(Into::into));
+
+        match closed {
             Ok(()) => {
                 log::trace!("Flushed journal successfully");
             }

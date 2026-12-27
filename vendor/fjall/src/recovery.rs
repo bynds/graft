@@ -14,7 +14,7 @@ use crate::{
     Database, HashMap, Keyspace,
 };
 use lsm_tree::AbstractTree;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Recovers keyspaces
 pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::Result<()> {
@@ -125,7 +125,6 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
 pub fn recover_sealed_memtables(
     db: &Database,
     sealed_journal_paths: &[PathBuf],
-    active_journal_path: &Path,
 ) -> crate::Result<()> {
     let mut highest_encountered_keyspace_id = 0;
 
@@ -141,7 +140,7 @@ pub fn recover_sealed_memtables(
 
     let mut persisted_seqnos: HashMap<_, _> = HashMap::default();
 
-    for (idx, journal_path) in sealed_journal_paths.iter().enumerate() {
+    for journal_path in sealed_journal_paths {
         log::debug!("Recovering sealed journal: {}", journal_path.display());
 
         let journal_size = journal_path.metadata()?.len();
@@ -149,12 +148,7 @@ pub fn recover_sealed_memtables(
         log::debug!("Replaying sealed journal at {}", journal_path.display());
 
         let raw_reader = JournalReader::new(journal_path)?;
-        let later_journals = sealed_journal_paths[idx + 1..]
-            .iter()
-            .cloned()
-            .chain([active_journal_path.to_path_buf()])
-            .collect();
-        let reader = JournalBatchReader::new(raw_reader).followed_by(later_journals);
+        let reader = JournalBatchReader::new(raw_reader);
 
         let mut watermarks: HashMap<_, EvictionWatermark> = HashMap::default();
 

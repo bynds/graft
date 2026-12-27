@@ -4,7 +4,7 @@
 
 use super::entry::Entry;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufReader, Seek},
     path::{Path, PathBuf},
 };
@@ -12,8 +12,8 @@ use std::{
 /// Reads and emits through the entries in a journal file, but doesn't
 /// check the validity of batches
 ///
-/// Ends at the first bytes that are no entry. What to make of those is up to
-/// [`JournalBatchReader`](super::batch_reader::JournalBatchReader).
+/// Ends at the first bytes that are no entry. What to make of those is decided in
+/// [`tail`](super::tail).
 #[expect(clippy::module_name_repetitions)]
 pub struct JournalReader {
     pub(crate) path: PathBuf,
@@ -23,7 +23,7 @@ pub struct JournalReader {
 
 impl JournalReader {
     pub fn new<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = File::open(&path)?;
 
         Ok(Self {
             path: path.as_ref().into(),

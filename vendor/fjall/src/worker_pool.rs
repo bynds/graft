@@ -265,7 +265,10 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
                         ctx.supervisor.build_seqno_map(&keyspaces)
                     };
 
-                    journal_manager.rotate_journal(&mut journal_writer, seqno_map)?;
+                    // IMPORTANT: Poison before the journal is unlocked
+                    journal_manager
+                        .rotate_journal(&mut journal_writer, seqno_map)
+                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
 
                     if journal_manager.disk_space_used()
                         >= ctx.supervisor.db_config.max_journaling_size_in_bytes
@@ -283,7 +286,11 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
                     }
                 } else {
                     // https://github.com/fjall-rs/fjall/issues/329
-                    journal_writer.persist(crate::PersistMode::SyncAll)?;
+                    //
+                    // IMPORTANT: Poison before the journal is unlocked
+                    journal_writer
+                        .persist(crate::PersistMode::SyncAll)
+                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
                 }
             }
 
@@ -437,7 +444,9 @@ mod tests {
         let folder = tempfile::tempdir()?;
 
         {
-            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
+            let db = Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .open()?;
             let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
             ks.insert("a", "a")?;
             assert!(ks.rotate_memtable()?);
@@ -498,7 +507,9 @@ mod tests {
         // Tables that are due for a compaction, which recovery queues. The
         // compaction is left undone: there are no workers.
         let keyspace = {
-            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
+            let db = Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .open()?;
             let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
             for key in ["a", "b", "c", "d", "e", "f"] {
                 ks.insert(key, key)?;
@@ -510,10 +521,20 @@ mod tests {
         };
         // A flush ends with a new version file; make that impossible.
         let latest = std::fs::read_dir(&keyspace)?
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix('v')?.parse().ok())
+            .filter_map(|entry| {
+                entry
+                    .ok()?
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix('v')?
+                    .parse()
+                    .ok()
+            })
             .max()
             .unwrap_or(0_u64);
-        let blocked: Vec<_> = (1..4).map(|n| keyspace.join(format!("v{}", latest + n))).collect();
+        let blocked: Vec<_> = (1..4)
+            .map(|n| keyspace.join(format!("v{}", latest + n)))
+            .collect();
         for path in &blocked {
             std::fs::create_dir(path)?;
         }

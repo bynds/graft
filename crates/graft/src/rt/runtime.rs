@@ -53,7 +53,7 @@ use crate::{
     volume_writer::VolumeWriter,
 };
 
-pub use crate::local::fjall_storage::ReclaimStats;
+pub use crate::local::fjall_storage::{DroppedTail, DroppedTailKind, ReclaimStats};
 use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
@@ -536,6 +536,12 @@ impl Runtime {
     /// On wasm it is up to what the host does for `fd_sync`.
     pub fn sync_local(&self) -> Result<()> {
         Ok(self.storage().sync_local()?)
+    }
+
+    /// What the store dropped when it was opened, see
+    /// [`FjallStorage::dropped_tails`]. It is also logged as a warning.
+    pub fn dropped_tails(&self) -> &[DroppedTail] {
+        self.storage().dropped_tails()
     }
 
     /// Whether local commits are synced, see

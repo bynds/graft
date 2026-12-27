@@ -20,7 +20,9 @@ use crate::{
 };
 use bytes::Bytes;
 use bytestring::ByteString;
-use fjall::{Database, KeyspaceCreateOptions, KvSeparationOptions, OwnedWriteBatch};
+use fjall::{
+    Database, JournalRecoveryMode, KeyspaceCreateOptions, KvSeparationOptions, OwnedWriteBatch,
+};
 use parking_lot::{Mutex, MutexGuard};
 use splinter_rs::Splinter;
 use thin_vec::thin_vec;
@@ -52,6 +54,7 @@ mod reclaim;
 mod values;
 mod write_fence;
 
+pub use fjall::{DroppedTail, DroppedTailKind};
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
 #[cfg(feature = "trust-changes")]
@@ -318,18 +321,63 @@ impl FjallStorage {
     /// module trapped, or its host was killed) leaves that file behind, and
     /// the store then stays locked until the host, which alone can know that
     /// no other instance uses it, calls [`FjallStorage::remove_stale_owner`].
+    ///
+    /// # After a power loss or damage
+    ///
+    /// The newest writes can be missing if they were not synced, see
+    /// [`FjallStorage::dropped_tails`]. If something is damaged that a power loss
+    /// does not explain, this fails with [`fjall::Error::JournalRecovery`] and
+    /// changes nothing. [`FjallStorage::open_salvaging`] is the way out of that.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
+        Self::open_with_mode(path, JournalRecoveryMode::default())
+    }
+
+    /// Opens a store that [`FjallStorage::open`] refuses because its journal is
+    /// damaged. This loses data, so do it only if someone has decided to, and
+    /// after making a copy of the directory.
+    ///
+    /// Everything that was written after the damage is given up, unless it had
+    /// already moved from the journal to other files. That can be acknowledged and
+    /// synced commits, the record of a push that is not finished, and pins of
+    /// anchors and heads. What had moved stays, so a commit can be there without
+    /// some of its pages, or a volume without its commits. Pin again what has to
+    /// be pinned, and check each volume with
+    /// [`Runtime::verify_snapshot_commit_hashes`](crate::rt::runtime::Runtime::verify_snapshot_commit_hashes).
+    /// If the remote has everything, a new store is the better choice.
+    ///
+    /// What was given up is in the files that [`FjallStorage::dropped_tails`]
+    /// lists. A store that is not damaged is opened as usual.
+    pub fn open_salvaging<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
+        Self::open_with_mode(path, JournalRecoveryMode::Salvage)
+    }
+
+    fn open_with_mode<P: AsRef<Path>>(
+        path: P,
+        mode: JournalRecoveryMode,
+    ) -> Result<Self, FjallStorageErr> {
         #[cfg(unix)]
         {
             let path = std::path::absolute(path)?;
             let created = path.ancestors().take_while(|dir| !dir.exists()).count();
-            let storage = Self::open_from_builder(Self::builder(&path))?;
+            let builder = Self::builder(&path).journal_recovery_mode(mode);
+            let storage = Self::open_from_builder(builder)?;
             storage.sync_directories(&path, created)?;
             Ok(storage)
         }
         // Other systems have no way to sync a directory, or do not need it.
         #[cfg(not(unix))]
-        Self::open_from_builder(Self::builder(path))
+        Self::open_from_builder(Self::builder(path).journal_recovery_mode(mode))
+    }
+
+    /// What was dropped from the end of the store's journal when it was opened,
+    /// because nothing says that it was synced. Empty after a clean close.
+    ///
+    /// After a power loss this is mostly what was never promised to be durable.
+    /// But if the drive also damaged what was synced last, that can look the same.
+    /// Each entry names a file with the dropped bytes, which is kept until the
+    /// store deletes the journal, or drops more from it.
+    pub fn dropped_tails(&self) -> &[DroppedTail] {
+        self.db.dropped_tails()
     }
 
     /// Makes the names of the store's directories durable, before anything is
@@ -383,6 +431,16 @@ impl FjallStorage {
         builder: fjall::DatabaseBuilder<Database>,
     ) -> Result<Self, FjallStorageErr> {
         let db = builder.open()?;
+        for dropped in db.dropped_tails() {
+            tracing::warn!(
+                journal = %dropped.journal.display(),
+                position = dropped.position,
+                bytes = dropped.len,
+                kind = ?dropped.kind,
+                kept = ?dropped.kept,
+                "dropped the end of a journal that may not have been synced"
+            );
+        }
         let ks = Keyspaces::open(&db)?;
         let storage = Self {
             db,
@@ -566,21 +624,14 @@ impl FjallStorage {
     /// fsync Linux may drop what was not written and report success the next
     /// time, so trying again proves nothing.
     pub fn sync_local(&self) -> Result<(), FjallStorageErr> {
-        // fjall marks the store as failed after it has released the journal.
-        // Every synced batch of Graft is committed under this lock, so none
-        // can get in between and take its own sync for a good one.
-        let _permit = self.lock.lock();
         #[cfg(any(test, feature = "testutil"))]
         self.local_syncs
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // fjall refuses every sync after one that failed, also one of its own
+        // threads, and decides that while it has the journal locked. So if this
+        // succeeds, so did every sync before it.
         self.db
             .persist(fjall::PersistMode::SyncAll)
-            .map_err(FjallStorageErr::SyncErr)?;
-        // The store may have failed while this waited for the journal, and
-        // the sync above then says nothing about the writes before it. This
-        // checks that again and has nothing to write.
-        self.db
-            .persist(fjall::PersistMode::Buffer)
             .map_err(FjallStorageErr::SyncErr)
     }
 

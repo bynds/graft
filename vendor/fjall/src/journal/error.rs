@@ -17,6 +17,20 @@ pub enum RecoveryMode {
     /// This is the default mode.
     #[default]
     TolerateCorruptTail,
+
+    /// Opens a database whose journals are damaged.
+    ///
+    /// What the journals have up to the damage is recovered, and everything after
+    /// it is given up, including later journals and including what was durable. It
+    /// is set aside in files next to the journals, and listed by
+    /// [`Database::dropped_tails`](crate::Database::dropped_tails).
+    ///
+    /// What was flushed to tables before stays, also what is newer than the
+    /// damage. So a keyspace can have a write and another lack an older one, even
+    /// one of the same batch.
+    ///
+    /// Without damage this is the same as the default mode.
+    Salvage,
     // TODO: in the future?
     /*  /// Skips corrupt (invalid checksum) batches. This may violate
     /// consistency, but will recover as much data as possible.
@@ -42,6 +56,10 @@ pub enum RecoveryError {
     /// A journal is damaged before a point up to which it was synced, so this is
     /// not what a power loss leaves behind, and what is lost was durable
     DamagedAfterSync,
+
+    /// The end of a journal is damaged, and nothing of it is missing, so this is
+    /// not what a power loss leaves behind. It may have been durable
+    Damaged,
 
     /// An unparseable journal file name was encountered
     InvalidFileName,

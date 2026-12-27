@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 
 use graft::{
     core::{PageIdx, VolumeId, page::Page},
-    local::fjall_storage::FjallStorage,
+    local::fjall_storage::{DroppedTailKind, FjallStorage, FjallStorageErr},
     remote::RemoteConfig,
     rt::runtime::{Runtime, RuntimeBuilder},
     testutil::tempdir,
@@ -115,10 +115,63 @@ fn a_store_can_be_created_at_a_relative_path() {
     assert!(absolute.join("one/two/store").is_dir());
 }
 
+/// A journal that ends in a torn write, one with a damaged commit, and the way out
+/// of the second.
+#[test]
+fn a_damaged_journal_is_reported() {
+    let dir = tempdir().unwrap();
+    let journal = dir.path().join("0.jnl");
+    let read_journal = || {
+        let bytes = std::fs::read(&journal).unwrap();
+        let len = bytes.iter().rposition(|&byte| byte != 0).unwrap() + 1;
+        bytes[..len].to_vec()
+    };
+    let (vid, first) = {
+        let runtime = runtime(dir.path(), true);
+        let vid = runtime.volume_open(None, None, None).unwrap().vid;
+        commit(&runtime, &vid, 1).unwrap();
+        let first = read_journal().len();
+        commit(&runtime, &vid, 2).unwrap();
+        (vid, first)
+    };
+    let mut bytes = read_journal();
+
+    std::fs::write(&journal, [&bytes[..], b"\x01torn"].concat()).unwrap();
+    {
+        let runtime = runtime(dir.path(), true);
+        let [dropped] = runtime.dropped_tails() else {
+            panic!("one tail was dropped")
+        };
+        assert_eq!((dropped.kind, dropped.len), (DroppedTailKind::Torn, 5));
+        assert_eq!(
+            std::fs::read(dropped.kept.as_ref().unwrap()).unwrap(),
+            b"\x01torn"
+        );
+        assert_eq!(read(&runtime, &vid), Page::test_filled(2));
+    }
+    assert!(runtime(dir.path(), true).dropped_tails().is_empty());
+
+    bytes[first + 100] ^= 1;
+    std::fs::write(&journal, &bytes).unwrap();
+    let refused = FjallStorage::open(dir.path()).unwrap_err();
+    assert!(matches!(
+        refused,
+        FjallStorageErr::FjallErr(fjall::Error::JournalRecovery(_))
+    ));
+    assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+
+    let storage = Arc::new(FjallStorage::open_salvaging(dir.path()).unwrap());
+    assert_eq!(storage.dropped_tails()[0].kind, DroppedTailKind::Salvaged);
+    drop(storage);
+    let runtime = runtime(dir.path(), true);
+    assert_eq!(read(&runtime, &vid), Page::test_filled(1));
+    commit(&runtime, &vid, 3).unwrap();
+}
+
 #[cfg(target_os = "linux")]
 mod failure {
     use super::*;
-    use graft::{GraftErr, local::fjall_storage::FjallStorageErr, testutil::break_journal_sync};
+    use graft::{GraftErr, testutil::break_journal_sync};
 
     fn is_sync_err<T>(result: &Result<T, GraftErr>) -> bool {
         matches!(result, Err(GraftErr::Storage(FjallStorageErr::SyncErr(_))))

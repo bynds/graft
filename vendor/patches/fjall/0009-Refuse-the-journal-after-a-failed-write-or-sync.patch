@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 03:45:39 -0800
+Subject: [PATCH] Refuse the journal after a failed write or sync
+
+When the sync before a flush failed, the worker poisoned the database only
+after it had unlocked the journal. A synced commit could get in between. Its
+own sync succeeded, as the system reports a failed one once and may drop what
+was not written. After a power loss there was a hole before that commit, and
+recovery dropped both, although it had been acknowledged.
+
+The journal now refuses every write and sync after one that failed, and the
+database is poisoned while the journal is still locked. The same goes for a
+rotation that fails after the old journal is sealed.
+
+diff --git a/src/db.rs b/src/db.rs
+index 4283e2a849207a9ba8cc0f7865c9b14aa8587356..8dfffbb898cf078beccddd9d79b735849165c34c 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -356,11 +356,14 @@ impl Database {
+     ///
+     /// Returns error, if an IO error occurred.
+     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
++        let mut journal_writer = self.supervisor.journal.get_writer()?;
++
++        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+         if self.is_poisoned.is_poisoned() {
+             return Err(crate::Error::Poisoned);
+         }
+ 
+-        self.supervisor.journal.persist(mode).inspect_err(|e| {
++        journal_writer.persist(mode).inspect_err(|e| {
+             log::error!(
+                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+             );
+diff --git a/src/journal/damage_test.rs b/src/journal/damage_test.rs
+index ca571a8d820ddf2b07031fadcbed6dfdea0139c0..bf48311588aa51b116a7112dd6487baa3c7522e7 100644
+--- a/src/journal/damage_test.rs
++++ b/src/journal/damage_test.rs
+@@ -587,7 +587,7 @@ fn damaged_sealed_journal_before_an_empty_one() -> crate::Result<()> {
+     Ok(())
+ }
+ 
+-/// A rotation that fails leaves no file, and the old journal goes on.
++/// A rotation that fails leaves no file, and ends the use of the old journal.
+ #[test]
+ fn failed_rotation() -> crate::Result<()> {
+     let journals = Journals::new()?;
+@@ -597,6 +597,8 @@ fn failed_rotation() -> crate::Result<()> {
+     fs::create_dir(journals.path(1))?;
+     assert!(writer.rotate().is_err());
+     fs::remove_dir(journals.path(1))?;
++    assert!(journals.write(&mut writer, 1, vec![1; 100]).is_err());
++    assert!(writer.persist(PersistMode::SyncAll).is_err());
+     drop(writer);
+     drop(journal);
+ 
+@@ -782,8 +784,11 @@ fn nothing_is_dropped_without_a_loss() -> crate::Result<()> {
+ #[cfg(target_os = "linux")]
+ mod failing_disk {
+     use super::*;
++    use std::os::fd::AsRawFd;
+ 
+     extern "C" {
++        fn dup(descriptor: i32) -> i32;
++        fn dup2(from: i32, to: i32) -> i32;
+         fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
+         fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
+         fn signal(signal: i32, handler: usize) -> usize;
+@@ -877,6 +882,137 @@ mod failing_disk {
+         Ok(())
+     }
+ 
++    /// Makes every sync of the open journal fail, as a broken disk would, or work
++    /// again: its descriptor is replaced by one that cannot be synced.
++    struct Breaker {
++        journal: i32,
++        working: i32,
++        broken: fs::File,
++    }
++
++    impl Breaker {
++        #[expect(unsafe_code)]
++        fn new(journal: &Path) -> std::io::Result<Self> {
++            let journal = journal.canonicalize()?;
++            let descriptor = fs::read_dir("/proc/self/fd")?
++                .filter_map(Result::ok)
++                .find(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == journal))
++                .and_then(|fd| fd.file_name().to_str()?.parse().ok())
++                .expect("the journal is open");
++            Ok(Self {
++                journal: descriptor,
++                // SAFETY: the descriptor is open.
++                working: unsafe { dup(descriptor) },
++                broken: fs::File::options().write(true).open("/dev/null")?,
++            })
++        }
++
++        #[expect(unsafe_code)]
++        fn set_broken(&self, is_broken: bool) {
++            let to = if is_broken {
++                self.broken.as_raw_fd()
++            } else {
++                self.working
++            };
++            // SAFETY: both descriptors are open.
++            unsafe { assert_eq!(self.journal, dup2(to, self.journal)) };
++        }
++    }
++
++    /// The sync before a flush fails. Nothing that is committed after it may be
++    /// acknowledged, even if the disk works again: the system may have dropped
++    /// what came before.
++    #[test]
++    fn commit_after_a_failed_sync() -> crate::Result<()> {
++        let folder = tempdir()?;
++        let db = Database::builder(&folder)
++            .worker_threads_unchecked(0)
++            .inline_maintenance(true)
++            .open()?;
++        let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        fill(&keyspace, 0..3)?;
++        assert!(keyspace.rotate_memtable()?);
++
++        let breaker = Breaker::new(&folder.path().join("0.jnl"))?;
++        breaker.set_broken(true);
++        assert!(keyspace.run_inline_maintenance().is_err());
++        breaker.set_broken(false);
++
++        let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
++        batch.insert(&keyspace, "acked", "x");
++        assert!(batch.commit().is_err());
++        assert!(db.persist(PersistMode::SyncAll).is_err());
++        assert!(keyspace.insert("a", "b").is_err());
++        Ok(())
++    }
++
++    /// The same without the database, whose workers are only told of a failure
++    /// while they have the journal locked.
++    #[test]
++    fn journal_after_a_failed_sync() -> crate::Result<()> {
++        let journals = Journals::new()?;
++        let journal = Journal::create_new(journals.path(0))?;
++        journals.write(&mut *journal.get_writer()?, 0, vec![7; 100])?;
++
++        let breaker = Breaker::new(&journals.path(0))?;
++        breaker.set_broken(true);
++        assert!(journal.persist(PersistMode::SyncAll).is_err());
++        breaker.set_broken(false);
++
++        for mode in [
++            PersistMode::SyncAll,
++            PersistMode::SyncData,
++            PersistMode::Buffer,
++        ] {
++            assert!(journal.persist(mode).is_err());
++        }
++        assert!(journals
++            .write(&mut *journal.get_writer()?, 1, vec![7; 100])
++            .is_err());
++        assert!(journal.get_writer()?.rotate().is_err());
++        Ok(())
++    }
++
++    /// Many threads commit while a sync of a flush worker fails. None is told that
++    /// its commit is durable after that.
++    #[test]
++    fn commits_race_a_failed_sync() -> crate::Result<()> {
++        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++
++        for _ in 0..20 {
++            let folder = tempdir()?;
++            let db = Database::builder(&folder).open()?;
++            let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
++            let breaker = Breaker::new(&folder.path().join("0.jnl"))?;
++            let has_failed = AtomicBool::new(false);
++
++            std::thread::scope(|scope| {
++                for thread in 0..4u8 {
++                    let (db, keyspace, has_failed) = (&db, &keyspace, &has_failed);
++                    scope.spawn(move || loop {
++                        let failed_before = has_failed.load(SeqCst);
++                        let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
++                        batch.insert(keyspace, [thread], "x");
++                        if batch.commit().is_err() {
++                            return;
++                        }
++                        assert!(!failed_before, "acknowledged after a failed sync");
++                    });
++                }
++
++                // Breaks the disk for exactly one sync, with the journal locked, as a
++                // flush worker does.
++                std::thread::sleep(std::time::Duration::from_millis(1));
++                let mut writer = db.supervisor.journal.get_writer().expect("a writer");
++                breaker.set_broken(true);
++                assert!(writer.persist(PersistMode::SyncAll).is_err());
++                breaker.set_broken(false);
++                has_failed.store(true, SeqCst);
++            });
++        }
++        Ok(())
++    }
++
+     /// Creating a journal fails after its file is there.
+     #[test]
+     fn journal_that_cannot_be_created() -> crate::Result<()> {
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index 8160704b40cc74fce009bea2e86fd7afeeba171f..9fa9deb76ffece1e24da73b9fc765f75c25abd92 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -46,7 +46,8 @@ pub struct Writer {
+     is_marker_unsynced: bool,
+ 
+     /// Set while a batch is written, and for good if that or a sync fails. What
+-    /// is in the file is not known then, so no marker may vouch for it.
++    /// is in the file is not known then, so no marker may vouch for it, and nothing
++    /// that is written after it can be promised to be durable.
+     is_torn: bool,
+ 
+     compression: CompressionType,
+@@ -87,6 +88,8 @@ impl Writer {
+     }
+ 
+     pub fn rotate(&mut self) -> crate::Result<(PathBuf, PathBuf)> {
++        self.check_usable()?;
++
+         // The marker is synced as well, so that nothing in a sealed journal can be
+         // damaged without it being noticed.
+         self.persist_with_marker()?;
+@@ -135,13 +138,16 @@ impl Writer {
+         let new_path = folder.join(format!("{}.jnl", journal_id + 1));
+         log::debug!("Rotating active journal to {}", new_path.display());
+ 
++        // If this fails, there may be a next journal, and then nothing more may be
++        // added to this one.
++        self.is_torn = true;
++
+         let mut next = Self::create_new(new_path.clone())?;
+         next.set_compression(self.compression, self.compression_threshold);
+ 
+         // IMPORTANT: fsync folder on Unix
+         //
+-        // Nothing may be written to the new journal before that. If it fails, the
+-        // current one goes on, and must not be followed by another.
++        // Nothing may be written to the new journal before that.
+         fsync_directory(&folder).inspect_err(|_| {
+             let _ = std::fs::remove_file(&new_path);
+         })?;
+@@ -227,8 +233,10 @@ impl Writer {
+             self.path.display(),
+         );
+ 
++        self.check_usable()?;
++
+         if mode == PersistMode::Buffer {
+-            return self.flush_buffer();
++            return self.flush_buffer().inspect_err(|_| self.is_torn = true);
+         }
+ 
+         self.sync(mode)?;
+@@ -248,8 +256,25 @@ impl Writer {
+         Ok(())
+     }
+ 
++    /// Fails if a write or a sync has failed before.
++    ///
++    /// After a failed sync the system may have dropped what was not written, and
++    /// reports success the next time. So a later one says nothing about what came
++    /// before the first, and recovery drops everything after a hole.
++    ///
++    /// Whoever has the journal locked asks this, so nobody gets in between the
++    /// failure and the poisoning of the database.
++    fn check_usable(&self) -> std::io::Result<()> {
++        if self.is_torn {
++            return Err(std::io::Error::other(
++                "an earlier write or sync of the journal has failed",
++            ));
++        }
++        Ok(())
++    }
++
+     fn sync(&mut self, mode: PersistMode) -> std::io::Result<()> {
+-        let was_torn = std::mem::replace(&mut self.is_torn, true);
++        self.is_torn = true;
+         self.flush_buffer()?;
+ 
+         let file = self.file.get_ref();
+@@ -264,7 +289,7 @@ impl Writer {
+             );
+         })?;
+ 
+-        self.is_torn = was_torn;
++        self.is_torn = false;
+         self.is_marker_unsynced = false;
+         Ok(())
+     }
+@@ -292,7 +317,7 @@ impl Writer {
+         let Some(secret) = self.secret else {
+             return;
+         };
+-        if !self.is_unmarked || self.is_torn {
++        if !self.is_unmarked {
+             return;
+         }
+ 
+@@ -373,9 +398,10 @@ impl Writer {
+         value_type: ValueType,
+         seqno: u64,
+     ) -> crate::Result<usize> {
++        self.check_usable()?;
++        self.is_torn = true;
+         self.is_buffer_dirty = true;
+         self.is_unmarked = true;
+-        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
+         let mut byte_count = 0;
+@@ -406,7 +432,7 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
+-        self.is_torn = was_torn;
++        self.is_torn = false;
+ 
+         Ok(byte_count)
+     }
+@@ -416,9 +442,10 @@ impl Writer {
+         keyspace_id: InternalKeyspaceId,
+         seqno: SeqNo,
+     ) -> crate::Result<usize> {
++        self.check_usable()?;
++        self.is_torn = true;
+         self.is_buffer_dirty = true;
+         self.is_unmarked = true;
+-        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         let mut hasher = xxhash_rust::xxh3::Xxh3::default();
+         let mut byte_count = 0;
+@@ -436,7 +463,7 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
+-        self.is_torn = was_torn;
++        self.is_torn = false;
+ 
+         Ok(byte_count)
+     }
+@@ -451,9 +478,10 @@ impl Writer {
+             return Ok(0);
+         }
+ 
++        self.check_usable()?;
++        self.is_torn = true;
+         self.is_buffer_dirty = true;
+         self.is_unmarked = true;
+-        let was_torn = std::mem::replace(&mut self.is_torn, true);
+ 
+         self.buf.clear();
+ 
+@@ -495,7 +523,7 @@ impl Writer {
+         let checksum = hasher.finish();
+         byte_count += self.write_end(checksum)?;
+ 
+-        self.is_torn = was_torn;
++        self.is_torn = false;
+ 
+         Ok(byte_count)
+     }
+diff --git a/src/worker_pool.rs b/src/worker_pool.rs
+index 996f6829649e50fbcc10d6d45049c8fd29e65166..4fdcbb73633e5e92a158549c88ae4c4bb4f956bb 100644
+--- a/src/worker_pool.rs
++++ b/src/worker_pool.rs
+@@ -265,7 +265,10 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
+                         ctx.supervisor.build_seqno_map(&keyspaces)
+                     };
+ 
+-                    journal_manager.rotate_journal(&mut journal_writer, seqno_map)?;
++                    // IMPORTANT: Poison before the journal is unlocked
++                    journal_manager
++                        .rotate_journal(&mut journal_writer, seqno_map)
++                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+ 
+                     if journal_manager.disk_space_used()
+                         >= ctx.supervisor.db_config.max_journaling_size_in_bytes
+@@ -283,7 +286,11 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
+                     }
+                 } else {
+                     // https://github.com/fjall-rs/fjall/issues/329
+-                    journal_writer.persist(crate::PersistMode::SyncAll)?;
++                    //
++                    // IMPORTANT: Poison before the journal is unlocked
++                    journal_writer
++                        .persist(crate::PersistMode::SyncAll)
++                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+                 }
+             }
+ 
+@@ -437,7 +444,9 @@ mod tests {
+         let folder = tempfile::tempdir()?;
+ 
+         {
+-            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
++            let db = Database::builder(&folder)
++                .worker_threads_unchecked(0)
++                .open()?;
+             let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+             ks.insert("a", "a")?;
+             assert!(ks.rotate_memtable()?);
+@@ -498,7 +507,9 @@ mod tests {
+         // Tables that are due for a compaction, which recovery queues. The
+         // compaction is left undone: there are no workers.
+         let keyspace = {
+-            let db = Database::builder(&folder).worker_threads_unchecked(0).open()?;
++            let db = Database::builder(&folder)
++                .worker_threads_unchecked(0)
++                .open()?;
+             let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+             for key in ["a", "b", "c", "d", "e", "f"] {
+                 ks.insert(key, key)?;
+@@ -510,10 +521,20 @@ mod tests {
+         };
+         // A flush ends with a new version file; make that impossible.
+         let latest = std::fs::read_dir(&keyspace)?
+-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_prefix('v')?.parse().ok())
++            .filter_map(|entry| {
++                entry
++                    .ok()?
++                    .file_name()
++                    .to_str()?
++                    .strip_prefix('v')?
++                    .parse()
++                    .ok()
++            })
+             .max()
+             .unwrap_or(0_u64);
+-        let blocked: Vec<_> = (1..4).map(|n| keyspace.join(format!("v{}", latest + n))).collect();
++        let blocked: Vec<_> = (1..4)
++            .map(|n| keyspace.join(format!("v{}", latest + n)))
++            .collect();
+         for path in &blocked {
+             std::fs::create_dir(path)?;
+         }
