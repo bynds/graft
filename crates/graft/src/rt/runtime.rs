@@ -1,6 +1,12 @@
 #[cfg(not(target_family = "wasm"))]
 use std::{panic::AssertUnwindSafe, thread::JoinHandle};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use crate::core::{
     LogId, PageCount, PageIdx, VolumeId, checksum::Checksum, commit::Commit, logref::LogRef,
@@ -182,6 +188,7 @@ pub struct RuntimeBuilder {
     tokio_rt: Option<Handle>,
     autosync: Option<Duration>,
     config: RuntimeConfig,
+    sync_local_commits: bool,
     signer: Option<Arc<dyn CommitSigner>>,
     notifier: Option<Arc<dyn SyncNotifier>>,
     head_source: Option<Arc<dyn HeadSource>>,
@@ -197,6 +204,7 @@ impl RuntimeBuilder {
             tokio_rt: None,
             autosync: None,
             config: RuntimeConfig::default(),
+            sync_local_commits: false,
             signer: None,
             notifier: None,
             head_source: None,
@@ -234,6 +242,29 @@ impl RuntimeBuilder {
     /// This applies to every runtime on the same open store.
     pub fn require_signed(mut self, require: bool) -> Self {
         self.config.require_signed = require;
+        self
+    }
+
+    /// Syncs each local commit to disk before it is acknowledged, so that it
+    /// survives power loss. Off by default: a commit then survives a crash of
+    /// the process, but the system writes it to disk when it suits, and the
+    /// newest commits can be missing after power loss.
+    ///
+    /// This applies to [`VolumeWrite::commit`] and SQL transactions, and costs
+    /// an fsync each. What else is written locally, such as a new volume or a
+    /// tag, is synced with the next commit or by [`Runtime::sync_local`].
+    ///
+    /// If the sync fails, so does the commit, and the store refuses every write
+    /// until it is opened again, see [`Runtime::sync_local`]. The commit is not
+    /// visible until then, but may be there afterwards.
+    ///
+    /// `SQLite` hides that failure for some transactions over several attached
+    /// databases. They are refused where the VFS can tell, and work with
+    /// `pragma journal_mode = memory`.
+    ///
+    /// [`VolumeWrite::commit`]: crate::volume_writer::VolumeWrite::commit
+    pub fn sync_local_commits(mut self, sync: bool) -> Self {
+        self.sync_local_commits = sync;
         self
     }
 
@@ -303,6 +334,7 @@ impl RuntimeBuilder {
             storage: self.storage,
             remote: self.remote,
             config: Arc::new(self.config),
+            sync_local_commits: AtomicBool::new(self.sync_local_commits),
             signer: self.signer,
             notifier: self.notifier,
             head_source: self.head_source,
@@ -483,6 +515,41 @@ impl Runtime {
             // The task was dropped without finishing.
             Err(_) => Err(LogicalErr::RuntimeShutDown.into()),
         }
+    }
+
+    /// Makes every local write that was acknowledged before this call survive
+    /// power loss: commits, and also new volumes and tags. Call it before an
+    /// effect outside of Graft that must not happen without them. It is not
+    /// needed after a commit with [`RuntimeBuilder::sync_local_commits`].
+    ///
+    /// It covers everything in the store, whichever runtime or thread wrote it.
+    /// Blocks for as long as an fsync takes, and other commits with it.
+    ///
+    /// If this fails, those writes may be lost although they can still be read.
+    /// The store then refuses every write, and this fails each time, until the
+    /// store is opened again: after a failed fsync the system may have dropped
+    /// the data, and a second one would succeed without it. What is there after
+    /// that is what got to disk.
+    ///
+    /// Whether the data is on the medium then is up to the system and the disk.
+    /// On wasm it is up to what the host does for `fd_sync`.
+    pub fn sync_local(&self) -> Result<()> {
+        Ok(self.storage().sync_local()?)
+    }
+
+    /// Whether local commits are synced, see
+    /// [`RuntimeBuilder::sync_local_commits`].
+    pub fn syncs_local_commits(&self) -> bool {
+        self.inner.ctx.sync_local_commits.load(Ordering::Relaxed)
+    }
+
+    /// Changes [`RuntimeBuilder::sync_local_commits`] for this runtime and its
+    /// clones, from the next commit on. Earlier commits are not synced by this.
+    pub fn set_sync_local_commits(&self, sync: bool) {
+        self.inner
+            .ctx
+            .sync_local_commits
+            .store(sync, Ordering::Relaxed);
     }
 
     fn require_leaf_hashes(&self) -> bool {

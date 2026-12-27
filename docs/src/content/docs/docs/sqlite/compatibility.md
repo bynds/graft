@@ -33,11 +33,11 @@ SQLite includes several [`journal_mode`]s (`DELETE`, `TRUNCATE`, `PERSIST`, `MEM
 **With Graft:**
 
 - These modes become redundant, and `WAL` mode in particular may confuse SQLite.
-- Graft provides its own crash-safe durability and rollback mechanisms.
+- Graft provides its own crash safety, and commits atomically. Whether a commit also survives power loss is a [setting](#durability).
 - Enabling SQLite’s journaling adds unnecessary I/O and file operations that Graft does not require for safety.
 
 **Recommendation:**
-Set `PRAGMA journal_mode = MEMORY` when initializing the database. This makes redundant journaling work much cheaper while still preserving atomicity and durability through Graft.
+Set `PRAGMA journal_mode = MEMORY` when initializing the database. This makes redundant journaling work much cheaper while still preserving atomicity and crash safety through Graft.
 
 **Note on `WAL` mode:**
 Write-Ahead Logging (WAL) is **not supported** with Graft. It relies on shared memory and filesystem-level WAL files, which Graft does not provide. `PRAGMA journal_mode = WAL` returns an error.
@@ -46,6 +46,20 @@ Write-Ahead Logging (WAL) is **not supported** with Graft. It relies on shared m
 Without a journal, SQLite cannot undo what a transaction has already written, so a rollback would leave a damaged database. `PRAGMA journal_mode = OFF` returns an error.
 
 [`journal_mode`]: https://www.sqlite.org/pragma.html#pragma_journal_mode
+
+## Durability
+
+What a local commit guarantees, before it is pushed:
+
+| | Crash of the process | Power loss or crash of the system |
+| --- | --- | --- |
+| By default | Survives | The newest commits can be lost |
+| With [`sync_local_commits`](/docs/sqlite/config/) | Survives | Survives once `COMMIT` has returned |
+| After [`pragma graft_sync_local`](/docs/sqlite/pragmas/) | Survives | Everything committed before the pragma survives |
+
+This relies on the operating system and the disk to keep what they report as synced. A pushed commit is also in the remote. In the browser client, every request that changes the database is flushed before it is acknowledged, so the default there guarantees what `sync_local_commits` does here.
+
+**When a sync fails**, `COMMIT` or the pragma fails with `SQLITE_IOERR_FSYNC`. Do not try again. The system may already have dropped the data, and would report success the next time. So Graft refuses every further write with `SQLITE_IOERR` until the process is restarted. Reads still work, but may show earlier commits that are not on disk. After the restart the database has what got to disk. The transaction whose `COMMIT` failed may be there or not: check before you repeat it.
 
 ## Multi-process
 
@@ -59,7 +73,7 @@ However, Graft **does support multiple concurrent connections within a single pr
 
 **[`synchronous`]**
 **Suggested:** Default
-This setting controls SQLite’s use of `fsync`, which Graft fully handles. Changing it has no effect when using Graft.
+This setting controls SQLite’s use of `fsync`, which Graft ignores: SQLite asks for it before Graft has a commit to sync. Changing it has no effect on whether commits survive power loss. Use [`sync_local_commits`](/docs/sqlite/config/) for that.
 
 **[`locking_mode`]**
 **Suggested:** `NORMAL`
@@ -86,7 +100,7 @@ Graft provides an in-memory temporary filesystem for temporary objects. This set
 
 ## Summary
 
-- Graft replaces SQLite’s need for journaling by providing its own crash-safe durability layer.
+- Graft replaces SQLite’s need for journaling by providing its own crash-safe storage. By default, the newest commits can be lost on [power loss](#durability).
 - `WAL` mode is not compatible with Graft.
 - Graft supports multiple connections in a single process but not across processes.
 - Default SQLite settings are generally sufficient when using Graft.
