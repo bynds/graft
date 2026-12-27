@@ -59,6 +59,11 @@ use crate::{
     },
 };
 
+#[cfg(feature = "trust-changes")]
+mod succession;
+#[cfg(feature = "trust-changes")]
+pub use succession::Succeeded;
+
 type Result<T> = std::result::Result<T, GraftErr>;
 
 /// Autosync runs in the background, which takes a thread. Refuse it where

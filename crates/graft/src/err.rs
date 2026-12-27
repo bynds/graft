@@ -296,6 +296,39 @@ pub enum LogicalErr {
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
+    #[cfg(feature = "trust-changes")]
+    #[error("Volume {vid} has changes that are not pushed. Push them first")]
+    UnpushedChanges { vid: VolumeId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Volume {vid} is behind its remote log {log}. Pull it first")]
+    VolumeBehind { vid: VolumeId, log: LogId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Log {log} does not continue another log")]
+    NoPredecessor { log: LogId },
+
+    #[cfg(feature = "trust-changes")]
+    #[error("Log {log} is tied to log {recorded} already, and cannot be to log {offered}")]
+    SuccessionConflict {
+        log: LogId,
+        recorded: LogId,
+        offered: LogId,
+    },
+
+    #[cfg(feature = "trust-changes")]
+    /// Retiring the log would give up the commits that its successor lacks.
+    #[error(
+        "Log {successor} continues log {log} from LSN {through}, but the log ends at LSN {head}. \
+         Make a new successor"
+    )]
+    SuccessorOutdated {
+        log: LogId,
+        successor: LogId,
+        through: LSN,
+        head: LSN,
+    },
+
     #[error(
         "A synchronous Graft call was made from inside the current-thread Tokio runtime that \
          Graft runs on, where blocking would deadlock. Call it from a thread outside that \
