@@ -49,7 +49,13 @@ impl<'a> Ingestion<'a> {
         // -----------------
         // |
         // insert seqno=1
-        let _journal_lock = self.keyspace.supervisor.journal.get_writer()?;
+        let mut journal_writer = self.keyspace.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: This flushes the memtable, and nothing may become durable before
+        // what the journal has from before it
+        journal_writer
+            .persist(crate::PersistMode::SyncAll)
+            .inspect_err(|_| self.keyspace.is_poisoned.poison())?;
 
         self.inner
             .finish()

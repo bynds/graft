@@ -6,18 +6,22 @@ use crate::{
     batch::WriteBatch,
     builder::Openable,
     db_config::Config,
-    file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
+    file::{
+        fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER, VERSION_MARKER,
+    },
     flush::manager::FlushManager,
     journal::{
+        batch_reader::JournalBatchReader,
         error::RecoveryMode,
         kept::{self, DroppedTail},
         manager::JournalManager,
-        recovery::list_journals,
+        reader::JournalReader,
+        recovery::{list_journals, JournalId},
         salvage, tail,
         writer::PersistMode,
         Journal,
     },
-    keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
+    keyspace::{apply_to_base_config, name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
     poison::{PoisonDart, PoisonSignal},
@@ -31,10 +35,10 @@ use crate::{
     write_buffer_manager::WriteBufferManager,
     HashMap, Keyspace, KeyspaceCreateOptions,
 };
-use lsm_tree::{AbstractTree, SequenceNumberCounter};
+use lsm_tree::{AbstractTree, SeqNo, SequenceNumberCounter};
 use std::{
     fs::remove_dir_all,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::AtomicUsize, Arc, Mutex, OnceLock, RwLock},
 };
 
@@ -597,6 +601,57 @@ impl Database {
         Ok(())
     }
 
+    /// Whether the tables of a database have everything that is in some journals. If they
+    /// do, the journals were about to be deleted, or were deleted and came back.
+    fn has_all_of(config: &Config, journals: &[(JournalId, PathBuf)]) -> crate::Result<bool> {
+        let (seqno, visible_seqno) = <(SequenceNumberCounter, SequenceNumberCounter)>::default();
+        let folder = config.path.join(KEYSPACES_FOLDER);
+        let open = |id: u64| {
+            lsm_tree::Config::new(
+                folder.join(id.to_string()),
+                seqno.clone(),
+                visible_seqno.clone(),
+            )
+        };
+        let meta_keyspace = MetaKeyspace::new(
+            open(0).open()?,
+            Arc::default(),
+            seqno.clone(),
+            visible_seqno.clone(),
+        );
+
+        // `None` for a keyspace that is gone, whose items are not replayed
+        let mut persisted = HashMap::<u64, Option<Option<SeqNo>>>::default();
+
+        for (_, path) in journals {
+            for batch in JournalBatchReader::new(JournalReader::new(path)?) {
+                let batch = batch?;
+                let ids = batch.items.iter().map(|item| item.keyspace_id);
+                for id in ids.chain(batch.cleared_keyspaces) {
+                    if !persisted.contains_key(&id) {
+                        let is_there = meta_keyspace.resolve_id(id)?.is_some()
+                            && folder
+                                .join(id.to_string())
+                                .join(LSM_CURRENT_VERSION_MARKER)
+                                .try_exists()?;
+                        let highest = if is_there {
+                            let options = KeyspaceCreateOptions::from_kvs(id, &meta_keyspace)?;
+                            let tree = apply_to_base_config(open(id), &options).open()?;
+                            Some(tree.get_highest_persisted_seqno())
+                        } else {
+                            None
+                        };
+                        persisted.insert(id, highest);
+                    }
+                    if persisted[&id].is_some_and(|highest| highest < Some(batch.seqno)) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Recovers existing database from directory.
     #[expect(clippy::too_many_lines)]
     #[doc(hidden)]
@@ -611,13 +666,21 @@ impl Database {
         // IMPORTANT: Everything below changes files, so a damaged journal has to be
         // found before.
         let mut dropped_tails = match config.journal_recovery_mode {
-            RecoveryMode::Salvage => salvage::salvage(&config.path)?,
+            RecoveryMode::Salvage => {
+                salvage::salvage(&config.path, |journals| Self::has_all_of(&config, journals))?
+            }
             RecoveryMode::TolerateCorruptTail => {
                 salvage::check_finished(&config.path)?;
                 vec![]
             }
         };
         let checked_journals = tail::check(&list_journals(&config.path)?)?;
+
+        // IMPORTANT: Before anything is replayed, let alone acknowledged. An earlier write
+        // may have failed without anyone left who knows.
+        for journal in &checked_journals {
+            journal.write_again()?;
+        }
 
         // Reload active journal
         let journal_recovery = Journal::recover(
@@ -967,7 +1030,7 @@ impl Database {
         std::fs::create_dir_all(&keyspaces_folder_path)?;
 
         let active_journal_path = journal_folder_path.join("0.jnl");
-        tail::remove_unused_journal(&active_journal_path)?;
+        tail::prepare_new(journal_folder_path, &keyspaces_folder_path)?;
         let journal = Journal::create_new(&active_journal_path)?.with_compression(
             config.journal_compression_type,
             config.journal_compression_threshold,

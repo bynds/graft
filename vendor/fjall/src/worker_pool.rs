@@ -6,6 +6,7 @@ use crate::{
     compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
     stats::Stats, supervisor::Supervisor, Keyspace,
 };
+use lsm_tree::AbstractTree;
 use lsm_tree::MemtableId;
 use std::{
     borrow::Cow,
@@ -246,11 +247,11 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
                 return Ok(false);
             };
 
-            {
+            let synced_before = {
                 log::trace!("acquiring journal lock to maybe rotate journal");
                 let mut journal_writer = ctx.supervisor.journal.get_writer()?;
 
-                if journal_writer.pos()? > 64_000_000 {
+                if journal_writer.pos()? > ctx.supervisor.db_config.journal_rotation_size {
                     #[expect(clippy::expect_used)]
                     let mut journal_manager = ctx
                         .supervisor
@@ -292,10 +293,19 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
                         .persist(crate::PersistMode::SyncAll)
                         .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
                 }
-            }
+
+                // IMPORTANT: A memtable that is sealed once the journal is unlocked can
+                // have writes that are not synced. If a table with those became durable
+                // before the journal, a power loss would leave them without what was
+                // written earlier, and batches in part. It has a flush task of its own.
+                //
+                // Memtables are written to and sealed only with the journal locked.
+                task.keyspace.tree.active_memtable().id()
+            };
 
             run_flush(
                 &task,
+                synced_before,
                 &ctx.supervisor.write_buffer_size,
                 &ctx.supervisor.snapshot_tracker,
                 &ctx.stats,
@@ -330,7 +340,7 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AbstractTree, Database, KeyspaceCreateOptions};
+    use crate::{Database, KeyspaceCreateOptions};
     use test_log::test;
 
     // https://github.com/fjall-rs/fjall/pull/303

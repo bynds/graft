@@ -6,13 +6,14 @@ process had handed to it. A power cut loses what was not synced.
 
 ```sh
 cargo build --package graft-power-loss
-target/debug/graft-power-loss run                # a sample, about a minute
-target/debug/graft-power-loss run --exhaustive   # every crash point, half an hour
+target/debug/graft-power-loss run                # a sample, a few minutes
+target/debug/graft-power-loss run --exhaustive   # every crash point, an hour
 target/debug/graft-power-loss selftest           # are broken promises noticed?
 ```
 
-`--exhaustive` takes every crash point of each workload but `rotate`, whose images
-are so large that it takes 600. The harness runs on Linux and needs no privileges.
+`--exhaustive` takes every crash point of each workload but two: `rotate`, whose images
+are so large that it takes 600, and `engine`, of which it takes more databases and
+more points of each. The harness runs on Linux and needs no privileges.
 `CARGO_PROFILE_DEV_OPT_LEVEL=1` makes it several times faster and keeps the
 assertions.
 
@@ -80,6 +81,25 @@ The bucket loses nothing. Clients other than the one under test have no power cu
 `Script::promise` in `src/script.rs` says what each step promises, and the checks
 follow from that. To add a promise, change it there.
 
+## The engine alone
+
+The workload `engine` leaves out Graft and writes batches over four keyspaces to fjall.
+Journals and memtables are so small that all the time one is started, flushed or
+deleted, by no, one, two or four workers. The values contain zeroes, ends of batches and
+beginnings of sync markers. Each database is another one, made from its seed. What is
+left after a power cut must be all of the first commits and nothing else, with each one
+that was synced. Some of the images go on and lose power again, up to three times.
+
+Now and then the workload holds the flush lock of a keyspace, so that a worker has to
+wait between its sync of the journal and its flush, while there are commits. Threads
+rarely meet like that by themselves, and an engine that then wrote too much to a table
+passed thousands of cuts without it.
+
+Without workers, a sync of the journal fails now and then, and the database is closed and
+opened again in the same process. What was not synced by then is still in memory, but no
+later sync writes it, as on Linux: it may be missing after a power cut, whatever is
+synced afterwards, unless it was written again.
+
 ## When it fails
 
 It prints each failure with a command that repeats it:
@@ -111,7 +131,9 @@ stands for.
 - In fjall and lsm-tree, fixed by patches in `vendor/patches`: a journal that was torn
   within the header of an item (`tests/torn_journal.rs`), or lacked a block within a
   long value, kept the store from ever opening again; and the directories of blob
-  files and keyspaces, and of deleted journals, were not synced.
+  files and keyspaces, and of deleted journals, were not synced; and a table could
+  have writes whose journal was not synced; and a database that was opened again after a
+  failed sync acknowledged commits on top of what was not on the disk (`engine`).
 
 One of them no power cut shows, as it takes a compaction at the right moment:
 that the deletion of a journal is synced is checked in the trace itself
@@ -133,7 +155,8 @@ refusing to open after many ordinary power losses. "What this cannot detect" in
   damages data that was synced long ago, breaks promises that no program can keep.
   The store then refuses to open if it can tell.
 - **Real file systems.** The two rules are a model. No file system is mounted and
-  no machine is reset. Errors of a sync, a full disk and bit rot are not simulated.
+  no machine is reset. A full disk and bit rot are not simulated, and errors of a sync
+  only in the workload `engine`.
 - **macOS and iOS.** There `fsync` does not empty the cache of the drive;
   `fcntl(F_FULLFSYNC)` does. Neither Graft nor fjall calls either by name: both use
   `File::sync_all` and, in one mode that Graft does not use, `sync_data`, and Rust's

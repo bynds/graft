@@ -5,6 +5,8 @@ mod check;
 #[cfg(target_os = "linux")]
 mod disk;
 #[cfg(target_os = "linux")]
+mod engine;
+#[cfg(target_os = "linux")]
 mod explore;
 #[cfg(target_os = "linux")]
 mod linux;

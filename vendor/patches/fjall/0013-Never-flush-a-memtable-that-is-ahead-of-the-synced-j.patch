@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 08:11:49 -0800
+Subject: [PATCH] Never flush a memtable that is ahead of the synced journal
+
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 15d77c14b83484d30b6914f1880690c7e460fb54..55260a1d90d63d7e6b16bffd2109bfd8af7f9c45 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -143,6 +143,16 @@ impl<O: Openable> Builder<O> {
+         self
+     }
+ 
++    /// Sets how long a journal becomes, and how long all of them do together. For tests,
++    /// which would have to write a lot otherwise.
++    #[doc(hidden)]
++    #[must_use]
++    pub fn journal_sizes_unchecked(mut self, one: u64, all: u64) -> Self {
++        self.inner.journal_rotation_size = one;
++        self.inner.max_journaling_size_in_bytes = all;
++        self
++    }
++
+     /// Maximum size of all memtables in bytes.
+     ///
+     /// Similar to `db_write_buffer_size` in `RocksDB`, however it is disabled by default in `RocksDB`.
+diff --git a/src/db_config.rs b/src/db_config.rs
+index 9a56f5f69bcb347179a60ce6e707212673041674..4fb958e699ecb8d2174c3f11733e31a04d5ef3d9 100644
+--- a/src/db_config.rs
++++ b/src/db_config.rs
+@@ -31,6 +31,9 @@ pub struct Config {
+     /// Max size of all journals in bytes
+     pub(crate) max_journaling_size_in_bytes: u64, // TODO: should be configurable during runtime: AtomicU64
+ 
++    /// A journal that is longer is sealed by the next flush
++    pub(crate) journal_rotation_size: u64,
++
+     /// Max size of all active memtables
+     ///
+     /// This can be used to cap the memory usage if there are
+@@ -90,6 +93,7 @@ impl Config {
+             descriptor_table: Some(Arc::new(DescriptorTable::new(get_open_file_limit()))),
+             max_write_buffer_size_in_bytes: None,
+             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
++            journal_rotation_size: 64_000_000,
+             worker_threads,
+             inline_maintenance,
+             journal_recovery_mode: RecoveryMode::default(),
+diff --git a/src/flush/worker.rs b/src/flush/worker.rs
+index 71557c0795cd51a994f262a5346cc991730d11a4..984eebdebfbbfae61caad4e435578691ef86deba 100644
+--- a/src/flush/worker.rs
++++ b/src/flush/worker.rs
+@@ -6,11 +6,12 @@ use crate::{
+     flush::Task, snapshot_tracker::SnapshotTracker, stats::Stats,
+     write_buffer_manager::WriteBufferManager,
+ };
+-use lsm_tree::AbstractTree;
++use lsm_tree::{AbstractTree, MemtableId};
+ 
+-/// Runs flush logic.
++/// Runs flush logic for the memtables with a lower ID than `before`.
+ pub fn run(
+     task: &Task,
++    before: MemtableId,
+     write_buffer_manager: &WriteBufferManager,
+     snapshot_tracker: &SnapshotTracker,
+     _stats: &Stats,
+@@ -24,7 +25,7 @@ pub fn run(
+     match task
+         .keyspace
+         .tree
+-        .flush(&flush_lock, gc_watermark)
++        .flush_before(&flush_lock, gc_watermark, before)
+         .inspect_err(|e| {
+             log::error!("Flush error: {e:?}");
+         })? {
+diff --git a/src/ingestion.rs b/src/ingestion.rs
+index 5c357f2957e8e0d5e4dc9d54994a414d6409e667..d76e9fc86841a671e6c3a8a50c4772c12e163366 100644
+--- a/src/ingestion.rs
++++ b/src/ingestion.rs
+@@ -49,7 +49,13 @@ impl<'a> Ingestion<'a> {
+         // -----------------
+         // |
+         // insert seqno=1
+-        let _journal_lock = self.keyspace.supervisor.journal.get_writer()?;
++        let mut journal_writer = self.keyspace.supervisor.journal.get_writer()?;
++
++        // IMPORTANT: This flushes the memtable, and nothing may become durable before
++        // what the journal has from before it
++        journal_writer
++            .persist(crate::PersistMode::SyncAll)
++            .inspect_err(|_| self.keyspace.is_poisoned.poison())?;
+ 
+         self.inner
+             .finish()
+diff --git a/src/worker_pool.rs b/src/worker_pool.rs
+index 4fdcbb73633e5e92a158549c88ae4c4bb4f956bb..86e78f4616eaf19fc3b6a168fb7dddda7540a645 100644
+--- a/src/worker_pool.rs
++++ b/src/worker_pool.rs
+@@ -6,6 +6,7 @@ use crate::{
+     compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
+     stats::Stats, supervisor::Supervisor, Keyspace,
+ };
++use lsm_tree::AbstractTree;
+ use lsm_tree::MemtableId;
+ use std::{
+     borrow::Cow,
+@@ -246,11 +247,11 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
+                 return Ok(false);
+             };
+ 
+-            {
++            let synced_before = {
+                 log::trace!("acquiring journal lock to maybe rotate journal");
+                 let mut journal_writer = ctx.supervisor.journal.get_writer()?;
+ 
+-                if journal_writer.pos()? > 64_000_000 {
++                if journal_writer.pos()? > ctx.supervisor.db_config.journal_rotation_size {
+                     #[expect(clippy::expect_used)]
+                     let mut journal_manager = ctx
+                         .supervisor
+@@ -292,10 +293,19 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
+                         .persist(crate::PersistMode::SyncAll)
+                         .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+                 }
+-            }
++
++                // IMPORTANT: A memtable that is sealed once the journal is unlocked can
++                // have writes that are not synced. If a table with those became durable
++                // before the journal, a power loss would leave them without what was
++                // written earlier, and batches in part. It has a flush task of its own.
++                //
++                // Memtables are written to and sealed only with the journal locked.
++                task.keyspace.tree.active_memtable().id()
++            };
+ 
+             run_flush(
+                 &task,
++                synced_before,
+                 &ctx.supervisor.write_buffer_size,
+                 &ctx.supervisor.snapshot_tracker,
+                 &ctx.stats,
+@@ -330,7 +340,7 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::{AbstractTree, Database, KeyspaceCreateOptions};
++    use crate::{Database, KeyspaceCreateOptions};
+     use test_log::test;
+ 
+     // https://github.com/fjall-rs/fjall/pull/303

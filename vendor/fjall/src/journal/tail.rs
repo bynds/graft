@@ -14,12 +14,12 @@ use super::{
     kept::{self, DroppedTail, DroppedTailKind},
     marker::{self, Finder, Secret, SeqnoHash, MARKER_LEN},
     reader::JournalReader,
-    recovery::JournalId,
+    recovery::{list_journals, JournalId},
 };
 use crate::JournalRecoveryError;
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -52,10 +52,13 @@ pub struct CheckedJournal {
     /// The end of the last valid batch.
     pub valid_to: u64,
     pub secret: Option<Secret>,
-    /// Up to the last valid batch.
+    /// Up to the last valid batch, in this journal and older ones.
     pub seqnos: SeqnoHash,
     pub ends_with_marker: bool,
     first_seqnos: Option<SeqnoHash>,
+    /// Up to here the journal is certainly on the disk, and not only in the memory of
+    /// the system.
+    synced_to: u64,
     dropped: Option<(u64, DroppedTailKind)>,
 }
 
@@ -63,7 +66,6 @@ pub struct CheckedJournal {
 struct End {
     position: u64,
     secret: Option<Secret>,
-    seqnos: SeqnoHash,
     /// The end of the bytes that cannot be there, if the reader found any.
     invalid_to: Option<u64>,
     /// What is wrong with a batch that has a start and an end.
@@ -191,7 +193,7 @@ impl End {
             let mut file = File::open(path)?;
             file.seek(SeekFrom::Start(self.position))?;
             file.read_exact(&mut bytes)?;
-            if marker::is_torn(&bytes, self.secret, self.seqnos, self.position)? {
+            if marker::is_begun(&bytes)? {
                 return Ok(Tail::Empty);
             }
         }
@@ -293,6 +295,17 @@ pub fn check_until_damage(
                 let damage = Damage::within(sealed, JournalRecoveryError::DamagedAfterSync, idx);
                 return Ok((checked, Some(damage)));
             }
+            // It was synced before this one was started.
+            if let Some(sealed) = checked.last_mut() {
+                sealed.synced_to = sealed.valid_to;
+            }
+        }
+
+        // What its first marker is going to say
+        if journal.valid_to == 0 {
+            if let Some(sealed) = checked.last() {
+                journal.seqnos = sealed.seqnos.sealed(sealed.valid_to);
+            }
         }
 
         let is_sealed = idx + 1 < journals.len();
@@ -320,7 +333,6 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
     let end = End {
         position: reader.valid_to(),
         secret: reader.secret(),
-        seqnos: reader.seqnos(),
         invalid_to: reader.invalid_to(),
         error: reader.error(),
     };
@@ -330,9 +342,10 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
         path: path.into(),
         valid_to: end.position,
         secret: end.secret,
-        seqnos: end.seqnos,
+        seqnos: reader.seqnos(),
         ends_with_marker: reader.ends_with_marker(),
         first_seqnos: reader.first_seqnos(),
+        synced_to: reader.synced_to(),
         dropped: match &tail {
             Tail::Dropped { len, kind } => Some((*len, *kind)),
             _ => None,
@@ -360,22 +373,46 @@ fn is_unused(path: &Path, len: u64) -> crate::Result<bool> {
     }
     let mut bytes = Vec::new();
     File::open(path)?.take(len).read_to_end(&mut bytes)?;
-    marker::is_torn(&bytes, None, SeqnoHash::default(), 0)
+    marker::can_be_first(&bytes)
 }
 
-/// Removes the journal that an interrupted creation of a database left behind,
-/// if there is one. Without it, creating the database again would fail.
+/// Prepares a folder for a new database, of which there can be what an interrupted
+/// creation left behind.
 ///
-/// A database without a version marker was never opened, so its journal cannot
-/// hold anything. This checks that instead of relying on it, and leaves the
-/// journal alone if it does, in which case creating the database fails.
-pub fn remove_unused_journal(path: &Path) -> crate::Result<()> {
-    if !path.try_exists()? || has_data(path)? {
-        return Ok(());
+/// Fails if there is more. A database without a version marker was never opened, as the
+/// marker is durable before anything else is written. So then the marker is lost, and a
+/// new database would hide the old one.
+pub fn prepare_new(folder: &Path, keyspaces: &Path) -> crate::Result<()> {
+    let first = folder.join("0.jnl");
+
+    let mut others = list_journals(folder)?;
+    others.retain(|(_, path)| *path != first);
+    let mut is_used = !others.is_empty()
+        || !kept::list(folder)?.is_empty()
+        || std::fs::read_dir(keyspaces)?.next().is_some();
+    if first.try_exists()? && !is_used {
+        is_used = has_data(&first)?;
+        if !is_used {
+            log::warn!("Replacing the empty journal of a database whose creation was interrupted");
+            std::fs::remove_file(&first)?;
+        }
     }
 
-    log::warn!("Replacing the empty journal of a database whose creation was interrupted");
-    std::fs::remove_file(path).map_err(Into::into)
+    if is_used {
+        log::error!(
+            "{} has a database whose version marker is missing",
+            folder.display(),
+        );
+        return Err(crate::Error::InvalidVersion(None));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`CheckedJournal::write_again`] did.
+    pub static WRITTEN_AGAIN: std::cell::RefCell<Vec<(PathBuf, std::ops::Range<u64>)>> =
+        const { std::cell::RefCell::new(vec![]) };
 }
 
 impl CheckedJournal {
@@ -384,6 +421,65 @@ impl CheckedJournal {
         if let Some((_, kind)) = &mut self.dropped {
             *kind = DroppedTailKind::Salvaged;
         }
+    }
+
+    /// Writes what may not be on the disk once more, and syncs it.
+    ///
+    /// What was read of a journal is not always there. If a system fails to write a page,
+    /// it reports that once, to whoever syncs the file, and Linux then takes the page for
+    /// written. Everyone who reads it still gets the bytes, and a sync has nothing to do and
+    /// succeeds. That lasts until the page leaves the memory or the machine restarts. So
+    /// after a failed sync, another process, or this one, would build on batches that are
+    /// lost. Whether there was one cannot be known: whoever saw it may have been killed.
+    ///
+    /// Bytes that are written, even the same ones, have to go to the disk again. It is
+    /// enough to begin with the last marker, as that was written when a sync of everything
+    /// before it had succeeded.
+    pub fn write_again(&self) -> crate::Result<()> {
+        if self.synced_to >= self.valid_to {
+            return Ok(());
+        }
+        log::debug!(
+            "Writing {} from {} to {} again",
+            self.path.display(),
+            self.synced_to,
+            self.valid_to,
+        );
+        #[cfg(test)]
+        WRITTEN_AGAIN.with_borrow_mut(|all| {
+            all.push((self.path.clone(), self.synced_to..self.valid_to));
+        });
+
+        // A new descriptor reports what fails from now on.
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let mut at = self.synced_to;
+        let mut buf = vec![0; 64 * 1_024];
+        while at < self.valid_to {
+            let len = (self.valid_to - at).min(buf.len() as u64) as usize;
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut buf[..len])?;
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&buf[..len])?;
+            at += len as u64;
+        }
+        file.sync_all().inspect_err(|e| {
+            log::error!("Failed to sync {}: {e:?}", self.path.display());
+        })?;
+
+        // The page can have left the memory after the journal was checked. Then this read
+        // what the disk has, and that is what counts.
+        let reader = JournalReader::new(&self.path)?;
+        let mut reader = JournalBatchReader::from_marker(reader, self.synced_to)?;
+        for batch in reader.by_ref() {
+            batch?;
+        }
+        if reader.valid_to() != self.valid_to {
+            log::error!("{} changed while it was read", self.path.display());
+            return Err(crate::Error::Io(std::io::Error::other(
+                "a journal changed while it was read, as an earlier write to it has failed",
+            )));
+        }
+        Ok(())
     }
 
     /// Makes the journal end with its last valid batch, and what is dropped was kept.

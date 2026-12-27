@@ -534,8 +534,13 @@ impl Runtime {
     /// If this fails, those writes may be lost although they can still be read.
     /// The store then refuses every write, and this fails each time, until the
     /// store is opened again: after a failed fsync the system may have dropped
-    /// the data, and a second one would succeed without it. What is there after
-    /// that is what got to disk.
+    /// the data, and a second one would succeed without it. Opening the store
+    /// writes what may be missing on disk again and syncs it, or fails. So what is
+    /// there after that is on disk. If the machine restarts before, only what got to
+    /// disk is left.
+    ///
+    /// Dropping the last runtime syncs the store as well, but cannot report that this
+    /// failed. Call this before if you have to know.
     ///
     /// Whether the data is on the medium then is up to the system and the disk.
     /// On wasm it is up to what the host does for `fd_sync`.

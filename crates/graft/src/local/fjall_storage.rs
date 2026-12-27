@@ -627,7 +627,9 @@ impl FjallStorage {
     ///
     /// An error is final, see [`FjallStorageErr::SyncErr`]: after a failed
     /// fsync Linux may drop what was not written and report success the next
-    /// time, so trying again proves nothing.
+    /// time, so trying again proves nothing. [`Self::open`] writes it again.
+    ///
+    /// Dropping the store syncs as well, but cannot report a failure.
     pub fn sync_local(&self) -> Result<(), FjallStorageErr> {
         #[cfg(any(test, feature = "testutil"))]
         self.local_syncs

@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     check::{Case, Phase},
     disk::{Disk, Image, Metadata, Random, Rules, Survival},
@@ -25,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// How many failures of one exploration are kept in full.
 const KEPT_FAILURES: usize = 20;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub seed: u64,
     /// At most this many crash points of each trace, or all of them.
@@ -180,6 +182,7 @@ impl Progress {
                         };
                         self.durable = self.durable.max(durable);
                     }
+                    Mark::Engine(_) => {}
                 }
             }
             // Nothing may be on the remote whose origin can still be lost.
@@ -536,6 +539,9 @@ pub fn replay(
     keep: Option<&Path>,
 ) -> Result<Vec<String>> {
     let trace = Trace::load(dir)?;
+    if trace.plan.script == crate::engine::NAME {
+        return crate::engine::replay(dir, &trace, cut, keep);
+    }
     let script = script(&trace.plan.script).ok_or("the script is unknown")?;
     if cut.point > trace.events.len() {
         return Err(format!("the trace has only {} events", trace.events.len()).into());

@@ -143,6 +143,16 @@ impl<O: Openable> Builder<O> {
         self
     }
 
+    /// Sets how long a journal becomes, and how long all of them do together. For tests,
+    /// which would have to write a lot otherwise.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn journal_sizes_unchecked(mut self, one: u64, all: u64) -> Self {
+        self.inner.journal_rotation_size = one;
+        self.inner.max_journaling_size_in_bytes = all;
+        self
+    }
+
     /// Maximum size of all memtables in bytes.
     ///
     /// Similar to `db_write_buffer_size` in `RocksDB`, however it is disabled by default in `RocksDB`.

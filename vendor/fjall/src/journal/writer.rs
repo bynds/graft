@@ -387,13 +387,19 @@ impl Writer {
         seqnos: SeqnoHash,
         ends_with_marker: bool,
     ) -> std::io::Result<()> {
-        let len = self.file.seek(std::io::SeekFrom::End(0))?;
+        self.file.seek(std::io::SeekFrom::End(0))?;
+        let is_secret_new = secret.is_none();
         self.secret = Some(secret.unwrap_or_else(Secret::random));
         self.seqnos = seqnos;
-        // IMPORTANT: An empty journal gets no marker. One at the start says where the
-        // journal before it ends, and that is not known here.
-        self.is_unmarked = !ends_with_marker && len > 0;
+        self.is_unmarked = !ends_with_marker;
         self.mark_synced();
+
+        // IMPORTANT: Whatever is written now is only kept from passing for a marker by the
+        // secret, so that has to be durable before. If the marker could not be written the
+        // disk is full, which does not keep the database from being opened.
+        if is_secret_new && !self.is_buffer_dirty {
+            self.sync(PersistMode::SyncAll)?;
+        }
         Ok(())
     }
 

@@ -7,6 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     check,
     disk::{Metadata, Rules},
+    engine,
     explore::{Cut, Report, Settings, explore, replay},
     record::record,
     script::{Plan, SCRIPTS, script},
@@ -57,6 +58,21 @@ enum Command {
     Recover { root: PathBuf },
     #[command(hide = true)]
     Check { dir: PathBuf },
+    #[command(hide = true)]
+    EngineSeed { seed: u64, settings: PathBuf },
+    #[command(hide = true)]
+    EngineWork {
+        root: PathBuf,
+        seed: u64,
+        run: u64,
+        commits: u64,
+    },
+    #[command(hide = true)]
+    EngineCheck {
+        root: PathBuf,
+        seed: u64,
+        known: PathBuf,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -145,6 +161,18 @@ pub fn main() -> ExitCode {
             workload::run(&root, &script, plan)
         }),
         Command::Recover { root } => workload::recover(&root).map(|()| true),
+        Command::EngineSeed { seed, settings } => {
+            engine::explore_seed(&settings, seed).and_then(|report| {
+                println!("{}", serde_json::to_string(&report)?);
+                Ok(true)
+            })
+        }
+        Command::EngineWork { root, seed, run, commits } => {
+            engine::work(&root, seed, run, commits).map(|()| true)
+        }
+        Command::EngineCheck { root, seed, known } => {
+            engine::check(&root, seed, &known).map(|()| true)
+        }
         Command::Check { dir } => check::check(&dir).and_then(|findings| {
             println!("\n{}", serde_json::to_string(&findings)?);
             Ok(true)
@@ -166,10 +194,18 @@ fn with_plan(path: &PathBuf, run: impl FnOnce(&Plan) -> Result) -> Result<bool> 
 }
 
 fn run(only: &[String], settings: &Settings) -> Result<bool> {
-    let all = SCRIPTS.map(String::from);
+    let all: Vec<String> = SCRIPTS
+        .into_iter()
+        .chain([engine::NAME])
+        .map(String::from)
+        .collect();
     let names = if only.is_empty() { &all[..] } else { only };
     let mut total = Report::default();
     for name in names {
+        if name == engine::NAME {
+            total.add(run_engine(settings)?);
+            continue;
+        }
         let start = Instant::now();
         let trace = record(name, &settings.work).map_err(|err| format!("{name}: {err}"))?;
         // Its images are so large that all of them would take hours.
@@ -195,6 +231,41 @@ fn run(only: &[String], settings: &Settings) -> Result<bool> {
     Ok(total.failed == 0)
 }
 
+/// Every point of a trace would be too many, as there is one for each of the seeds.
+fn run_engine(settings: &Settings) -> Result<Report> {
+    let start = Instant::now();
+    let seeds = if settings.points.is_none() { 60 } else { 12 };
+    let settings = Settings {
+        points: Some(settings.points.map_or(40, |points| points.min(20))),
+        randoms: 2,
+        ..settings.clone()
+    };
+    let report = engine::run(&settings, seeds)?;
+    println!(
+        "{}: {} traces, {} images, {} with several journals, {} that lost commits, {} journals \
+         started, {} deleted, {} failed",
+        engine::NAME,
+        report.traces,
+        report.images,
+        report.with_journals,
+        report.with_loss,
+        report.journals_started,
+        report.journals_deleted,
+        report.failures.len(),
+    );
+    for failure in report.failures.iter().take(20) {
+        println!("  FAILED {failure}");
+    }
+    println!("  took {:.1} s", start.elapsed().as_secs_f32());
+    Ok(Report {
+        points: report.points,
+        states: report.images,
+        checked: report.images,
+        failed: report.failures.len(),
+        failures: vec![],
+    })
+}
+
 /// A sync that is lost, and the workload that must show it.
 struct Fault {
     name: &'static str,
@@ -202,7 +273,7 @@ struct Fault {
     ignored: &'static str,
 }
 
-const FAULTS: [Fault; 21] = {
+const FAULTS: [Fault; 24] = {
     const fn fault(name: &'static str, workload: &'static str, ignored: &'static str) -> Fault {
         Fault { name, workload, ignored }
     }
@@ -230,6 +301,9 @@ const FAULTS: [Fault; 21] = {
         fault("the names of the keyspaces", "push", "store/keyspaces/$"),
         fault("the names in the store", "rotate", "data/app/store/$"),
         fault("the name of a key file", "key-file", "data/$"),
+        fault("journal syncs, in the engine", engine::NAME, ".jnl"),
+        fault("tables, in the engine", engine::NAME, "/tables/"),
+        fault("the names of journals", engine::NAME, "db/$"),
     ]
 };
 
@@ -242,17 +316,22 @@ fn selftest(settings: &Settings) -> Result<bool> {
         if !fault.ignored.is_empty() {
             settings.rules.ignore_syncs.push(fault.ignored.into());
         }
-        let trace = record(fault.workload, &settings.work)?;
-        let report = explore(&trace, &settings)?;
-        let first = report.failures.first();
-        let finding = first.and_then(|failure| Some((failure.cut, failure.findings.first()?)));
+        let finding = if fault.workload == engine::NAME {
+            settings.points = Some(20);
+            engine::run(&settings, 8)?.failures.into_iter().next()
+        } else {
+            let trace = record(fault.workload, &settings.work)?;
+            let report = explore(&trace, &settings)?;
+            let first = report.failures.first();
+            first.and_then(|failure| {
+                let finding = failure.findings.first()?;
+                Some(format!("at {}: {finding}", failure.cut))
+            })
+        };
         match finding {
-            Some((cut, finding)) => {
-                let finding: String = finding.chars().take(160).collect();
-                println!(
-                    "caught: {} ({}), at {cut}: {finding}",
-                    fault.name, fault.workload
-                );
+            Some(finding) => {
+                let finding: String = finding.chars().take(180).collect();
+                println!("caught: {} ({}), {finding}", fault.name, fault.workload);
             }
             None => {
                 println!("MISSED: {} ({})", fault.name, fault.workload);

@@ -159,8 +159,15 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Mark {
-    Begin { step: usize },
-    Ack { step: usize, outcome: Outcome },
+    Begin {
+        step: usize,
+    },
+    Ack {
+        step: usize,
+        outcome: Outcome,
+    },
+    /// Of the workload that has no script.
+    Engine(crate::engine::Mark),
 }
 
 /// The ids that a run uses. Drawn once, so that a step can be repeated.

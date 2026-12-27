@@ -180,25 +180,28 @@ impl Finder {
     }
 }
 
-/// Whether `bytes`, the last ones at `position` in a journal, can be what is there
-/// of a marker that was not written to the end. The secret is not known if that was
-/// the first marker of the journal, wherever that is.
-pub fn is_torn(
-    bytes: &[u8],
-    secret: Option<Secret>,
-    seqnos: SeqnoHash,
-    position: u64,
-) -> crate::Result<bool> {
-    if bytes.len() > MARKER_LEN {
-        return Ok(false);
-    }
-    let marker = encode(Marker {
-        position,
-        secret: secret.unwrap_or(Secret([0; SECRET_LEN])),
-        seqnos,
-    })?;
-    let unknown = VALUE_AT + 8..MARKER_LEN - 4;
-    Ok(bytes.iter().enumerate().all(|(at, &byte)| {
-        byte == 0 || byte == marker[at] || (secret.is_none() && unknown.contains(&at))
-    }))
+/// Whether `bytes`, the last ones of a journal, are the beginning of a marker, and of
+/// nothing else.
+///
+/// The first bytes can be those of a batch as well, of which the rest is lost. Then this
+/// says no. The others tell that the item is for the meta keyspace.
+pub fn is_begun(bytes: &[u8]) -> crate::Result<bool> {
+    /// Up to the first byte of the length of the key, which is not zero
+    const TOLD_AT: usize = START_LEN + 1 + 1 + 1 + 8 + 1;
+
+    let prefix = Finder::new(None)?.prefix;
+    let len = bytes.len().min(prefix.len());
+    Ok((TOLD_AT..=MARKER_LEN).contains(&bytes.len()) && bytes[..len] == prefix[..len])
+}
+
+/// Whether `bytes`, all that a journal has, can be what is there of its first marker.
+pub fn can_be_first(bytes: &[u8]) -> crate::Result<bool> {
+    let mut prefix = Finder::new(None)?.prefix;
+    // The position
+    prefix.extend([0; 8]);
+    Ok(bytes.len() <= MARKER_LEN
+        && bytes
+            .iter()
+            .zip(&prefix)
+            .all(|(&byte, &expected)| byte == 0 || byte == expected))
 }

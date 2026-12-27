@@ -15,7 +15,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::trace::{Base, Event, FileId, Target, Trace};
+use crate::{
+    script::Mark,
+    trace::{Base, Event, FileId, Target, Trace},
+};
 
 const BLOCK: usize = 4096;
 /// Drives write whole sectors, so a torn write often ends at one.
@@ -25,7 +28,7 @@ const SECTOR: u64 = 512;
 const BUCKET: &str = "bucket";
 
 /// When a change of a directory is durable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Metadata {
     /// Once that directory was synced, and not before. Changes that were not
     /// synced survive independently of each other. This is all that POSIX
@@ -228,6 +231,10 @@ impl EntryChange {
 struct FileState {
     path: String,
     durable: Bytes,
+    /// What a failed sync did not write. The system still has it in memory and gives it
+    /// to those who read the file, but takes it for written: a later sync does nothing
+    /// about it, unless it was written again. Older than what is pending.
+    stale: BTreeMap<u64, u8>,
     pending: Vec<Pending<DataChange>>,
 }
 
@@ -391,7 +398,30 @@ impl Disk {
                 let (begin, target) = self.syncs.remove(sync).expect("the sync began");
                 self.synced(trace, begin, &target);
             }
+            Event::Mark(Mark::Engine(crate::engine::Mark::SyncFailed)) => {
+                self.journal_sync_failed(trace);
+            }
             Event::Mark(_) => {}
+        }
+    }
+
+    /// What was written to journals and not synced may never get to the disk.
+    fn journal_sync_failed(&mut self, trace: &Trace) {
+        for state in self
+            .files
+            .values_mut()
+            .filter(|state| state.path.ends_with(".jnl"))
+        {
+            for pending in std::mem::take(&mut state.pending) {
+                match pending.change {
+                    DataChange::Write { offset, data } => {
+                        state
+                            .stale
+                            .extend((offset..).zip(trace.bytes(data).iter().copied()));
+                    }
+                    DataChange::SetLen(_) => state.settle(trace, &pending.change),
+                }
+            }
         }
     }
 
@@ -425,7 +455,7 @@ impl Disk {
             state.pending = rest;
             let done: Vec<Pending<DataChange>> = done;
             for pending in done {
-                apply_data(&mut state.durable, trace, &pending.change);
+                state.settle(trace, &pending.change);
             }
         }
         match (self.metadata, target) {
@@ -456,7 +486,7 @@ impl Disk {
         let mut files: Vec<FileId> = self
             .files
             .iter()
-            .filter(|(_, state)| !state.pending.is_empty())
+            .filter(|(_, state)| !state.pending.is_empty() || !state.stale.is_empty())
             .map(|(id, _)| *id)
             .collect();
         files.sort_unstable();
@@ -628,8 +658,28 @@ fn apply_data(bytes: &mut Bytes, trace: &Trace, change: &DataChange) {
 }
 
 impl FileState {
-    fn all(&self, trace: &Trace) -> Bytes {
+    /// Makes a change durable.
+    fn settle(&mut self, trace: &Trace, change: &DataChange) {
+        apply_data(&mut self.durable, trace, change);
+        match change {
+            DataChange::Write { offset, data } => {
+                let end = offset + data.len as u64;
+                self.stale.retain(|at, _| !(*offset..end).contains(at));
+            }
+            DataChange::SetLen(len) => drop(self.stale.split_off(len)),
+        }
+    }
+
+    fn with_stale(&self) -> Bytes {
         let mut bytes = self.durable.clone();
+        for (&at, &byte) in &self.stale {
+            bytes.write(at, &[byte]);
+        }
+        bytes
+    }
+
+    fn all(&self, trace: &Trace) -> Bytes {
+        let mut bytes = self.with_stale();
         for pending in &self.pending {
             apply_data(&mut bytes, trace, &pending.change);
         }
@@ -638,7 +688,12 @@ impl FileState {
 
     /// The first changes, and perhaps the beginning of the next.
     fn prefix(&self, trace: &Trace, random: &mut Random) -> Bytes {
-        let mut bytes = self.durable.clone();
+        // A part of what a failed sync was to write can be there as well.
+        let mut bytes = if random.below(2) == 0 {
+            self.with_stale()
+        } else {
+            self.durable.clone()
+        };
         let whole = random.below(self.pending.len() as u64 + 1) as usize;
         for pending in &self.pending[..whole] {
             apply_data(&mut bytes, trace, &pending.change);
@@ -662,7 +717,12 @@ impl FileState {
     /// changes. The system writes a unit as a whole, with all that was written to
     /// it by then, so a unit has no later change without an earlier one.
     fn blocks(&self, trace: &Trace, random: &mut Random) -> Bytes {
-        let mut bytes = self.durable.clone();
+        // A part of what a failed sync was to write can be there as well.
+        let mut bytes = if random.below(2) == 0 {
+            self.with_stale()
+        } else {
+            self.durable.clone()
+        };
         let odds = 1 + random.below(9);
         let unit = if random.below(2) == 0 {
             SECTOR
@@ -718,6 +778,8 @@ impl Image {
 
     /// Writes the image into `root`, which must be empty.
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        // Nothing may have survived.
+        fs::create_dir_all(root)?;
         for dir in &self.dirs {
             fs::create_dir_all(root.join(dir))?;
         }
@@ -828,6 +890,30 @@ mod tests {
             lens(&disk.image(&ended, Survival::Everything)),
             [("data/a", 20)]
         );
+    }
+
+    /// The journal has 30 bytes, of which the last 20 are written when a sync fails.
+    #[test]
+    fn a_failed_sync_is_only_made_up_for_by_writing_again() {
+        let mut events = vec![create("data/0.jnl", 0), write(0, 0, 10)];
+        events.extend(sync(Target::Dir("data".into())));
+        events.extend(sync(Target::File(0)));
+        events.push(write(0, 10, 20));
+        events.push(Event::Mark(Mark::Engine(crate::engine::Mark::SyncFailed)));
+        events.extend(sync(Target::File(0)));
+        let failed = trace(events.clone());
+        let after = disk(&failed, Metadata::Strict);
+        // It is there for those who read it, and no sync changes that.
+        for (survival, len) in [(Survival::Everything, 30), (Survival::Nothing, 10)] {
+            let image = after.image(&failed, survival);
+            assert_eq!(lens(&image), [("data/0.jnl", len)]);
+        }
+
+        events.push(write(0, 10, 20));
+        events.extend(sync(Target::File(0)));
+        let again = trace(events);
+        let after = disk(&again, Metadata::Strict).image(&again, Survival::Nothing);
+        assert_eq!(lens(&after), [("data/0.jnl", 30)]);
     }
 
     #[test]

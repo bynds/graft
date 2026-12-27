@@ -253,12 +253,51 @@ mod tests {
         assert_eq!(wanted.len(), 3);
         for event in &trace.events {
             match event {
-                Event::Write { file, .. } if trace_has_journal(&trace, *file) => break,
+                event if is_new_in_journal(&trace, event) => break,
                 Event::SyncBegin { target, .. } => wanted.retain(|other| other != target),
                 _ => {}
             }
         }
         assert_eq!(wanted, [], "not synced before the first write");
+
+        // The empty journal has no marker, which is synced before anything follows it.
+        let first = trace
+            .events
+            .iter()
+            .position(|event| is_new_in_journal(&trace, event));
+        let written = |event: &Event| match event {
+            Event::Write { file, .. } if trace_has_journal(&trace, *file) => Some((*file, false)),
+            Event::SyncBegin { target: Target::File(file), .. }
+                if trace_has_journal(&trace, *file) =>
+            {
+                Some((*file, true))
+            }
+            _ => None,
+        };
+        let mut next = trace.events[first.unwrap()..].iter().filter_map(written);
+        let (journal, _) = next.next().unwrap();
+        assert_eq!(next.next(), Some((journal, true)));
+    }
+
+    /// Whether something is written to a journal that was not there before. What was
+    /// there is written again, in case it is only in memory.
+    fn is_new_in_journal(trace: &Trace, event: &Event) -> bool {
+        let Event::Write { file, offset, data } = event else {
+            return false;
+        };
+        let is_repeated = trace.base.iter().any(|entry| {
+            let Base::File { file: other, parts, .. } = entry else {
+                return false;
+            };
+            // Journals are short here, and start with something.
+            other == file
+                && parts.first().is_some_and(|(start, blob)| {
+                    let end = *offset as usize + data.len;
+                    *start == 0
+                        && trace.bytes(*blob).get(*offset as usize..end) == Some(trace.bytes(*data))
+                })
+        });
+        trace_has_journal(trace, *file) && !is_repeated
     }
 
     fn trace_has_journal(trace: &Trace, wanted: u32) -> bool {
