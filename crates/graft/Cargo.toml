@@ -54,6 +54,8 @@ zstd = { workspace = true }
 
 # Native: S3 + filesystem OpenDAL services, multi-thread Tokio.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Only for the `cleaner` feature. OpenDAL's HTTP client uses it already.
+http = { workspace = true, optional = true }
 opendal = { workspace = true }
 opendal-core = { workspace = true }
 opendal-executor-tokio = { workspace = true }
@@ -110,6 +112,10 @@ trust-changes = []
 # The cryptography of commit signatures (src/trust/alg.rs). One backend must be
 # enabled. This one is the only one so far.
 crypto-aws-lc = ["dep:aws-lc-rs"]
+# `graft::cleaner`, which deletes logs that have ended from a remote. It is the only
+# code here that can list or delete remote objects. Only graft-tool enables it,
+# and it does not exist on wasm.
+cleaner = ["dep:http"]
 # Generates keys and signs in software, and reads and writes secret key files.
 # Verifying signatures does not need it.
 signer-software = []

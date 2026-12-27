@@ -1216,6 +1216,7 @@ dependencies = [
  "clap",
  "graft",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

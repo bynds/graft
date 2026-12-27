@@ -279,17 +279,9 @@ impl Commit {
 
     /// Where the pages are stored: the segment and its frames.
     fn segment_digest(&self) -> [u8; 32] {
-        let Some(segment) = &self.segment_idx else {
-            return [0; 32];
-        };
-        let mut hasher = blake3::Hasher::new_derive_key(CTX_SEGIDX);
-        hasher.update(segment.sid.as_bytes());
-        hasher.update(&count(segment.frames.len()));
-        for frame in &segment.frames {
-            hasher.update(&frame.frame_size.to_be_bytes());
-            hasher.update(&frame.last_pageidx.to_u32().to_be_bytes());
-        }
-        hasher.finalize().into()
+        self.segment_idx.as_ref().map_or([0; 32], |segment| {
+            digest_segment(&segment.sid, &segment.frames)
+        })
     }
 
     fn checkpoints_digest(&self) -> [u8; 32] {
@@ -374,6 +366,52 @@ impl Commit {
         }
         let message = trust::commit_message(&hash.into());
         alg::verify(alg, &key.public_key, &message, &signature.sig).map_err(|_| bad())
+    }
+}
+
+/// Hashes which segment a commit has, and its frames.
+pub(crate) fn digest_segment(
+    sid: &crate::core::SegmentId,
+    frames: &[super::SegmentFrameIdx],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(CTX_SEGIDX);
+    hasher.update(sid.as_bytes());
+    hasher.update(&count(frames.len()));
+    for frame in frames {
+        hasher.update(&frame.frame_size.to_be_bytes());
+        hasher.update(&frame.last_pageidx.to_u32().to_be_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// Some of what the preimage of a commit hash says about the commit.
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PreimageFacts {
+    /// The 16 bytes of the log's id.
+    pub log: [u8; 16],
+    /// Zero for no valid LSN.
+    pub lsn: u64,
+    /// The hash of the commit before it, or zeros.
+    pub parent: [u8; 32],
+    /// See [`digest_segment`]. Zeros if the commit has no segment.
+    pub segment: [u8; 32],
+}
+
+/// Reads back what [`Commit::v2_preimage`] has written.
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+pub(crate) fn read_v2_preimage(preimage: &[u8; V2_PREIMAGE_LEN]) -> PreimageFacts {
+    fn field<const N: usize>(preimage: &[u8; V2_PREIMAGE_LEN], at: usize) -> [u8; N] {
+        std::array::from_fn(|index| preimage[at + index])
+    }
+    // log, LSN, two page counts, leaf root, page map
+    const PARENT: usize = 16 + 8 + 4 + 4 + 32 + 32;
+    PreimageFacts {
+        log: field(preimage, 0),
+        // stored as its complement, like in the path of a commit
+        lsn: !u64::from_be_bytes(field(preimage, 16)),
+        parent: field(preimage, PARENT),
+        segment: field(preimage, PARENT + 32),
     }
 }
 
