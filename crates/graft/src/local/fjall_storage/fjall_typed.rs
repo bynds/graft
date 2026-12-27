@@ -40,12 +40,6 @@ where
         &self.keyspace
     }
 
-    /// The directory that holds the files of this keyspace.
-    #[cfg(unix)]
-    pub fn path(&self) -> &std::path::Path {
-        self.keyspace.path()
-    }
-
     /// Insert a key and value into this Keyspace
     pub fn insert(&self, key: K, value: V) -> Result<()> {
         Ok(self.keyspace.insert(key.into_slice(), value.into_slice())?)

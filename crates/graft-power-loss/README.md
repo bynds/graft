@@ -98,7 +98,23 @@ passed thousands of cuts without it.
 Without workers, a sync of the journal fails now and then, and the database is closed and
 opened again in the same process. What was not synced by then is still in memory, but no
 later sync writes it, as on Linux: it may be missing after a power cut, whatever is
-synced afterwards, unless it was written again.
+synced afterwards. The same goes for all that is written to those blocks later, as ext4
+can treat it. Only another file helps.
+
+## A process that is killed
+
+A process that is killed leaves files that others can read, though they are not on the
+disk. At some points of each trace, most of them right after a file got its name and
+before that was synced, another process goes on with everything as it is, and the power is
+cut after that. What it saw when the store was open must still be there then.
+
+## A full disk
+
+At the end of the workloads, and for some databases of `engine`, the harness opens the
+store again and again, and lets one more of the calls succeed each time that write, sync,
+create, rename or delete something. All others fail with `ENOSPC`, as `ptrace` can make
+them do on x86-64. The store must open and show what it had, refuse every write if it says
+that it can only be read, and be as good as before when there is space again.
 
 ## When it fails
 
@@ -133,7 +149,9 @@ stands for.
   long value, kept the store from ever opening again; and the directories of blob
   files and keyspaces, and of deleted journals, were not synced; and a table could
   have writes whose journal was not synced; and a database that was opened again after a
-  failed sync acknowledged commits on top of what was not on the disk (`engine`).
+  failed sync acknowledged commits on top of what was not on the disk (`engine`). A
+  store that was opened after a kill, and then lost power, could lack commits that were
+  synced, or not open at all. And a full disk kept a store from being opened.
 
 One of them no power cut shows, as it takes a compaction at the right moment:
 that the deletion of a journal is synced is checked in the trace itself
@@ -155,8 +173,9 @@ refusing to open after many ordinary power losses. "What this cannot detect" in
   damages data that was synced long ago, breaks promises that no program can keep.
   The store then refuses to open if it can tell.
 - **Real file systems.** The two rules are a model. No file system is mounted and
-  no machine is reset. A full disk and bit rot are not simulated, and errors of a sync
-  only in the workload `engine`.
+  no machine is reset. Bit rot is not simulated, and errors of a sync only in
+  the workload `engine`. How ext4 loses blocks was found on a real one, in another
+  harness, and is only imitated here.
 - **macOS and iOS.** There `fsync` does not empty the cache of the drive;
   `fcntl(F_FULLFSYNC)` does. Neither Graft nor fjall calls either by name: both use
   `File::sync_all` and, in one mode that Graft does not use, `sync_data`, and Rust's

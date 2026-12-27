@@ -233,8 +233,13 @@ struct FileState {
     durable: Bytes,
     /// What a failed sync did not write. The system still has it in memory and gives it
     /// to those who read the file, but takes it for written: a later sync does nothing
-    /// about it, unless it was written again. Older than what is pending.
+    /// about it. Older than what is pending.
     stale: BTreeMap<u64, u8>,
+    /// The blocks that a failed sync was to write. What is written to them later does not
+    /// get to the disk either, though syncs succeed: ext4 can leave a block marked as never
+    /// written when the first write to it fails. Only other blocks help, so another file,
+    /// or this one after it was made shorter.
+    bad: std::collections::BTreeSet<u64>,
     pending: Vec<Pending<DataChange>>,
 }
 
@@ -258,6 +263,9 @@ pub struct Rules {
     /// success: the test of the harness itself. Matches a part of the path, or
     /// its end if this ends with `$`. The path of a directory ends with `/`.
     pub ignore_syncs: Vec<String>,
+    /// The same, but only for syncs of a process that opens what a killed one left.
+    #[serde(default)]
+    pub ignore_reopening_syncs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +279,8 @@ pub struct Disk {
     /// What there is now.
     names: BTreeMap<String, Node>,
     syncs: HashMap<u32, (usize, Target)>,
+    /// Whether a process opens what a killed one left.
+    is_reopening: bool,
 }
 
 /// A disk after a power cut: every directory and file, by path.
@@ -298,6 +308,7 @@ impl Disk {
             paths: BTreeMap::from([(String::new(), 0)]),
             names: BTreeMap::new(),
             syncs: HashMap::new(),
+            is_reopening: false,
         };
         for entry in &trace.base {
             match entry {
@@ -398,6 +409,14 @@ impl Disk {
                 let (begin, target) = self.syncs.remove(sync).expect("the sync began");
                 self.synced(trace, begin, &target);
             }
+            Event::Mark(Mark::Killed) => {
+                // Syncs that had not returned promise nothing.
+                self.syncs.clear();
+                self.is_reopening = true;
+            }
+            Event::Mark(Mark::Reopened | Mark::Engine(crate::engine::Mark::Opened(_))) => {
+                self.is_reopening = false;
+            }
             Event::Mark(Mark::Engine(crate::engine::Mark::SyncFailed)) => {
                 self.journal_sync_failed(trace);
             }
@@ -415,9 +434,12 @@ impl Disk {
             for pending in std::mem::take(&mut state.pending) {
                 match pending.change {
                     DataChange::Write { offset, data } => {
+                        let bytes = trace.bytes(data).iter().copied();
+                        state.stale.extend((offset..).zip(bytes));
+                        let end = offset + data.len as u64;
                         state
-                            .stale
-                            .extend((offset..).zip(trace.bytes(data).iter().copied()));
+                            .bad
+                            .extend(offset / BLOCK as u64..end.div_ceil(BLOCK as u64));
                     }
                     DataChange::SetLen(_) => state.settle(trace, &pending.change),
                 }
@@ -444,7 +466,10 @@ impl Disk {
             Some(end) => path.ends_with(end),
             None => path.contains(part),
         };
-        if self.rules.ignore_syncs.iter().any(is_ignored) {
+        let reopening = self.rules.ignore_reopening_syncs.iter();
+        if self.rules.ignore_syncs.iter().any(is_ignored)
+            || (self.is_reopening && reopening.clone().any(is_ignored))
+        {
             return;
         }
         if let Target::File(file) = target {
@@ -495,6 +520,17 @@ impl Disk {
             events.map(move |event| Unit::Entry { dir, event })
         });
         files.into_iter().map(Unit::File).chain(entries).collect()
+    }
+
+    /// Everything that can be seen now: files with their ids, and directories.
+    pub fn names(&self) -> Vec<(String, Option<FileId>)> {
+        let names = self.names.iter();
+        names
+            .map(|(path, node)| match node {
+                Node::File(id) => (path.clone(), Some(*id)),
+                Node::Dir(_) => (path.clone(), None),
+            })
+            .collect()
     }
 
     /// How many files and changes of directories are not durable.
@@ -658,15 +694,24 @@ fn apply_data(bytes: &mut Bytes, trace: &Trace, change: &DataChange) {
 }
 
 impl FileState {
-    /// Makes a change durable.
+    /// Makes a change durable, as far as it was not written to a bad block.
     fn settle(&mut self, trace: &Trace, change: &DataChange) {
-        apply_data(&mut self.durable, trace, change);
         match change {
-            DataChange::Write { offset, data } => {
-                let end = offset + data.len as u64;
-                self.stale.retain(|at, _| !(*offset..end).contains(at));
+            DataChange::Write { offset, data } if !self.bad.is_empty() => {
+                let block = BLOCK as u64;
+                for (at, &byte) in (*offset..).zip(trace.bytes(*data)) {
+                    if self.bad.contains(&(at / block)) {
+                        self.stale.insert(at, byte);
+                    } else {
+                        self.durable.write(at, &[byte]);
+                    }
+                }
             }
-            DataChange::SetLen(len) => drop(self.stale.split_off(len)),
+            change => apply_data(&mut self.durable, trace, change),
+        }
+        if let DataChange::SetLen(len) = change {
+            drop(self.stale.split_off(len));
+            drop(self.bad.split_off(&len.div_ceil(BLOCK as u64)));
         }
     }
 
@@ -892,28 +937,36 @@ mod tests {
         );
     }
 
-    /// The journal has 30 bytes, of which the last 20 are written when a sync fails.
+    /// A journal has 10 bytes on the disk, and 20 more are written when a sync fails.
+    /// Whatever is written after them in the same block is lost with them. A copy is not.
     #[test]
-    fn a_failed_sync_is_only_made_up_for_by_writing_again() {
+    fn a_failed_sync_is_only_made_up_for_by_another_file() {
         let mut events = vec![create("data/0.jnl", 0), write(0, 0, 10)];
         events.extend(sync(Target::Dir("data".into())));
         events.extend(sync(Target::File(0)));
         events.push(write(0, 10, 20));
         events.push(Event::Mark(Mark::Engine(crate::engine::Mark::SyncFailed)));
-        events.extend(sync(Target::File(0)));
+        for change in [write(0, 10, 20), write(0, 30, 5)] {
+            events.push(change);
+            events.extend(sync(Target::File(0)));
+        }
         let failed = trace(events.clone());
         let after = disk(&failed, Metadata::Strict);
-        // It is there for those who read it, and no sync changes that.
-        for (survival, len) in [(Survival::Everything, 30), (Survival::Nothing, 10)] {
+        for (survival, len) in [(Survival::Everything, 35), (Survival::Nothing, 10)] {
             let image = after.image(&failed, survival);
             assert_eq!(lens(&image), [("data/0.jnl", len)]);
         }
 
-        events.push(write(0, 10, 20));
-        events.extend(sync(Target::File(0)));
-        let again = trace(events);
-        let after = disk(&again, Metadata::Strict).image(&again, Survival::Nothing);
-        assert_eq!(lens(&after), [("data/0.jnl", 30)]);
+        events.extend([create("data/copy", 1), write(1, 0, 35)]);
+        events.extend(sync(Target::File(1)));
+        events.push(Event::Rename {
+            from: "data/copy".into(),
+            to: "data/0.jnl".into(),
+        });
+        events.extend(sync(Target::Dir("data".into())));
+        let copied = trace(events);
+        let after = disk(&copied, Metadata::Strict).image(&copied, Survival::Nothing);
+        assert_eq!(lens(&after), [("data/0.jnl", 35)]);
     }
 
     #[test]

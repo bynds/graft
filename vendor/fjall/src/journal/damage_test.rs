@@ -6,6 +6,7 @@
 
 use super::{
     batch_reader::JournalBatchReader,
+    closed,
     kept::{DroppedTail, DroppedTailKind},
     marker::{self, Marker, Secret, SeqnoHash, MARKER_LEN},
     reader::JournalReader,
@@ -1932,10 +1933,9 @@ fn impossible_seqno() -> crate::Result<()> {
     Ok(())
 }
 
-/// What an open writes again: from the last marker on, and nothing of a journal whose
-/// successor tells that it was synced.
+/// What an open copies: a journal of which nothing proves that its last sync succeeded.
 #[test]
-fn what_is_written_again() -> crate::Result<()> {
+fn what_is_copied() -> crate::Result<()> {
     let folder = tempdir()?;
     let path = |id| folder.path().join(format!("{id}.jnl"));
     {
@@ -1944,43 +1944,117 @@ fn what_is_written_again() -> crate::Result<()> {
         db.supervisor.journal.get_writer()?.rotate()?;
         fill(&keyspace, 5..6)?;
     }
-    let written = |journals: &[_]| -> crate::Result<Vec<_>> {
-        let checked = tail::check(journals)?;
-        tail::WRITTEN_AGAIN.take();
-        for journal in &checked {
-            let before = fs::read(&journal.path)?;
-            journal.write_again()?;
-            assert!(before == fs::read(&journal.path)?);
-        }
-        Ok(tail::WRITTEN_AGAIN.take())
-    };
-    let marker = MARKER_LEN as u64;
-    let end = |id| -> std::io::Result<u64> { Ok(used(&path(id))?.len() as u64) };
-    assert_eq!(
-        vec![(path(1), end(1)? - marker..end(1)?)],
-        written(&[(0, path(0)), (1, path(1))])?
-    );
-    // The last one, as far as anyone knows
-    assert_eq!(
-        vec![(path(0), end(0)? - marker..end(0)?)],
-        written(&[(0, path(0))])?
-    );
-    // Without markers nothing is known.
-    let bytes = used(&path(0))?;
-    fs::write(path(0), &bytes[..bytes.len() - MARKER_LEN])?;
-    fs::write(path(1), [0; 1_000])?;
-    assert_eq!(
-        vec![(path(0), 0..end(0)?)],
-        written(&[(0, path(0)), (1, path(1))])?
-    );
+    let note = closed::read(folder.path())?.expect("it was closed");
+    let last = used(&path(1))?;
+    assert_eq!(note, last[last.len() - MARKER_LEN..]);
 
-    // The disk has something else than what was checked.
-    let checked = tail::check(&[(0, path(0))])?.remove(0);
+    let copied = |journals: &[_], note: &[u8]| -> crate::Result<Vec<_>> {
+        let mut checked = tail::check(journals)?;
+        checked.last_mut().expect("a journal").accept_note(note);
+        tail::COPIED.take();
+        for journal in &checked {
+            let before = used(&journal.path)?;
+            journal.make_durable()?;
+            assert!(before == used(&journal.path)?);
+            assert_eq!(before.len() as u64, journal.path.metadata()?.len());
+        }
+        Ok(tail::COPIED.take())
+    };
+    let both = [(0, path(0)), (1, path(1))];
+    assert!(copied(&both, &note)?.is_empty());
+    let other = marker::encode(Marker {
+        position: last.len() as u64 - MARKER_LEN as u64,
+        secret: Secret::random(),
+        seqnos: SeqnoHash::default(),
+    })?;
+    for other in [&note[1..], &other, b""] {
+        assert_eq!(vec![path(1)], copied(&both, other)?);
+    }
+    // The last one, as far as anyone knows
+    assert_eq!(vec![path(0)], copied(&both[..1], &note)?);
+
+    // More was written, or the last marker was not.
+    let mut more = last.clone();
+    more.push(1);
+    let less = last[..last.len() - MARKER_LEN].to_vec();
+    for bytes in [more, less] {
+        fs::write(path(1), bytes)?;
+        let mut checked = tail::check(&both)?;
+        let journal = checked.last_mut().expect("a journal");
+        journal.accept_note(&note);
+        tail::COPIED.take();
+        journal.make_durable()?;
+        assert_eq!(vec![path(1)], tail::COPIED.take());
+    }
+
+    // The release has sealed the first one, and created the second.
+    let sealed = used(&path(0))?;
+    fs::write(path(0), &sealed[..sealed.len() - MARKER_LEN])?;
+    fs::write(path(1), [0; 1_000])?;
+    assert_eq!(vec![path(0), path(1)], copied(&both, b"")?);
+
+    // The disk has something else than what was checked. The journal stays as it is.
+    let checked = tail::check(&both[..1])?.remove(0);
     let mut bytes = used(&path(0))?;
     let len = bytes.len();
     bytes[len - 500..].fill(0);
-    fs::write(path(0), bytes)?;
-    assert!(matches!(checked.write_again(), Err(Error::Io(_))));
+    fs::write(path(0), &bytes)?;
+    assert!(matches!(checked.make_durable(), Err(Error::Io(_))));
+    assert_eq!(bytes, fs::read(path(0))?);
+    assert!(!folder.path().join("0.unfinished").exists());
+    Ok(())
+}
+
+/// The note goes before anything is written, and a clear or an ingestion changes nothing
+/// about that.
+#[test]
+fn note_of_a_closed_database() -> crate::Result<()> {
+    let folder = tempdir()?;
+    for keys in 0..4 {
+        tail::COPIED.take();
+        let (_db, keyspace) = open(folder.path())?;
+        assert!(tail::COPIED.take().is_empty(), "it was closed");
+        assert!(closed::read(folder.path())?.is_none());
+        assert_eq!(usize::from(keys), keyspace.iter().count());
+        fill(&keyspace, keys..keys + 1)?;
+    }
+    // One that comes back with a power loss is of an earlier end of the journal.
+    let note = closed::read(folder.path())?.expect("it was closed");
+    fill(&open(folder.path())?.1, 4..5)?;
+    fs::write(folder.path().join("closed"), note)?;
+    assert_eq!(5, open(folder.path())?.1.iter().count());
+    assert_eq!(1, tail::COPIED.take().len());
+    Ok(())
+}
+
+/// Replaying a clear removes tables, but not those that are newer than it.
+#[test]
+fn ingestion_after_a_clear() -> crate::Result<()> {
+    for is_sealed in [false, true] {
+        let folder = tempdir()?;
+        {
+            let (db, keyspace) = open(folder.path())?;
+            fill(&keyspace, 0..3)?;
+            keyspace.clear()?;
+            let mut ingestion = keyspace.start_ingestion()?;
+            ingestion.write([10], "x")?;
+            ingestion.finish()?;
+            fill(&keyspace, 11..12)?;
+            if is_sealed {
+                db.supervisor.journal.get_writer()?.rotate()?;
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(vec![10, 11], keys_of(&open(folder.path())?.0)?);
+        }
+        // Not done yet when the process ended
+        {
+            let (db, keyspace) = open(folder.path())?;
+            let mut writer = db.supervisor.journal.get_writer()?;
+            writer.write_clear(keyspace.id, db.supervisor.seqno.next())?;
+        }
+        assert!(keys_of(&open(folder.path())?.0)?.is_empty());
+    }
     Ok(())
 }
 
@@ -2220,38 +2294,45 @@ mod failing_disk {
     }
 
     /// A sync fails, with or without someone to tell, and the database is opened again
-    /// while the system still has in memory what it could not write. Everything that may
-    /// not be on the disk is written again before anything builds on it.
+    /// while the system still has in memory what it could not write. The journal gets new
+    /// blocks before anything builds on it.
     #[test]
     fn open_after_a_failed_sync() -> crate::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
         for is_told in [true, false] {
             let folder = tempdir()?;
             let path = folder.path().join("0.jnl");
             let (db, keyspace) = open(folder.path())?;
             fill(&keyspace, 0..3)?;
             db.persist(PersistMode::SyncAll)?;
-            let synced = db.supervisor.journal.get_writer()?.pos()?;
             fill(&keyspace, 3..6)?;
             let end = db.supervisor.journal.get_writer()?.pos()?;
 
-            Breaker::new(&path)?.set_broken(true);
+            let breaker = Breaker::new(&path)?;
+            breaker.set_broken(true);
             if is_told {
                 assert!(db.persist(PersistMode::SyncAll).is_err());
             }
             drop((db, keyspace));
+            drop(breaker);
             assert_eq!(end, used(&path)?.len() as u64, "it is not marked as synced");
+            assert!(closed::read(folder.path())?.is_none());
 
-            tail::WRITTEN_AGAIN.take();
+            let before = path.metadata()?.ino();
+            // Its number would be given to the new file otherwise.
+            let old = fs::File::open(&path)?;
             let (db, keyspace) = open(folder.path())?;
-            let expected = synced - MARKER_LEN as u64..end;
-            let [(journal, range)] = &tail::WRITTEN_AGAIN.take()[..] else {
-                panic!("one journal is written again");
-            };
-            assert_eq!(path.canonicalize()?, journal.canonicalize()?);
-            assert_eq!(expected, *range);
+            assert_ne!(before, path.metadata()?.ino());
+            drop(old);
             assert_eq!(6, keyspace.iter().count());
             fill(&keyspace, 6..7)?;
             db.persist(PersistMode::SyncAll)?;
+            drop((db, keyspace));
+
+            let before = path.metadata()?.ino();
+            assert_eq!(7, open(folder.path())?.1.iter().count());
+            assert_eq!(before, path.metadata()?.ino(), "it was closed");
         }
         Ok(())
     }

@@ -3,6 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 pub mod batch_reader;
+pub mod closed;
 pub mod entry;
 pub mod error;
 pub mod kept;
@@ -33,6 +34,7 @@ use writer::Writer;
 
 pub struct Journal {
     writer: Mutex<Writer>,
+    is_read_only: bool,
 }
 
 impl std::fmt::Debug for Journal {
@@ -51,9 +53,11 @@ impl Drop for Journal {
     fn drop(&mut self) {
         log::trace!("Dropping journal, trying to flush");
 
-        let closed = self
-            .get_writer()
-            .and_then(|mut writer| writer.persist_with_marker().map_err(Into::into));
+        let closed = if self.is_read_only {
+            Ok(())
+        } else {
+            self.get_writer().and_then(|mut writer| writer.close())
+        };
 
         match closed {
             Ok(()) => {
@@ -81,6 +85,7 @@ impl Journal {
     fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
         Ok(Self {
             writer: Mutex::new(Writer::from_file(path)?),
+            is_read_only: false,
         })
     }
 
@@ -107,6 +112,7 @@ impl Journal {
 
         Ok(Self {
             writer: Mutex::new(writer),
+            is_read_only: false,
         })
     }
 
@@ -114,13 +120,30 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal writer is poisoned.
+    /// Returns an error if the journal writer is poisoned, or if the database can only
+    /// be read. Everything that is written to a database needs the journal first.
     pub(crate) fn get_writer(&self) -> crate::Result<MutexGuard<'_, Writer>> {
+        if self.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
         self.writer.lock().map_err(|_| crate::Error::Poisoned)
     }
 
+    /// Refuses to hand out write access from now on.
+    pub(crate) fn read_only(mut self) -> Self {
+        self.is_read_only = true;
+        self
+    }
+
     pub fn path(&self) -> crate::Result<PathBuf> {
-        Ok(self.get_writer()?.path.clone())
+        let writer = self.writer.lock().map_err(|_| crate::Error::Poisoned)?;
+        Ok(writer.path.clone())
+    }
+
+    /// The length of the file.
+    pub fn len(&self) -> crate::Result<u64> {
+        let writer = self.writer.lock().map_err(|_| crate::Error::Poisoned)?;
+        writer.len()
     }
 
     pub fn get_reader(&self) -> crate::Result<JournalBatchReader> {

@@ -67,7 +67,16 @@ pub(crate) use write_fence::{LogWriteFence, WriteMode};
 #[derive(Debug, thiserror::Error)]
 pub enum FjallStorageErr {
     #[error("Fjall error: {0}")]
-    FjallErr(#[from] fjall::Error),
+    FjallErr(#[source] fjall::Error),
+
+    /// There was no space on the disk, or in the quota, when the store was opened.
+    /// It can be read, and refuses every write and sync, until it is opened again.
+    /// See [`FjallStorage::is_read_only`].
+    #[error(
+        "the local store can only be read, as there was no space left when it was opened: free \
+         some and open it again"
+    )]
+    ReadOnly,
 
     #[error("Failed to decode key: {0}")]
     DecodeErr(#[from] fjall_repr::DecodeErr),
@@ -89,6 +98,25 @@ pub enum FjallStorageErr {
 
     #[error(transparent)]
     LogicalErr(#[from] LogicalErr),
+}
+
+impl From<fjall::Error> for FjallStorageErr {
+    fn from(err: fjall::Error) -> Self {
+        match err {
+            fjall::Error::OpenedReadOnly => Self::ReadOnly,
+            err => Self::FjallErr(err),
+        }
+    }
+}
+
+impl FjallStorageErr {
+    /// Of a write that had to be synced.
+    fn of_sync(err: fjall::Error) -> Self {
+        match err.into() {
+            Self::FjallErr(err) => Self::SyncErr(err),
+            err => err,
+        }
+    }
 }
 
 /// Marks the one-time rewrite of rows that keep a leaf index inline. See
@@ -361,15 +389,29 @@ impl FjallStorage {
         #[cfg(unix)]
         {
             let path = std::path::absolute(path)?;
-            let created = path.ancestors().take_while(|dir| !dir.exists()).count();
-            let builder = Self::builder(&path).journal_recovery_mode(mode);
-            let storage = Self::open_from_builder(builder)?;
-            storage.sync_directories(&path, created)?;
-            Ok(storage)
+            Self::prepare_directory(&path)?;
+            Self::open_from_builder(Self::builder(&path).journal_recovery_mode(mode))
         }
         // Other systems have no way to sync a directory, or do not need it.
         #[cfg(not(unix))]
         Self::open_from_builder(Self::builder(path).journal_recovery_mode(mode))
+    }
+
+    /// Whether the store can only be read, as there was no space left when it was
+    /// opened.
+    ///
+    /// Opening a store writes a little, also over old bytes, and some file systems
+    /// need new space for that. Instead of failing, a store is then opened without
+    /// writing anything. Reads work, except of pages that have to be fetched, as those
+    /// are stored. They, and every write and sync, fail with
+    /// [`FjallStorageErr::ReadOnly`]. That does not change when there is space
+    /// again: open the store again.
+    ///
+    /// It shows what can be read of its files. If an earlier write to those has
+    /// failed, some of that may only be in the memory of the system, and be gone
+    /// after a power loss.
+    pub fn is_read_only(&self) -> bool {
+        self.db.is_read_only()
     }
 
     /// What was dropped from the end of the store's journal when it was opened,
@@ -385,20 +427,25 @@ impl FjallStorage {
         self.db.dropped_tails()
     }
 
-    /// Makes the names of the store's directories durable, before anything is
-    /// written that has to be. fjall syncs what is in a new directory, but not
-    /// the directory that names it: `path` itself, and that of each keyspace.
-    /// A file system may lose the name in a power loss then, and with it what
-    /// was synced below.
+    /// Creates the directory of a new store, and makes its name durable and those of
+    /// all directories above it, before anything is in it. A file system may lose a
+    /// name in a power loss otherwise, and with it what was synced below.
     ///
-    /// `created` is how many directories, from `path` upwards, did not exist
-    /// before. The name of `path` is synced in any case, as an earlier open may
-    /// have been interrupted before it was.
+    /// So a store that is there already needs none of this, also not if a process was
+    /// killed in here: whoever finds it unfinished does all of it again. The names in
+    /// the store are fjall's business.
     #[cfg(unix)]
-    fn sync_directories(&self, path: &Path, created: usize) -> Result<(), FjallStorageErr> {
-        let keyspaces = self.ks.log.path().parent();
-        let named_in = path.ancestors().skip(1).take(created.max(1));
-        for dir in keyspaces.into_iter().chain([path]).chain(named_in) {
+    fn prepare_directory(path: &Path) -> Result<(), FjallStorageErr> {
+        use std::os::unix::fs::MetadataExt;
+
+        if path.join("version").try_exists()? {
+            return Ok(());
+        }
+        std::fs::create_dir_all(path)?;
+        // What is above a mount point is on another file system, and not new.
+        let device = path.metadata()?.dev();
+        let is_same = |dir: &&Path| dir.metadata().is_ok_and(|found| found.dev() == device);
+        for dir in path.ancestors().skip(1).take_while(is_same) {
             crate::sync_dir(dir)?;
         }
         Ok(())
@@ -445,6 +492,9 @@ impl FjallStorage {
                 kept = ?dropped.kept,
                 "dropped the end of a journal that may not have been synced"
             );
+        }
+        if db.is_read_only() {
+            tracing::error!("there is no space, so the local store can only be read");
         }
         let ks = Keyspaces::open(&db)?;
         let storage = Self {
@@ -495,7 +545,8 @@ impl FjallStorage {
     fn migrate_inline_leaf_indexes(&self) -> Result<(), FjallStorageErr> {
         let marker = ByteString::from_static(INLINE_MIGRATION_MARKER);
         let snapshot = self.db.snapshot();
-        if snapshot.contains_key(&self.ks.meta, &marker)? {
+        // Without the rewrite, reads refuse those rows.
+        if self.is_read_only() || snapshot.contains_key(&self.ks.meta, &marker)? {
             return Ok(());
         }
         let mut batch = self.batch();
@@ -627,7 +678,7 @@ impl FjallStorage {
     ///
     /// An error is final, see [`FjallStorageErr::SyncErr`]: after a failed
     /// fsync Linux may drop what was not written and report success the next
-    /// time, so trying again proves nothing. [`Self::open`] writes it again.
+    /// time, so trying again proves nothing. [`Self::open`] copies the journal.
     ///
     /// Dropping the store syncs as well, but cannot report a failure.
     pub fn sync_local(&self) -> Result<(), FjallStorageErr> {
@@ -639,7 +690,7 @@ impl FjallStorage {
         // succeeds, so did every sync before it.
         self.db
             .persist(fjall::PersistMode::SyncAll)
-            .map_err(FjallStorageErr::SyncErr)
+            .map_err(FjallStorageErr::of_sync)
     }
 
     /// Test-only: how many batches were committed with synced durability.
@@ -1747,7 +1798,7 @@ impl<'a> ReadWriteGuard<'a> {
         batch.write_commit(commit);
         if synced {
             batch.commit_synced().map_err(|err| match err {
-                FjallStorageErr::FjallErr(err) => FjallStorageErr::SyncErr(err),
+                FjallStorageErr::FjallErr(err) => FjallStorageErr::of_sync(err),
                 err => err,
             })?;
         } else {

@@ -166,6 +166,11 @@ pub enum Mark {
         step: usize,
         outcome: Outcome,
     },
+    /// The process was killed. What follows is another one, on the same machine: it finds
+    /// everything as it was left, synced or not.
+    Killed,
+    /// That one has the store open.
+    Reopened,
     /// Of the workload that has no script.
     Engine(crate::engine::Mark),
 }

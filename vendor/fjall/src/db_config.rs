@@ -31,6 +31,9 @@ pub struct Config {
     /// Max size of all journals in bytes
     pub(crate) max_journaling_size_in_bytes: u64, // TODO: should be configurable during runtime: AtomicU64
 
+    /// Whether recovery changes no file, and nothing can be written afterwards
+    pub(crate) is_read_only: bool,
+
     /// A journal that is longer is sealed by the next flush
     pub(crate) journal_rotation_size: u64,
 
@@ -93,6 +96,7 @@ impl Config {
             descriptor_table: Some(Arc::new(DescriptorTable::new(get_open_file_limit()))),
             max_write_buffer_size_in_bytes: None,
             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
+            is_read_only: false,
             journal_rotation_size: 64_000_000,
             worker_threads,
             inline_maintenance,

@@ -222,7 +222,7 @@ not have, and do not compile for it.
   takes 85 bytes, and is itself synced only with what is written next, or when the
   journal is sealed or closed. One that cannot be written is no error: the commit
   before it is synced. A journal without a marker gets one when the database is opened,
-  and that is synced before anything else is written.
+  and that is synced before anything else is written, if there is space for it.
 - *What recovery makes of journals.* All are read before anything is changed; an open
   that fails with `JournalRecovery` leaves every file as it was. The model is that
   storage keeps or loses whole sectors of 512 bytes, each as it was at some moment
@@ -292,26 +292,77 @@ not have, and do not compile for it.
   locked. In the release a commit on another thread could be synced and acknowledged
   in between, though the system may have dropped what came before it. This holds until
   the database is opened again.
-- *What may only be in memory is written again on open.* After a failed write, Linux
-  keeps the page in memory, takes it for written and reports success for the next sync.
-  So whoever opened the database after that, without a restart of the machine, read
-  batches that were not on the disk, and what was synced after them was lost with them.
-  Now an open writes the bytes of a journal again, from the start of its last sync marker
-  on, through a new descriptor, and syncs them before it replays anything. That marker
-  was written after a sync of everything before it had succeeded, so nothing earlier can
-  be missing. If the disk still fails, so does the open. Afterwards that part is read
-  again: the page can have left the memory in the meantime, and then the open fails and
-  the next one sees what the disk has. This needs nobody to have noticed the failure,
-  which a process that was killed or a failed sync in `Drop` could not tell. It costs one
-  write of 85 bytes and a sync after a clean close, and after a crash as much as was
-  written since the last sync. A sealed journal is written again if the release sealed
-  it.
+- *An open relies on nothing that may only be in memory.* A process can be killed, or
+  see a write fail, and the next one reads files that are not on the disk as they are.
+  Before anything is replayed, deleted or acknowledged, an open does two things.
+  - *It syncs the folders* of the database and of each keyspace. A new version of a
+    keyspace is made visible under the name `current` and synced after that. A process
+    that was killed in between left one that a power loss would take back, while
+    recovery had deleted the version before and the journals with the same data.
+    Everything else has a name on the disk before something refers to it: a table or a
+    blob file is synced, and then its folder, before a version names it, and so is a
+    version before `current` does. If one of these syncs fails, the file is never named,
+    and a later one with that name is a new file or is cut to nothing first.
+  - *It copies a journal to a new file*, unless there is proof that the last sync of it
+    succeeded. After a failed write Linux keeps the page in memory, takes it for written,
+    and reports success for the next sync. To write the same bytes again in place is not
+    enough: ext4 can leave a block marked as never written if the first write to it
+    failed, and then loses whatever is written to it later, though syncs succeed. The
+    valid part of the journal is written to `<journal>.unfinished`, synced, read again
+    and compared, and renamed over the journal, and the folder is synced. A power loss at
+    any point leaves the old file or the new one, which have the same batches. If the
+    disk still fails, so does the open, and the old file stays.
 
-  What is left: a file system without a journal of its own that fails to write a
-  *directory*, whose entries cannot be written again (others stop accepting writes); a
-  drive that reports success for what it did not write; and an open by the release, or
-  before this patch, after a failure: what it acknowledged can be lost if the power fails
-  before this version opens the database.
+  *Proof* is for a sealed journal the first marker of the next one, and for the last
+  journal the file `closed`. That is written when the database is closed and the last
+  sync has succeeded, and has the bytes of the marker at the end of the journal. Both
+  are written after the sync that they tell of, so they are true if they can be read, on
+  the disk or not, and are not synced for this themselves. A failed sync in `Drop` leaves
+  no note. The note is deleted before the journal is written to, and one that a power
+  loss brings back does not match the journal any more. That a journal ends with a marker
+  is no proof: what is before the marker was synced, but the marker may not have been,
+  and what is appended next is in the same block.
+
+  After a clean close this costs a sync of folders that have not changed, and no copy.
+  After a process that did not close the database it costs a copy of one journal, which
+  is up to 64 MB long, and more if a keyspace is flushed late.
+- *A full disk does not keep a database from being opened.* Some file systems, like
+  btrfs, need space even to write over old bytes. If any step of an open fails because
+  the disk or a quota is full, the database is opened again without writing, syncing or
+  deleting anything. `Database::is_read_only` tells, and every write and sync fails with
+  `Error::OpenedReadOnly`. It stays like that until it is opened again. What it shows
+  is what can be read: after a failed write, some of that may only be in memory and be
+  gone after a power loss. Other errors, such as `EIO`, still fail the open. So does a
+  full disk if the database is new, was cleared and that was not replayed yet, or is to
+  be salvaged.
+- *What this relies on* the system for:
+  - A sync fails if a write to that file failed since the descriptor was opened (Linux
+    since 4.13), also if the system wrote the page by itself before.
+  - What is written once to blocks that a file did not have before is on the disk after
+    a sync that succeeded, and later writes to blocks whose writes have all succeeded
+    are after the next.
+  - A rename replaces a name at once or not at all, and a sync of the folder makes all
+    earlier changes of its names durable, also those of other processes.
+  - Storage keeps or loses sectors of 512 bytes as a whole, and what was not written
+    reads as zeroes.
+  - A file system that fails to write its own metadata stops accepting writes, instead of
+    reporting that a folder is synced. ext4 with its journal, XFS and btrfs are built like
+    that. This was not tested, and is not so for ext4 without a journal or FAT.
+
+  Nothing relies on writing over bytes again, on a file being longer than what was
+  written to it (the 64 MiB of a new journal are only a length, no blocks are reserved),
+  or on anyone remembering a failure.
+
+  What is left: a drive that reports success for what it did not write; and an open by
+  the release or an earlier revision of these patches after a failure or a kill. What
+  that one acknowledged can be lost if the power fails before this version opens the
+  database.
+- A worker never waits for space in its own queue. In the release all of them could wait
+  for each other, with one worker after about a thousand messages, and the database stood
+  still. Now a flush that cannot be announced is done after one of the messages that fill
+  the queue.
+- The replay of a `Keyspace::clear` does not remove tables that are newer than it. The
+  release lost what was ingested after a clear, as no journal has that.
 - `DatabaseBuilder::journal_recovery_mode` with `JournalRecoveryMode::Salvage` opens
   a database whose journal is damaged, and gives up everything after the damage. It
   is never the default. What it gives up is copied or renamed to

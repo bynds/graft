@@ -3,12 +3,12 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::{
-    marker::{self, Secret, SeqnoHash, MARKER_LEN},
+    marker::{self, Secret, SeqnoHash},
     reader::JournalReader,
 };
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
-use std::{hash::Hasher, io::Seek};
+use std::hash::Hasher;
 
 #[derive(Debug)]
 pub struct ReadBatchItem {
@@ -50,8 +50,6 @@ pub struct JournalBatchReader {
     /// What the marker at the very start says, which every journal has that was
     /// created by a version with markers.
     first_seqnos: Option<SeqnoHash>,
-    /// Where this began to read
-    begin: u64,
     seqnos: SeqnoHash,
 
     is_done: bool,
@@ -73,29 +71,11 @@ impl JournalBatchReader {
             secret: None,
             marked_to: None,
             first_seqnos: None,
-            begin: 0,
             seqnos: SeqnoHash::default(),
             is_done: false,
             invalid_to: None,
             error: None,
         }
-    }
-
-    /// Reads only from a marker on.
-    pub fn from_marker(mut reader: JournalReader, position: u64) -> crate::Result<Self> {
-        reader.reader.seek(std::io::SeekFrom::Start(position))?;
-        reader.last_valid_pos = position;
-        let mut reader = Self::new(reader);
-        reader.begin = position;
-        reader.last_valid_pos = position;
-        Ok(reader)
-    }
-
-    /// The start of the last marker, which was written once everything before it was
-    /// synced. 0 if there is none.
-    pub fn synced_to(&self) -> u64 {
-        self.marked_to
-            .map_or(self.begin, |(end, _)| end - MARKER_LEN as u64)
     }
 
     /// The end of the last valid batch.
@@ -246,8 +226,6 @@ impl Iterator for JournalBatchReader {
                         self.items.clear();
                         if start == 0 {
                             self.first_seqnos = Some(seqnos);
-                        }
-                        if start == self.begin {
                             self.seqnos = seqnos;
                         }
                         if seqnos != self.seqnos {

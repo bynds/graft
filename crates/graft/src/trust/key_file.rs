@@ -122,7 +122,13 @@ impl SecretKeyFile {
         check_mode(&file)?;
         let mut text = String::new();
         let limit = SECRET_KEY_PREFIX.len() + key::MAX_BASE58_LEN;
-        file.take(limit as u64).read_to_string(&mut text)?;
+        (&file).take(limit as u64).read_to_string(&mut text)?;
+        // Whoever created it may have been killed before its name was durable, and what
+        // is done with the key would outlive it. If this is not possible, say on a
+        // read-only file system, there is nothing to make up for.
+        if let Err(err) = file.sync_all().and_then(|()| sync_name(path)) {
+            tracing::debug!(%err, "cannot sync a key file");
+        }
         Ok(Self::from_text(text.trim_end())?)
     }
 

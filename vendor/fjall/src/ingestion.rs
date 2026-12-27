@@ -12,6 +12,9 @@ pub struct Ingestion<'a> {
 
 impl<'a> Ingestion<'a> {
     pub fn new(keyspace: &'a Keyspace) -> crate::Result<Self> {
+        if keyspace.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
         let inner = keyspace.tree.ingestion()?;
         Ok(Self { keyspace, inner })
     }

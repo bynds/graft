@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    disk::{Disk, Metadata, Rules, list, read_parts},
+    disk::{Disk, Metadata, Rules, Survival, list, read_parts},
     script::{Plan, script},
     trace::{Base, Blob, Event, Trace},
     tracer::Recorder,
@@ -83,6 +83,89 @@ pub fn record_command(root: &Path, plan: &Plan, command: &mut Command) -> Result
     }
     disk.check_against(&trace, &root)?;
     Ok(trace)
+}
+
+/// Records what `command` does after the process of `trace` was killed at `point`. It
+/// runs on what the system had then, durable or not. The result is one trace of both, and
+/// has [`Mark::Killed`](crate::script::Mark::Killed) in between. `root` must be empty.
+pub fn record_after_kill(
+    trace: &Trace,
+    point: usize,
+    root: &Path,
+    command: &mut Command,
+) -> Result<Trace> {
+    let mut disk = Disk::new(trace, Metadata::Strict, Rules::default());
+    for event in 0..point {
+        disk.apply(trace, event);
+    }
+    disk.image(trace, Survival::Everything).save(root)?;
+    let root = root.canonicalize()?;
+    let mut recorder = Recorder::new(&root, &disk.names());
+    // Not one of a file that is gone, which may still be on the disk.
+    let created = trace.events[..point]
+        .iter()
+        .filter_map(|event| match event {
+            Event::Create { file, .. } => Some(file + 1),
+            _ => None,
+        });
+    let first = u32::try_from(trace.base.len())?;
+    recorder.reserve_files(created.max().unwrap_or(0).max(first));
+    let status = recorder.run(command)?;
+    if !status.success() {
+        return Err(format!("the workload failed after a kill: {status}").into());
+    }
+    if !recorder.violations.is_empty() {
+        let calls = recorder.violations.join("; ");
+        return Err(format!("the harness cannot follow this workload: {calls}").into());
+    }
+    let mut whole = Trace {
+        plan: trace.plan.clone(),
+        base: trace.base.clone(),
+        events: trace.events[..point].to_vec(),
+        data: trace.data.clone(),
+    };
+    whole.events.push(Event::Mark(crate::script::Mark::Killed));
+    for mut event in recorder.events {
+        if let Event::Write { data, .. } = &mut event {
+            data.start += whole.data.len();
+        }
+        whole.events.push(event);
+    }
+    whole.data.append(&mut recorder.data);
+    for event in point..whole.events.len() {
+        disk.apply(&whole, event);
+    }
+    disk.check_against(&whole, &root)?;
+    Ok(whole)
+}
+
+/// The points right after something was made visible and before that was synced: a new
+/// version of a keyspace, or a journal.
+pub fn unsynced_names(trace: &Trace) -> Vec<usize> {
+    if let Some(point) = synced_key(trace) {
+        return vec![point];
+    }
+    let points = trace.events.iter().enumerate();
+    points
+        .filter(|(_, event)| match event {
+            Event::Rename { to, .. } => to.ends_with("/current"),
+            Event::Create { path, .. } | Event::Unlink { path } => path.ends_with(".jnl"),
+            Event::Mkdir { path } => path.contains("/keyspaces/"),
+            _ => false,
+        })
+        .map(|(index, _)| index + 1)
+        .collect()
+}
+
+/// The point at which the key file has all of its bytes, and its name is not synced.
+fn synced_key(trace: &Trace) -> Option<usize> {
+    let created = trace
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::Create { path, .. } if path == "data/key"))?;
+    let mut synced = trace.events[created..].iter();
+    let after = synced.position(|event| matches!(event, Event::SyncEnd { .. }))?;
+    Some(created + after + 1)
 }
 
 fn read_base(root: &Path) -> Result<(Vec<Base>, Vec<u8>)> {
@@ -245,64 +328,55 @@ mod tests {
             .stdout(std::process::Stdio::null());
         let trace = record_command(&root, &Plan::default(), &mut command).unwrap();
 
-        let journals = trace.base.iter().filter_map(|entry| match entry {
-            Base::File { path, file, .. } if path.ends_with(".jnl") => Some(Target::File(*file)),
-            _ => None,
-        });
-        let mut wanted: Vec<Target> = journals.chain([Target::Dir("db".into())]).collect();
-        assert_eq!(wanted.len(), 3);
-        for event in &trace.events {
-            match event {
-                event if is_new_in_journal(&trace, event) => break,
-                Event::SyncBegin { target, .. } => wanted.retain(|other| other != target),
-                _ => {}
+        // The files that have a name of a journal, and what of all that is synced.
+        let mut names = std::collections::BTreeMap::new();
+        for entry in &trace.base {
+            if let Base::File { path, file, .. } = entry {
+                names.insert(path.clone(), *file);
             }
         }
+        let is_journal = |path: &String| path.ends_with(".jnl");
+        let mut synced = std::collections::HashSet::new();
+        let mut events = trace.events.iter();
+        let written = loop {
+            match events.next().expect("a journal is written to") {
+                Event::Create { path, file } => {
+                    names.insert(path.clone(), *file);
+                }
+                Event::Rename { from, to } => {
+                    let file = names.remove(from).unwrap();
+                    names.insert(to.clone(), file);
+                    synced.remove(&Target::Dir("db".into()));
+                }
+                Event::SyncBegin { target, .. } => {
+                    synced.insert(target.clone());
+                }
+                Event::Write { file, .. } => {
+                    synced.remove(&Target::File(*file));
+                    let mut journals = names.iter().filter(|(path, _)| is_journal(path));
+                    if journals.any(|(_, journal)| journal == file) {
+                        break *file;
+                    }
+                }
+                _ => {}
+            }
+        };
+        let mut wanted: Vec<_> = names
+            .iter()
+            .filter(|(path, file)| is_journal(path) && **file != written)
+            .map(|(_, file)| Target::File(*file))
+            .chain([Target::Dir("db".into())])
+            .collect();
+        assert_eq!(wanted.len(), 2);
+        wanted.retain(|target| !synced.contains(target));
         assert_eq!(wanted, [], "not synced before the first write");
 
         // The empty journal has no marker, which is synced before anything follows it.
-        let first = trace
-            .events
-            .iter()
-            .position(|event| is_new_in_journal(&trace, event));
-        let written = |event: &Event| match event {
-            Event::Write { file, .. } if trace_has_journal(&trace, *file) => Some((*file, false)),
-            Event::SyncBegin { target: Target::File(file), .. }
-                if trace_has_journal(&trace, *file) =>
-            {
-                Some((*file, true))
-            }
+        let next = events.find_map(|event| match event {
+            Event::Write { file, .. } => (*file == written).then_some(false),
+            Event::SyncBegin { target, .. } => (*target == Target::File(written)).then_some(true),
             _ => None,
-        };
-        let mut next = trace.events[first.unwrap()..].iter().filter_map(written);
-        let (journal, _) = next.next().unwrap();
-        assert_eq!(next.next(), Some((journal, true)));
-    }
-
-    /// Whether something is written to a journal that was not there before. What was
-    /// there is written again, in case it is only in memory.
-    fn is_new_in_journal(trace: &Trace, event: &Event) -> bool {
-        let Event::Write { file, offset, data } = event else {
-            return false;
-        };
-        let is_repeated = trace.base.iter().any(|entry| {
-            let Base::File { file: other, parts, .. } = entry else {
-                return false;
-            };
-            // Journals are short here, and start with something.
-            other == file
-                && parts.first().is_some_and(|(start, blob)| {
-                    let end = *offset as usize + data.len;
-                    *start == 0
-                        && trace.bytes(*blob).get(*offset as usize..end) == Some(trace.bytes(*data))
-                })
         });
-        trace_has_journal(trace, *file) && !is_repeated
-    }
-
-    fn trace_has_journal(trace: &Trace, wanted: u32) -> bool {
-        trace.base.iter().any(|entry| {
-            matches!(entry, Base::File { path, file, .. } if *file == wanted && path.ends_with(".jnl"))
-        })
+        assert_eq!(next, Some(true));
     }
 }

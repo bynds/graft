@@ -31,6 +31,7 @@ use graft::{
 };
 
 use crate::{
+    full,
     script::{Content, Mark, Name, Outcome, Plan, Script, Step},
     sql::Sql,
     tracer::MARKS,
@@ -450,9 +451,71 @@ pub fn run(root: &Path, script: &Script, plan: &Plan) -> Result {
     client.close()
 }
 
+/// Whether something could not be stored as the disk was full when the store was opened, or
+/// is full now.
+fn is_out_of_space(err: &Error) -> bool {
+    match err.downcast_ref() {
+        Some(GraftErr::Storage(FjallStorageErr::ReadOnly)) => true,
+        Some(GraftErr::Storage(FjallStorageErr::FjallErr(fjall::Error::Io(err)))) => {
+            err.kind() == std::io::ErrorKind::StorageFull
+        }
+        _ => false,
+    }
+}
+
+/// Opens the store and reads all volumes, while there may be no space.
+pub fn look(root: &Path, script: &Script, plan: &Plan) -> Result {
+    let client = Client::open(root, script, plan, known_volumes(plan))?;
+    let runtime = client.runtime();
+    for vid in client.volumes.values() {
+        if runtime.volume_exists(vid)? && runtime.volume_snapshot(vid).is_ok() {
+            match client.read(vid) {
+                // Pages that are fetched are stored.
+                Err(err) if is_out_of_space(&err) => {
+                    // A write that fails later ends the use of the store.
+                    if !runtime.is_read_only() {
+                        println!("{}", full::WRITABLE);
+                        return Ok(());
+                    }
+                }
+                read => drop(read?),
+            }
+        }
+    }
+    if !runtime.is_read_only() {
+        println!("{}", full::WRITABLE);
+        return client.close();
+    }
+    let refused = [
+        runtime.volume_open(None, None, None).map(|_| ()),
+        runtime.sync_local(),
+    ];
+    for result in refused {
+        if !matches!(result, Err(GraftErr::Storage(FjallStorageErr::ReadOnly))) {
+            return Err(format!("a write ended with {result:?}").into());
+        }
+    }
+    println!("{}", full::READ_ONLY);
+    client.close()
+}
+
 /// Opens the store, as after a power cut, and closes it.
 pub fn recover(root: &Path) -> Result {
+    let mut marks = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join(MARKS))?;
+    if key_file(root).exists() {
+        // Whoever uses a key relies on its file, as if this process had made it.
+        // One that is not complete is no key.
+        if key_file_loads(root).is_err() {
+            return Ok(());
+        }
+        let outcome = Outcome::default();
+        return mark(&mut marks, &Mark::Ack { step: 0, outcome });
+    }
     let storage = open_store(root)?;
+    mark(&mut marks, &Mark::Reopened)?;
     // Recovery flushes and compacts in the background.
     std::thread::sleep(Duration::from_millis(20));
     drop(storage);

@@ -23,7 +23,7 @@ pub struct Blob {
     pub len: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Target {
     File(FileId),
     Dir(String),

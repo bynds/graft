@@ -46,6 +46,12 @@ pub enum Error {
     /// Database is locked.
     Locked,
 
+    /// There was no space left when the database was opened, so it can only be read
+    ///
+    /// Free some space, and open it again. See
+    /// [`Database::is_read_only`](crate::Database::is_read_only).
+    OpenedReadOnly,
+
     /// Database is unrecoverable, see logs for details
     Unrecoverable,
 }
@@ -53,6 +59,19 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "FjallError: {self:?}")
+    }
+}
+
+impl Error {
+    /// Whether something could not be written as the disk or a quota is full.
+    pub(crate) fn is_out_of_space(&self) -> bool {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        match self {
+            Self::Io(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
+                matches!(e.kind(), StorageFull | QuotaExceeded)
+            }
+            _ => false,
+        }
     }
 }
 

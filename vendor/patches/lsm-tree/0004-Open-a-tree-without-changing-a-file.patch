@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 11:03:09 -0800
+Subject: [PATCH] Open a tree without changing a file
+
+
+diff --git a/src/blob_tree/mod.rs b/src/blob_tree/mod.rs
+index 42baff1cfd303eb87e7386658ce317c52ccf1b05..92ce50c109c176fb1bb79e4773e088c7cafce833 100644
+--- a/src/blob_tree/mod.rs
++++ b/src/blob_tree/mod.rs
+@@ -142,8 +142,10 @@ impl BlobTree {
+         let index = crate::Tree::open(config)?;
+ 
+         let blobs_folder = index.config.path.join(BLOBS_FOLDER);
+-        std::fs::create_dir_all(&blobs_folder)?;
+-        fsync_directory(&blobs_folder)?;
++        if !index.config.is_read_only {
++            std::fs::create_dir_all(&blobs_folder)?;
++            fsync_directory(&blobs_folder)?;
++        }
+ 
+         let blob_file_id_to_continue_with = index
+             .current_version()
+diff --git a/src/config/mod.rs b/src/config/mod.rs
+index 8b8aac8ddc82f3d4da6a8c016e969562cfd19797..c8f48600d05bcfbc3886107c92b5f70ccd3da041 100644
+--- a/src/config/mod.rs
++++ b/src/config/mod.rs
+@@ -223,6 +223,9 @@ pub struct Config {
+     /// by ~90% typically
+     pub(crate) expect_point_read_hits: bool,
+ 
++    /// Whether opening an existing tree changes no file
++    pub(crate) is_read_only: bool,
++
+     /// Filter construction policy
+     pub filter_policy: FilterPolicy,
+ 
+@@ -293,6 +296,8 @@ impl Default for Config {
+ 
+             expect_point_read_hits: false,
+ 
++            is_read_only: false,
++
+             kv_separation_opts: None,
+         }
+     }
+@@ -467,6 +472,16 @@ impl Config {
+         self
+     }
+ 
++    /// Leaves every file as it is when the tree is opened: what is left over is not
++    /// deleted, and nothing is created. The tree must exist. Whoever sets this must not
++    /// write to it.
++    #[doc(hidden)]
++    #[must_use]
++    pub fn read_only(mut self, b: bool) -> Self {
++        self.is_read_only = b;
++        self
++    }
++
+     /// Opens a tree using the config.
+     ///
+     /// # Errors
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index 4249dbc70e9d8c5a4cdf7e6409b73ca0ce42e5d4..4705ea08cd4ba94efe931f43e6a98c9bd7c245ab 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -827,6 +827,9 @@ impl Tree {
+ 
+         let tree = if config.path.join(CURRENT_VERSION_FILE).try_exists()? {
+             Self::recover(config)
++        } else if config.is_read_only {
++            log::error!("There is no tree in {}", config.path.display());
++            return Err(crate::Error::Unrecoverable);
+         } else {
+             Self::create_new(config)
+         }?;
+@@ -1073,7 +1076,7 @@ impl Tree {
+ 
+         let table_base_folder = tree_path.join(TABLES_FOLDER);
+ 
+-        if !table_base_folder.try_exists()? {
++        if !config.is_read_only && !table_base_folder.try_exists()? {
+             std::fs::create_dir_all(&table_base_folder)?;
+             fsync_directory(&table_base_folder)?;
+         }
+@@ -1153,6 +1156,10 @@ impl Tree {
+ 
+         let version = Version::from_recovery(recovery, &tables, &blob_files)?;
+ 
++        if config.is_read_only {
++            return Ok(version);
++        }
++
+         // NOTE: Cleanup old versions
+         // But only after we definitely recovered the latest version
+         Self::cleanup_orphaned_version(tree_path, version.id())?;

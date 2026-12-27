@@ -11,15 +11,16 @@
 
 use super::{
     batch_reader::JournalBatchReader,
+    closed,
     kept::{self, DroppedTail, DroppedTailKind},
-    marker::{self, Finder, Secret, SeqnoHash, MARKER_LEN},
+    marker::{self, Finder, Marker, Secret, SeqnoHash, MARKER_LEN},
     reader::JournalReader,
     recovery::{list_journals, JournalId},
 };
-use crate::JournalRecoveryError;
+use crate::{file::fsync_directory, JournalRecoveryError};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
@@ -54,11 +55,13 @@ pub struct CheckedJournal {
     pub secret: Option<Secret>,
     /// Up to the last valid batch, in this journal and older ones.
     pub seqnos: SeqnoHash,
+    /// The same, but as they were read, also if nothing was.
+    reader_seqnos: SeqnoHash,
     pub ends_with_marker: bool,
     first_seqnos: Option<SeqnoHash>,
-    /// Up to here the journal is certainly on the disk, and not only in the memory of
-    /// the system.
-    synced_to: u64,
+    /// Whether it is certain that a sync of all of it has succeeded, see
+    /// [`make_durable`](Self::make_durable).
+    is_synced: bool,
     dropped: Option<(u64, DroppedTailKind)>,
 }
 
@@ -295,9 +298,9 @@ pub fn check_until_damage(
                 let damage = Damage::within(sealed, JournalRecoveryError::DamagedAfterSync, idx);
                 return Ok((checked, Some(damage)));
             }
-            // It was synced before this one was started.
+            // It was synced before this marker was written.
             if let Some(sealed) = checked.last_mut() {
-                sealed.synced_to = sealed.valid_to;
+                sealed.is_synced = true;
             }
         }
 
@@ -343,9 +346,10 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
         valid_to: end.position,
         secret: end.secret,
         seqnos: reader.seqnos(),
+        reader_seqnos: reader.seqnos(),
         ends_with_marker: reader.ends_with_marker(),
         first_seqnos: reader.first_seqnos(),
-        synced_to: reader.synced_to(),
+        is_synced: false,
         dropped: match &tail {
             Tail::Dropped { len, kind } => Some((*len, *kind)),
             _ => None,
@@ -410,8 +414,8 @@ pub fn prepare_new(folder: &Path, keyspaces: &Path) -> crate::Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    /// What [`CheckedJournal::write_again`] did.
-    pub static WRITTEN_AGAIN: std::cell::RefCell<Vec<(PathBuf, std::ops::Range<u64>)>> =
+    /// What [`CheckedJournal::make_durable`] copied.
+    pub static COPIED: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(vec![]) };
 }
 
@@ -423,57 +427,75 @@ impl CheckedJournal {
         }
     }
 
-    /// Writes what may not be on the disk once more, and syncs it.
+    /// Takes a note for proof that the journal was synced, if it is of this one. It was
+    /// written when the last sync had succeeded, after which nothing was written.
+    pub fn accept_note(&mut self, note: &[u8]) {
+        let Some(secret) = self.secret.filter(|_| self.ends_with_marker) else {
+            return;
+        };
+        let last = Marker {
+            position: self.valid_to - MARKER_LEN as u64,
+            secret,
+            seqnos: self.seqnos,
+        };
+        self.is_synced |= self.dropped.is_none() && closed::is_note_of(note, last);
+    }
+
+    /// Makes sure that the journal is on the disk and can be continued, and that it ends
+    /// with its last valid batch. What is dropped is kept in a file next to it.
     ///
-    /// What was read of a journal is not always there. If a system fails to write a page,
-    /// it reports that once, to whoever syncs the file, and Linux then takes the page for
-    /// written. Everyone who reads it still gets the bytes, and a sync has nothing to do and
-    /// succeeds. That lasts until the page leaves the memory or the machine restarts. So
-    /// after a failed sync, another process, or this one, would build on batches that are
-    /// lost. Whether there was one cannot be known: whoever saw it may have been killed.
+    /// What was read of a journal is not always on the disk. If a system fails to write a
+    /// page, it reports that once, to whoever syncs the file, and Linux then takes the page
+    /// for written. Everyone who reads it still gets the bytes, and a sync has nothing to
+    /// do and succeeds. So after a failed sync, another process, or this one, would build
+    /// on batches that are lost once the machine restarts. Whether there was one cannot be
+    /// known: whoever saw it may have been killed.
     ///
-    /// Bytes that are written, even the same ones, have to go to the disk again. It is
-    /// enough to begin with the last marker, as that was written when a sync of everything
-    /// before it had succeeded.
-    pub fn write_again(&self) -> crate::Result<()> {
-        if self.synced_to >= self.valid_to {
-            return Ok(());
+    /// To write the same bytes again in place does not help. If the first write to a block
+    /// fails, ext4 can leave it marked as never written. Later writes to it succeed, and so
+    /// does the sync, and it still reads as zeroes after a restart. That goes for whatever
+    /// is appended to the same block as well.
+    ///
+    /// So a journal is copied to a new file, whose blocks are written for the first time,
+    /// through a descriptor that is told of any failure. Unless there is proof that the
+    /// last sync has succeeded: for a sealed journal the first marker of the next one, and
+    /// for the last one a [note](closed) that is left when the database is closed.
+    pub fn make_durable(&self) -> crate::Result<Option<DroppedTail>> {
+        if self.is_synced {
+            self.truncate()?;
+            return Ok(None);
         }
-        log::debug!(
-            "Writing {} from {} to {} again",
-            self.path.display(),
-            self.synced_to,
-            self.valid_to,
-        );
+
+        let dropped = self.keep_dropped()?;
+
+        log::debug!("Copying {} up to {}", self.path.display(), self.valid_to);
         #[cfg(test)]
-        WRITTEN_AGAIN.with_borrow_mut(|all| {
-            all.push((self.path.clone(), self.synced_to..self.valid_to));
-        });
+        COPIED.with_borrow_mut(|all| all.push(self.path.clone()));
 
-        // A new descriptor reports what fails from now on.
-        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        let mut at = self.synced_to;
-        let mut buf = vec![0; 64 * 1_024];
-        while at < self.valid_to {
-            let len = (self.valid_to - at).min(buf.len() as u64) as usize;
-            file.seek(SeekFrom::Start(at))?;
-            file.read_exact(&mut buf[..len])?;
-            file.seek(SeekFrom::Start(at))?;
-            file.write_all(&buf[..len])?;
-            at += len as u64;
+        let copy = self.path.with_extension(kept::UNFINISHED);
+        if let Err(e) = self.copy_to(&copy) {
+            log::error!("Failed to copy {}: {e:?}", self.path.display());
+            let _ = std::fs::remove_file(&copy);
+            return Err(e);
         }
-        file.sync_all().inspect_err(|e| {
-            log::error!("Failed to sync {}: {e:?}", self.path.display());
-        })?;
+        std::fs::rename(&copy, &self.path)?;
 
-        // The page can have left the memory after the journal was checked. Then this read
-        // what the disk has, and that is what counts.
-        let reader = JournalReader::new(&self.path)?;
-        let mut reader = JournalBatchReader::from_marker(reader, self.synced_to)?;
-        for batch in reader.by_ref() {
-            batch?;
-        }
-        if reader.valid_to() != self.valid_to {
+        // IMPORTANT: fsync folder on Unix
+        fsync_directory(self.path.parent().expect("should have parent"))?;
+
+        Ok(dropped)
+    }
+
+    fn copy_to(&self, path: &Path) -> crate::Result<()> {
+        let mut file = File::create(path)?;
+        kept::copy(&File::open(&self.path)?, &mut file, self.valid_to)?;
+        file.sync_all()?;
+        drop(file);
+
+        // A page can have left the memory after the journal was checked. Then this has what
+        // was on the disk, and that is not what was checked.
+        let (copy, _) = check_one(path)?;
+        if (copy.valid_to, copy.seqnos) != (self.valid_to, self.reader_seqnos) {
             log::error!("{} changed while it was read", self.path.display());
             return Err(crate::Error::Io(std::io::Error::other(
                 "a journal changed while it was read, as an earlier write to it has failed",
@@ -493,6 +515,18 @@ impl CheckedJournal {
             file.sync_all()?;
         }
         Ok(())
+    }
+
+    /// What is not read of the journal, if that is left where it is.
+    pub fn dropped(&self) -> Option<DroppedTail> {
+        self.dropped.map(|(len, kind)| DroppedTail {
+            journal: self.path.clone(),
+            position: self.valid_to,
+            len,
+            kind,
+            is_earlier: false,
+            kept: None,
+        })
     }
 
     /// Keeps what is dropped in a file next to the journal.

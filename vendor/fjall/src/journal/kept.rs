@@ -22,7 +22,7 @@ const MAX_KEPT_BYTES: u64 = 16 * 1_024 * 1_024;
 const MAX_KEPT_BYTES: u64 = 256 * 1_024;
 
 /// The extension of a file that is still being written.
-const UNFINISHED: &str = "unfinished";
+pub const UNFINISHED: &str = "unfinished";
 
 /// Why the end of a journal was dropped when a database was opened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,6 +119,21 @@ pub fn salvaged_path(journal: &Path, position: u64) -> std::io::Result<PathBuf> 
     Ok(path)
 }
 
+/// Writes up to `len` bytes of one file to another.
+///
+/// In a loop, as `std::io::copy` lets the system copy, and that may share the blocks of the
+/// first file, which may be damaged, or not have what can be read.
+pub fn copy(mut from: &File, to: &mut File, len: u64) -> std::io::Result<()> {
+    let mut rest = Read::by_ref(&mut from).take(len);
+    let mut buf = vec![0; 64 * 1_024];
+    loop {
+        match rest.read(&mut buf)? {
+            0 => return Ok(()),
+            len => to.write_all(&buf[..len])?,
+        }
+    }
+}
+
 /// Copies `len` bytes of a journal from `position` on, and syncs the copy. Of what is
 /// not salvaged, that may be less, and replaces what was kept of the journal before.
 pub fn keep(
@@ -143,22 +158,13 @@ pub fn keep(
     source.seek(SeekFrom::Start(position))?;
 
     let unfinished = journal.with_extension(UNFINISHED);
-    let copy = || -> std::io::Result<()> {
+    let write = || -> std::io::Result<()> {
         let mut file = File::create(&unfinished)?;
-        // In a loop, as `std::io::copy` lets the system copy, and that may
-        // share the blocks of the damaged file.
-        let mut rest = source.take(max_len);
-        let mut buf = vec![0; 64 * 1_024];
-        loop {
-            match rest.read(&mut buf)? {
-                0 => break,
-                len => file.write_all(&buf[..len])?,
-            }
-        }
+        self::copy(&source, &mut file, max_len)?;
         file.sync_all()?;
         std::fs::rename(&unfinished, &path)
     };
-    if let Err(e) = copy() {
+    if let Err(e) = write() {
         let _ = std::fs::remove_file(&unfinished);
         return Err(e.into());
     }

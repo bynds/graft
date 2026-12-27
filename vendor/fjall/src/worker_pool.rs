@@ -242,99 +242,104 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
             let journal_writer = keyspace.supervisor.journal.get_writer()?;
             keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
         }
-        WorkerMessage::Flush => {
-            let Some(task) = ctx.supervisor.flush_manager.dequeue() else {
-                return Ok(false);
-            };
-
-            let synced_before = {
-                log::trace!("acquiring journal lock to maybe rotate journal");
-                let mut journal_writer = ctx.supervisor.journal.get_writer()?;
-
-                if journal_writer.pos()? > ctx.supervisor.db_config.journal_rotation_size {
-                    #[expect(clippy::expect_used)]
-                    let mut journal_manager = ctx
-                        .supervisor
-                        .journal_manager
-                        .write()
-                        .expect("lock is poisoned");
-
-                    let seqno_map = {
-                        #[expect(clippy::expect_used)]
-                        let keyspaces = ctx.supervisor.keyspaces.write().expect("lock is poisoned");
-
-                        ctx.supervisor.build_seqno_map(&keyspaces)
-                    };
-
-                    // IMPORTANT: Poison before the journal is unlocked
-                    journal_manager
-                        .rotate_journal(&mut journal_writer, seqno_map)
-                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
-
-                    if journal_manager.disk_space_used()
-                        >= ctx.supervisor.db_config.max_journaling_size_in_bytes
-                    {
-                        let stragglers =
-                            journal_manager.get_keyspaces_to_flush_for_oldest_journal_eviction();
-
-                        for keyspace in stragglers {
-                            log::info!(
-                                "Rotating {:?} to try to reduce journal size",
-                                keyspace.name,
-                            );
-                            keyspace.request_rotation();
-                        }
-                    }
-                } else {
-                    // https://github.com/fjall-rs/fjall/issues/329
-                    //
-                    // IMPORTANT: Poison before the journal is unlocked
-                    journal_writer
-                        .persist(crate::PersistMode::SyncAll)
-                        .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
-                }
-
-                // IMPORTANT: A memtable that is sealed once the journal is unlocked can
-                // have writes that are not synced. If a table with those became durable
-                // before the journal, a power loss would leave them without what was
-                // written earlier, and batches in part. It has a flush task of its own.
-                //
-                // Memtables are written to and sealed only with the journal locked.
-                task.keyspace.tree.active_memtable().id()
-            };
-
-            run_flush(
-                &task,
-                synced_before,
-                &ctx.supervisor.write_buffer_size,
-                &ctx.supervisor.snapshot_tracker,
-                &ctx.stats,
-            )?;
-
-            for _ in 0..ctx.pool_size {
-                ctx.sender
-                    .try_send(WorkerMessage::Compact(task.keyspace.clone()))
-                    .ok();
-            }
-
-            ctx.supervisor
-                .journal_manager
-                .write()
-                .expect("lock is poisoned")
-                .maintenance()?;
-        }
+        // The tasks are done below.
+        WorkerMessage::Flush => {}
         WorkerMessage::Compact(keyspace) => {
             // NOTE: Let one worker prioritize flushing if there are pending flushes
             if ctx.pool_size > 1 && ctx.worker_id == 0 {
                 ctx.sender.try_send(WorkerMessage::Compact(keyspace)).ok();
-                return Ok(false);
+            } else {
+                run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
             }
-
-            run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
         }
     }
 
+    // IMPORTANT: After every message, and all of them. Nobody waits for space in the queue
+    // of messages, as a worker that did would wait for itself. So there may be no message
+    // for a task, but then the queue was full, and one of those that were in it is handled
+    // after this task was added.
+    while let Some(task) = ctx.supervisor.flush_manager.dequeue() {
+        flush(ctx, &task)?;
+    }
+
     Ok(false)
+}
+
+fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
+    let synced_before = {
+        log::trace!("acquiring journal lock to maybe rotate journal");
+        let mut journal_writer = ctx.supervisor.journal.get_writer()?;
+
+        if journal_writer.pos()? > ctx.supervisor.db_config.journal_rotation_size {
+            #[expect(clippy::expect_used)]
+            let mut journal_manager = ctx
+                .supervisor
+                .journal_manager
+                .write()
+                .expect("lock is poisoned");
+
+            let seqno_map = {
+                #[expect(clippy::expect_used)]
+                let keyspaces = ctx.supervisor.keyspaces.write().expect("lock is poisoned");
+
+                ctx.supervisor.build_seqno_map(&keyspaces)
+            };
+
+            // IMPORTANT: Poison before the journal is unlocked
+            journal_manager
+                .rotate_journal(&mut journal_writer, seqno_map)
+                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+
+            if journal_manager.disk_space_used()
+                >= ctx.supervisor.db_config.max_journaling_size_in_bytes
+            {
+                let stragglers =
+                    journal_manager.get_keyspaces_to_flush_for_oldest_journal_eviction();
+
+                for keyspace in stragglers {
+                    log::info!("Rotating {:?} to try to reduce journal size", keyspace.name,);
+                    keyspace.request_rotation();
+                }
+            }
+        } else {
+            // https://github.com/fjall-rs/fjall/issues/329
+            //
+            // IMPORTANT: Poison before the journal is unlocked
+            journal_writer
+                .persist(crate::PersistMode::SyncAll)
+                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+        }
+
+        // IMPORTANT: A memtable that is sealed once the journal is unlocked can
+        // have writes that are not synced. If a table with those became durable
+        // before the journal, a power loss would leave them without what was
+        // written earlier, and batches in part. It has a flush task of its own.
+        //
+        // Memtables are written to and sealed only with the journal locked.
+        task.keyspace.tree.active_memtable().id()
+    };
+
+    run_flush(
+        task,
+        synced_before,
+        &ctx.supervisor.write_buffer_size,
+        &ctx.supervisor.snapshot_tracker,
+        &ctx.stats,
+    )?;
+
+    for _ in 0..ctx.pool_size {
+        ctx.sender
+            .try_send(WorkerMessage::Compact(task.keyspace.clone()))
+            .ok();
+    }
+
+    ctx.supervisor
+        .journal_manager
+        .write()
+        .expect("lock is poisoned")
+        .maintenance()?;
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -383,6 +388,58 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    /// The queue of messages is full all the time. The only worker must not wait for space
+    /// in it, and must not forget what it could not queue.
+    #[test]
+    fn full_queue() -> crate::Result<()> {
+        use std::{
+            sync::atomic::AtomicBool,
+            time::{Duration, Instant},
+        };
+
+        let folder = tempfile::tempdir()?;
+        let db = Database::builder(&folder).worker_threads(1).open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        let other = db.keyspace("other", KeyspaceCreateOptions::default)?;
+        let is_done = AtomicBool::new(false);
+
+        let result = std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !is_done.load(Relaxed) {
+                        let message = WorkerMessage::RotateMemtable(other.clone(), 0);
+                        db.worker_pool.sender.try_send(message).ok();
+                    }
+                });
+            }
+            let flush_all = || -> crate::Result<()> {
+                for round in 0..50u8 {
+                    ks.insert([round], "x")?;
+                    let id = ks.tree.active_memtable().id();
+                    let start = Instant::now();
+                    while ks.tree.active_memtable().id() == id
+                        || ks.tree.sealed_memtable_count() > 0
+                    {
+                        // By the worker
+                        ks.request_rotation();
+                        if start.elapsed() > Duration::from_secs(20) {
+                            return Err(crate::Error::Poisoned);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let result = flush_all();
+            is_done.store(true, Relaxed);
+            if result.is_err() {
+                // The worker would never end.
+                while db.worker_pool.rx.try_recv().is_ok() {}
+            }
+            result
+        });
+        result
     }
 
     /// Inline maintenance does everything background workers do, on the writing

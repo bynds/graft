@@ -304,6 +304,22 @@ impl Keyspace {
         Ingestion::new(self)
     }
 
+    /// Clears the keyspace as the journal says, unless its tables have something newer. The
+    /// clear was done then, and what came after it can be of an ingestion, which no journal
+    /// has.
+    pub(crate) fn replay_clear(&self, seqno: SeqNo) -> crate::Result<()> {
+        if self.tree.get_highest_persisted_seqno() > Some(seqno) {
+            return Ok(());
+        }
+        if self.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
+        self.tree.clear().inspect_err(|e| {
+            log::error!("Keyspace clear failed during recovery: {e}");
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn from_database(
         keyspace_id: InternalKeyspaceId,
         db: &Database,
@@ -318,7 +334,10 @@ impl Keyspace {
             config,
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+            inline_rx: db
+                .config
+                .inline_maintenance
+                .then(|| db.worker_pool.rx.clone()),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
@@ -364,7 +383,10 @@ impl Keyspace {
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+            inline_rx: db
+                .config
+                .inline_maintenance
+                .then(|| db.worker_pool.rx.clone()),
             id: keyspace_id,
             name,
             config,
@@ -792,7 +814,8 @@ impl Keyspace {
             keyspace: self.clone(),
         }));
 
-        self.worker_messager.send(WorkerMessage::Flush).ok();
+        // Without waiting: this may be a worker. See `worker_pool::handle_message`.
+        self.worker_messager.try_send(WorkerMessage::Flush).ok();
 
         {
             // NOTE: If the difference between watermark is too large, and
@@ -925,6 +948,9 @@ impl Keyspace {
     /// Will return `Err` if an IO error occurs.
     #[doc(hidden)]
     pub fn major_compact(&self) -> crate::Result<()> {
+        if self.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
         self.tree.major_compact(
             64_000_000,
             self.supervisor.snapshot_tracker.get_seqno_safe_to_gc(),

@@ -9,6 +9,8 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod explore;
 #[cfg(target_os = "linux")]
+mod full;
+#[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
 mod record;

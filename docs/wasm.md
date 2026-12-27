@@ -271,7 +271,10 @@ browser package takes care of all of it):
 - **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.
   Each sync adds 85 bytes to them. If the end of a journal is dropped after a power
   loss, up to 256 KiB of it are kept in a file until the journal is deleted
-  (`Runtime::dropped_tails`).
+  (`Runtime::dropped_tails`). A store that was not closed, as when a tab is, copies its
+  newest journal when it is opened, which takes as much space again for that moment. If
+  the quota does not allow it, the store can only be read (`Runtime::is_read_only`),
+  and writes fail with `quota` until it is opened again with enough space.
 
 ## Building
 

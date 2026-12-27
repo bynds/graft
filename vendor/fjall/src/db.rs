@@ -7,17 +7,20 @@ use crate::{
     builder::Openable,
     db_config::Config,
     file::{
-        fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER, VERSION_MARKER,
+        fsync_directory, BLOBS_FOLDER, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER,
+        VERSION_MARKER,
     },
     flush::manager::FlushManager,
     journal::{
         batch_reader::JournalBatchReader,
+        closed,
         error::RecoveryMode,
         kept::{self, DroppedTail},
         manager::JournalManager,
         reader::JournalReader,
         recovery::{list_journals, JournalId},
-        salvage, tail,
+        salvage,
+        tail::{self, CheckedJournal},
         writer::PersistMode,
         Journal,
     },
@@ -299,7 +302,7 @@ impl Database {
     /// Returns the disk space usage of the journal.
     #[doc(hidden)]
     pub fn journal_disk_space(&self) -> crate::Result<u64> {
-        Ok(self.supervisor.journal.get_writer()?.len()?
+        Ok(self.supervisor.journal.len()?
             + self
                 .supervisor
                 .journal_manager
@@ -430,10 +433,50 @@ impl Database {
     #[doc(hidden)]
     pub fn create_or_recover(config: Config) -> crate::Result<Self> {
         if config.path.join(VERSION_MARKER).try_exists()? {
-            Self::recover(config)
+            Self::recover_or_read(config)
         } else {
             Self::create_new(config)
         }
+    }
+
+    /// Recovers a database. If there is not enough space for that, opens it so that it can
+    /// only be read, and nothing is written at all.
+    ///
+    /// Recovery can be interrupted anywhere and repeated, so what the first attempt did is
+    /// no concern of the second.
+    fn recover_or_read(mut config: Config) -> crate::Result<Self> {
+        let error = match Self::recover(config.clone()) {
+            Err(e) if e.is_out_of_space() => e,
+            result => return result,
+        };
+        log::error!(
+            "Opening {} so that it can only be read, as there is no space: {error:?}",
+            config.path.display(),
+        );
+        config.is_read_only = true;
+        Self::recover(config).map_err(|e| {
+            log::error!("It cannot be read either: {e:?}");
+            error
+        })
+    }
+
+    /// Whether the database can only be read, as there was no space left when it was
+    /// opened.
+    ///
+    /// Every write and every sync fails with [`Error::OpenedReadOnly`](crate::Error) then,
+    /// until space was freed and the database is opened again. It has what can be read of
+    /// its files. If an earlier write to those has failed, some of that may only be in the
+    /// memory of the system, and be gone after a power loss.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.config.is_read_only
+    }
+
+    fn check_writable(&self) -> crate::Result<()> {
+        if self.config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
+        Ok(())
     }
 
     /// Destroys the keyspace, removing all data associated with it.
@@ -446,6 +489,7 @@ impl Database {
     /// Will return `Err` if an IO error occurs.
     #[expect(clippy::needless_pass_by_value)]
     pub fn delete_keyspace(&self, handle: Keyspace) -> crate::Result<()> {
+        self.check_writable()?;
         self.meta_keyspace.remove_keyspace(&handle.name)?;
 
         handle
@@ -498,6 +542,7 @@ impl Database {
             log::trace!("Opening existing keyspace {name:?}");
             keyspace.clone()
         } else {
+            self.check_writable()?;
             let keyspace_id = self.allocate_keyspace_id()?;
 
             let name: KeyspaceKey = name.into();
@@ -601,6 +646,34 @@ impl Database {
         Ok(())
     }
 
+    /// Syncs the folders whose entries recovery relies on.
+    ///
+    /// A process makes a new version of a keyspace visible first, under the name
+    /// `current`, and syncs that second. If it is killed in between, what can be read is
+    /// not what a power loss would leave. Recovery would delete the version before, and
+    /// the journals that have the same as the tables of the new one.
+    ///
+    /// Everything else has a name on the disk before something refers to it: a version is
+    /// synced and its folder too before `current` names it, and so are tables and blob
+    /// files before a version does. But older versions did not sync the folders of blob
+    /// files and keyspaces.
+    fn sync_names(path: &Path) -> crate::Result<()> {
+        let keyspaces = path.join(KEYSPACES_FOLDER);
+        for dirent in std::fs::read_dir(&keyspaces)? {
+            let folder = dirent?.path();
+            if folder.is_dir() {
+                let blobs = folder.join(BLOBS_FOLDER);
+                if blobs.try_exists()? {
+                    fsync_directory(&blobs)?;
+                }
+                fsync_directory(&folder)?;
+            }
+        }
+        fsync_directory(&keyspaces)?;
+        fsync_directory(path)?;
+        Ok(())
+    }
+
     /// Whether the tables of a database have everything that is in some journals. If they
     /// do, the journals were about to be deleted, or were deleted and came back.
     fn has_all_of(config: &Config, journals: &[(JournalId, PathBuf)]) -> crate::Result<bool> {
@@ -663,23 +736,38 @@ impl Database {
 
         let lock_file = LockedFileGuard::try_acquire(&config.path.join(LOCK_FILE))?;
 
+        if !config.is_read_only {
+            Self::sync_names(&config.path)?;
+        }
+
         // IMPORTANT: Everything below changes files, so a damaged journal has to be
         // found before.
         let mut dropped_tails = match config.journal_recovery_mode {
-            RecoveryMode::Salvage => {
+            RecoveryMode::Salvage if !config.is_read_only => {
                 salvage::salvage(&config.path, |journals| Self::has_all_of(&config, journals))?
             }
-            RecoveryMode::TolerateCorruptTail => {
+            _ => {
                 salvage::check_finished(&config.path)?;
                 vec![]
             }
         };
-        let checked_journals = tail::check(&list_journals(&config.path)?)?;
+        let mut checked_journals = tail::check(&list_journals(&config.path)?)?;
 
         // IMPORTANT: Before anything is replayed, let alone acknowledged. An earlier write
         // may have failed without anyone left who knows.
-        for journal in &checked_journals {
-            journal.write_again()?;
+        if !config.is_read_only {
+            if let (Some(last), Some(note)) =
+                (checked_journals.last_mut(), closed::read(&config.path)?)
+            {
+                last.accept_note(&note);
+            }
+            closed::remove(&config.path)?;
+            for journal in &checked_journals {
+                dropped_tails.extend(journal.make_durable()?);
+            }
+        } else if checked_journals.is_empty() {
+            log::error!("There is no journal in {}", config.path.display());
+            return Err(crate::Error::Unrecoverable);
         }
 
         // Reload active journal
@@ -690,20 +778,13 @@ impl Database {
         )?;
         log::debug!("journal recovery result: {journal_recovery:#?}");
 
-        let active_journal = Arc::new(journal_recovery.active);
-        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
-
         let sealed_journals = journal_recovery.sealed;
 
-        // A process that was killed can have left journals, or their names, that
-        // are not synced. What is written next relies on them.
-        for (_, path) in &sealed_journals {
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(path)?
-                .sync_all()?;
-        }
-        fsync_directory(&config.path)?;
+        let active_journal = if config.is_read_only {
+            Arc::new(journal_recovery.active.read_only())
+        } else {
+            Arc::new(journal_recovery.active)
+        };
 
         let journal_manager = JournalManager::new();
 
@@ -715,6 +796,7 @@ impl Database {
             seqno.clone(),
             visible_seqno.clone(),
         )
+        .read_only(config.is_read_only)
         .use_cache(config.cache.clone())
         .use_descriptor_table(config.descriptor_table.clone())
         .expect_point_read_hits(true)
@@ -863,27 +945,30 @@ impl Database {
                             continue;
                         };
 
-                        keyspace.tree.clear().ok();
-
+                        keyspace.replay_clear(batch.seqno)?;
                         persisted_seqnos.remove(keyspace_id);
                     }
                 }
 
-                // All journals were replayed. What was read of them is synced, by whoever
-                // wrote it or above.
-                for journal in &checked_journals {
-                    dropped_tails.extend(journal.keep_dropped()?);
-                    journal.truncate()?;
+                if db.config.is_read_only {
+                    let dropped = checked_journals.iter().filter_map(CheckedJournal::dropped);
+                    dropped_tails.extend(dropped);
                 }
 
-                if let Some(active) = checked_journals.last() {
+                let writable = checked_journals.as_slice();
+                let writable = if db.config.is_read_only {
+                    &[]
+                } else {
+                    writable
+                };
+                if let Some(active) = writable.last() {
                     db.supervisor.journal.get_writer()?.resume(
                         active.secret,
                         active.seqnos,
                         active.ends_with_marker,
                     )?;
                 }
-                if let Some(oldest) = checked_journals.first() {
+                if let Some(oldest) = writable.first() {
                     kept::remove_before(&oldest.path)
                         .inspect_err(|e| {
                             log::warn!("Failed to remove what was kept of old journals: {e:?}");
@@ -945,6 +1030,10 @@ impl Database {
             .expect("lock is poisoned")
             .values()
         {
+            if db.config.is_read_only {
+                break;
+            }
+
             if keyspace.tree.sealed_memtable_count() > 0 {
                 log::debug!(
                     "Queuing keyspace {:?} to get flushed because sealed memtables > 0",
@@ -958,7 +1047,8 @@ impl Database {
                         keyspace: keyspace.clone(),
                     }));
 
-                keyspace.worker_messager.send(WorkerMessage::Flush).ok();
+                // There are no workers yet to make space in the queue.
+                keyspace.worker_messager.try_send(WorkerMessage::Flush).ok();
             } else if keyspace.tree.l0_run_count() > 0 {
                 log::debug!(
                     "Queuing keyspace {:?} to maybe get compacted because L0 runs > 0",
@@ -967,13 +1057,18 @@ impl Database {
 
                 keyspace
                     .worker_messager
-                    .send(WorkerMessage::Compact(keyspace.clone()))
+                    .try_send(WorkerMessage::Compact(keyspace.clone()))
                     .ok();
             }
         }
 
+        let worker_threads = if db.config.is_read_only {
+            0
+        } else {
+            db.config.worker_threads
+        };
         db.worker_pool.start(
-            db.config.worker_threads,
+            worker_threads,
             &db.supervisor,
             &db.stats,
             &PoisonDart::new(db.is_poisoned.clone()),

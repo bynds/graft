@@ -102,7 +102,7 @@ impl Checker {
         let mut volumes = known_volumes(&case.plan);
         for mark in &case.marks {
             match mark {
-                Mark::Engine(_) => {}
+                Mark::Engine(_) | Mark::Killed | Mark::Reopened => {}
                 Mark::Begin { step } => begun = step + 1,
                 Mark::Ack { step, outcome } => {
                     acknowledged = step + 1;

@@ -535,8 +535,8 @@ impl Runtime {
     /// The store then refuses every write, and this fails each time, until the
     /// store is opened again: after a failed fsync the system may have dropped
     /// the data, and a second one would succeed without it. Opening the store
-    /// writes what may be missing on disk again and syncs it, or fails. So what is
-    /// there after that is on disk. If the machine restarts before, only what got to
+    /// writes what may be missing on disk to a new file and syncs it, or fails. So
+    /// what is there after that is on disk, unless [`Runtime::is_read_only`]. If the machine restarts before, only what got to
     /// disk is left.
     ///
     /// Dropping the last runtime syncs the store as well, but cannot report that this
@@ -546,6 +546,12 @@ impl Runtime {
     /// On wasm it is up to what the host does for `fd_sync`.
     pub fn sync_local(&self) -> Result<()> {
         Ok(self.storage().sync_local()?)
+    }
+
+    /// Whether the store can only be read, as there was no space left when it was
+    /// opened. See [`FjallStorage::is_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self.storage().is_read_only()
     }
 
     /// What the store dropped when it was opened, now or earlier, see

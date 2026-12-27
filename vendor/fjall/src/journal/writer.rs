@@ -3,8 +3,9 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::{
+    closed,
     entry::{serialize_marker_item, Entry},
-    marker::{self, Marker, Secret, SeqnoHash},
+    marker::{self, Marker, Secret, SeqnoHash, MARKER_LEN},
 };
 use crate::{
     batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
@@ -272,6 +273,31 @@ impl Writer {
         if self.is_marker_unsynced {
             self.sync(PersistMode::SyncAll)?;
         }
+        Ok(())
+    }
+
+    /// Syncs the journal, and leaves a note that this has succeeded.
+    pub(crate) fn close(&mut self) -> crate::Result<()> {
+        self.persist_with_marker()?;
+
+        // Not if recovery has failed before the journal was resumed.
+        let Some(secret) = self.secret else {
+            return Ok(());
+        };
+        if self.is_unmarked {
+            return Ok(());
+        }
+        let last = Marker {
+            position: self.pos()? - MARKER_LEN as u64,
+            secret,
+            seqnos: self.seqnos,
+        };
+        closed::write(self.path.parent().expect("should have parent"), last)
+            .inspect_err(|e| {
+                // The next recovery copies the journal then.
+                log::warn!("Failed to note that the database is closed: {e:?}");
+            })
+            .ok();
         Ok(())
     }
 

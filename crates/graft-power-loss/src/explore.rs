@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     check::{Case, Phase},
     disk::{Disk, Image, Metadata, Random, Rules, Survival},
-    record::{myself, record_command},
+    full,
+    record::{myself, record_after_kill, record_command, unsynced_names},
     script::{Mark, Promise, Script, script},
     trace::{Event, Trace},
     workload::Result,
@@ -158,6 +159,14 @@ struct Progress {
 }
 
 impl Progress {
+    fn acknowledged(&self) -> usize {
+        let steps = self.marks.iter().filter_map(|mark| match mark {
+            Mark::Ack { step, .. } => Some(step + 1),
+            _ => None,
+        });
+        steps.max().unwrap_or(0)
+    }
+
     fn case(&self, trace: &Trace, phase: Phase) -> Case {
         Case {
             plan: trace.plan.clone(),
@@ -182,7 +191,11 @@ impl Progress {
                         };
                         self.durable = self.durable.max(durable);
                     }
-                    Mark::Engine(_) => {}
+                    Mark::Reopened => {
+                        // What can be read after an open is on the disk.
+                        self.durable = self.durable.max(self.acknowledged());
+                    }
+                    Mark::Killed | Mark::Engine(_) => {}
                 }
             }
             // Nothing may be on the remote whose origin can still be lost.
@@ -211,7 +224,7 @@ struct Job {
 /// Explores a trace, and then the recovery of some of its images.
 pub fn explore(trace: &Trace, settings: &Settings) -> Result<Report> {
     let script = script(&trace.plan.script).ok_or("the script is unknown")?;
-    let mut report = explore_trace(trace, &script, None, settings)?;
+    let mut report = explore_trace(trace, &script, None, 0, settings)?;
     let mut random = Random::new(settings.seed ^ 0x5EC0);
     for _ in 0..settings.recoveries {
         if settings.stop && report.failed > 0 {
@@ -226,8 +239,112 @@ pub fn explore(trace: &Trace, settings: &Settings) -> Result<Report> {
             (point, metadata, survival),
             settings,
         )?);
+        report.add(explore_kill(trace, &script, &mut random, settings)?);
+    }
+    report.add(explore_full(trace, &script, settings)?);
+    Ok(report)
+}
+
+/// Opens the store that the workload leaves while there is less and less space.
+fn explore_full(trace: &Trace, script: &Script, settings: &Settings) -> Result<Report> {
+    // The journals of one are too long to copy them so often.
+    let is_large = trace.plan.script == "rotate";
+    let has_store = trace.plan.script != "key-file" && !script.is_sql();
+    if !full::IS_SUPPORTED || is_large || !has_store {
+        return Ok(Report::default());
+    }
+    let point = trace.events.len();
+    let (disk, progress) = advance(trace, script, point, Metadata::Strict, &settings.rules);
+    let cut = Cut {
+        point,
+        metadata: Metadata::Strict,
+        survival: Survival::Everything,
+        phase: Phase::Sync,
+    };
+    let dir = tempfile::tempdir_in(&settings.work)?;
+    let plan = dir.path().join("plan.json");
+    fs::write(&plan, serde_json::to_vec(&trace.plan)?)?;
+    let command = |root: &Path| {
+        let mut command = myself()?;
+        command.arg("look").arg(root).arg(&plan);
+        Ok(command)
+    };
+    let check = |dir: &Path| {
+        fs::create_dir(dir.join("root/tmp"))?;
+        let case = serde_json::to_vec(&progress.case(trace, cut.phase))?;
+        fs::write(dir.join("root/case.json"), case)?;
+        check_dir(&dir.join("root"))
+    };
+    let image = disk.image(trace, cut.survival);
+    let limit = settings.points.unwrap_or(1000);
+    let found = full::explore(&image, &settings.work, limit, command, check)?;
+    let mut report = Report {
+        states: found.runs,
+        checked: found.runs,
+        failed: found.failures.len(),
+        ..Report::default()
+    };
+    if !found.failures.is_empty() {
+        report.failures.push(Failure {
+            cut,
+            findings: found.failures,
+            trace: keep_trace(trace, None, settings)?,
+        });
     }
     Ok(report)
+}
+
+/// Kills the process of the workload, has another one open what it left, and cuts the
+/// power after that.
+fn explore_kill(
+    trace: &Trace,
+    script: &Script,
+    random: &mut Random,
+    settings: &Settings,
+) -> Result<Report> {
+    let names = unsynced_names(trace);
+    let point = if random.below(4) > 0 && !names.is_empty() {
+        names[random.below(names.len() as u64) as usize]
+    } else {
+        random.below(trace.events.len() as u64) as usize
+    };
+    let metadata = settings.metadata[0];
+    let (_, progress) = advance(trace, script, point, metadata, &settings.rules);
+    let in_peer = progress
+        .running
+        .is_some_and(|step| script.steps[step].is_peer());
+    if in_peer || progress.marks.is_empty() {
+        return Ok(Report::default());
+    }
+    let dir = tempfile::tempdir_in(&settings.work)?;
+    let root = dir.path().join("root");
+    let mut command = myself()?;
+    command.arg("recover").arg(&root);
+    let killed = match record_after_kill(trace, point, &root, &mut command) {
+        Ok(killed) => killed,
+        Err(err) => {
+            let cut = Cut {
+                point,
+                metadata,
+                survival: Survival::Everything,
+                phase: Phase::Sync,
+            };
+            return Ok(Report {
+                failed: 1,
+                failures: vec![Failure {
+                    cut,
+                    findings: vec![format!("after a kill: {err}")],
+                    trace: keep_trace(trace, None, settings)?,
+                }],
+                ..Report::default()
+            });
+        }
+    };
+    let settings = Settings {
+        points: Some(settings.recovery_points),
+        ..settings.clone()
+    };
+    explore_trace(&killed, script, None, point + 1, &settings)
 }
 
 /// Cuts the power again while the store recovers from a first power cut.
@@ -276,7 +393,7 @@ fn explore_recovery(
         metadata: vec![metadata],
         ..settings.clone()
     };
-    explore_trace(&recovery, script, Some(Parent(progress)), &settings)
+    explore_trace(&recovery, script, Some(Parent(progress)), 0, &settings)
 }
 
 /// The disk and the progress after `point` events.
@@ -297,12 +414,20 @@ fn advance(
 }
 
 /// The points at which the power is cut: after how many events.
-fn choose_points(trace: &Trace, script: &Script, settings: &Settings) -> HashSet<usize> {
+fn choose_points(
+    trace: &Trace,
+    script: &Script,
+    from: usize,
+    settings: &Settings,
+) -> HashSet<usize> {
     let mut progress = Progress::default();
     let (mut boundaries, mut others) = (Vec::new(), Vec::new());
     let mut bucket_files = HashSet::new();
     for (index, event) in trace.events.iter().enumerate() {
         progress.note(script, event);
+        if index < from {
+            continue;
+        }
         // What others do, they do at once.
         if progress
             .running
@@ -375,9 +500,10 @@ fn explore_trace(
     trace: &Trace,
     script: &Script,
     parent: Option<Parent>,
+    from: usize,
     settings: &Settings,
 ) -> Result<Report> {
-    let points = choose_points(trace, script, settings);
+    let points = choose_points(trace, script, from, settings);
     let mut report = Report {
         points: points.len(),
         ..Report::default()

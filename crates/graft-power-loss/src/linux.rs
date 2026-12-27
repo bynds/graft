@@ -68,6 +68,14 @@ enum Command {
         commits: u64,
     },
     #[command(hide = true)]
+    EngineLook {
+        root: PathBuf,
+        seed: u64,
+        known: PathBuf,
+    },
+    #[command(hide = true)]
+    Look { root: PathBuf, plan: PathBuf },
+    #[command(hide = true)]
     EngineCheck {
         root: PathBuf,
         seed: u64,
@@ -94,6 +102,9 @@ struct Options {
     /// Make syncs of paths that contain this do nothing.
     #[arg(long)]
     ignore_syncs: Vec<String>,
+    /// The same for a process that opens what a killed one left, until it is open.
+    #[arg(long)]
+    ignore_reopening_syncs: Vec<String>,
     #[arg(long)]
     stop: bool,
     /// Where images are written. In memory if possible, as they are synced
@@ -132,7 +143,10 @@ impl Options {
             recovery_points: if exhaustive { 100 } else { 10 },
             jobs: self.jobs,
             metadata: self.metadata.map_or(all, |only| vec![only]),
-            rules: Rules { ignore_syncs: self.ignore_syncs.clone() },
+            rules: Rules {
+                ignore_syncs: self.ignore_syncs.clone(),
+                ignore_reopening_syncs: self.ignore_reopening_syncs.clone(),
+            },
             stop: self.stop,
             work,
             out: self.out.clone(),
@@ -170,6 +184,13 @@ pub fn main() -> ExitCode {
         Command::EngineWork { root, seed, run, commits } => {
             engine::work(&root, seed, run, commits).map(|()| true)
         }
+        Command::EngineLook { root, seed, known } => {
+            engine::look(&root, seed, &known).map(|()| true)
+        }
+        Command::Look { root, plan } => with_plan(&plan, |plan| {
+            let script = script(&plan.script).ok_or("the script is unknown")?;
+            workload::look(&root, &script, plan)
+        }),
         Command::EngineCheck { root, seed, known } => {
             engine::check(&root, seed, &known).map(|()| true)
         }
@@ -243,7 +264,7 @@ fn run_engine(settings: &Settings) -> Result<Report> {
     let report = engine::run(&settings, seeds)?;
     println!(
         "{}: {} traces, {} images, {} with several journals, {} that lost commits, {} journals \
-         started, {} deleted, {} failed",
+         started, {} deleted, {} opened without enough space ({} read-only), {} failed",
         engine::NAME,
         report.traces,
         report.images,
@@ -251,6 +272,8 @@ fn run_engine(settings: &Settings) -> Result<Report> {
         report.with_loss,
         report.journals_started,
         report.journals_deleted,
+        report.without_space,
+        report.read_only,
         report.failures.len(),
     );
     for failure in report.failures.iter().take(20) {
@@ -271,11 +294,28 @@ struct Fault {
     name: &'static str,
     workload: &'static str,
     ignored: &'static str,
+    /// Only those of a process that opens what a killed one left.
+    is_reopening: bool,
 }
 
-const FAULTS: [Fault; 24] = {
+const FAULTS: [Fault; 27] = {
     const fn fault(name: &'static str, workload: &'static str, ignored: &'static str) -> Fault {
-        Fault { name, workload, ignored }
+        Fault {
+            name,
+            workload,
+            ignored,
+            is_reopening: false,
+        }
+    }
+    const fn after_kill(
+        name: &'static str,
+        workload: &'static str,
+        ignored: &'static str,
+    ) -> Fault {
+        Fault {
+            is_reopening: true,
+            ..fault(name, workload, ignored)
+        }
     }
     [
         // The calls are not made, but the promises of the workload stay.
@@ -304,6 +344,17 @@ const FAULTS: [Fault; 24] = {
         fault("journal syncs, in the engine", engine::NAME, ".jnl"),
         fault("tables, in the engine", engine::NAME, "/tables/"),
         fault("the names of journals", engine::NAME, "db/$"),
+        after_kill(
+            "the names of versions, after a kill",
+            engine::NAME,
+            "/keyspaces/",
+        ),
+        after_kill(
+            "copies of journals, after a kill",
+            engine::NAME,
+            ".unfinished",
+        ),
+        after_kill("the name of a key file, after a kill", "key-file", "data/$"),
     ]
 };
 
@@ -314,7 +365,13 @@ fn selftest(settings: &Settings) -> Result<bool> {
         settings.stop = true;
         settings.points = settings.points.map(|points| points.max(100));
         if !fault.ignored.is_empty() {
-            settings.rules.ignore_syncs.push(fault.ignored.into());
+            let rules = &mut settings.rules;
+            let ignored = if fault.is_reopening {
+                &mut rules.ignore_reopening_syncs
+            } else {
+                &mut rules.ignore_syncs
+            };
+            ignored.push(fault.ignored.into());
         }
         let finding = if fault.workload == engine::NAME {
             settings.points = Some(20);

@@ -55,6 +55,12 @@ pub struct Recorder {
     next_sync: u32,
     calls: HashMap<pid_t, Call>,
     mark_buffer: Vec<u8>,
+    /// How many calls may still change something before the disk is full.
+    space: Option<u64>,
+    /// How many calls would have changed something.
+    changes: u64,
+    /// Threads whose call was refused as the disk is full.
+    refused: std::collections::HashSet<pid_t>,
     /// Calls that the recorder cannot represent.
     pub violations: Vec<String>,
 }
@@ -75,6 +81,69 @@ impl Recorder {
             next_file: next_file.map_or(0, |id| id + 1),
             ..Self::default()
         }
+    }
+
+    /// Makes all calls fail that change something, after so many of them.
+    pub fn fill_disk_after(&mut self, space: Option<u64>) {
+        self.space = space;
+    }
+
+    /// How many calls there were that change something, or would.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    /// Whether a call that begins changes something below the root.
+    fn is_change(&self, call: &Call, process: &Process) -> io::Result<bool> {
+        let args = call.args;
+        let is_file = |arg: u64| match self.fd(arg) {
+            Some(Fd::Dir(path)) => is_on_disk(path),
+            Some(file @ Fd::File(_)) => {
+                let mut names = self.names.iter();
+                // One that was deleted is on the disk still.
+                names
+                    .find(|(_, other)| *other == file)
+                    .is_none_or(|(path, _)| is_on_disk(path))
+            }
+            _ => false,
+        };
+        let is_below = |dir: u64, path: u64| -> io::Result<bool> {
+            let path = self.path_arg(process, dir, path)?;
+            Ok(path.is_some_and(|path| is_on_disk(&path)))
+        };
+        let cwd = libc::AT_FDCWD as u64;
+        Ok(match call.number {
+            libc::SYS_write
+            | libc::SYS_writev
+            | libc::SYS_pwrite64
+            | libc::SYS_pwritev
+            | libc::SYS_ftruncate
+            | libc::SYS_fsync
+            | libc::SYS_fdatasync => is_file(args[0]),
+            libc::SYS_openat if args[2] as c_int & (libc::O_CREAT | libc::O_TRUNC) != 0 => {
+                let path = self.path_arg(process, args[0], args[1])?;
+                let is_truncated = args[2] as c_int & libc::O_TRUNC != 0;
+                path.is_some_and(|path| {
+                    is_on_disk(&path) && (is_truncated || !self.names.contains_key(&path))
+                })
+            }
+            libc::SYS_mkdirat | libc::SYS_unlinkat | libc::SYS_renameat | libc::SYS_renameat2 => {
+                is_below(args[0], args[1])?
+            }
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_mkdir | libc::SYS_unlink | libc::SYS_rmdir | libc::SYS_rename => {
+                is_below(cwd, args[0])?
+            }
+            _ => {
+                let _ = cwd;
+                false
+            }
+        })
+    }
+
+    /// Gives new files this id or a higher one.
+    pub fn reserve_files(&mut self, next: FileId) {
+        self.next_file = self.next_file.max(next);
     }
 
     /// Runs `command` to its end.
@@ -144,12 +213,24 @@ impl Recorder {
                     args: entry.args,
                     sync: None,
                 };
+                if self.is_change(&call, &Process { pid })? {
+                    self.changes += 1;
+                    if self.space.is_some_and(|space| self.changes > space) {
+                        // No call has this number, so nothing is done.
+                        set_register(tid, Register::Call, -1)?;
+                        self.refused.insert(tid);
+                        return Ok(());
+                    }
+                }
                 self.enter(&mut call);
                 self.calls.insert(tid, call);
             }
             libc::PTRACE_SYSCALL_INFO_EXIT => {
                 // SAFETY: as above.
                 let exit = unsafe { info.u.exit };
+                if self.refused.remove(&tid) {
+                    return set_register(tid, Register::Result, -i64::from(libc::ENOSPC));
+                }
                 if let Some(call) = self.calls.remove(&tid)
                     && exit.is_error == 0
                 {
@@ -554,6 +635,37 @@ fn ptrace(request: libc::c_uint, pid: pid_t, address: usize, data: usize) -> io:
     } else {
         Ok(result)
     }
+}
+
+/// Whether a path below the root is on the disk that can be full. The bucket is not.
+fn is_on_disk(path: &str) -> bool {
+    path != MARKS && path.split('/').next() != Some("bucket")
+}
+
+enum Register {
+    /// The number of the call that begins
+    Call,
+    /// The result of the call that ends
+    Result,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn set_register(tid: pid_t, register: Register, value: i64) -> io::Result<()> {
+    // SAFETY: all zeros are valid, and the kernel fills in the struct.
+    let mut registers: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+    let address = &raw mut registers as usize;
+    ptrace(libc::PTRACE_GETREGS, tid, 0, address)?;
+    match register {
+        Register::Call => registers.orig_rax = value.cast_unsigned(),
+        Register::Result => registers.rax = value.cast_unsigned(),
+    }
+    ptrace(libc::PTRACE_SETREGS, tid, 0, &raw const registers as usize)?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn set_register(_: pid_t, _: Register, _: i64) -> io::Result<()> {
+    Err(io::Error::other("a full disk is only simulated on x86-64"))
 }
 
 fn resume(tid: pid_t, signal: c_int) -> io::Result<()> {

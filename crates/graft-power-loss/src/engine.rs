@@ -3,7 +3,8 @@
 //!
 //! The database must always have what is left after some number of commits, all of each,
 //! and at least those that were synced. Some images are used again, and lose power again
-//! while they recover or go on.
+//! while they recover or go on. In others the process is killed, another one goes on, and
+//! then the power is cut.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,9 +22,10 @@ use fjall::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    disk::{Disk, Random, Rules, Survival},
+    disk::{Disk, Image, Random, Rules, Survival},
     explore::{Cut, Settings},
-    record::{myself, record_command},
+    full,
+    record::{myself, record_after_kill, record_command, unsynced_names},
     script,
     trace::{Event, Trace},
     tracer::MARKS,
@@ -48,7 +50,9 @@ const COMMITS_AFTER_RECOVERY: u64 = 30;
 /// How often an image can lose power again.
 const DEPTH: usize = 3;
 /// About how many images of a trace do.
-const AGAIN: u64 = 2;
+const AGAIN: u64 = 1;
+/// How often the process of a trace is killed.
+const KILLS: usize = 2;
 
 /// What the workload says about itself. Commits count from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +61,8 @@ pub enum Mark {
     Opened(u64),
     Begun(u64),
     Durable(u64),
-    /// A sync of the journal has failed, and what was not synced will not be.
+    /// A sync of the journal has failed. What was not synced will not be, and nor will what
+    /// is written to the same blocks.
     SyncFailed,
 }
 
@@ -336,9 +341,10 @@ pub fn work(root: &Path, seed: u64, run: u64, commits: u64) -> Result {
         match random.below(12) {
             0 if has_workers => work.commit_during_flush(&mut random)?,
             0 => {
-                // What was committed since the last sync is only in memory. The database is
-                // closed and opened again, by one who was told or by one who was not.
-                work.commit(false)?;
+                // What was committed since the last sync is only in memory, or only the note
+                // that it was synced. The database is closed and opened again, by one who
+                // was told of the failure or by one who was not.
+                work.commit(random.below(2) == 0)?;
                 work.break_journal(root)?;
                 if random.below(2) == 0 && work.db.persist(PersistMode::SyncAll).is_ok() {
                     return Err("a sync that must fail succeeded".into());
@@ -356,45 +362,86 @@ pub fn work(root: &Path, seed: u64, run: u64, commits: u64) -> Result {
     Ok(())
 }
 
+/// Compares a database with what it may and must have. How many commits it has.
+fn compare(keyspaces: &[Keyspace], known: &Known) -> Result<u64> {
+    let commit = last_commit(keyspaces)?;
+    if commit < known.durable {
+        return Err(format!("it has {commit} commits, and {} were synced", known.durable).into());
+    }
+    if commit > known.runs.len() as u64 {
+        return Err(format!("it has {commit} commits of {}", known.runs.len()).into());
+    }
+    let expected = contents_after(known, commit);
+    for (keyspace, expected) in keyspaces.iter().zip(expected) {
+        let mut found = BTreeMap::new();
+        for item in keyspace.iter() {
+            let (key, value) = item.into_inner()?;
+            found.insert(key.to_vec(), value.to_vec());
+        }
+        let keys: BTreeSet<_> = found.keys().chain(expected.keys()).collect();
+        let wrong: Vec<_> = keys
+            .into_iter()
+            .filter(|&key| found.get(key) != expected.get(key))
+            .collect();
+        if !wrong.is_empty() {
+            let name = keyspace.name();
+            return Err(format!(
+                "it is not as after {commit} commits: in {name}, {wrong:?} differ"
+            )
+            .into());
+        }
+    }
+    Ok(commit)
+}
+
 /// Checks an image, and prints how many commits it has.
 pub fn check(root: &Path, seed: u64, known: &Path) -> Result {
     let mut known: Known = serde_json::from_slice(&fs::read(known)?)?;
     for _ in 0..2 {
-        let (_db, keyspaces) = open(root, seed)?;
-        let commit = last_commit(&keyspaces)?;
-        if commit < known.durable {
-            return Err(
-                format!("it has {commit} commits, and {} were synced", known.durable).into(),
-            );
+        let (db, keyspaces) = open(root, seed)?;
+        if db.is_read_only() {
+            return Err("it can only be read".into());
         }
-        if commit > known.runs.len() as u64 {
-            return Err(format!("it has {commit} commits of {}", known.runs.len()).into());
-        }
-        let expected = contents_after(&known, commit);
-        for (keyspace, expected) in keyspaces.iter().zip(expected) {
-            let mut found = BTreeMap::new();
-            for item in keyspace.iter() {
-                let (key, value) = item.into_inner()?;
-                found.insert(key.to_vec(), value.to_vec());
-            }
-            let keys: BTreeSet<_> = found.keys().chain(expected.keys()).collect();
-            let wrong: Vec<_> = keys
-                .into_iter()
-                .filter(|&key| found.get(key) != expected.get(key))
-                .collect();
-            if !wrong.is_empty() {
-                let name = keyspace.name();
-                return Err(format!(
-                    "it is not as after {commit} commits: in {name}, {wrong:?} differ"
-                )
-                .into());
-            }
-        }
+        let commit = compare(&keyspaces, &known)?;
         // The second time it must have the same.
         known.runs.truncate(commit as usize);
         known.durable = commit;
     }
     println!("{}", known.durable);
+    Ok(())
+}
+
+/// Opens and reads a database while there may be no space.
+pub fn look(root: &Path, seed: u64, known: &Path) -> Result {
+    let known: Known = serde_json::from_slice(&fs::read(known)?)?;
+    let (db, keyspaces) = open(root, seed)?;
+    compare(&keyspaces, &known)?;
+    if !db.is_read_only() {
+        println!("{}", full::WRITABLE);
+        return Ok(());
+    }
+    let mut batch = db.batch();
+    batch.insert(&keyspaces[0], "a", "b");
+    let refused = [
+        batch.commit(),
+        keyspaces[0].insert("a", "b"),
+        keyspaces[0].remove("a"),
+        keyspaces[0].clear(),
+        keyspaces[0].rotate_memtable().map(|_| ()),
+        keyspaces[0].start_ingestion().map(|_| ()),
+        db.persist(PersistMode::Buffer),
+        db.persist(PersistMode::SyncAll),
+        db.keyspace("new", KeyspaceCreateOptions::default)
+            .map(|_| ()),
+        db.delete_keyspace(keyspaces[0].clone()),
+    ];
+    for (index, result) in refused.into_iter().enumerate() {
+        if !matches!(result, Err(fjall::Error::OpenedReadOnly)) {
+            return Err(format!("write {index} ended with {result:?}").into());
+        }
+    }
+    compare(&keyspaces, &known)?;
+    println!("{}", full::READ_ONLY);
     Ok(())
 }
 
@@ -409,6 +456,10 @@ pub struct Report {
     pub with_journals: usize,
     /// Images that lost a commit
     pub with_loss: usize,
+    /// How often a database was opened without enough space, and how often it could then
+    /// only be read
+    pub without_space: usize,
+    pub read_only: usize,
     pub failures: Vec<String>,
 }
 
@@ -421,6 +472,8 @@ impl Report {
         self.journals_deleted += other.journals_deleted;
         self.with_journals += other.with_journals;
         self.with_loss += other.with_loss;
+        self.without_space += other.without_space;
+        self.read_only += other.read_only;
         self.failures.extend(other.failures);
     }
 }
@@ -484,6 +537,7 @@ pub fn explore_seed(settings: &Path, seed: u64) -> Result<Report> {
         settings,
         seed,
         random: Random::new(seed),
+        images_to_fill: 3,
         report: Report::default(),
     };
     explorer.explore(&root, &Known::default(), 0)?;
@@ -494,6 +548,8 @@ struct Explorer<'a> {
     settings: &'a Settings,
     seed: u64,
     random: Random,
+    /// How many images are still to be opened without enough space
+    images_to_fill: usize,
     report: Report,
 }
 
@@ -514,20 +570,75 @@ impl Explorer<'_> {
             ..script::Plan::default()
         };
         let trace = record_command(root, &plan, &mut command)?;
-        self.report.traces += 1;
+        self.cut_all(&trace, 0, before.clone(), run, depth)?;
+        let kills = if depth == 0 { KILLS } else { 1 };
+        for _ in 0..kills {
+            self.kill(&trace, before.clone(), run, depth)?;
+        }
+        Ok(())
+    }
 
-        let points = self.choose_points(&trace, depth);
+    /// Kills the process of a trace, lets another one go on with what is in memory and on
+    /// the disk, and then cuts the power.
+    fn kill(&mut self, trace: &Trace, mut known: Known, run: u64, depth: usize) -> Result {
+        let names = unsynced_names(trace);
+        let point = if self.random.below(4) > 0 && !names.is_empty() {
+            names[self.random.below(names.len() as u64) as usize]
+        } else {
+            self.random.below(trace.events.len() as u64) as usize
+        };
+        for event in &trace.events[..point] {
+            if let Event::Mark(script::Mark::Engine(mark)) = event {
+                known.note(*mark, run);
+            }
+        }
+        let dir = tempfile::tempdir_in(&self.settings.work)?;
+        let run = self.random.next() >> 40;
+        let mut command = myself()?;
+        command.arg("engine-work").arg(dir.path().join("root"));
+        command.args([self.seed, run, 25].map(|number| number.to_string()));
+        let root = dir.path().join("root");
+        match record_after_kill(trace, point, &root, &mut command) {
+            Ok(trace) => self.cut_all(&trace, point + 1, known, run, depth),
+            Err(err) => {
+                let kept = self
+                    .settings
+                    .out
+                    .join(format!("{NAME}-{}-kill-{point}", self.seed));
+                trace.save(&kept)?;
+                self.report.failures.push(format!(
+                    "after a kill at {point} of {}: {err}",
+                    kept.display()
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// Cuts the power at points of a trace from `from` on. `known` is as of then, and `run`
+    /// is the one that made what follows.
+    fn cut_all(
+        &mut self,
+        trace: &Trace,
+        from: usize,
+        mut known: Known,
+        run: u64,
+        depth: usize,
+    ) -> Result {
+        self.report.traces += 1;
+        let points = self.choose_points(trace, from, depth);
         self.report.points += points.len();
         let metadata =
             self.settings.metadata[self.random.below(self.settings.metadata.len() as u64) as usize];
-        let mut disk = Disk::new(&trace, metadata, self.settings.rules.clone());
-        let mut known = before.clone();
+        let mut disk = Disk::new(trace, metadata, self.settings.rules.clone());
         for point in 0..=trace.events.len() {
             if point > 0 {
-                disk.apply(&trace, point - 1);
-                if let Event::Mark(script::Mark::Engine(mark)) = &trace.events[point - 1] {
-                    known.note(*mark, run);
-                }
+                disk.apply(trace, point - 1);
+            }
+            if point > from
+                && let Event::Mark(script::Mark::Engine(mark)) = &trace.events[point - 1]
+            {
+                known.note(*mark, run);
             }
             if !points.contains(&point) {
                 continue;
@@ -542,12 +653,44 @@ impl Explorer<'_> {
                     phase: crate::check::Phase::Sync,
                 };
                 let total = points.len() as u64 * images;
-                let loses_again = depth < DEPTH && self.random.below(total) < AGAIN;
-                self.cut(&trace, &disk, cut, &known, loses_again.then_some(depth + 1))?;
+                let may = depth < DEPTH && from == 0;
+                let loses_again = may && self.random.below(total) < AGAIN;
+                self.cut(trace, &disk, cut, &known, loses_again.then_some(depth + 1))?;
             }
             if self.settings.stop && !self.report.failures.is_empty() {
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// Opens an image while there is less and less space.
+    fn fill_disk(&mut self, image: &Image, cut: Cut, known: &Known) -> Result {
+        if !full::IS_SUPPORTED {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir_in(&self.settings.work)?;
+        let path = dir.path().join("known.json");
+        fs::write(&path, serde_json::to_vec(known)?)?;
+        let seed = self.seed;
+        let limit = self.settings.points.unwrap_or(1000);
+        let command = |root: &Path| {
+            let mut command = myself()?;
+            command
+                .arg("engine-look")
+                .arg(root)
+                .arg(seed.to_string())
+                .arg(&path);
+            Ok(command)
+        };
+        let check = |dir: &Path| Ok(check_image(dir, seed, known)?.err().into_iter().collect());
+        let report = full::explore(image, &self.settings.work, limit, command, check)?;
+        self.report.without_space += report.runs;
+        self.report.read_only += report.read_only;
+        for failure in report.failures {
+            self.report
+                .failures
+                .push(format!("seed {seed}, image {cut}, {failure}"));
         }
         Ok(())
     }
@@ -575,6 +718,11 @@ impl Explorer<'_> {
         match check_image(dir.path(), self.seed, known)? {
             Ok(commits) => {
                 self.report.with_loss += usize::from(commits < known.runs.len() as u64);
+                // Creating a database takes space.
+                if self.images_to_fill > 0 && commits > 0 && self.random.below(100) == 0 {
+                    self.images_to_fill -= 1;
+                    self.fill_disk(&image, cut, known)?;
+                }
                 if let Some(depth) = again {
                     let mut known = known.clone();
                     known.runs.truncate(commits as usize);
@@ -606,22 +754,25 @@ impl Explorer<'_> {
 
     /// Spread over the trace, and more where a journal or a table comes or goes. If the
     /// database was recovered first, most of them are in that.
-    fn choose_points(&mut self, trace: &Trace, depth: usize) -> BTreeSet<usize> {
+    fn choose_points(&mut self, trace: &Trace, from: usize, depth: usize) -> BTreeSet<usize> {
         let len = trace.events.len();
         let limit = self.settings.points.unwrap_or(len);
+        // After a kill, a database is recovered first as well.
+        let is_recovered = depth > 0 || from > 0;
         let is_opened =
             |event: &Event| matches!(event, Event::Mark(script::Mark::Engine(Mark::Opened(_))));
-        let opened = trace.events.iter().position(is_opened).unwrap_or(0);
+        let events = &trace.events[from..];
+        let opened = from + events.iter().position(is_opened).unwrap_or(events.len());
         let mut points = BTreeSet::new();
         for _ in 0..limit {
-            let end = if depth > 0 && self.random.below(3) > 0 {
+            let end = if is_recovered && self.random.below(3) > 0 {
                 opened
             } else {
                 len
             };
-            points.insert(self.random.below(end as u64 + 1) as usize);
+            points.insert(from + self.random.below((end - from) as u64 + 1) as usize);
         }
-        for (index, event) in trace.events.iter().enumerate() {
+        for (index, event) in trace.events.iter().enumerate().skip(from) {
             let near = match event {
                 Event::Create { path, .. } if path.ends_with(".jnl") => {
                     self.report.journals_started += 1;

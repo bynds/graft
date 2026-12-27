@@ -1,0 +1,1238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 11:03:12 -0800
+Subject: [PATCH] Open without trusting what may only be in memory, and without
+ space
+
+
+diff --git a/src/db.rs b/src/db.rs
+index 8b19ce81b4e264549eefd7347478e2f216ef0f42..167e5ae42fe171816536f0792d7baa657f53faff 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -7,17 +7,20 @@ use crate::{
+     builder::Openable,
+     db_config::Config,
+     file::{
+-        fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER, VERSION_MARKER,
++        fsync_directory, BLOBS_FOLDER, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER,
++        VERSION_MARKER,
+     },
+     flush::manager::FlushManager,
+     journal::{
+         batch_reader::JournalBatchReader,
++        closed,
+         error::RecoveryMode,
+         kept::{self, DroppedTail},
+         manager::JournalManager,
+         reader::JournalReader,
+         recovery::{list_journals, JournalId},
+-        salvage, tail,
++        salvage,
++        tail::{self, CheckedJournal},
+         writer::PersistMode,
+         Journal,
+     },
+@@ -299,7 +302,7 @@ impl Database {
+     /// Returns the disk space usage of the journal.
+     #[doc(hidden)]
+     pub fn journal_disk_space(&self) -> crate::Result<u64> {
+-        Ok(self.supervisor.journal.get_writer()?.len()?
++        Ok(self.supervisor.journal.len()?
+             + self
+                 .supervisor
+                 .journal_manager
+@@ -430,12 +433,52 @@ impl Database {
+     #[doc(hidden)]
+     pub fn create_or_recover(config: Config) -> crate::Result<Self> {
+         if config.path.join(VERSION_MARKER).try_exists()? {
+-            Self::recover(config)
++            Self::recover_or_read(config)
+         } else {
+             Self::create_new(config)
+         }
+     }
+ 
++    /// Recovers a database. If there is not enough space for that, opens it so that it can
++    /// only be read, and nothing is written at all.
++    ///
++    /// Recovery can be interrupted anywhere and repeated, so what the first attempt did is
++    /// no concern of the second.
++    fn recover_or_read(mut config: Config) -> crate::Result<Self> {
++        let error = match Self::recover(config.clone()) {
++            Err(e) if e.is_out_of_space() => e,
++            result => return result,
++        };
++        log::error!(
++            "Opening {} so that it can only be read, as there is no space: {error:?}",
++            config.path.display(),
++        );
++        config.is_read_only = true;
++        Self::recover(config).map_err(|e| {
++            log::error!("It cannot be read either: {e:?}");
++            error
++        })
++    }
++
++    /// Whether the database can only be read, as there was no space left when it was
++    /// opened.
++    ///
++    /// Every write and every sync fails with [`Error::OpenedReadOnly`](crate::Error) then,
++    /// until space was freed and the database is opened again. It has what can be read of
++    /// its files. If an earlier write to those has failed, some of that may only be in the
++    /// memory of the system, and be gone after a power loss.
++    #[must_use]
++    pub fn is_read_only(&self) -> bool {
++        self.config.is_read_only
++    }
++
++    fn check_writable(&self) -> crate::Result<()> {
++        if self.config.is_read_only {
++            return Err(crate::Error::OpenedReadOnly);
++        }
++        Ok(())
++    }
++
+     /// Destroys the keyspace, removing all data associated with it.
+     ///
+     /// The keyspace folder will not be deleted until all references to it are dropped,
+@@ -446,6 +489,7 @@ impl Database {
+     /// Will return `Err` if an IO error occurs.
+     #[expect(clippy::needless_pass_by_value)]
+     pub fn delete_keyspace(&self, handle: Keyspace) -> crate::Result<()> {
++        self.check_writable()?;
+         self.meta_keyspace.remove_keyspace(&handle.name)?;
+ 
+         handle
+@@ -498,6 +542,7 @@ impl Database {
+             log::trace!("Opening existing keyspace {name:?}");
+             keyspace.clone()
+         } else {
++            self.check_writable()?;
+             let keyspace_id = self.allocate_keyspace_id()?;
+ 
+             let name: KeyspaceKey = name.into();
+@@ -601,6 +646,34 @@ impl Database {
+         Ok(())
+     }
+ 
++    /// Syncs the folders whose entries recovery relies on.
++    ///
++    /// A process makes a new version of a keyspace visible first, under the name
++    /// `current`, and syncs that second. If it is killed in between, what can be read is
++    /// not what a power loss would leave. Recovery would delete the version before, and
++    /// the journals that have the same as the tables of the new one.
++    ///
++    /// Everything else has a name on the disk before something refers to it: a version is
++    /// synced and its folder too before `current` names it, and so are tables and blob
++    /// files before a version does. But older versions did not sync the folders of blob
++    /// files and keyspaces.
++    fn sync_names(path: &Path) -> crate::Result<()> {
++        let keyspaces = path.join(KEYSPACES_FOLDER);
++        for dirent in std::fs::read_dir(&keyspaces)? {
++            let folder = dirent?.path();
++            if folder.is_dir() {
++                let blobs = folder.join(BLOBS_FOLDER);
++                if blobs.try_exists()? {
++                    fsync_directory(&blobs)?;
++                }
++                fsync_directory(&folder)?;
++            }
++        }
++        fsync_directory(&keyspaces)?;
++        fsync_directory(path)?;
++        Ok(())
++    }
++
+     /// Whether the tables of a database have everything that is in some journals. If they
+     /// do, the journals were about to be deleted, or were deleted and came back.
+     fn has_all_of(config: &Config, journals: &[(JournalId, PathBuf)]) -> crate::Result<bool> {
+@@ -663,23 +736,38 @@ impl Database {
+ 
+         let lock_file = LockedFileGuard::try_acquire(&config.path.join(LOCK_FILE))?;
+ 
++        if !config.is_read_only {
++            Self::sync_names(&config.path)?;
++        }
++
+         // IMPORTANT: Everything below changes files, so a damaged journal has to be
+         // found before.
+         let mut dropped_tails = match config.journal_recovery_mode {
+-            RecoveryMode::Salvage => {
++            RecoveryMode::Salvage if !config.is_read_only => {
+                 salvage::salvage(&config.path, |journals| Self::has_all_of(&config, journals))?
+             }
+-            RecoveryMode::TolerateCorruptTail => {
++            _ => {
+                 salvage::check_finished(&config.path)?;
+                 vec![]
+             }
+         };
+-        let checked_journals = tail::check(&list_journals(&config.path)?)?;
++        let mut checked_journals = tail::check(&list_journals(&config.path)?)?;
+ 
+         // IMPORTANT: Before anything is replayed, let alone acknowledged. An earlier write
+         // may have failed without anyone left who knows.
+-        for journal in &checked_journals {
+-            journal.write_again()?;
++        if !config.is_read_only {
++            if let (Some(last), Some(note)) =
++                (checked_journals.last_mut(), closed::read(&config.path)?)
++            {
++                last.accept_note(&note);
++            }
++            closed::remove(&config.path)?;
++            for journal in &checked_journals {
++                dropped_tails.extend(journal.make_durable()?);
++            }
++        } else if checked_journals.is_empty() {
++            log::error!("There is no journal in {}", config.path.display());
++            return Err(crate::Error::Unrecoverable);
+         }
+ 
+         // Reload active journal
+@@ -690,20 +778,13 @@ impl Database {
+         )?;
+         log::debug!("journal recovery result: {journal_recovery:#?}");
+ 
+-        let active_journal = Arc::new(journal_recovery.active);
+-        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
+-
+         let sealed_journals = journal_recovery.sealed;
+ 
+-        // A process that was killed can have left journals, or their names, that
+-        // are not synced. What is written next relies on them.
+-        for (_, path) in &sealed_journals {
+-            std::fs::OpenOptions::new()
+-                .append(true)
+-                .open(path)?
+-                .sync_all()?;
+-        }
+-        fsync_directory(&config.path)?;
++        let active_journal = if config.is_read_only {
++            Arc::new(journal_recovery.active.read_only())
++        } else {
++            Arc::new(journal_recovery.active)
++        };
+ 
+         let journal_manager = JournalManager::new();
+ 
+@@ -715,6 +796,7 @@ impl Database {
+             seqno.clone(),
+             visible_seqno.clone(),
+         )
++        .read_only(config.is_read_only)
+         .use_cache(config.cache.clone())
+         .use_descriptor_table(config.descriptor_table.clone())
+         .expect_point_read_hits(true)
+@@ -863,27 +945,30 @@ impl Database {
+                             continue;
+                         };
+ 
+-                        keyspace.tree.clear().ok();
+-
++                        keyspace.replay_clear(batch.seqno)?;
+                         persisted_seqnos.remove(keyspace_id);
+                     }
+                 }
+ 
+-                // All journals were replayed. What was read of them is synced, by whoever
+-                // wrote it or above.
+-                for journal in &checked_journals {
+-                    dropped_tails.extend(journal.keep_dropped()?);
+-                    journal.truncate()?;
++                if db.config.is_read_only {
++                    let dropped = checked_journals.iter().filter_map(CheckedJournal::dropped);
++                    dropped_tails.extend(dropped);
+                 }
+ 
+-                if let Some(active) = checked_journals.last() {
++                let writable = checked_journals.as_slice();
++                let writable = if db.config.is_read_only {
++                    &[]
++                } else {
++                    writable
++                };
++                if let Some(active) = writable.last() {
+                     db.supervisor.journal.get_writer()?.resume(
+                         active.secret,
+                         active.seqnos,
+                         active.ends_with_marker,
+                     )?;
+                 }
+-                if let Some(oldest) = checked_journals.first() {
++                if let Some(oldest) = writable.first() {
+                     kept::remove_before(&oldest.path)
+                         .inspect_err(|e| {
+                             log::warn!("Failed to remove what was kept of old journals: {e:?}");
+@@ -945,6 +1030,10 @@ impl Database {
+             .expect("lock is poisoned")
+             .values()
+         {
++            if db.config.is_read_only {
++                break;
++            }
++
+             if keyspace.tree.sealed_memtable_count() > 0 {
+                 log::debug!(
+                     "Queuing keyspace {:?} to get flushed because sealed memtables > 0",
+@@ -973,8 +1062,13 @@ impl Database {
+             }
+         }
+ 
++        let worker_threads = if db.config.is_read_only {
++            0
++        } else {
++            db.config.worker_threads
++        };
+         db.worker_pool.start(
+-            db.config.worker_threads,
++            worker_threads,
+             &db.supervisor,
+             &db.stats,
+             &PoisonDart::new(db.is_poisoned.clone()),
+diff --git a/src/db_config.rs b/src/db_config.rs
+index 4fb958e699ecb8d2174c3f11733e31a04d5ef3d9..7803acbf8d3a93e3f4c372bf278948e1cc57e6d3 100644
+--- a/src/db_config.rs
++++ b/src/db_config.rs
+@@ -31,6 +31,9 @@ pub struct Config {
+     /// Max size of all journals in bytes
+     pub(crate) max_journaling_size_in_bytes: u64, // TODO: should be configurable during runtime: AtomicU64
+ 
++    /// Whether recovery changes no file, and nothing can be written afterwards
++    pub(crate) is_read_only: bool,
++
+     /// A journal that is longer is sealed by the next flush
+     pub(crate) journal_rotation_size: u64,
+ 
+@@ -93,6 +96,7 @@ impl Config {
+             descriptor_table: Some(Arc::new(DescriptorTable::new(get_open_file_limit()))),
+             max_write_buffer_size_in_bytes: None,
+             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
++            is_read_only: false,
+             journal_rotation_size: 64_000_000,
+             worker_threads,
+             inline_maintenance,
+diff --git a/src/error.rs b/src/error.rs
+index b99a2c45e4536954dbbee0f93cd90321eb61bae9..096211e36efed4ce1c97d218c828f1cf28420333 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -46,6 +46,12 @@ pub enum Error {
+     /// Database is locked.
+     Locked,
+ 
++    /// There was no space left when the database was opened, so it can only be read
++    ///
++    /// Free some space, and open it again. See
++    /// [`Database::is_read_only`](crate::Database::is_read_only).
++    OpenedReadOnly,
++
+     /// Database is unrecoverable, see logs for details
+     Unrecoverable,
+ }
+@@ -56,6 +62,19 @@ impl std::fmt::Display for Error {
+     }
+ }
+ 
++impl Error {
++    /// Whether something could not be written as the disk or a quota is full.
++    pub(crate) fn is_out_of_space(&self) -> bool {
++        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
++        match self {
++            Self::Io(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
++                matches!(e.kind(), StorageFull | QuotaExceeded)
++            }
++            _ => false,
++        }
++    }
++}
++
+ impl From<std::io::Error> for Error {
+     fn from(inner: std::io::Error) -> Self {
+         Self::Io(inner)
+diff --git a/src/file.rs b/src/file.rs
+index 2fdab1c90765bf3e0b2508c309e34379e10619db..f0b7953e57fe9cef87f4efa19b5da726e6f4ec92 100644
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -8,6 +8,9 @@ pub const MAGIC_BYTES: &[u8] = &[b'F', b'J', b'L', 3];
+ 
+ pub const KEYSPACES_FOLDER: &str = "keyspaces";
+ 
++/// The folder of the blob files of a keyspace
++pub const BLOBS_FOLDER: &str = "blobs";
++
+ pub const LOCK_FILE: &str = "lock";
+ pub const VERSION_MARKER: &str = "version";
+ 
+diff --git a/src/ingestion.rs b/src/ingestion.rs
+index d76e9fc86841a671e6c3a8a50c4772c12e163366..3fb3069ffe79880f976ad9edf9de739123ece9ed 100644
+--- a/src/ingestion.rs
++++ b/src/ingestion.rs
+@@ -12,6 +12,9 @@ pub struct Ingestion<'a> {
+ 
+ impl<'a> Ingestion<'a> {
+     pub fn new(keyspace: &'a Keyspace) -> crate::Result<Self> {
++        if keyspace.supervisor.db_config.is_read_only {
++            return Err(crate::Error::OpenedReadOnly);
++        }
+         let inner = keyspace.tree.ingestion()?;
+         Ok(Self { keyspace, inner })
+     }
+diff --git a/src/journal/batch_reader.rs b/src/journal/batch_reader.rs
+index 16e23a72d000e06bc7ffac51db8b9e41abb37eef..91b6b8c8e03633973f73c7320a54b2ab2a4ab467 100644
+--- a/src/journal/batch_reader.rs
++++ b/src/journal/batch_reader.rs
+@@ -3,12 +3,12 @@
+ // (found in the LICENSE-* files in the repository)
+ 
+ use super::{
+-    marker::{self, Secret, SeqnoHash, MARKER_LEN},
++    marker::{self, Secret, SeqnoHash},
+     reader::JournalReader,
+ };
+ use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
+ use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
+-use std::{hash::Hasher, io::Seek};
++use std::hash::Hasher;
+ 
+ #[derive(Debug)]
+ pub struct ReadBatchItem {
+@@ -50,8 +50,6 @@ pub struct JournalBatchReader {
+     /// What the marker at the very start says, which every journal has that was
+     /// created by a version with markers.
+     first_seqnos: Option<SeqnoHash>,
+-    /// Where this began to read
+-    begin: u64,
+     seqnos: SeqnoHash,
+ 
+     is_done: bool,
+@@ -73,7 +71,6 @@ impl JournalBatchReader {
+             secret: None,
+             marked_to: None,
+             first_seqnos: None,
+-            begin: 0,
+             seqnos: SeqnoHash::default(),
+             is_done: false,
+             invalid_to: None,
+@@ -81,23 +78,6 @@ impl JournalBatchReader {
+         }
+     }
+ 
+-    /// Reads only from a marker on.
+-    pub fn from_marker(mut reader: JournalReader, position: u64) -> crate::Result<Self> {
+-        reader.reader.seek(std::io::SeekFrom::Start(position))?;
+-        reader.last_valid_pos = position;
+-        let mut reader = Self::new(reader);
+-        reader.begin = position;
+-        reader.last_valid_pos = position;
+-        Ok(reader)
+-    }
+-
+-    /// The start of the last marker, which was written once everything before it was
+-    /// synced. 0 if there is none.
+-    pub fn synced_to(&self) -> u64 {
+-        self.marked_to
+-            .map_or(self.begin, |(end, _)| end - MARKER_LEN as u64)
+-    }
+-
+     /// The end of the last valid batch.
+     pub fn valid_to(&self) -> u64 {
+         self.last_valid_pos
+@@ -246,8 +226,6 @@ impl Iterator for JournalBatchReader {
+                         self.items.clear();
+                         if start == 0 {
+                             self.first_seqnos = Some(seqnos);
+-                        }
+-                        if start == self.begin {
+                             self.seqnos = seqnos;
+                         }
+                         if seqnos != self.seqnos {
+diff --git a/src/journal/closed.rs b/src/journal/closed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..53ad96003c6634b662568a96bd8a0d32fd3ca595
+--- /dev/null
++++ b/src/journal/closed.rs
+@@ -0,0 +1,43 @@
++// Copyright (c) 2024-present, fjall-rs
++// This source code is licensed under both the Apache 2.0 and MIT License
++// (found in the LICENSE-* files in the repository)
++
++//! A note that the database was closed, and that the last sync of its journal succeeded.
++//!
++//! It is written after that sync, and has the bytes of the marker with which the journal
++//! ends. So whoever can read it knows that this journal is on the disk, up to and with that
++//! marker. It is not synced itself, as nothing is lost without it.
++//!
++//! It is deleted before the journal is written to again. A power loss can bring it back,
++//! but then the journal does not end with that marker, or has lost everything after it and
++//! the note is true again. No other journal has a marker with the same secret.
++
++use super::marker::{self, Marker};
++use std::path::Path;
++
++const FILE: &str = "closed";
++
++pub fn write(folder: &Path, last: Marker) -> crate::Result<()> {
++    std::fs::write(folder.join(FILE), marker::encode(last)?)?;
++    Ok(())
++}
++
++/// Reads the note, if there is one.
++pub fn read(folder: &Path) -> std::io::Result<Option<Vec<u8>>> {
++    match std::fs::read(folder.join(FILE)) {
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
++        note => note.map(Some),
++    }
++}
++
++pub fn remove(folder: &Path) -> std::io::Result<()> {
++    match std::fs::remove_file(folder.join(FILE)) {
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++        removed => removed,
++    }
++}
++
++/// Whether a note is of the journal that ends with this marker.
++pub fn is_note_of(note: &[u8], last: Marker) -> bool {
++    marker::encode(last).is_ok_and(|marker| marker == note)
++}
+diff --git a/src/journal/damage_test.rs b/src/journal/damage_test.rs
+index d3d197b64a350d661e19df00cd313407e32455b0..6000c34aa0bad042e3e03ffe8ddf73e41fff3cc8 100644
+--- a/src/journal/damage_test.rs
++++ b/src/journal/damage_test.rs
+@@ -6,6 +6,7 @@
+ 
+ use super::{
+     batch_reader::JournalBatchReader,
++    closed,
+     kept::{DroppedTail, DroppedTailKind},
+     marker::{self, Marker, Secret, SeqnoHash, MARKER_LEN},
+     reader::JournalReader,
+@@ -1932,10 +1933,9 @@ fn impossible_seqno() -> crate::Result<()> {
+     Ok(())
+ }
+ 
+-/// What an open writes again: from the last marker on, and nothing of a journal whose
+-/// successor tells that it was synced.
++/// What an open copies: a journal of which nothing proves that its last sync succeeded.
+ #[test]
+-fn what_is_written_again() -> crate::Result<()> {
++fn what_is_copied() -> crate::Result<()> {
+     let folder = tempdir()?;
+     let path = |id| folder.path().join(format!("{id}.jnl"));
+     {
+@@ -1944,43 +1944,117 @@ fn what_is_written_again() -> crate::Result<()> {
+         db.supervisor.journal.get_writer()?.rotate()?;
+         fill(&keyspace, 5..6)?;
+     }
+-    let written = |journals: &[_]| -> crate::Result<Vec<_>> {
+-        let checked = tail::check(journals)?;
+-        tail::WRITTEN_AGAIN.take();
++    let note = closed::read(folder.path())?.expect("it was closed");
++    let last = used(&path(1))?;
++    assert_eq!(note, last[last.len() - MARKER_LEN..]);
++
++    let copied = |journals: &[_], note: &[u8]| -> crate::Result<Vec<_>> {
++        let mut checked = tail::check(journals)?;
++        checked.last_mut().expect("a journal").accept_note(note);
++        tail::COPIED.take();
+         for journal in &checked {
+-            let before = fs::read(&journal.path)?;
+-            journal.write_again()?;
+-            assert!(before == fs::read(&journal.path)?);
++            let before = used(&journal.path)?;
++            journal.make_durable()?;
++            assert!(before == used(&journal.path)?);
++            assert_eq!(before.len() as u64, journal.path.metadata()?.len());
+         }
+-        Ok(tail::WRITTEN_AGAIN.take())
++        Ok(tail::COPIED.take())
+     };
+-    let marker = MARKER_LEN as u64;
+-    let end = |id| -> std::io::Result<u64> { Ok(used(&path(id))?.len() as u64) };
+-    assert_eq!(
+-        vec![(path(1), end(1)? - marker..end(1)?)],
+-        written(&[(0, path(0)), (1, path(1))])?
+-    );
++    let both = [(0, path(0)), (1, path(1))];
++    assert!(copied(&both, &note)?.is_empty());
++    let other = marker::encode(Marker {
++        position: last.len() as u64 - MARKER_LEN as u64,
++        secret: Secret::random(),
++        seqnos: SeqnoHash::default(),
++    })?;
++    for other in [&note[1..], &other, b""] {
++        assert_eq!(vec![path(1)], copied(&both, other)?);
++    }
+     // The last one, as far as anyone knows
+-    assert_eq!(
+-        vec![(path(0), end(0)? - marker..end(0)?)],
+-        written(&[(0, path(0))])?
+-    );
+-    // Without markers nothing is known.
+-    let bytes = used(&path(0))?;
+-    fs::write(path(0), &bytes[..bytes.len() - MARKER_LEN])?;
++    assert_eq!(vec![path(0)], copied(&both[..1], &note)?);
++
++    // More was written, or the last marker was not.
++    let mut more = last.clone();
++    more.push(1);
++    let less = last[..last.len() - MARKER_LEN].to_vec();
++    for bytes in [more, less] {
++        fs::write(path(1), bytes)?;
++        let mut checked = tail::check(&both)?;
++        let journal = checked.last_mut().expect("a journal");
++        journal.accept_note(&note);
++        tail::COPIED.take();
++        journal.make_durable()?;
++        assert_eq!(vec![path(1)], tail::COPIED.take());
++    }
++
++    // The release has sealed the first one, and created the second.
++    let sealed = used(&path(0))?;
++    fs::write(path(0), &sealed[..sealed.len() - MARKER_LEN])?;
+     fs::write(path(1), [0; 1_000])?;
+-    assert_eq!(
+-        vec![(path(0), 0..end(0)?)],
+-        written(&[(0, path(0)), (1, path(1))])?
+-    );
++    assert_eq!(vec![path(0), path(1)], copied(&both, b"")?);
+ 
+-    // The disk has something else than what was checked.
+-    let checked = tail::check(&[(0, path(0))])?.remove(0);
++    // The disk has something else than what was checked. The journal stays as it is.
++    let checked = tail::check(&both[..1])?.remove(0);
+     let mut bytes = used(&path(0))?;
+     let len = bytes.len();
+     bytes[len - 500..].fill(0);
+-    fs::write(path(0), bytes)?;
+-    assert!(matches!(checked.write_again(), Err(Error::Io(_))));
++    fs::write(path(0), &bytes)?;
++    assert!(matches!(checked.make_durable(), Err(Error::Io(_))));
++    assert_eq!(bytes, fs::read(path(0))?);
++    assert!(!folder.path().join("0.unfinished").exists());
++    Ok(())
++}
++
++/// The note goes before anything is written, and a clear or an ingestion changes nothing
++/// about that.
++#[test]
++fn note_of_a_closed_database() -> crate::Result<()> {
++    let folder = tempdir()?;
++    for keys in 0..4 {
++        tail::COPIED.take();
++        let (_db, keyspace) = open(folder.path())?;
++        assert!(tail::COPIED.take().is_empty(), "it was closed");
++        assert!(closed::read(folder.path())?.is_none());
++        assert_eq!(usize::from(keys), keyspace.iter().count());
++        fill(&keyspace, keys..keys + 1)?;
++    }
++    // One that comes back with a power loss is of an earlier end of the journal.
++    let note = closed::read(folder.path())?.expect("it was closed");
++    fill(&open(folder.path())?.1, 4..5)?;
++    fs::write(folder.path().join("closed"), note)?;
++    assert_eq!(5, open(folder.path())?.1.iter().count());
++    assert_eq!(1, tail::COPIED.take().len());
++    Ok(())
++}
++
++/// Replaying a clear removes tables, but not those that are newer than it.
++#[test]
++fn ingestion_after_a_clear() -> crate::Result<()> {
++    for is_sealed in [false, true] {
++        let folder = tempdir()?;
++        {
++            let (db, keyspace) = open(folder.path())?;
++            fill(&keyspace, 0..3)?;
++            keyspace.clear()?;
++            let mut ingestion = keyspace.start_ingestion()?;
++            ingestion.write([10], "x")?;
++            ingestion.finish()?;
++            fill(&keyspace, 11..12)?;
++            if is_sealed {
++                db.supervisor.journal.get_writer()?.rotate()?;
++            }
++        }
++        for _ in 0..2 {
++            assert_eq!(vec![10, 11], keys_of(&open(folder.path())?.0)?);
++        }
++        // Not done yet when the process ended
++        {
++            let (db, keyspace) = open(folder.path())?;
++            let mut writer = db.supervisor.journal.get_writer()?;
++            writer.write_clear(keyspace.id, db.supervisor.seqno.next())?;
++        }
++        assert!(keys_of(&open(folder.path())?.0)?.is_empty());
++    }
+     Ok(())
+ }
+ 
+@@ -2220,38 +2294,45 @@ mod failing_disk {
+     }
+ 
+     /// A sync fails, with or without someone to tell, and the database is opened again
+-    /// while the system still has in memory what it could not write. Everything that may
+-    /// not be on the disk is written again before anything builds on it.
++    /// while the system still has in memory what it could not write. The journal gets new
++    /// blocks before anything builds on it.
+     #[test]
+     fn open_after_a_failed_sync() -> crate::Result<()> {
++        use std::os::unix::fs::MetadataExt;
++
+         for is_told in [true, false] {
+             let folder = tempdir()?;
+             let path = folder.path().join("0.jnl");
+             let (db, keyspace) = open(folder.path())?;
+             fill(&keyspace, 0..3)?;
+             db.persist(PersistMode::SyncAll)?;
+-            let synced = db.supervisor.journal.get_writer()?.pos()?;
+             fill(&keyspace, 3..6)?;
+             let end = db.supervisor.journal.get_writer()?.pos()?;
+ 
+-            Breaker::new(&path)?.set_broken(true);
++            let breaker = Breaker::new(&path)?;
++            breaker.set_broken(true);
+             if is_told {
+                 assert!(db.persist(PersistMode::SyncAll).is_err());
+             }
+             drop((db, keyspace));
++            drop(breaker);
+             assert_eq!(end, used(&path)?.len() as u64, "it is not marked as synced");
++            assert!(closed::read(folder.path())?.is_none());
+ 
+-            tail::WRITTEN_AGAIN.take();
++            let before = path.metadata()?.ino();
++            // Its number would be given to the new file otherwise.
++            let old = fs::File::open(&path)?;
+             let (db, keyspace) = open(folder.path())?;
+-            let expected = synced - MARKER_LEN as u64..end;
+-            let [(journal, range)] = &tail::WRITTEN_AGAIN.take()[..] else {
+-                panic!("one journal is written again");
+-            };
+-            assert_eq!(path.canonicalize()?, journal.canonicalize()?);
+-            assert_eq!(expected, *range);
++            assert_ne!(before, path.metadata()?.ino());
++            drop(old);
+             assert_eq!(6, keyspace.iter().count());
+             fill(&keyspace, 6..7)?;
+             db.persist(PersistMode::SyncAll)?;
++            drop((db, keyspace));
++
++            let before = path.metadata()?.ino();
++            assert_eq!(7, open(folder.path())?.1.iter().count());
++            assert_eq!(before, path.metadata()?.ino(), "it was closed");
+         }
+         Ok(())
+     }
+diff --git a/src/journal/kept.rs b/src/journal/kept.rs
+index ffaa4ca247ce5e59fc7634b6b5c82b2adfeeedb8..ecf8398f00c580842fbb609d1744f6bc9a71d369 100644
+--- a/src/journal/kept.rs
++++ b/src/journal/kept.rs
+@@ -22,7 +22,7 @@ const MAX_KEPT_BYTES: u64 = 16 * 1_024 * 1_024;
+ const MAX_KEPT_BYTES: u64 = 256 * 1_024;
+ 
+ /// The extension of a file that is still being written.
+-const UNFINISHED: &str = "unfinished";
++pub const UNFINISHED: &str = "unfinished";
+ 
+ /// Why the end of a journal was dropped when a database was opened.
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -119,6 +119,21 @@ pub fn salvaged_path(journal: &Path, position: u64) -> std::io::Result<PathBuf>
+     Ok(path)
+ }
+ 
++/// Writes up to `len` bytes of one file to another.
++///
++/// In a loop, as `std::io::copy` lets the system copy, and that may share the blocks of the
++/// first file, which may be damaged, or not have what can be read.
++pub fn copy(mut from: &File, to: &mut File, len: u64) -> std::io::Result<()> {
++    let mut rest = Read::by_ref(&mut from).take(len);
++    let mut buf = vec![0; 64 * 1_024];
++    loop {
++        match rest.read(&mut buf)? {
++            0 => return Ok(()),
++            len => to.write_all(&buf[..len])?,
++        }
++    }
++}
++
+ /// Copies `len` bytes of a journal from `position` on, and syncs the copy. Of what is
+ /// not salvaged, that may be less, and replaces what was kept of the journal before.
+ pub fn keep(
+@@ -143,22 +158,13 @@ pub fn keep(
+     source.seek(SeekFrom::Start(position))?;
+ 
+     let unfinished = journal.with_extension(UNFINISHED);
+-    let copy = || -> std::io::Result<()> {
++    let write = || -> std::io::Result<()> {
+         let mut file = File::create(&unfinished)?;
+-        // In a loop, as `std::io::copy` lets the system copy, and that may
+-        // share the blocks of the damaged file.
+-        let mut rest = source.take(max_len);
+-        let mut buf = vec![0; 64 * 1_024];
+-        loop {
+-            match rest.read(&mut buf)? {
+-                0 => break,
+-                len => file.write_all(&buf[..len])?,
+-            }
+-        }
++        self::copy(&source, &mut file, max_len)?;
+         file.sync_all()?;
+         std::fs::rename(&unfinished, &path)
+     };
+-    if let Err(e) = copy() {
++    if let Err(e) = write() {
+         let _ = std::fs::remove_file(&unfinished);
+         return Err(e.into());
+     }
+diff --git a/src/journal/mod.rs b/src/journal/mod.rs
+index 79125eb79e3d44d8f77df37704eac7c59a1b9fb8..0d00d23705c67ac9ac463c049d1ab791fe2587ce 100644
+--- a/src/journal/mod.rs
++++ b/src/journal/mod.rs
+@@ -3,6 +3,7 @@
+ // (found in the LICENSE-* files in the repository)
+ 
+ pub mod batch_reader;
++pub mod closed;
+ pub mod entry;
+ pub mod error;
+ pub mod kept;
+@@ -33,6 +34,7 @@ use writer::Writer;
+ 
+ pub struct Journal {
+     writer: Mutex<Writer>,
++    is_read_only: bool,
+ }
+ 
+ impl std::fmt::Debug for Journal {
+@@ -51,9 +53,11 @@ impl Drop for Journal {
+     fn drop(&mut self) {
+         log::trace!("Dropping journal, trying to flush");
+ 
+-        let closed = self
+-            .get_writer()
+-            .and_then(|mut writer| writer.persist_with_marker().map_err(Into::into));
++        let closed = if self.is_read_only {
++            Ok(())
++        } else {
++            self.get_writer().and_then(|mut writer| writer.close())
++        };
+ 
+         match closed {
+             Ok(()) => {
+@@ -81,6 +85,7 @@ impl Journal {
+     fn from_file<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
+         Ok(Self {
+             writer: Mutex::new(Writer::from_file(path)?),
++            is_read_only: false,
+         })
+     }
+ 
+@@ -107,6 +112,7 @@ impl Journal {
+ 
+         Ok(Self {
+             writer: Mutex::new(writer),
++            is_read_only: false,
+         })
+     }
+ 
+@@ -114,13 +120,30 @@ impl Journal {
+     ///
+     /// # Errors
+     ///
+-    /// Returns an error if the journal writer is poisoned.
++    /// Returns an error if the journal writer is poisoned, or if the database can only
++    /// be read. Everything that is written to a database needs the journal first.
+     pub(crate) fn get_writer(&self) -> crate::Result<MutexGuard<'_, Writer>> {
++        if self.is_read_only {
++            return Err(crate::Error::OpenedReadOnly);
++        }
+         self.writer.lock().map_err(|_| crate::Error::Poisoned)
+     }
+ 
++    /// Refuses to hand out write access from now on.
++    pub(crate) fn read_only(mut self) -> Self {
++        self.is_read_only = true;
++        self
++    }
++
+     pub fn path(&self) -> crate::Result<PathBuf> {
+-        Ok(self.get_writer()?.path.clone())
++        let writer = self.writer.lock().map_err(|_| crate::Error::Poisoned)?;
++        Ok(writer.path.clone())
++    }
++
++    /// The length of the file.
++    pub fn len(&self) -> crate::Result<u64> {
++        let writer = self.writer.lock().map_err(|_| crate::Error::Poisoned)?;
++        writer.len()
+     }
+ 
+     pub fn get_reader(&self) -> crate::Result<JournalBatchReader> {
+diff --git a/src/journal/tail.rs b/src/journal/tail.rs
+index 15bb4cf858cc179c78b11f211a62252640ca45b0..9291595296a0589028c2f5908a3ad2f4ed2381a2 100644
+--- a/src/journal/tail.rs
++++ b/src/journal/tail.rs
+@@ -11,15 +11,16 @@
+ 
+ use super::{
+     batch_reader::JournalBatchReader,
++    closed,
+     kept::{self, DroppedTail, DroppedTailKind},
+-    marker::{self, Finder, Secret, SeqnoHash, MARKER_LEN},
++    marker::{self, Finder, Marker, Secret, SeqnoHash, MARKER_LEN},
+     reader::JournalReader,
+     recovery::{list_journals, JournalId},
+ };
+-use crate::JournalRecoveryError;
++use crate::{file::fsync_directory, JournalRecoveryError};
+ use std::{
+     fs::{File, OpenOptions},
+-    io::{Read, Seek, SeekFrom, Write},
++    io::{Read, Seek, SeekFrom},
+     path::{Path, PathBuf},
+ };
+ 
+@@ -54,11 +55,13 @@ pub struct CheckedJournal {
+     pub secret: Option<Secret>,
+     /// Up to the last valid batch, in this journal and older ones.
+     pub seqnos: SeqnoHash,
++    /// The same, but as they were read, also if nothing was.
++    reader_seqnos: SeqnoHash,
+     pub ends_with_marker: bool,
+     first_seqnos: Option<SeqnoHash>,
+-    /// Up to here the journal is certainly on the disk, and not only in the memory of
+-    /// the system.
+-    synced_to: u64,
++    /// Whether it is certain that a sync of all of it has succeeded, see
++    /// [`make_durable`](Self::make_durable).
++    is_synced: bool,
+     dropped: Option<(u64, DroppedTailKind)>,
+ }
+ 
+@@ -295,9 +298,9 @@ pub fn check_until_damage(
+                 let damage = Damage::within(sealed, JournalRecoveryError::DamagedAfterSync, idx);
+                 return Ok((checked, Some(damage)));
+             }
+-            // It was synced before this one was started.
++            // It was synced before this marker was written.
+             if let Some(sealed) = checked.last_mut() {
+-                sealed.synced_to = sealed.valid_to;
++                sealed.is_synced = true;
+             }
+         }
+ 
+@@ -343,9 +346,10 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+         valid_to: end.position,
+         secret: end.secret,
+         seqnos: reader.seqnos(),
++        reader_seqnos: reader.seqnos(),
+         ends_with_marker: reader.ends_with_marker(),
+         first_seqnos: reader.first_seqnos(),
+-        synced_to: reader.synced_to(),
++        is_synced: false,
+         dropped: match &tail {
+             Tail::Dropped { len, kind } => Some((*len, *kind)),
+             _ => None,
+@@ -410,8 +414,8 @@ pub fn prepare_new(folder: &Path, keyspaces: &Path) -> crate::Result<()> {
+ 
+ #[cfg(test)]
+ thread_local! {
+-    /// What [`CheckedJournal::write_again`] did.
+-    pub static WRITTEN_AGAIN: std::cell::RefCell<Vec<(PathBuf, std::ops::Range<u64>)>> =
++    /// What [`CheckedJournal::make_durable`] copied.
++    pub static COPIED: std::cell::RefCell<Vec<PathBuf>> =
+         const { std::cell::RefCell::new(vec![]) };
+ }
+ 
+@@ -423,57 +427,75 @@ impl CheckedJournal {
+         }
+     }
+ 
+-    /// Writes what may not be on the disk once more, and syncs it.
++    /// Takes a note for proof that the journal was synced, if it is of this one. It was
++    /// written when the last sync had succeeded, after which nothing was written.
++    pub fn accept_note(&mut self, note: &[u8]) {
++        let Some(secret) = self.secret.filter(|_| self.ends_with_marker) else {
++            return;
++        };
++        let last = Marker {
++            position: self.valid_to - MARKER_LEN as u64,
++            secret,
++            seqnos: self.seqnos,
++        };
++        self.is_synced |= self.dropped.is_none() && closed::is_note_of(note, last);
++    }
++
++    /// Makes sure that the journal is on the disk and can be continued, and that it ends
++    /// with its last valid batch. What is dropped is kept in a file next to it.
+     ///
+-    /// What was read of a journal is not always there. If a system fails to write a page,
+-    /// it reports that once, to whoever syncs the file, and Linux then takes the page for
+-    /// written. Everyone who reads it still gets the bytes, and a sync has nothing to do and
+-    /// succeeds. That lasts until the page leaves the memory or the machine restarts. So
+-    /// after a failed sync, another process, or this one, would build on batches that are
+-    /// lost. Whether there was one cannot be known: whoever saw it may have been killed.
++    /// What was read of a journal is not always on the disk. If a system fails to write a
++    /// page, it reports that once, to whoever syncs the file, and Linux then takes the page
++    /// for written. Everyone who reads it still gets the bytes, and a sync has nothing to
++    /// do and succeeds. So after a failed sync, another process, or this one, would build
++    /// on batches that are lost once the machine restarts. Whether there was one cannot be
++    /// known: whoever saw it may have been killed.
+     ///
+-    /// Bytes that are written, even the same ones, have to go to the disk again. It is
+-    /// enough to begin with the last marker, as that was written when a sync of everything
+-    /// before it had succeeded.
+-    pub fn write_again(&self) -> crate::Result<()> {
+-        if self.synced_to >= self.valid_to {
+-            return Ok(());
++    /// To write the same bytes again in place does not help. If the first write to a block
++    /// fails, ext4 can leave it marked as never written. Later writes to it succeed, and so
++    /// does the sync, and it still reads as zeroes after a restart. That goes for whatever
++    /// is appended to the same block as well.
++    ///
++    /// So a journal is copied to a new file, whose blocks are written for the first time,
++    /// through a descriptor that is told of any failure. Unless there is proof that the
++    /// last sync has succeeded: for a sealed journal the first marker of the next one, and
++    /// for the last one a [note](closed) that is left when the database is closed.
++    pub fn make_durable(&self) -> crate::Result<Option<DroppedTail>> {
++        if self.is_synced {
++            self.truncate()?;
++            return Ok(None);
+         }
+-        log::debug!(
+-            "Writing {} from {} to {} again",
+-            self.path.display(),
+-            self.synced_to,
+-            self.valid_to,
+-        );
++
++        let dropped = self.keep_dropped()?;
++
++        log::debug!("Copying {} up to {}", self.path.display(), self.valid_to);
+         #[cfg(test)]
+-        WRITTEN_AGAIN.with_borrow_mut(|all| {
+-            all.push((self.path.clone(), self.synced_to..self.valid_to));
+-        });
+-
+-        // A new descriptor reports what fails from now on.
+-        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+-        let mut at = self.synced_to;
+-        let mut buf = vec![0; 64 * 1_024];
+-        while at < self.valid_to {
+-            let len = (self.valid_to - at).min(buf.len() as u64) as usize;
+-            file.seek(SeekFrom::Start(at))?;
+-            file.read_exact(&mut buf[..len])?;
+-            file.seek(SeekFrom::Start(at))?;
+-            file.write_all(&buf[..len])?;
+-            at += len as u64;
+-        }
+-        file.sync_all().inspect_err(|e| {
+-            log::error!("Failed to sync {}: {e:?}", self.path.display());
+-        })?;
+-
+-        // The page can have left the memory after the journal was checked. Then this read
+-        // what the disk has, and that is what counts.
+-        let reader = JournalReader::new(&self.path)?;
+-        let mut reader = JournalBatchReader::from_marker(reader, self.synced_to)?;
+-        for batch in reader.by_ref() {
+-            batch?;
++        COPIED.with_borrow_mut(|all| all.push(self.path.clone()));
++
++        let copy = self.path.with_extension(kept::UNFINISHED);
++        if let Err(e) = self.copy_to(&copy) {
++            log::error!("Failed to copy {}: {e:?}", self.path.display());
++            let _ = std::fs::remove_file(&copy);
++            return Err(e);
+         }
+-        if reader.valid_to() != self.valid_to {
++        std::fs::rename(&copy, &self.path)?;
++
++        // IMPORTANT: fsync folder on Unix
++        fsync_directory(self.path.parent().expect("should have parent"))?;
++
++        Ok(dropped)
++    }
++
++    fn copy_to(&self, path: &Path) -> crate::Result<()> {
++        let mut file = File::create(path)?;
++        kept::copy(&File::open(&self.path)?, &mut file, self.valid_to)?;
++        file.sync_all()?;
++        drop(file);
++
++        // A page can have left the memory after the journal was checked. Then this has what
++        // was on the disk, and that is not what was checked.
++        let (copy, _) = check_one(path)?;
++        if (copy.valid_to, copy.seqnos) != (self.valid_to, self.reader_seqnos) {
+             log::error!("{} changed while it was read", self.path.display());
+             return Err(crate::Error::Io(std::io::Error::other(
+                 "a journal changed while it was read, as an earlier write to it has failed",
+@@ -495,6 +517,18 @@ impl CheckedJournal {
+         Ok(())
+     }
+ 
++    /// What is not read of the journal, if that is left where it is.
++    pub fn dropped(&self) -> Option<DroppedTail> {
++        self.dropped.map(|(len, kind)| DroppedTail {
++            journal: self.path.clone(),
++            position: self.valid_to,
++            len,
++            kind,
++            is_earlier: false,
++            kept: None,
++        })
++    }
++
+     /// Keeps what is dropped in a file next to the journal.
+     pub fn keep_dropped(&self) -> crate::Result<Option<DroppedTail>> {
+         let Some((len, kind)) = self.dropped else {
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index a3d385c82393e1a0c1b62290319fcb71e456edd2..194e534bcb150e189c271f9c024e80809410e85e 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -3,8 +3,9 @@
+ // (found in the LICENSE-* files in the repository)
+ 
+ use super::{
++    closed,
+     entry::{serialize_marker_item, Entry},
+-    marker::{self, Marker, Secret, SeqnoHash},
++    marker::{self, Marker, Secret, SeqnoHash, MARKER_LEN},
+ };
+ use crate::{
+     batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
+@@ -275,6 +276,31 @@ impl Writer {
+         Ok(())
+     }
+ 
++    /// Syncs the journal, and leaves a note that this has succeeded.
++    pub(crate) fn close(&mut self) -> crate::Result<()> {
++        self.persist_with_marker()?;
++
++        // Not if recovery has failed before the journal was resumed.
++        let Some(secret) = self.secret else {
++            return Ok(());
++        };
++        if self.is_unmarked {
++            return Ok(());
++        }
++        let last = Marker {
++            position: self.pos()? - MARKER_LEN as u64,
++            secret,
++            seqnos: self.seqnos,
++        };
++        closed::write(self.path.parent().expect("should have parent"), last)
++            .inspect_err(|e| {
++                // The next recovery copies the journal then.
++                log::warn!("Failed to note that the database is closed: {e:?}");
++            })
++            .ok();
++        Ok(())
++    }
++
+     /// Fails if a write or a sync has failed before.
+     ///
+     /// After a failed sync the system may have dropped what was not written, and
+diff --git a/src/keyspace/mod.rs b/src/keyspace/mod.rs
+index ea440c818a43c63261f2956080c6b966d58fa30b..ab8e67064959c7d0ce1ff4d86d89cfb5feb64bc5 100644
+--- a/src/keyspace/mod.rs
++++ b/src/keyspace/mod.rs
+@@ -304,6 +304,22 @@ impl Keyspace {
+         Ingestion::new(self)
+     }
+ 
++    /// Clears the keyspace as the journal says, unless its tables have something newer. The
++    /// clear was done then, and what came after it can be of an ingestion, which no journal
++    /// has.
++    pub(crate) fn replay_clear(&self, seqno: SeqNo) -> crate::Result<()> {
++        if self.tree.get_highest_persisted_seqno() > Some(seqno) {
++            return Ok(());
++        }
++        if self.supervisor.db_config.is_read_only {
++            return Err(crate::Error::OpenedReadOnly);
++        }
++        self.tree.clear().inspect_err(|e| {
++            log::error!("Keyspace clear failed during recovery: {e}");
++        })?;
++        Ok(())
++    }
++
+     pub(crate) fn from_database(
+         keyspace_id: InternalKeyspaceId,
+         db: &Database,
+@@ -318,7 +334,10 @@ impl Keyspace {
+             config,
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
+-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
++            inline_rx: db
++                .config
++                .inline_maintenance
++                .then(|| db.worker_pool.rx.clone()),
+             is_deleted: AtomicBool::default(),
+             is_poisoned: db.is_poisoned.clone(),
+             lock_file: db.lock_file.clone(),
+@@ -364,7 +383,10 @@ impl Keyspace {
+         Ok(Self(Arc::new(KeyspaceInner {
+             supervisor: db.supervisor.clone(),
+             worker_messager: db.worker_pool.sender.clone(),
+-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
++            inline_rx: db
++                .config
++                .inline_maintenance
++                .then(|| db.worker_pool.rx.clone()),
+             id: keyspace_id,
+             name,
+             config,
+@@ -926,6 +948,9 @@ impl Keyspace {
+     /// Will return `Err` if an IO error occurs.
+     #[doc(hidden)]
+     pub fn major_compact(&self) -> crate::Result<()> {
++        if self.supervisor.db_config.is_read_only {
++            return Err(crate::Error::OpenedReadOnly);
++        }
+         self.tree.major_compact(
+             64_000_000,
+             self.supervisor.snapshot_tracker.get_seqno_safe_to_gc(),
+diff --git a/src/recovery.rs b/src/recovery.rs
+index 09bd3b02f592022f01c21d1ee1f68cad073b5260..5829e1fd3422eccbbf99787dba0a55dcdc02fa87 100644
+--- a/src/recovery.rs
++++ b/src/recovery.rs
+@@ -54,6 +54,9 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
+         highest_keyspace_id = highest_keyspace_id.max(keyspace_id);
+ 
+         let Some(keyspace_name) = meta_keyspace.resolve_id(keyspace_id)? else {
++            if db.config.is_read_only {
++                continue;
++            }
+             log::debug!("Deleting unreferenced keyspace id={keyspace_id}");
+             std::fs::remove_dir_all(keyspace_path)?;
+             continue;
+@@ -66,6 +69,9 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
+             .join(LSM_CURRENT_VERSION_MARKER)
+             .try_exists()?
+         {
++            if db.config.is_read_only {
++                continue;
++            }
+             log::debug!("Deleting uninitialized keyspace {keyspace_name:?}");
+             std::fs::remove_dir_all(keyspace_path)?;
+             continue;
+@@ -90,6 +96,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
+             db.supervisor.seqno.clone(),
+             db.supervisor.snapshot_tracker.get_ref(),
+         )
++        .read_only(db.config.is_read_only)
+         .use_descriptor_table(db.config.descriptor_table.clone())
+         .use_cache(db.config.cache.clone());
+ 
+@@ -224,9 +231,7 @@ pub fn recover_sealed_memtables(
+                         lsn: batch.seqno,
+                     });
+ 
+-                handle.tree.clear().inspect_err(|e| {
+-                    log::error!("Keyspace clear failed during recovery: {e}");
+-                })?;
++                handle.replay_clear(batch.seqno)?;
+ 
+                 persisted_seqnos.remove(keyspace_id);
+             }
