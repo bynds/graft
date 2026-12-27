@@ -139,6 +139,14 @@ impl VolFile {
         matches!(self.state, VolFileState::Idle)
     }
 
+    /// Whether this connection has a write transaction that is not committed.
+    pub fn is_writing(&self) -> bool {
+        matches!(
+            self.state,
+            VolFileState::Reserved { .. } | VolFileState::Committing
+        )
+    }
+
     pub fn opts(&self) -> OpenOpts {
         self.opts
     }

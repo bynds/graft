@@ -1,6 +1,6 @@
 //! What actions and background tasks work with.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -36,6 +36,8 @@ pub struct RtCtx {
     pub storage: Arc<FjallStorage>,
     pub remote: Arc<Remote>,
     pub config: Arc<RuntimeConfig>,
+    /// Whether local commits are synced. Not in the config: it can be changed.
+    pub sync_local_commits: AtomicBool,
     pub signer: Option<Arc<dyn CommitSigner>>,
     pub notifier: Option<Arc<dyn SyncNotifier>>,
     pub head_source: Option<Arc<dyn HeadSource>>,
@@ -52,6 +54,7 @@ impl RtCtx {
             storage,
             remote,
             config: Arc::default(),
+            sync_local_commits: AtomicBool::new(false),
             signer: None,
             notifier: None,
             head_source: None,

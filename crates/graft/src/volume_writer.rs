@@ -23,6 +23,11 @@ pub trait VolumeWrite {
     /// hidden by the smaller page count will be visible again.
     fn soft_truncate(&mut self, page_count: PageCount) -> Result<(), GraftErr>;
 
+    /// Commits what was written to the local store. The commit survives a crash
+    /// of the process, and power loss once it is synced, see
+    /// [`RuntimeBuilder::sync_local_commits`] and [`Runtime::sync_local`].
+    ///
+    /// [`RuntimeBuilder::sync_local_commits`]: crate::rt::runtime::RuntimeBuilder::sync_local_commits
     fn commit(self) -> Result<VolumeReader, GraftErr>;
 }
 
@@ -92,11 +97,13 @@ impl VolumeWrite for VolumeWriter {
         if self.pages.is_empty() && page_count == self.base_page_count {
             return Ok(VolumeReader::new(self.runtime, self.vid, self.snapshot));
         }
-        let snapshot = self.runtime.storage().read_write().commit(
+        let synced = self.runtime.syncs_local_commits();
+        let snapshot = self.runtime.storage().read_write().commit_with(
             &self.vid,
             self.snapshot,
             page_count,
             self.pages,
+            synced,
         )?;
         Ok(VolumeReader::new(self.runtime, self.vid, snapshot))
     }

@@ -179,6 +179,7 @@ fn main_inner() -> Result<(), TestErr> {
         autosync: None,
         require_leaf_hashes: false,
         require_signed: false,
+        sync_local_commits: false,
         signing: Default::default(),
     })?;
 
