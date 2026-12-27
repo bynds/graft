@@ -668,7 +668,9 @@ directory.
 Both records of a push are written with synced batches (the journal is
 fsynced) before what they allow is done, so a crash or power loss cannot lose
 the record while the remote commit exists. This costs two fsyncs per remote
-commit, or one if it has no segment. Other local writes keep fjall's default
+commit, or one if it has no segment. A trust commit is recorded in the same way,
+and synced once more when it has become part of the stored log, so that the
+answer to the request holds. Other local writes keep fjall's default
 buffered durability: they survive a process crash but not power loss. Graft
 requires fjall 3.1.13 or later, which reports a failed journal write instead
 of acknowledging the batch.
@@ -976,11 +978,12 @@ Signed commits and independently pinned log heads are future work.
   synced, including when Graft creates the root. Which directories a remote
   has synced is remembered per process; a directory removed and recreated
   by another process while this one runs is not synced again.
-- **Untested failure cases** -- power loss is simulated only for the browser
-  client, whose files are under the control of its tests
-  (`packages/graft-web/test/session.test.ts`): what was not flushed is lost in
-  part, and acknowledged commits are still there. Natively, the durability claims
-  above rest on what is synced, not on a fault test. Dropping the `Runtime` while an autosync push is publishing on
+- **Untested failure cases** -- power loss is simulated for the browser
+  client (`packages/graft-web/test/session.test.ts`) and for the native store on
+  Linux (`crates/graft-power-loss`), from a record of its system calls. Real file
+  systems and drives, and the other platforms, are not tested; the README of that
+  crate says what the simulation covers and which failures are known.
+  Dropping the `Runtime` while an autosync push is publishing on
   the filesystem remote is tested: the volume stays locked until the
   publication ends, and a new runtime on the same store recovers the
   pending commit. Dropping it at other points of a push (during segment

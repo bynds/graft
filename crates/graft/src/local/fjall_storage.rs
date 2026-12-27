@@ -300,7 +300,36 @@ impl FjallStorage {
     /// the store then stays locked until the host, which alone can know that
     /// no other instance uses it, calls [`FjallStorage::remove_stale_owner`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
+        #[cfg(unix)]
+        {
+            let path = std::path::absolute(path)?;
+            let created = path.ancestors().take_while(|dir| !dir.exists()).count();
+            let storage = Self::open_from_builder(Self::builder(&path))?;
+            storage.sync_directories(&path, created)?;
+            Ok(storage)
+        }
+        // Other systems have no way to sync a directory, or do not need it.
+        #[cfg(not(unix))]
         Self::open_from_builder(Self::builder(path))
+    }
+
+    /// Makes the names of the store's directories durable, before anything is
+    /// written that has to be. fjall syncs what is in a new directory, but not
+    /// the directory that names it: `path` itself, and that of each keyspace.
+    /// A file system may lose the name in a power loss then, and with it what
+    /// was synced below.
+    ///
+    /// `created` is how many directories, from `path` upwards, did not exist
+    /// before. The name of `path` is synced in any case, as an earlier open may
+    /// have been interrupted before it was.
+    #[cfg(unix)]
+    fn sync_directories(&self, path: &Path, created: usize) -> Result<(), FjallStorageErr> {
+        let keyspaces = self.ks.log.path().parent();
+        let named_in = path.ancestors().skip(1).take(created.max(1));
+        for dir in keyspaces.into_iter().chain([path]).chain(named_in) {
+            crate::sync_dir(dir)?;
+        }
+        Ok(())
     }
 
     fn builder<P: AsRef<Path>>(path: P) -> fjall::DatabaseBuilder<Database> {
@@ -461,6 +490,13 @@ impl FjallStorage {
     pub fn set_bootstrap_limit_for_test(&self, bytes: u64) {
         use std::sync::atomic::Ordering::Relaxed;
         self.fetch_test_hooks.bootstrap_bytes.store(bytes, Relaxed);
+    }
+
+    /// Test-only: how many batches were synced since the store was opened.
+    #[cfg(test)]
+    pub(crate) fn synced_batches_for_test(&self) -> usize {
+        self.synced_batches
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]

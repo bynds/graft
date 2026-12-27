@@ -1160,6 +1160,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "graft-power-loss"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "clap",
+ "fjall",
+ "graft",
+ "graft-sqlite",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sqlite-plugin",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "graft-sqlite"
 version = "0.2.1"
 dependencies = [

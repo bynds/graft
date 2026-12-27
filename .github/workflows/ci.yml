@@ -468,6 +468,57 @@ jobs:
           path: fuzz/artifacts
           retention-days: 14
 
+  # Power cuts, simulated from a record of the system calls of the native local
+  # store. A sample of the crash points; see crates/graft-power-loss/README.md
+  # for a run over all of them.
+  power-loss:
+    name: power loss of the local store
+    runs-on: ubuntu-24.04
+    needs: skip-check
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    if: needs.skip-check.outputs.should_skip != 'true'
+    env:
+      # Fast enough to check thousands of images, and with assertions.
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+    steps:
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev llvm build-essential
+
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: stable
+
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: power-loss
+
+      - name: Build
+        run: cargo build --package graft-power-loss
+
+      - name: Broken promises are noticed
+        run: target/debug/graft-power-loss selftest
+
+      - name: Cut the power
+        run: target/debug/graft-power-loss run --points 100
+
+      # A trace and the cut that the log names repeat a failure exactly.
+      - name: Keep the traces that failed
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: power-loss-traces
+          path: target/power-loss
+          if-no-files-found: ignore
+          retention-days: 14
+
   # The vendored crates are not workspace members; this runs their own test
   # suites, which cover the patches (see vendor/README.md).
   vendored:
@@ -875,6 +926,7 @@ jobs:
       - wasm-tests
       - browser
       - fuzz
+      - power-loss
       - vendored
       - macos
       - android

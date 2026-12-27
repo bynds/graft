@@ -1,0 +1,32 @@
+[package]
+name = "graft-power-loss"
+version = "0.0.0"
+edition = "2024"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Records the file system calls of the native local store, simulates power cuts from them, and checks what the store makes of each"
+
+[lints]
+workspace = true
+
+[dependencies]
+graft = { path = "../graft", features = ["testutil", "signer-software"] }
+graft-sqlite = { path = "../graft-sqlite" }
+
+blake3 = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+# To create a store whose memtables are small, so that it flushes and compacts.
+fjall = { workspace = true }
+rusqlite = { workspace = true, features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sqlite-plugin = { workspace = true, features = ["static"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# ptrace. Already in the tree through the standard library's users.
+libc = "0.2"

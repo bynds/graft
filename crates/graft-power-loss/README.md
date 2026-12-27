@@ -1,0 +1,138 @@
+# Power cuts
+
+Whether the native local store keeps its promises when the power fails. The other
+crash tests stop a process, and the operating system then still writes what the
+process had handed to it. A power cut loses what was not synced.
+
+```sh
+cargo build --package graft-power-loss
+target/debug/graft-power-loss run                # a sample, about a minute
+target/debug/graft-power-loss run --exhaustive   # every crash point, half an hour
+target/debug/graft-power-loss selftest           # are broken promises noticed?
+```
+
+`--exhaustive` takes every crash point of each workload but `rotate`, whose images
+are so large that it takes 600. It runs on Linux and needs no privileges. `CARGO_PROFILE_DEV_OPT_LEVEL=1` makes it
+several times faster and keeps the assertions.
+
+## How it works
+
+1. **Record.** A workload runs in a process of its own, on the real store, with
+   a bucket that is a directory. The harness follows it with `ptrace` and notes
+   each write, sync, rename, unlink and so on, with its data, in order. An
+   `LD_PRELOAD` library would not do: `lsm-tree` replaces its `current` file with
+   system calls that do not go through libc.
+2. **Cut.** At chosen points of that trace, the harness works out which states the
+   disk may be in, and writes them out as directories.
+3. **Check.** For each, a new process opens the store, compares it with a model of
+   the workload, syncs it with the bucket, or does the rest of the workload.
+
+The recorder must not miss anything, so it fails, instead of ignoring them, on
+calls that it has no model for: shared mappings, `io_uring`, `O_DIRECT`,
+`O_SYNC`, `sync_file_range`, `fallocate` and others (`Recorder::refuse`). After
+each recording it compares the files that the workload left with those that the
+trace leads to, and it refuses a trace without writes and syncs of the journal
+and syncs of directories.
+
+## What the disk may lose
+
+A sync makes durable what was done to that file or directory before the sync
+began. Everything else is open:
+
+| State | What is there of what was not synced |
+|---|---|
+| `nothing`, `everything` | none of it, or all of it |
+| `random-<seed>` | of each file the first writes, and perhaps the beginning of the next one; of the changes to directories some |
+| `only-<n>`, `all-but-<n>` | one file or one change to a directory, or everything else |
+| `blocks-<seed>` | as `random`, but each 4 KiB block of a write by itself (only with `--blocks`) |
+
+Changes to directories (new files, renames, unlinks) follow one of two rules, and
+both are tried:
+
+- `strict`: durable once that directory was synced, and lost or kept independently
+  of each other until then. That is all that POSIX promises.
+- `ordered`: durable in the order in which they were made, and at the latest with
+  the next sync of anything, as ext4 does with its journal.
+
+The bucket loses nothing. Clients other than the one under test have no power cut.
+
+## What is checked
+
+- The store opens, and opens a second time with the same content. No thread
+  panics.
+- What was acknowledged and is promised to be durable is there: pins, and
+  everything before a push, a trust commit or a pin.
+- All volumes are as after the same number of steps. So commits are lost from the
+  end only, and none is there in part.
+- Every page has the bytes that were written to it, and the audits of commit
+  hashes, leaf hashes and signatures pass.
+- Pinned and created anchors and pinned heads are still required.
+- Pull and push succeed or report the divergence that the workload made. A new
+  client reads what the store has. The remote log has each change once, in order.
+- The rest of the workload leads to the same volumes and logs as without the cut.
+- The same after a second power cut during the recovery from the first.
+
+`Step::promise` in `src/script.rs` says what each step promises. **To add a
+promise, change it there.** Two places are marked in `script.rs` and
+`workload.rs` for `RuntimeBuilder::sync_local_commits` and
+`Runtime::sync_local`: a `Write` of a script that uses the first is `Durable`, and
+so is a step that calls the second. The checks follow from that.
+
+## When it fails
+
+It prints each failure with a command that repeats it:
+
+```text
+FAILED at 1131:strict:random-16134078:sync
+  the store is as after 5 steps, but 11 are durable, 11 acknowledged and 11 begun; ...
+  repeat: graft-power-loss replay target/power-loss/fetch-0ab32c94 1131:strict:random-16134078:sync
+```
+
+`1131` is how many events of the trace had happened, then come the rule for
+directories, the state, and what was done after the store was opened. The directory
+holds the trace, with all data. Trace and cut give the same image each time, byte
+for byte, on any machine. Recording a workload again does not give the same trace:
+ids are random, and threads take turns differently. So keep the directory; CI
+uploads it. `replay` shows the calls around the cut and the files that were there,
+and with `--keep <dir>` it writes the image out, whose store any tool can open.
+
+`--seed` chooses other crash points and other random states.
+
+## Known failures
+
+The harness counts these, but does not fail for them.
+
+- **A torn journal can keep the store from opening.** fjall drops the unfinished
+  end of its journal. But if a write was torn between the two lengths in the header
+  of an item, it takes the end for damage, and the store never opens again, though
+  nothing is lost. The same goes for a block that is missing within one large value
+  (seen with `--blocks` only). `tests/torn_journal.rs` shows both.
+- **Names that nobody syncs.** `lsm-tree` syncs a new blob file, but not the
+  directory `blobs` that names it, and `fjall` does not sync the directory
+  `keyspaces` when it makes a keyspace. With `strict` and nothing else, pages can be
+  lost for good once the journal that held them is deleted, and a cut while a store
+  is created can leave one that opens once and then never again. The harness assumes
+  by default that such a name survives once the new file or directory was synced
+  itself (`ASSUME_NAMED`), which ext4, XFS and Btrfs do in practice. `--posix` drops
+  the assumption. Graft itself syncs `keyspaces` when it opens a store, so for that
+  directory nothing is assumed after the first open.
+
+## What this does not show
+
+- **Hardware.** A drive that reports a sync before its cache is safe, or that
+  damages data that was synced long ago, breaks promises that no program can keep.
+- **Real file systems.** The two rules are a model. No file system is mounted and
+  no machine is reset. Errors of a sync, a full disk and bit rot are not simulated.
+- **macOS and iOS.** There `fsync` does not empty the cache of the drive;
+  `fcntl(F_FULLFSYNC)` does. Neither Graft nor fjall calls either by name: both use
+  `File::sync_all` and, in one mode that Graft does not use, `sync_data`, and Rust's
+  standard library makes both `F_FULLFSYNC` on Apple systems. This was read, not
+  tested.
+- **Android.** It has the calls of Linux and mostly ext4 or F2FS. F2FS has rules
+  of its own for names (its mount option `fsync_mode`), which were not looked at.
+- **Windows and WebAssembly.** On Windows neither Graft nor fjall syncs
+  directories. The browser client has tests of its own, in `packages/graft-web/test`.
+- A request to the bucket that arrives after the power is back.
+- What a client learned from a pull, such as the anchor of a signed log that it
+  trusts on first use. Fetched commits are not synced, by design, so a power cut can
+  make it forget them. An anchor that matters has to be pinned.

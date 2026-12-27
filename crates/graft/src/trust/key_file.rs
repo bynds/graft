@@ -103,7 +103,9 @@ impl SecretKeyFile {
             options.mode(0o600);
         }
         let mut file = options.open(path)?;
-        let written = writeln!(file, "{}", self.to_text()).and_then(|()| file.sync_all());
+        let written = writeln!(file, "{}", self.to_text())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| sync_name(path));
         if let Err(err) = written {
             // This call created the file, and it holds part of a key at most.
             drop(file);
@@ -154,6 +156,19 @@ impl CommitSigner for SecretKeyFile {
             signature.map_err(|err| SignErr::Failed(err.to_string())),
         ))
     }
+}
+
+/// Makes the name of a new file durable. Without this a power loss could take
+/// the only copy of a key that a log was already created with.
+fn sync_name(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        crate::sync_dir(dir.unwrap_or(Path::new(".")))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Checks the open file, so that it cannot be replaced after the check.
