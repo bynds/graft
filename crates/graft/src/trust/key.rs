@@ -53,6 +53,12 @@ pub enum KeyErr {
     #[error("the text does not start with `{0}`")]
     MissingPrefix(&'static str),
 
+    #[error("a key id is written as 64 lowercase hexadecimal digits")]
+    InvalidKeyId,
+
+    #[error("the roles of a key are `root`, `writer` or `root,writer`")]
+    InvalidRoleNames,
+
     #[error("the text after the prefix is not valid base58")]
     InvalidBase58,
 
@@ -89,6 +95,16 @@ impl From<[u8; 32]> for KeyId {
     }
 }
 
+impl FromStr for KeyId {
+    type Err = KeyErr;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        super::parse_hex32(text)
+            .map(Self)
+            .ok_or(KeyErr::InvalidKeyId)
+    }
+}
+
 /// Lowercase hex.
 impl Display for KeyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -121,6 +137,48 @@ pub fn fingerprint(digest: &[u8; 32]) -> String {
         text.push(char::from(ALPHABET[digit as usize]));
     }
     text
+}
+
+/// The roles of a key in the form in which people write them: `root`,
+/// `writer` or `root,writer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Roles(u32);
+
+impl Roles {
+    /// Fails unless `bits` has one of the roles, and nothing else.
+    pub fn new(bits: u32) -> Result<Self, KeyErr> {
+        if bits == 0 || bits & !(ROLE_ROOT | ROLE_WRITER) != 0 {
+            return Err(KeyErr::InvalidRoles(bits));
+        }
+        Ok(Self(bits))
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl FromStr for Roles {
+    type Err = KeyErr;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "root" => Ok(Self(ROLE_ROOT)),
+            "writer" => Ok(Self(ROLE_WRITER)),
+            "root,writer" => Ok(Self(ROLE_ROOT | ROLE_WRITER)),
+            _ => Err(KeyErr::InvalidRoleNames),
+        }
+    }
+}
+
+impl Display for Roles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self.0 {
+            ROLE_ROOT => "root",
+            ROLE_WRITER => "writer",
+            _ => "root,writer",
+        })
+    }
 }
 
 fn check_label(label: &str) -> Result<(), KeyErr> {
@@ -161,9 +219,7 @@ impl KeyRecord {
         if !allowed_algs.contains(&self.alg) {
             return Err(KeyErr::AlgNotAllowed(alg));
         }
-        if self.roles == 0 || self.roles & !(ROLE_ROOT | ROLE_WRITER) != 0 {
-            return Err(KeyErr::InvalidRoles(self.roles));
-        }
+        Roles::new(self.roles)?;
         check_label(&self.label)?;
         alg::validate_public_key(alg, &self.public_key)?;
         Ok(alg)

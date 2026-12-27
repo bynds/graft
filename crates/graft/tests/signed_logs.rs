@@ -7,11 +7,14 @@ use std::sync::Arc;
 use bilrost::Message;
 use graft::{
     GraftErr, LogicalErr,
-    core::{LogId, PageCount, PageIdx, commit::Commit, logref::LogRef, lsn::LSN, page::Page},
+    core::{
+        LogId, PageCount, PageIdx, SegmentId, commit::Commit, logref::LogRef, lsn::LSN, page::Page,
+    },
     local::fjall_storage::FjallStorage,
     remote::{Remote, RemoteConfig},
     rt::runtime::{Runtime, RuntimeBuilder, SyncFailure},
     trust::{
+        blocked::{BlockCause, LogEvent},
         fixtures::{RemoteLog, key_without_secret, unsigned},
         locator::LogLocator,
         mode::{AnchorSource, LogMode},
@@ -183,6 +186,18 @@ fn assert_err<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
     }
 }
 
+#[track_caller]
+fn assert_blocked<T: std::fmt::Debug>(result: Result<T>, expected: u64, reason: BlockCause) {
+    assert!(
+        matches!(
+            &result,
+            Err(GraftErr::Logical(LogicalErr::SlotBlocked { lsn, cause, .. }))
+                if *lsn == LSN::new(expected) && *cause == reason
+        ),
+        "expected a block at {expected}, got {result:?}"
+    );
+}
+
 #[test]
 fn a_signed_log_is_fetched_verified_and_read() {
     let mut fixture = Fixture::with_commits(2, Some(2));
@@ -276,7 +291,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             false,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(first_use),
         ),
         row(
@@ -284,7 +299,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             false,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(configured),
         ),
         row(
@@ -308,7 +323,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             true,
             Some("AnchorRequired"),
             Some("AnchorRequired"),
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(first_use),
         ),
         row(
@@ -316,7 +331,7 @@ fn every_way_to_fetch_or_show_a_log_depends_on_its_mode() {
             true,
             None,
             None,
-            "SignedPushUnsupported",
+            "SignerRequired",
             Box::new(configured),
         ),
     ];
@@ -483,6 +498,7 @@ fn a_new_volume_is_only_served_if_its_log_is_unknown() {
     let locator = LogLocator {
         log: fixture.id().clone(),
         anchor: Some(fixture.log.anchor()),
+        head: None,
     };
     client.write(1).unwrap();
     client.runtime.pin_locator(&locator).unwrap();
@@ -735,7 +751,7 @@ fn a_long_upgraded_log_is_stored_in_chunks_after_its_genesis() {
 }
 
 #[test]
-fn a_fetch_resumes_after_the_last_chunk_that_was_valid() {
+fn a_fetch_resumes_after_the_last_commit_that_was_valid() {
     let fixture = Fixture::with_commits(0, Some(7));
     let genuine = fixture.log.content.commits[5].clone();
     let mut broken = genuine.clone();
@@ -744,19 +760,20 @@ fn a_fetch_resumes_after_the_last_chunk_that_was_valid() {
     fixture.publish(&broken);
     for client in [fixture.client(), fixture.pinned_client()] {
         client.storage.set_fetch_chunk_limits_for_test(2, 0);
-        assert_err(client.pull(), "BadSignature");
-        assert_eq!(client.stored(), 4);
+        // The bad commit is the second one of its chunk.
+        assert_blocked(client.pull(), 6, BlockCause::Rejected);
+        assert_eq!(client.stored(), 5);
         // The keys that are stored belong to the newest commit that is.
         client
             .runtime
-            .fetch_log(fixture.id().clone(), Some(LSN::new(4)), None)
+            .fetch_log(fixture.id().clone(), Some(LSN::new(5)), None)
             .unwrap();
         fixture.publish(&genuine);
         let outcome = client
             .runtime
             .fetch_log(fixture.id().clone(), None, None)
             .unwrap();
-        assert_eq!((outcome.stored, outcome.head), (4, Some(LSN::new(8))));
+        assert_eq!((outcome.stored, outcome.head), (3, Some(LSN::new(8))));
         fixture.publish(&broken);
     }
 }
@@ -896,7 +913,7 @@ fn nothing_is_pushed_over_the_genesis_of_an_upgraded_log() {
     for _ in 0..2 {
         assert_err(
             client.runtime.volume_push(client.volume.vid.clone()),
-            "SignedPushUnsupported",
+            "SignerRequired",
         );
         client.runtime.sync_volumes().unwrap();
     }
@@ -905,4 +922,177 @@ fn nothing_is_pushed_over_the_genesis_of_an_upgraded_log() {
     let peer = fixture.pinned_client();
     peer.pull().unwrap();
     assert_eq!(peer.stored(), fixture.head().to_u64());
+}
+
+/// A fetch keeps the commits before a bad one, in whatever way it is bad.
+#[test]
+fn a_blocked_log_keeps_its_valid_prefix() {
+    let mut fixture = Fixture::with_commits(1, Some(4));
+    let genuine = fixture.log.content.commits.clone();
+    let changed = |change: &dyn Fn(&mut Commit)| {
+        let mut commit = genuine[4].clone();
+        change(&mut commit);
+        commit.encode_to_vec()
+    };
+    let malformed = BlockCause::Malformed;
+    let rejected = BlockCause::Rejected;
+    let too_large = vec![1; 200 * 1024];
+    let cases = [
+        ("no commit", b"junk".to_vec(), malformed),
+        ("empty", vec![], malformed),
+        ("too large", too_large, malformed),
+        ("another LSN", genuine[3].encode_to_vec(), malformed),
+        (
+            "half signed",
+            changed(&|commit| commit.signature = None),
+            malformed,
+        ),
+        (
+            "unsigned",
+            unsigned(genuine[4].clone()).encode_to_vec(),
+            rejected,
+        ),
+        (
+            "unsigned, naming the genesis as a checkpoint",
+            {
+                let mut commit = unsigned(genuine[4].clone());
+                commit.checkpoints = [LSN::new(2)].into_iter().collect();
+                commit.encode_to_vec()
+            },
+            rejected,
+        ),
+        (
+            "other content",
+            changed(&|commit| {
+                commit.segment_idx.as_mut().unwrap().sid = SegmentId::random();
+            }),
+            rejected,
+        ),
+        (
+            "bad signature",
+            changed(&|commit| {
+                let signature = commit.signature.as_mut().unwrap();
+                signature.sig = vec![0; signature.sig.len()].into();
+            }),
+            rejected,
+        ),
+    ];
+    let remote = (*fixture.remote).clone();
+    fixture.remote = Arc::new(remote.with_commit_size_limit_for_test(100 * 1024));
+    for (name, object, cause) in cases {
+        println!("{name}");
+        // The genesis is stored first, and the bad object is in a later chunk.
+        for pinned in [false, true] {
+            fixture.publish(&genuine[4]);
+            let client = if pinned {
+                fixture.pinned_client()
+            } else {
+                fixture.client()
+            };
+            client.storage.set_fetch_chunk_limits_for_test(2, 0);
+            fixture.put_raw(LSN::new(5), object.clone());
+            let mut events = client.runtime.log_events();
+            for _ in 0..3 {
+                assert_blocked(client.pull(), 5, cause);
+                assert_eq!(client.stored(), 4);
+                // The volume has moved to the newest valid commit.
+                assert_eq!(client.read(1).unwrap(), Page::test_filled(1));
+            }
+            let slot = client
+                .runtime
+                .log_trust(fixture.id())
+                .unwrap()
+                .blocked
+                .unwrap();
+            assert_eq!((slot.lsn, slot.cause), (LSN::new(5), cause));
+            let digest = (name != "too large").then(|| blake3::hash(&object).into());
+            assert_eq!(slot.object_digest, digest);
+            assert_eq!(
+                events.try_recv().unwrap(),
+                LogEvent::Blocked {
+                    log: fixture.id().clone(),
+                    lsn: slot.lsn,
+                    cause
+                }
+            );
+            assert!(events.try_recv().is_err());
+
+            fixture.publish(&genuine[4]);
+            client.pull().unwrap();
+            assert_eq!(client.stored(), 6);
+            assert_eq!(client.read(1).unwrap(), Page::test_filled(3));
+            assert_eq!(
+                client.runtime.log_trust(fixture.id()).unwrap().blocked,
+                None
+            );
+            assert_eq!(
+                events.try_recv().unwrap(),
+                LogEvent::Unblocked { log: fixture.id().clone(), lsn: slot.lsn }
+            );
+        }
+    }
+}
+
+/// A bad commit up to the genesis leaves nothing.
+#[test]
+fn a_log_that_is_not_known_to_be_signed_is_not_blocked() {
+    let fixture = Fixture::with_commits(2, Some(3));
+    for lsn in [2, 3] {
+        let genuine = &fixture.log.content.commits[lsn - 1];
+        fixture.put_raw(LSN::new(lsn as u64), b"junk".to_vec());
+        for client in [fixture.client(), fixture.pinned_client()] {
+            for _ in 0..2 {
+                assert!(matches!(client.pull(), Err(GraftErr::Remote(_))));
+                assert_eq!(client.stored(), 0);
+                let trust = client.runtime.log_trust(fixture.id()).unwrap();
+                assert!(!trust.mode.is_signed());
+                assert_eq!(trust.blocked, None);
+            }
+        }
+        fixture.publish(genuine);
+    }
+}
+
+/// A client that has nothing of a short log stores what is good of it, although
+/// all of it would fit into one chunk.
+#[test]
+fn a_new_client_keeps_the_valid_prefix_of_a_short_blocked_log() {
+    // How many unsigned commits come before the genesis.
+    for prefix in [0, 2] {
+        let fixture = Fixture::with_commits(prefix, Some(3));
+        let genesis_lsn = prefix as u64 + 1;
+        // Right after the genesis, and later.
+        for bad in [genesis_lsn + 1, genesis_lsn + 3] {
+            fixture.put_raw(LSN::new(bad), b"junk".to_vec());
+            for (client, source) in [
+                (fixture.client(), AnchorSource::FirstUse),
+                (fixture.pinned_client(), AnchorSource::Configured),
+            ] {
+                assert_blocked(client.pull(), bad, BlockCause::Malformed);
+                assert_eq!(client.stored(), bad - 1);
+                assert_eq!(client.mode(), fixture.signed(source, genesis_lsn));
+                if bad > 2 {
+                    assert_eq!(client.read(2).unwrap(), Page::test_filled(0x22));
+                }
+                let audit = client.runtime.log_trust(fixture.id()).unwrap();
+                assert_eq!(audit.blocked.unwrap().lsn, LSN::new(bad));
+            }
+            fixture.publish(&fixture.log.content.commits[bad as usize - 1]);
+        }
+    }
+}
+
+/// The genesis ends its chunk, but what is held is still stored with it, and
+/// the fetch goes on.
+#[test]
+fn a_chunk_ends_with_the_genesis_and_the_fetch_does_not() {
+    let fixture = Fixture::with_commits(5, Some(4));
+    for client in [fixture.client(), fixture.pinned_client()] {
+        let outcome = client
+            .runtime
+            .fetch_log(fixture.id().clone(), None, None)
+            .unwrap();
+        assert_eq!((outcome.stored, outcome.head), (10, Some(LSN::new(10))));
+        assert_eq!(client.storage.largest_fetch_store_for_test(), 6);
+    }
 }

@@ -172,6 +172,13 @@ that, in the browser:
 - `openDatabase(name, { log })` pulls. If that fails for lack of a network or of
   credentials, or because both sides changed, a database that is in the store
   already is opened as it is.
+- A database that diverged and is below a pinned head is opened as well, by its
+  `name` without `log`. Its statements fail with `diverged`, but `pragma
+  graft_salvage` copies it, with its local changes, into a new volume.
+- The module cannot make a log a signed one or change its keys. It leaves out what
+  that takes (the feature `trust-changes`), and `pragma graft_key_add` and
+  `pragma graft_key_revoke` fail. It verifies signed logs, and `pragma graft_keys`
+  works.
 - The names `:memory:` and those that start with `file:` are refused.
 - Files of the page cannot be attached or imported. Use `query` with parameters.
 
@@ -190,7 +197,7 @@ with a server on the same machine:
 | Fetch and verify 16 MiB | 0.6 s | 1.3 s | 0.6 s |
 | 100 SQL transactions | 110 ms | 180 ms | 60 ms |
 
-The module has 7.1 MB, 2.4 MB compressed. Serve it compressed. A push takes two
+The module has 7.4 MB, 2.5 MB compressed. Serve it compressed. A push takes two
 requests for each volume, and a pull one for each new commit and one more, one
 after the other, so latency counts. The first push of a client takes one or two
 more, see "What the bucket must do".
@@ -314,7 +321,7 @@ CI runs all of these. Everything needs the C toolchain above.
 | `tasks/wasm/test` | The unit and integration tests of `graft`, `graft-sqlite` and `graft-test` on wasm, one instance per test, on real files, under wasmtime or, with `WASI_RUNTIME=node`, Node.js. |
 | `just run sqlite test` with `GRAFT_SHELL` | The SQL tests in SQLite's shell on wasm. `just run sqlite build-wasm` builds the shell, see `tasks/sqlite/run-wasm`. |
 | `tasks/wasm/store-diff` | Random operations on the store natively and on wasm, with equal contents at every checkpoint; each build continues the store of the other. |
-| `tasks/wasm/crash.mjs` | Stops a wasm program at chosen file system calls, before, after or half way through, and checks that nothing that was acknowledged is lost: `store` for the store, `push` for commits and pushes. |
+| `tasks/wasm/crash.mjs` | Stops a wasm program at chosen file system calls, before, after or half way through, and checks that nothing that was acknowledged is lost: `store` for the store, `push` for commits and pushes, to an unsigned log and to a signed one. |
 | `crates/graft-wasm-smoke/run-smoke.sh` | Native and wasm writers and readers on one filesystem remote, the page set encodings of both, and the corruption harness: forged, cut, missing and swapped objects, single bit flips, and what once made decoding panic. |
 | `npm test` in `packages/graft-web` | The parts of the package in Node.js: the shim against `node:wasi`, the file system with simulated power loss, the client against a fake S3, a native and a wasm client on one remote, the SQL tests over the shim. |
 | `npm run e2e` there | The package in Chromium, Firefox and WebKit against MinIO. |

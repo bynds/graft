@@ -13,10 +13,19 @@ use graft::core::{
     lsn::{LSN, LSNRangeExt},
     page::PAGESIZE,
 };
+#[cfg(feature = "trust-changes")]
+use graft::trust::{
+    key::{KeyId, PublicKeyRecord},
+    payload::Op,
+};
 use graft::{
+    GraftErr, LogicalErr,
     rt::runtime::Runtime,
     snapshot::Snapshot,
     trust::{
+        alg::SigAlg,
+        head::{HeadFinding, HeadMark},
+        key::Roles,
         locator::{LogLocator, format_anchor, parse_anchor},
         mode::{AnchorSource, LogMode},
     },
@@ -73,24 +82,47 @@ pub enum GraftPragma {
     /// `pragma graft_tags;`
     Tags,
 
-    /// `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]";`
+    /// `pragma graft_switch = "local_vid[:local[:remote[#anchor[@head]]]]";`
     Switch {
         vid: VolumeId,
         local: Option<LogId>,
         remote: Option<LogLocator>,
     },
 
-    /// `pragma graft_clone [= "remote[#anchor]"];`
+    /// `pragma graft_clone [= "remote[#anchor[@head]]"];`
     Clone { remote: Option<LogLocator> },
 
     /// `pragma graft_fork;`
     Fork,
+
+    /// `pragma graft_salvage;`
+    Salvage,
 
     /// `pragma graft_checkout = "remote[#anchor]:LSN";`
     Checkout { log: LogLocator, lsn: LSN },
 
     /// `pragma graft_pin = "anchor";`
     Pin { anchor: [u8; 32] },
+
+    /// `pragma graft_pin_head = "head";`
+    PinHead { head: HeadMark },
+
+    /// `pragma graft_unpin_head = "head";`
+    UnpinHead { head: HeadMark },
+
+    /// `pragma graft_locator [= "head"];`
+    Locator { with_head: bool },
+
+    /// `pragma graft_keys;`
+    Keys,
+
+    /// `pragma graft_key_add = "gk1:... roles";`
+    #[cfg(feature = "trust-changes")]
+    KeyAdd { key: PublicKeyRecord, roles: Roles },
+
+    /// `pragma graft_key_revoke = "key id";`
+    #[cfg(feature = "trust-changes")]
+    KeyRevoke { id: KeyId },
 
     /// `pragma graft_info;`
     Info,
@@ -147,6 +179,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                     Ok(GraftPragma::Clone { remote })
                 }
                 "fork" => Ok(GraftPragma::Fork),
+                "salvage" => Ok(GraftPragma::Salvage),
                 "checkout" => {
                     let (log, lsn) = p.require_arg()?.split_once(':').ok_or_else(|| {
                         pragma_fail("argument must be in the form: `log[#anchor]:lsn`")
@@ -165,7 +198,7 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                     let parts: Vec<&str> = p.require_arg()?.split(':').collect();
                     if parts.is_empty() || parts.len() > 3 {
                         return Err(pragma_fail(
-                            "argument must be in the form: `local_vid[:local[:remote[#anchor]]]`",
+                            "argument must be in the form: `local_vid[:local[:remote[#anchor[@head]]]]`",
                         ));
                     }
                     Ok(GraftPragma::Switch {
@@ -177,6 +210,35 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 "pin" => Ok(GraftPragma::Pin {
                     anchor: parse_anchor(p.require_arg()?).map_err(pragma_fail)?,
                 }),
+                "pin_head" => Ok(GraftPragma::PinHead { head: parse_or_fail(p.require_arg()?)? }),
+                "unpin_head" => {
+                    Ok(GraftPragma::UnpinHead { head: parse_or_fail(p.require_arg()?)? })
+                }
+                "locator" => match p.arg {
+                    None => Ok(GraftPragma::Locator { with_head: false }),
+                    Some("head") => Ok(GraftPragma::Locator { with_head: true }),
+                    Some(_) => Err(pragma_fail("the only argument is `head`")),
+                },
+                "keys" => Ok(GraftPragma::Keys),
+                #[cfg(feature = "trust-changes")]
+                "key_add" => {
+                    let (key, roles) =
+                        p.require_arg()?.trim().split_once(' ').ok_or_else(|| {
+                            pragma_fail("argument must be in the form: `gk1:... root,writer`")
+                        })?;
+                    Ok(GraftPragma::KeyAdd {
+                        key: parse_or_fail(key)?,
+                        roles: parse_or_fail(roles.trim())?,
+                    })
+                }
+                #[cfg(feature = "trust-changes")]
+                "key_revoke" => Ok(GraftPragma::KeyRevoke {
+                    id: parse_or_fail(p.require_arg()?.trim())?,
+                }),
+                #[cfg(not(feature = "trust-changes"))]
+                "key_add" | "key_revoke" => Err(pragma_fail(
+                    "this build of Graft cannot change the keys of a Log",
+                )),
                 "info" => Ok(GraftPragma::Info),
                 "status" => Ok(GraftPragma::Status),
                 "snapshot" => Ok(GraftPragma::Snapshot),
@@ -289,6 +351,27 @@ impl GraftPragma {
                 }
             }
 
+            // Does not switch to the copy, so that a connection on the volume
+            // that is refused stays on it until it is told otherwise.
+            GraftPragma::Salvage => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot salvage while there is an open transaction");
+                }
+
+                let volume = runtime.volume_salvage(&file.vid)?;
+
+                Ok(Some(formatdoc!(
+                    "
+                        Copied Volume {} into Volume: {}
+                          (use 'pragma graft_switch = \"{}\"' to open the copy)
+                          (then use 'pragma graft_hydrate' to fetch its missing pages before you discard the original)
+                    ",
+                    file.vid,
+                    volume.vid,
+                    volume.vid,
+                )))
+            }
+
             GraftPragma::Checkout { log, lsn } => {
                 if !file.is_idle() {
                     return pragma_err!("cannot checkout while there is an open transaction");
@@ -342,6 +425,74 @@ impl GraftPragma {
                     write!(&mut out, "\n  (use 'pragma graft_pull' to verify it)")?;
                 }
                 Ok(Some(out))
+            }
+
+            GraftPragma::PinHead { head } => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot pin a head while there is an open transaction");
+                }
+
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                runtime.pin_head(&remote, &head)?;
+
+                let mut out = format!("Pinned LSN {} of remote Log {remote}", head.lsn);
+                if runtime.log_trust(&remote)?.is_behind() {
+                    write!(&mut out, "\n  (use 'pragma graft_pull' to get there)")?;
+                }
+                Ok(Some(out))
+            }
+            GraftPragma::UnpinHead { head } => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot unpin a head while there is an open transaction");
+                }
+
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                runtime.unpin_head(&remote, &head)?;
+                Ok(Some(format!(
+                    "Unpinned LSN {} of remote Log {remote}",
+                    head.lsn
+                )))
+            }
+
+            GraftPragma::Locator { with_head } => {
+                Ok(Some(format_locator(runtime, file, with_head)?))
+            }
+            GraftPragma::Keys => Ok(Some(format_keys(runtime, file)?)),
+            #[cfg(feature = "trust-changes")]
+            GraftPragma::KeyAdd { key, roles } => {
+                let id = key
+                    .key_id()
+                    .map_err(|err| ErrCtx::PragmaErr(err.to_string().into()))?;
+                let op = Op::AddKey(key.with_roles(roles.bits()));
+                let (log, change) = change_key(runtime, file, op)?;
+                Ok(Some(formatdoc!(
+                    "
+                        {} remote Log {log}: {roles}
+                        Key: {id}
+                        Fingerprint: {}
+                    ",
+                    match change {
+                        Some(lsn) => format!("Added a key at LSN {lsn} of"),
+                        None => "The key is already one of".into(),
+                    },
+                    id.fingerprint(),
+                )))
+            }
+            #[cfg(feature = "trust-changes")]
+            GraftPragma::KeyRevoke { id } => {
+                let (log, change) = change_key(runtime, file, Op::RevokeKey(id))?;
+                Ok(Some(formatdoc!(
+                    "
+                        {} remote Log {log}
+                        Key: {id}
+                        Fingerprint: {}
+                    ",
+                    match change {
+                        Some(lsn) => format!("Revoked a key at LSN {lsn} of"),
+                        None => "The key was already revoked on".into(),
+                    },
+                    id.fingerprint(),
+                )))
             }
 
             GraftPragma::Info => Ok(Some(format_volume_info(runtime, file)?)),
@@ -476,6 +627,81 @@ fn format_volume_info(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCt
     ))
 }
 
+/// Carries out one operation on the keys of the remote log. Returns the log and
+/// the LSN of the change, if one was needed.
+#[cfg(feature = "trust-changes")]
+fn change_key(runtime: &Runtime, file: &VolFile, op: Op) -> Result<(LogId, Option<LSN>), ErrCtx> {
+    let log = runtime.volume_get(&file.vid)?.remote;
+    let outcome = runtime.trust_commit(&log, vec![op], None)?;
+    Ok((log, outcome.committed))
+}
+
+fn format_locator(runtime: &Runtime, file: &VolFile, with_head: bool) -> Result<String, ErrCtx> {
+    let remote = runtime.volume_get(&file.vid)?.remote;
+    let mut locator = runtime.log_locator(&remote)?;
+    if with_head {
+        locator.head = runtime.head_mark(&remote)?;
+        if locator.head.is_none() {
+            return pragma_err!("nothing is known of the remote Log that is signed");
+        }
+    }
+    let info = runtime.log_trust(&remote)?;
+    let Some(fingerprint) = info.anchor_fingerprint() else {
+        return Ok(formatdoc!(
+            "
+                {locator}
+                The remote Log is not known to be signed.
+            "
+        ));
+    };
+    let mut out = formatdoc!(
+        "
+            {locator}
+            Anchor fingerprint: {fingerprint}
+        "
+    );
+    if !info.mode.is_signed() {
+        writeln!(
+            &mut out,
+            "The anchor is not verified yet (use 'pragma graft_pull')."
+        )?;
+    }
+    Ok(out)
+}
+
+fn format_keys(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {
+    let remote = runtime.volume_get(&file.vid)?.remote;
+    let Some(state) = runtime.log_trust(&remote)?.state else {
+        return Ok("The remote Log is not known to be signed.".into());
+    };
+    let mut out = String::new();
+    for (id, key) in &state.keys {
+        let alg = SigAlg::try_from(key.record.alg)
+            .map_or_else(|_| "unknown algorithm".into(), |alg| alg.to_string());
+        let roles =
+            Roles::new(key.record.roles).map_or_else(|_| "none".into(), |roles| roles.to_string());
+        let status = match key.revoked_lsn {
+            Some(revoked) => format!("added at {}, revoked at {revoked}", key.added_lsn),
+            None => format!("added at {}", key.added_lsn),
+        };
+        // Whoever made the key chose the label, so it is escaped.
+        writedoc!(
+            &mut out,
+            "
+                Key: {id}
+                  Fingerprint: {}
+                  Label: {:?}
+                  Algorithm: {alg}
+                  Roles: {roles}
+                  Status: {status}
+            ",
+            id.fingerprint(),
+            key.record.label,
+        )?;
+    }
+    Ok(out)
+}
+
 fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCtx> {
     let mut f = String::new();
 
@@ -531,6 +757,63 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
         }
         (None, None) => {
             write!(&mut f, "The Volume is up to date with the remote.")?;
+        }
+    }
+
+    let info = runtime.log_trust(&status.remote)?;
+    if let Some(blocked) = info.blocked {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        write!(
+            &mut f,
+            indoc! {"
+                The remote Log is blocked at LSN {} since {} seconds:
+                {}.
+                  (nothing can be pushed until the object store is repaired)
+            "},
+            blocked.lsn,
+            blocked.age().as_secs(),
+            blocked.cause,
+        )?;
+    }
+    if let Some(pin) = info.pin {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        let finding = match info.finding {
+            None => "It was not fetched yet.",
+            Some(HeadFinding::Withheld) => {
+                "The object store did not have that much when it was last asked."
+            }
+            Some(HeadFinding::Conflict) => {
+                "The object store has another commit there. One of the two is wrong."
+            }
+        };
+        write!(
+            &mut f,
+            indoc! {"
+                The remote Log is pinned at LSN {}. Nothing of it can be used before that.
+                {}
+                  (use 'pragma graft_pull' to get there)
+            "},
+            pin.lsn, finding,
+        )?;
+    } else if let Some(floor) = info.floor
+        && let Err(err) = runtime.volume_snapshot(&file.vid)
+    {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        writeln!(
+            &mut f,
+            "The remote Log was pinned at LSN {floor}. The Volume cannot be used: {err}."
+        )?;
+        if matches!(err, GraftErr::Logical(LogicalErr::VolumeDiverged(_))) {
+            writeln!(
+                &mut f,
+                "  (use 'pragma graft_salvage' to copy it, with its local changes, into a new Volume)"
+            )?;
         }
     }
 

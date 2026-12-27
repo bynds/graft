@@ -14,19 +14,29 @@ use thin_vec::thin_vec;
 use tokio::sync::OwnedMutexGuard;
 use tryiter::TryIteratorExt;
 
+#[cfg(feature = "trust-changes")]
+use crate::{
+    rt::trust_commit::{TrustChange, TrustRequest},
+    trust::request::RequestId,
+};
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::{
-        FjallStorage, FjallStorageErr, PreparedPush, PushPlan, ReadGuard, Settled,
+        FjallStorage, FjallStorageErr, PreparedPush, PushPlan, ReadGuard, Settled, WriteMode,
         log_trust::Serve,
     },
-    remote::{RemoteErr, segment::SegmentBuilder},
+    remote::{RemoteErr, S3_SINGLE_PUT_LIMIT, segment::SegmentBuilder},
     rt::{
         action::{Action, FetchLog},
         blocking::run_blocking,
         ctx::RtCtx,
     },
     snapshot::Snapshot,
+    trust::{
+        key::PublicKeyRecord,
+        signer::{CommitSigner, seal, sign_sealed},
+        signing::SigningMode,
+    },
 };
 
 /// How often one batch of a push is planned again because the store changed
@@ -47,7 +57,8 @@ pub(crate) type SyncGuard = Arc<OwnedMutexGuard<()>>;
 /// The local commits are pushed in batches (see `batch_end`), each as one
 /// remote commit, which goes through these steps:
 ///
-/// 1. Plan and build it. Nothing is written.
+/// 1. Plan and build it, and have it signed if the log is a signed one.
+///    Nothing is written.
 /// 2. Record it, encoded, in the local store: `prepare_push`.
 /// 3. Upload the segment, and record that: `mark_segment_stored`.
 /// 4. Send the recorded bytes: `put_commit`.
@@ -55,6 +66,9 @@ pub(crate) type SyncGuard = Arc<OwnedMutexGuard<()>>;
 ///
 /// A push that stops after step 2 leaves its record, and the next push or
 /// pull of the volume starts with `resolve_pending`.
+///
+/// Before the first step, a client that is set to create signed logs makes the
+/// remote log one, if it has something to push.
 #[derive(Debug)]
 pub struct RemoteCommit {
     pub vid: VolumeId,
@@ -179,7 +193,8 @@ impl RemoteCommit {
                 tracing::debug!(?err, "RemoteCommit: the LSN is taken");
                 // By this push, if the answer to an earlier request was lost,
                 // or by another writer. In the first case the push completes
-                // here, in the second this fails.
+                // here. In the second this fails, unless the commit there
+                // changes no pages; then the batch is planned again.
                 resolve_pending(ctx, &self.vid, sync_guard).await?;
                 Ok(true)
             }
@@ -189,8 +204,8 @@ impl RemoteCommit {
         }
     }
 
-    /// Plans, builds and records the next batch, up to `through`. Returns the
-    /// recorded push and the chunks of its segment, or `None` if nothing is
+    /// Plans, builds, signs and records the next batch, up to `through`. Returns
+    /// the recorded push and the chunks of its segment, or `None` if nothing is
     /// left to push. Nothing is uploaded, and on error nothing is stored.
     async fn prepare_batch(
         &self,
@@ -209,23 +224,27 @@ impl RemoteCommit {
             let Some(log) = unpushed_to(&ctx.storage, &self.vid, through)? else {
                 return Ok(None);
             };
-            ensure_writable(ctx, &log).await?;
+            ensure_writable(ctx, &self.vid, &log).await?;
             check_serve_for_push(ctx, &self.vid)?;
+            // A commit that changes no pages is no reason not to push.
+            ctx.storage.read_write().advance_neutral(&self.vid)?;
 
-            let Some(plan) = plan_commit(&ctx.storage, &self.vid, Some(through))? else {
+            let signer = ctx.signer.as_deref().map(CommitSigner::public_key);
+            let Some(plan) = plan_commit(&ctx.storage, &self.vid, Some(through), signer)? else {
                 return Ok(None);
             };
             tracing::debug!(?plan, "RemoteCommit plan");
 
+            // Build the segment and the commit that will be published. The
+            // commit's size is checked there.
+            let storage = ctx.storage.clone();
+            let built = run_blocking(move || build_push(storage, plan, limits)).await?;
+            let built = built.sign(ctx.signer.as_deref()).await?;
+
             // The uploads ask this too, but then the push is recorded already.
             // Asked only now, as the first time writes an object to the store:
-            // the push must be allowed and have something to upload.
+            // the push must be allowed, signed, and have something to upload.
             ctx.remote.check_creates().await?;
-
-            // Build the segment and the exact commit that will be published.
-            // The commit's size is checked there.
-            let (storage, build_plan) = (ctx.storage.clone(), plan.clone());
-            let built = run_blocking(move || build_segment(storage, build_plan, limits)).await?;
 
             #[cfg(test)]
             ctx.storage.run_before_prepare_for_test();
@@ -237,9 +256,9 @@ impl RemoteCommit {
                 { "vid": self.vid }
             );
 
-            let BuiltSegment { commit, bytes, chunks, pages } = built;
+            let BuiltPush { plan, commit, chunks, pages } = built;
             let prepared = with_store(ctx, sync_guard, move |storage| {
-                storage.prepare_push(&plan, commit, bytes, pages)
+                storage.prepare_push(&plan, commit, pages)
             })
             .await;
             match prepared {
@@ -302,9 +321,7 @@ async fn send_commit(
         commit_hash = ?commit.commit_hash,
         "successfully pushed commit to the remote"
     );
-    ctx.storage
-        .read_write()
-        .complete_push(vid, &push.attempt, commit)?;
+    ctx.storage.complete_push(vid, &push.attempt, commit)?;
     Ok(())
 }
 
@@ -312,7 +329,9 @@ async fn send_commit(
 /// holds the volume's sync lock. Does nothing if no push is pending.
 ///
 /// After `Ok` no push is pending: it is completed, or was dropped because its
-/// commit was never sent. `VolumeDiverged` means that another commit took its
+/// commit was never sent, or because its LSN went to a commit that changes no
+/// pages. In the last case the volume has moved past that commit and can push
+/// again. `VolumeDiverged` means that another commit took its
 /// place; the record is dropped. After any other error the record remains,
 /// because the commit may still arrive.
 ///
@@ -344,7 +363,9 @@ pub(crate) async fn resolve_pending(
         }
         let log = storage.read().volume(vid)?.remote;
         storage.read().check_finish_push(&log)?;
-        if let Err(err) = fetch_whole_log(ctx, log).await {
+        if let Err(err) = fetch_whole_log(ctx, log).await
+            && !blocked_after_pending(ctx, vid, &err)?
+        {
             return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
         let settled = storage.read_write().settle_pending_push(vid)?;
@@ -365,6 +386,17 @@ pub(crate) async fn resolve_pending(
             result => return result,
         }
     }
+}
+
+/// Whether a fetch failed only because the log is blocked at an LSN after the
+/// one of the volume's pending push. The commit that took that LSN is stored
+/// then, which is all it takes to settle the push.
+fn blocked_after_pending(ctx: &RtCtx, vid: &VolumeId, err: &GraftErr) -> Result<bool, GraftErr> {
+    let GraftErr::Logical(LogicalErr::SlotBlocked { lsn, .. }) = err else {
+        return Ok(false);
+    };
+    let pending = ctx.storage.read().volume(vid)?.pending_commit;
+    Ok(pending.is_some_and(|pending| pending.commit < *lsn))
 }
 
 /// Fetches everything the remote has of `log`, under the runtime's policy.
@@ -390,19 +422,92 @@ fn unpushed_to(
     Ok(unpushed.then_some(volume.remote))
 }
 
-/// Fails unless this client may write an unsigned commit to `log`, judging by
-/// what it has stored, not by what the last fetch returned. `prepare_push`
-/// asks again in its transaction.
-async fn ensure_writable(ctx: &RtCtx, log: &LogId) -> Result<(), GraftErr> {
-    let fence = ctx.storage.read().log_write_fence(log)?;
-    match fence.check_unsigned(log) {
-        Err(LogicalErr::AnchorPending { .. }) => {}
-        result => return Ok(result?),
+/// Fails unless this client may add a commit to `log`, the remote log of the
+/// volume, judging by what it has stored, not by what the last fetch returned.
+/// Whether the commit is signed is up to the log, and `plan_commit` decides
+/// that. `prepare_push` asks again in its transaction.
+///
+/// If the log was blocked when it was last fetched, it must not be any more:
+/// the commit could not be created, and its segment would stay for nothing.
+///
+/// If this client is set to create signed logs and the log is not known to be
+/// one, it is made one first.
+async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
+    let blocked = ctx.storage.read().blocked_slot(log)?;
+    if blocked.is_some() {
+        fetch_whole_log(ctx, log.clone()).await?;
     }
-    // What the log is missing may be there by now.
-    fetch_whole_log(ctx, log.clone()).await?;
-    let fence = ctx.storage.read().log_write_fence(log)?;
-    Ok(fence.check_unsigned(log)?)
+    let creates = ctx.config.signing.mode == SigningMode::Sign && ctx.signer.is_some();
+    let mode = ctx.storage.read().log_write_fence(log)?.mode;
+    let mode = match mode {
+        WriteMode::Unpinned if !creates => return Ok(()),
+        WriteMode::Unpinned => {
+            fetch_whole_log(ctx, log.clone()).await?;
+            create_signed_log(ctx, vid, log).await?;
+            ctx.storage.read().log_write_fence(log)?.mode
+        }
+        // It may not be fetched. It can be created if it does not exist.
+        WriteMode::AnchorRequired if creates => {
+            create_signed_log(ctx, vid, log).await?;
+            ctx.storage.read().log_write_fence(log)?.mode
+        }
+        // What the log is missing may be there by now.
+        WriteMode::Expecting => {
+            fetch_whole_log(ctx, log.clone()).await?;
+            ctx.storage.read().log_write_fence(log)?.mode
+        }
+        mode => mode,
+    };
+    let log = log.clone();
+    match mode {
+        WriteMode::Signed if ctx.signer.is_none() => Err(LogicalErr::SignerRequired { log }.into()),
+        WriteMode::Signed => Ok(()),
+        WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }.into()),
+        // Only a fetch can get what is missing, and a push does not make one.
+        WriteMode::BehindPin { local, pinned } => {
+            Err(LogicalErr::HeadPending { log, local, pinned }.into())
+        }
+        WriteMode::Retired { successor } => Err(LogicalErr::LogRetired { log, successor }.into()),
+        // Not after it was made a signed one.
+        WriteMode::Unpinned | WriteMode::AnchorRequired => {
+            Err(LogicalErr::AnchorRequired { log }.into())
+        }
+    }
+}
+
+/// Writes the genesis of `log`, unless it is a signed log by now.
+///
+/// Not for a volume that has diverged. Its push would fail right after, and a
+/// log cannot be made an unsigned one again.
+#[cfg(feature = "trust-changes")]
+async fn create_signed_log(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
+    let is_signed = || ctx.storage.read().log_mode(log).map(|mode| mode.is_signed());
+    if is_signed()? {
+        return Ok(());
+    }
+    {
+        let reader = ctx.storage.read();
+        let volume = reader.volume(vid)?;
+        if volume.remote_changes(reader.latest_lsn(log)?).is_some() {
+            return Err(LogicalErr::VolumeDiverged(vid.clone()).into());
+        }
+    }
+    let request = TrustRequest::new(log.clone(), RequestId::random(), TrustChange::Init);
+    match request.run(ctx).await {
+        // Someone else was faster. The keys of the log decide then, as if they
+        // had been much faster.
+        Err(GraftErr::Logical(LogicalErr::GenesisConflict { .. })) if is_signed()? => Ok(()),
+        result => result.map(|_| ()),
+    }
+}
+
+/// This build cannot. [`RuntimeBuilder::build`] has refused the settings that
+/// lead here.
+///
+/// [`RuntimeBuilder::build`]: crate::rt::runtime::RuntimeBuilder::build
+#[cfg(not(feature = "trust-changes"))]
+async fn create_signed_log(_: &RtCtx, _: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
+    Err(LogicalErr::AnchorRequired { log: log.clone() }.into())
 }
 
 /// Fails unless what is stored of the volume's remote log may be used at all. A
@@ -415,10 +520,14 @@ fn check_serve_for_push(ctx: &RtCtx, vid: &VolumeId) -> Result<(), GraftErr> {
 /// Plans the next remote commit: the local commits after the sync point, up
 /// to the end of the first batch (see `batch_end`), and no later than
 /// `through` when given.
+///
+/// If the remote log is a signed one, the commit has to be signed, and the key
+/// `signer` must be allowed to.
 fn plan_commit(
     storage: &FjallStorage,
     vid: &VolumeId,
     through: Option<LSN>,
+    signer: Option<PublicKeyRecord>,
 ) -> Result<Option<PushPlan>, GraftErr> {
     let reader = storage.read();
     let volume = reader.volume(vid)?;
@@ -469,8 +578,14 @@ fn plan_commit(
         .page_count(&volume.local, end)?
         .expect("BUG: no page count for commit");
 
-    Ok(Some(PushPlan {
-        fence: reader.log_write_fence(&volume.remote)?,
+    let fence = reader.log_write_fence(&volume.remote)?;
+    let signing = match fence.mode {
+        WriteMode::Signed => Some(reader.plan_signing(&volume.remote, signer)?),
+        _ => None,
+    };
+    let plan = PushPlan {
+        fence,
+        signing,
         vid: volume.vid,
         local: volume.local,
         remote: volume.remote,
@@ -478,7 +593,9 @@ fn plan_commit(
         lsns: *local_lsns.start()..=end,
         page_count,
         head,
-    }))
+    };
+    plan.fence.check(&plan.commit_ref(), plan.signing.is_some())?;
+    Ok(Some(plan))
 }
 
 /// The last local LSN of the next batch to push.
@@ -519,17 +636,32 @@ struct SizeLimits {
     commit: u64,
 }
 
-/// A planned batch, ready to be recorded and uploaded.
+/// A planned batch, ready to be signed if it needs that, and then to be
+/// recorded and uploaded.
+///
+/// This is all there is of the push until then. Nothing of it is stored or
+/// sent, so it can be dropped at any time. It cannot be built a second time:
+/// the new segment would have another id, and the commit another hash.
 #[derive(Debug)]
-struct BuiltSegment {
+struct BuiltPush {
+    plan: PushPlan,
+    /// If the push has to be signed, the commit is sealed, see [`seal`].
     commit: Commit,
-    /// The encoding of `commit`. It is encoded once; this is what is recorded
-    /// and sent.
-    bytes: Bytes,
     /// The segment object.
     chunks: Vec<Bytes>,
     /// The segment's pages, for the page cache.
     pages: Vec<(PageIdx, Page)>,
+}
+
+impl BuiltPush {
+    /// Has the commit signed, if the plan says so.
+    async fn sign(self, signer: Option<&dyn CommitSigner>) -> Result<Self, GraftErr> {
+        let Some(signing) = &self.plan.signing else {
+            return Ok(self);
+        };
+        let commit = sign_sealed(signer, self.commit, &signing.key).await?;
+        Ok(Self { commit, ..self })
+    }
 }
 
 /// Builds the segment for a planned batch and the exact commit that will be
@@ -538,11 +670,11 @@ struct BuiltSegment {
 /// Both size limits are checked here, before anything is uploaded: the
 /// commit first against a lower bound from its page count, before any page
 /// is loaded, then against its exact encoded length.
-fn build_segment(
+fn build_push(
     storage: Arc<FjallStorage>,
     plan: PushPlan,
     limits: SizeLimits,
-) -> Result<BuiltSegment, GraftErr> {
+) -> Result<BuiltPush, GraftErr> {
     let reader = storage.read();
     let commit_ref = plan.commit_ref();
 
@@ -663,7 +795,9 @@ fn build_segment(
     let size = chunks
         .iter()
         .fold(0u64, |n, chunk| n.saturating_add(chunk.len() as u64));
-    if let Some(limit) = limits.segment
+    // No reader accepts a signed commit with a larger one, on any remote.
+    let signed_limit = plan.signing.as_ref().map(|_| S3_SINGLE_PUT_LIMIT);
+    if let Some(limit) = limits.segment.into_iter().chain(signed_limit).min()
         && size > limit
     {
         return Err(RemoteErr::SegmentTooLarge { sid, size, limit }.into());
@@ -672,26 +806,34 @@ fn build_segment(
     let segment_pages = PageCount::new(pageset.cardinality() as u32);
     let segment_idx = (segment_pages > PageCount::ZERO)
         .then(|| SegmentIdx::new(sid, pageset.into()).with_frames(frames));
-    // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint
+    // detect implicit checkpoint: if we're uploading all pages, this is a checkpoint.
+    // A signed commit may say so only then, and name no other.
     let checkpoints = if segment_pages == plan.page_count {
         thin_vec![commit_ref.lsn]
     } else {
         thin_vec![]
     };
-    let commit = Commit::new(commit_ref.log().clone(), commit_ref.lsn(), plan.page_count)
+    let mut commit = Commit::new(commit_ref.log().clone(), commit_ref.lsn(), plan.page_count)
         .with_commit_hash(Some(commit_hash))
         .with_segment_idx(segment_idx)
         .with_checkpoints(checkpoints)
         .with_leaf_hashes(leaf_hashes)
         .with_leaf_hashes_required(true);
 
-    // The object `put_commit` will write.
-    let bytes = commit.encode_to_bytes();
-    if bytes.len() as u64 > limits.commit {
+    if let Some(signing) = &plan.signing {
+        commit.parent = Some(signing.parent.clone());
+        commit.trust_state = Bytes::copy_from_slice(&signing.trust_state);
+        // Replaces the hash, which is that of an unsigned commit.
+        commit = seal(commit, &signing.key)?;
+    }
+
+    // The size of the object `put_commit` will write. A signature that is still
+    // missing counts.
+    if commit.encoded_len() as u64 > limits.commit {
         return Err(too_large().into());
     }
 
-    Ok(BuiltSegment { commit, bytes, chunks, pages: cache })
+    Ok(BuiltPush { plan, commit, chunks, pages: cache })
 }
 
 /// Explains a fetch that failed while a pending commit awaits recovery.
@@ -754,14 +896,14 @@ mod tests {
             .commit(&volume.vid, snapshot, PageCount::new(3), pages)
             .unwrap();
 
-        let plan = plan_commit(&storage, &volume.vid, None)
+        let plan = plan_commit(&storage, &volume.vid, None, None)
             .unwrap()
             .expect("the local commit needs a push");
         let limits = SizeLimits {
             segment: Some(1),
             commit: crate::remote::MAX_COMMIT_BYTES,
         };
-        let result = build_segment(storage.clone(), plan, limits);
+        let result = build_push(storage.clone(), plan, limits);
         let Err(GraftErr::Remote(RemoteErr::SegmentTooLarge { sid, size, limit })) = result else {
             panic!("expected SegmentTooLarge, got {result:?}");
         };
@@ -804,9 +946,9 @@ mod tests {
             .remove_page(sid, PageIdx::try_new(2).unwrap())
             .unwrap();
 
-        let plan = plan_commit(&storage, &volume.vid, None).unwrap().unwrap();
+        let plan = plan_commit(&storage, &volume.vid, None, None).unwrap().unwrap();
         let bound = 3 * LEAF_HASH_ENTRY_SIZE as u64;
-        let result = build_segment(
+        let result = build_push(
             storage.clone(),
             plan.clone(),
             SizeLimits { segment: None, commit: bound - 1 },
@@ -817,7 +959,7 @@ mod tests {
         );
         // Control: at the bound the pages are loaded, and the missing one
         // is found missing.
-        let result = build_segment(storage, plan, SizeLimits { segment: None, commit: bound });
+        let result = build_push(storage, plan, SizeLimits { segment: None, commit: bound });
         assert!(
             matches!(result, Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))),
             "{result:?}"

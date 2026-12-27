@@ -26,6 +26,8 @@ tracing = { workspace = true }
 default = ["dynamic"]
 dynamic = ["sqlite-plugin/dynamic"]
 static = ["sqlite-plugin/static"]
+# Reads the key in `signing.key_file`.
+signer-software = ["graft/signer-software"]
 
 [lints]
 workspace = true

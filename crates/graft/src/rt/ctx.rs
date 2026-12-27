@@ -9,7 +9,7 @@ use crate::{
     local::fjall_storage::FjallStorage,
     remote::Remote,
     rt::notify::{SyncHint, SyncNotifier},
-    trust::{head_source::HeadSource, signer::CommitSigner},
+    trust::{head_source::HeadSource, signer::CommitSigner, signing::SigningConfig},
 };
 
 /// Settings of a runtime, fixed when it is built.
@@ -21,6 +21,8 @@ pub struct RuntimeConfig {
     /// Only signed logs with a known anchor are used. The store enforces it:
     /// see `FjallStorage::require_signed`.
     pub require_signed: bool,
+
+    pub signing: SigningConfig,
 }
 
 /// Shared by every action and task of one runtime. It does not refer to the
@@ -28,7 +30,7 @@ pub struct RuntimeConfig {
 #[derive(Debug)]
 #[allow(
     dead_code,
-    reason = "signer, notifier, head_source and hints are carried for features to come"
+    reason = "notifier, head_source and hints are carried for features to come"
 )]
 pub struct RtCtx {
     pub storage: Arc<FjallStorage>,

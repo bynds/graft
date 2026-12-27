@@ -9,14 +9,17 @@ use bytes::Bytes;
 
 use super::{
     FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, WriteBatch,
+    blocked::{BlockedSlotRecord, events},
     fjall_repr::{DecodeErr, FjallRepr, FjallReprRef},
     fjall_typed::{ReadableExt, WriteBatchExt},
 };
 use crate::{
     LogicalErr,
     core::{LogId, commit_hash::CommitHash, lsn::LSN},
-    snapshot::Snapshot,
+    snapshot::{LogRangeRef, Snapshot},
     trust::{
+        blocked::BlockedSlot,
+        head::{HeadFinding, HeadMark},
         key::KeyRecord,
         mode::{AnchorSource, LogMode, LogTrustInfo},
         payload::{Succession, SuccessionRef, TrustPolicy},
@@ -40,9 +43,32 @@ pub(crate) struct LogIntegrity {
     /// Counts the writes of this record. Whoever decides something from the
     /// record can tell by it whether the record is still the same.
     pub generation: u64,
+    /// Where the remote has something else than the next commit of the log.
+    /// It is always the LSN after the newest stored commit.
+    pub blocked: Option<BlockedSlot>,
+    /// A signed commit that the log must turn out to have. It is always after
+    /// the newest stored commit, and only a log with an anchor has one. Until
+    /// it is stored, nothing of the log is served and nothing is written to it.
+    pub pin: Option<HeadMark>,
+    /// The highest LSN of a pinned commit that is stored. No volume is served
+    /// that has not got that far.
+    pub floor: Option<LSN>,
 }
 
 impl LogIntegrity {
+    /// Notes that the commits up to `lsn` are stored, or are in the same batch.
+    /// If the pinned commit is among them, the caller has compared its hash.
+    pub fn stored_through(&mut self, lsn: LSN) {
+        self.blocked.take_if(|slot| slot.lsn <= lsn);
+        if let Some(reached) = self.pin.take_if(|pin| pin.lsn <= lsn) {
+            self.raise_floor(reached.lsn);
+        }
+    }
+
+    fn raise_floor(&mut self, lsn: LSN) {
+        self.floor = self.floor.max(Some(lsn));
+    }
+
     /// Notes a commit with leaf hashes. The boundary never moves up.
     pub fn observe_boundary(&mut self, observed: Option<LSN>) {
         self.leaf_hash_min_lsn = self.leaf_hash_min_lsn.into_iter().chain(observed).min();
@@ -50,7 +76,7 @@ impl LogIntegrity {
 }
 
 /// [`LogIntegrity`] as it is stored. Fields that are missing, as in a record of
-/// an older version, are those of an unpinned log. The tags 7 to 13 are
+/// an older version, are those of an unpinned log. The tags 8, 11 and 12 are
 /// reserved.
 #[derive(Clone, Message)]
 struct LogIntegrityRecord {
@@ -69,6 +95,15 @@ struct LogIntegrityRecord {
     genesis_lsn: Option<LSN>,
     #[bilrost(6)]
     generation: u64,
+    #[bilrost(7)]
+    blocked: Option<BlockedSlotRecord>,
+    #[bilrost(9)]
+    pin_lsn: Option<LSN>,
+    /// Empty, or the 32 bytes of the hash of a signed commit.
+    #[bilrost(10)]
+    pin_hash: Bytes,
+    #[bilrost(13)]
+    floor_lsn: Option<LSN>,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -96,6 +131,14 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
             anchor_source,
             genesis_lsn,
             generation: value.generation,
+            blocked: value.blocked.as_ref().map(BlockedSlotRecord::from),
+            pin_lsn: value.pin.as_ref().map(|pin| pin.lsn),
+            pin_hash: value
+                .pin
+                .as_ref()
+                .map(|pin| Bytes::copy_from_slice(&<[u8; 32]>::from(pin.hash.clone())))
+                .unwrap_or_default(),
+            floor_lsn: value.floor,
         }
     }
 }
@@ -103,8 +146,8 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
 impl TryFrom<LogIntegrityRecord> for LogIntegrity {
     type Error = DecodeErr;
 
-    /// Refuses a record that is none of the modes. Taking it for an unpinned
-    /// log would drop the protection the log had.
+    /// Refuses a record that is none of the modes, or has half a pinned head.
+    /// Taking it for one without would drop the protection the log had.
     fn try_from(record: LogIntegrityRecord) -> std::result::Result<Self, DecodeErr> {
         let anchor = <[u8; 32]>::try_from(record.anchor.as_ref());
         let mode = match (
@@ -127,10 +170,32 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             },
             _ => return Err(DecodeErr::InvalidRecord("inconsistent trust mode of a log")),
         };
+        let pin = match (
+            record.pin_lsn,
+            <[u8; 32]>::try_from(record.pin_hash.as_ref()),
+        ) {
+            (None, Err(_)) if record.pin_hash.is_empty() => None,
+            (Some(lsn), Ok(hash)) => CommitHash::try_from(hash)
+                .ok()
+                .filter(|hash| hash.is_v2() && mode.anchor().is_some())
+                .map(|hash| Some(HeadMark { lsn, hash }))
+                .ok_or(DecodeErr::InvalidRecord("invalid pinned head of a log"))?,
+            _ => {
+                return Err(DecodeErr::InvalidRecord(
+                    "inconsistent pinned head of a log",
+                ));
+            }
+        };
+        if record.floor_lsn.is_some() && !mode.is_signed() {
+            return Err(DecodeErr::InvalidRecord("pinned head of an unsigned log"));
+        }
         Ok(Self {
             leaf_hash_min_lsn: record.leaf_hash_min_lsn,
             mode,
             generation: record.generation,
+            blocked: record.blocked.map(BlockedSlot::try_from).transpose()?,
+            pin,
+            floor: record.floor_lsn,
         })
     }
 }
@@ -282,6 +347,8 @@ pub(crate) struct LogStatus {
     /// The log that continues this one, if this one has ended. No commit may
     /// be added to it then.
     pub retired: Option<LogId>,
+    /// See [`LogIntegrity::pin`].
+    pub pin: Option<HeadMark>,
     /// See [`LogIntegrity::generation`].
     pub generation: u64,
 }
@@ -290,10 +357,37 @@ pub(crate) struct LogStatus {
 /// [`ReadGuard::check_serve`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Serve<'a> {
-    /// The content of a volume, up to its sync point.
+    /// The content of a volume, up to its sync point, and writing to it.
     Volume(&'a Volume),
-    /// Commits of a log, whichever volume they are for.
+    /// Moving a volume to the newest stored commit of its log. This is what
+    /// brings it up to a pinned head, so it cannot have to be there before.
+    Pull(&'a Volume),
+    /// The content of a volume, to be copied to one that is not on the log. If
+    /// the volume has diverged, it cannot be brought up to a pinned head.
+    Salvage(&'a Volume),
+    /// The part of an existing snapshot that comes from one log. It is as old
+    /// as its end.
+    Range(&'a LogRangeRef),
+    /// Commits of a log at an LSN that the application names. It asks for that
+    /// point in the past, so a pinned head that was reached does not matter.
     Log(&'a LogId),
+}
+
+impl<'a> Serve<'a> {
+    fn log(self) -> &'a LogId {
+        match self {
+            Self::Volume(volume) | Self::Pull(volume) | Self::Salvage(volume) => &volume.remote,
+            Self::Range(range) => &range.log,
+            Self::Log(log) => log,
+        }
+    }
+
+    fn volume(self) -> Option<&'a Volume> {
+        match self {
+            Self::Volume(volume) | Self::Pull(volume) | Self::Salvage(volume) => Some(volume),
+            Self::Range(_) | Self::Log(_) => None,
+        }
+    }
 }
 
 impl FjallStorage {
@@ -307,6 +401,19 @@ impl FjallStorage {
 
     pub(super) fn requires_signed(&self) -> bool {
         self.signed_only.load(Ordering::Relaxed)
+    }
+
+    /// Remembers why a fetch did not reach `pin`, for status output only.
+    pub(crate) fn note_head_finding(&self, log: &LogId, pin: HeadMark, finding: HeadFinding) {
+        self.head_findings
+            .lock()
+            .insert(log.clone(), (pin, finding));
+    }
+
+    fn head_finding(&self, log: &LogId, pin: &HeadMark) -> Option<HeadFinding> {
+        let findings = self.head_findings.lock();
+        let (about, finding) = findings.get(log)?;
+        (about == pin).then_some(*finding)
     }
 }
 
@@ -338,14 +445,24 @@ impl ReadGuard<'_> {
         Ok(LogStatus {
             mode: record.mode,
             retired,
+            pin: record.pin,
             generation: record.generation,
         })
     }
 
     pub(crate) fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
+        let record = self.stored_integrity(log)?.unwrap_or_default();
+        let finding = record
+            .pin
+            .as_ref()
+            .and_then(|pin| self.storage.head_finding(log, pin));
         Ok(LogTrustInfo {
-            mode: self.log_mode(log)?,
+            mode: record.mode,
             state: self.trust_head(log)?.map(|head| head.state),
+            blocked: record.blocked,
+            pin: record.pin,
+            floor: record.floor,
+            finding,
         })
     }
 
@@ -375,36 +492,159 @@ impl ReadGuard<'_> {
 
     /// Whether what is stored of a log may be shown or acted upon.
     ///
-    /// Logs that volumes write to directly are always served.
+    /// The first of these that applies decides:
+    ///
+    /// 1. A new volume on a log that nothing is known of is served. Its log is
+    ///    created by its first push.
+    /// 2. The mode of the log and the settings of this client. Logs that
+    ///    volumes write to directly are always served.
+    /// 3. Nothing is served of a log with a pinned head that is not stored.
+    /// 4. A volume or snapshot must go as far as the last pinned head that was
+    ///    stored. See [`Serve`] for the cases that need not.
     pub(crate) fn check_serve(&self, what: Serve<'_>) -> Result<()> {
-        let log = match what {
-            Serve::Volume(volume) => &volume.remote,
-            Serve::Log(log) => log,
-        };
-        let mode = self.log_mode(log)?;
-        let refusal = match mode {
-            LogMode::Expecting { .. } => LogicalErr::AnchorPending { log: log.clone() },
+        let log = what.log();
+        let record = self.stored_integrity(log)?.unwrap_or_default();
+        // A volume with a sync point has a log with commits.
+        if record.mode == LogMode::Unpinned
+            && what.volume().is_some_and(|volume| volume.sync().is_none())
+            && self.latest_lsn(log)?.is_none()
+        {
+            return Ok(());
+        }
+
+        let refusal = match record.mode {
+            LogMode::Expecting { .. } => Some(LogicalErr::AnchorPending { log: log.clone() }),
             LogMode::Unpinned | LogMode::Signed { source: AnchorSource::FirstUse, .. }
                 if self.storage.requires_signed() =>
             {
-                LogicalErr::AnchorRequired { log: log.clone() }
+                Some(LogicalErr::AnchorRequired { log: log.clone() })
             }
-            LogMode::Unpinned | LogMode::Signed { .. } => return Ok(()),
+            LogMode::Unpinned | LogMode::Signed { .. } => None,
         };
-        let exempt = match what {
-            // A new volume, which has not been pushed yet. If the log had an
-            // anchor, an empty volume would be a wrong answer.
-            Serve::Volume(_) => mode == LogMode::Unpinned && self.latest_lsn(log)?.is_none(),
-            Serve::Log(log) => self.is_local_log(log)?,
-        };
-        if exempt { Ok(()) } else { Err(refusal.into()) }
+        if let Some(refusal) = refusal {
+            let exempt = what.volume().is_none() && self.is_local_log(log)?;
+            return if exempt { Ok(()) } else { Err(refusal.into()) };
+        }
+
+        if let Some(pin) = record.pin {
+            return Err(LogicalErr::HeadPending {
+                log: log.clone(),
+                local: self.latest_lsn(log)?,
+                pinned: pin.lsn,
+            }
+            .into());
+        }
+        match record.floor {
+            Some(floor) => self.check_floor(what, floor),
+            None => Ok(()),
+        }
     }
 
-    /// [`Self::check_serve`] for every log that a snapshot refers to.
+    /// Whether `what` goes as far as `floor`, if it has to.
+    fn check_floor(&self, what: Serve<'_>, floor: LSN) -> Result<()> {
+        let applied = match what {
+            Serve::Pull(_) | Serve::Log(_) => return Ok(()),
+            Serve::Volume(volume) | Serve::Salvage(volume) => volume.remote_commit(),
+            Serve::Range(range) => Some(*range.lsns.end()),
+        };
+        let log = what.log();
+        if self.has_applied(log, applied, floor)? {
+            return Ok(());
+        }
+        // A pull would not help a volume that has changes of its own.
+        if let Some(volume) = what.volume()
+            && volume
+                .local_changes(self.latest_lsn(&volume.local)?)
+                .is_some()
+        {
+            return match what {
+                Serve::Salvage(_) => Ok(()),
+                _ => Err(LogicalErr::VolumeDiverged(volume.vid.clone()).into()),
+            };
+        }
+        Err(LogicalErr::HeadPending {
+            log: log.clone(),
+            local: applied,
+            pinned: floor,
+        }
+        .into())
+    }
+
+    /// [`Self::check_serve`] for everything that a snapshot refers to.
     pub(crate) fn check_serve_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         snapshot
             .iter()
-            .try_for_each(|range| self.check_serve(Serve::Log(&range.log)))
+            .try_for_each(|range| self.check_serve(Serve::Range(range)))
+    }
+
+    /// Changes `record`, the record of `log`, so that the log is required to
+    /// have the commit `head`. Fails if that cannot be, or if it could not be
+    /// checked.
+    fn require_head(&self, log: &LogId, record: &mut LogIntegrity, head: &HeadMark) -> Result<()> {
+        let invalid = |reason| LogicalErr::InvalidHeadMark { log: log.clone(), reason };
+        let conflict = |stored| LogicalErr::HeadConflict {
+            log: log.clone(),
+            lsn: head.lsn,
+            stored,
+            claimed: head.hash.clone(),
+        };
+        match record.mode {
+            // The hash of an unsigned commit says nothing about those before it.
+            LogMode::Unpinned => {
+                return Err(LogicalErr::AnchorRequired { log: log.clone() }.into());
+            }
+            _ if !head.hash.is_v2() => {
+                return Err(invalid("it is not the hash of a signed commit").into());
+            }
+            LogMode::Signed { genesis_lsn, .. } if head.lsn < genesis_lsn => {
+                return Err(invalid("the log was not signed yet at that LSN").into());
+            }
+            LogMode::Expecting { .. } | LogMode::Signed { .. } => {}
+        }
+        if Some(head.lsn) <= self.latest_lsn(log)? {
+            let stored = self.commit_hash_at(log, head.lsn)?;
+            if stored.as_ref() != Some(&head.hash) {
+                return Err(conflict(stored).into());
+            }
+            // The log has it, but maybe not every volume.
+            record.raise_floor(head.lsn);
+            return Ok(());
+        }
+        match &record.pin {
+            Some(pin) if head.lsn < pin.lsn => {
+                // It would never be compared with anything.
+                Err(invalid("a later commit is pinned already").into())
+            }
+            Some(pin) if head.lsn == pin.lsn && head.hash != pin.hash => {
+                Err(conflict(Some(pin.hash.clone())).into())
+            }
+            _ => {
+                record.pin = Some(head.clone());
+                Ok(())
+            }
+        }
+    }
+
+    /// The newest stored commit of a signed log, for someone else to pin.
+    /// `None` if the log is not known to be signed.
+    ///
+    /// Fails if a later commit is pinned. Whoever pinned the stored one could
+    /// be shown a state that is older than what is known here.
+    pub(crate) fn head_mark(&self, log: &LogId) -> Result<Option<HeadMark>> {
+        let record = self.stored_integrity(log)?.unwrap_or_default();
+        let head = self.log_head(log)?;
+        if let Some(pin) = record.pin {
+            return Err(LogicalErr::HeadPending {
+                log: log.clone(),
+                local: head.map(|(lsn, _)| lsn),
+                pinned: pin.lsn,
+            }
+            .into());
+        }
+        Ok(head
+            .filter(|_| record.mode.is_signed())
+            .and_then(|(lsn, hash)| Some(HeadMark { lsn, hash: hash? }))
+            .filter(|head| head.hash.is_v2()))
     }
 
     /// Whether a push to the log that was interrupted can be finished here.
@@ -456,6 +696,11 @@ impl ReadWriteGuard<'_> {
         record.generation = before.generation;
         if is_new || record != before {
             record.generation = before.generation.saturating_add(1);
+            batch.log_events.extend(events(
+                log,
+                before.blocked.as_ref(),
+                record.blocked.as_ref(),
+            ));
             batch
                 .batch
                 .insert_typed(&self.ks().log_integrity, log.clone(), record.clone());
@@ -470,6 +715,88 @@ impl ReadWriteGuard<'_> {
     /// see [`Self::log_forget`]. Fails while a volume pushes to the log or has
     /// a push to recover: that push was prepared for an unsigned log.
     pub(crate) fn pin_anchor(self, log: &LogId, anchor: [u8; 32]) -> Result<()> {
+        self.pin(log, Some(anchor), None)
+    }
+
+    /// Requires the log to have this commit.
+    ///
+    /// Until the commit is fetched, nothing of the log is served or written.
+    /// Afterwards every volume has to be pulled that far first. What an earlier
+    /// call required does not go away, except that a commit takes the place of
+    /// one before it that was not fetched yet.
+    ///
+    /// Takes no lock but the one of the store. A push or pull that is running
+    /// looks at the record of the log again before it writes.
+    pub(crate) fn pin_head(self, log: &LogId, head: &HeadMark) -> Result<()> {
+        self.pin(log, None, Some(head))
+    }
+
+    /// [`Self::pin_anchor`] and [`Self::pin_head`] in one batch. If either
+    /// fails, nothing is written.
+    pub(crate) fn pin_anchor_and_head(
+        self,
+        log: &LogId,
+        anchor: [u8; 32],
+        head: &HeadMark,
+    ) -> Result<()> {
+        self.pin(log, Some(anchor), Some(head))
+    }
+
+    fn pin(self, log: &LogId, anchor: Option<[u8; 32]>, head: Option<&HeadMark>) -> Result<()> {
+        let stored = self.read.integrity_or_legacy(log)?;
+        let mut record = stored.clone();
+        if let Some(anchor) = anchor {
+            record.mode = self.mode_with_anchor(log, stored.mode, anchor)?;
+        }
+        if let Some(head) = head {
+            self.read.require_head(log, &mut record, head)?;
+        }
+        // Repeating a call must work while a push is pending.
+        if record == stored {
+            return Ok(());
+        }
+
+        // The commit of a push that is recorded may be sent at any time, or be
+        // on its way. One that is not recorded yet will be refused: the record
+        // is written only if the log is still what the push was planned with.
+        if self.read.has_pending_push(log)? {
+            self.read.check_finish_push(log)?;
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        }
+        // The same goes for a trust commit. If it is a genesis, the log may
+        // have been created with it. Any other one is written on top of the
+        // stored log, which a head may turn out to be ahead of.
+        if self
+            .read
+            .pending_trust(log)?
+            .is_some_and(|pending| pending.is_genesis() || head.is_some())
+        {
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        }
+        // Nor is the mode changed under a push or pull that is running. Its
+        // lock also outlives a cancelled one until its last write is done.
+        let mut idle = Vec::new();
+        if record.mode != stored.mode {
+            for volume in self.read.iter_volumes() {
+                let volume = volume?;
+                if volume.remote != *log {
+                    continue;
+                }
+                let lock = self.read.storage.volume_sync_lock(&volume.vid);
+                let guard = lock
+                    .try_lock_owned()
+                    .map_err(|_| LogicalErr::VolumeBusy(volume.vid))?;
+                idle.push(guard);
+            }
+        }
+
+        let mut batch = self.read.storage.batch();
+        self.update_log_integrity(&mut batch, log, |stored| *stored = record)?;
+        batch.commit_synced()
+    }
+
+    /// The mode of a log after `anchor` is pinned, if it can be.
+    fn mode_with_anchor(&self, log: &LogId, mode: LogMode, anchor: [u8; 32]) -> Result<LogMode> {
         if self.read.is_local_log(log)? {
             return Err(LogicalErr::LogRoleConflict {
                 log: log.clone(),
@@ -478,11 +805,10 @@ impl ReadWriteGuard<'_> {
             }
             .into());
         }
-        let current = self.read.log_mode(log)?;
-        if current.anchor().is_some_and(|current| *current != anchor) {
+        if mode.anchor().is_some_and(|current| *current != anchor) {
             return Err(LogicalErr::AnchorMismatch { log: log.clone() }.into());
         }
-        let next = match current {
+        Ok(match mode {
             LogMode::Unpinned => LogMode::Expecting { anchor },
             LogMode::Signed {
                 source: AnchorSource::FirstUse,
@@ -493,33 +819,23 @@ impl ReadWriteGuard<'_> {
                 source: AnchorSource::Configured,
                 genesis_lsn,
             },
-            LogMode::Expecting { .. } | LogMode::Signed { .. } => return Ok(()),
-        };
+            LogMode::Expecting { .. } | LogMode::Signed { .. } => mode,
+        })
+    }
 
-        // The commit of a push that is recorded may be sent at any time, or be
-        // on its way. One that is not recorded yet will be refused: the record
-        // is written only if the mode is still what the push was planned with.
-        if self.read.has_pending_push(log)? {
-            self.read.check_finish_push(log)?;
-            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+    /// Takes back [`Self::pin_head`], if `head` is exactly what is pinned and
+    /// was not fetched yet. Nothing does this but the application.
+    pub(crate) fn unpin_head(self, log: &LogId, head: &HeadMark) -> Result<()> {
+        let pinned = self
+            .read
+            .stored_integrity(log)?
+            .and_then(|record| record.pin);
+        if pinned.as_ref() != Some(head) {
+            let reason = "it is not the one that is pinned";
+            return Err(LogicalErr::InvalidHeadMark { log: log.clone(), reason }.into());
         }
-        // Nor is the mode changed under a push or pull that is running. Its
-        // lock also outlives a cancelled one until its last write is done.
-        let mut idle = Vec::new();
-        for volume in self.read.iter_volumes() {
-            let volume = volume?;
-            if volume.remote != *log {
-                continue;
-            }
-            let lock = self.read.storage.volume_sync_lock(&volume.vid);
-            let guard = lock
-                .try_lock_owned()
-                .map_err(|_| LogicalErr::VolumeBusy(volume.vid))?;
-            idle.push(guard);
-        }
-
         let mut batch = self.read.storage.batch();
-        self.update_log_integrity(&mut batch, log, |record| record.mode = next)?;
+        self.update_log_integrity(&mut batch, log, |record| record.pin = None)?;
         batch.commit_synced()
     }
 
@@ -532,6 +848,12 @@ impl ReadWriteGuard<'_> {
                 return Err(LogicalErr::LogInUse { log: log.clone() }.into());
             }
         }
+        // A trust commit that is being written would come back as one of a log
+        // that nobody knows.
+        let trust_lock = self.read.storage.log_trust_lock(log);
+        let Ok(_idle) = trust_lock.try_lock() else {
+            return Err(LogicalErr::PushPending { log: log.clone() }.into());
+        };
         let ks = self.ks();
         let snapshot = &self.read.snapshot;
         let mut batch = self.read.storage.batch();
@@ -544,9 +866,13 @@ impl ReadWriteGuard<'_> {
         for key in snapshot.prefix(&ks.page_versions, log).keys() {
             batch.batch.remove_typed(&ks.page_versions, key?);
         }
+        let blocked = self.read.blocked_slot(log)?;
+        batch.log_events.extend(events(log, blocked.as_ref(), None));
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());
+        self.stage_forget_trust(&mut batch, log)?;
         batch.commit()?;
+        self.read.storage.head_findings.lock().remove(log);
         // The generation starts over, so a fetch could take a new record for
         // the one it knew.
         self.read.storage.forgotten.fetch_add(1, Ordering::SeqCst);

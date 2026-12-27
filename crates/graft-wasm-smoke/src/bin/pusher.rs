@@ -3,9 +3,13 @@
 //! stops the wasm build at chosen file system calls.
 //!
 //! ```text
-//! pusher run <remote-dir> <store-dir> <rounds>
-//! pusher recover <remote-dir> <store-dir> <committed> <pushed>
+//! pusher run <remote-dir> <store-dir> <rounds> [key-file]
+//! pusher recover <remote-dir> <store-dir> <committed> <pushed> [key-file]
+//! pusher key <key-file>
 //! ```
+//!
+//! With a key file, which `key` writes, the log is a signed one. The first push
+//! creates it.
 //!
 //! `run` continues the volume in the store until it has made `rounds` local
 //! commits, and pushes after each. It prints `committed N` and `pushed N` once
@@ -20,10 +24,16 @@
 use std::sync::Arc;
 
 use graft::{
-    core::{LogId, PageIdx, VolumeId, page::Page},
+    core::{LogId, PageIdx, VolumeId, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
     remote::RemoteConfig,
-    rt::runtime::Runtime,
+    rt::runtime::{Runtime, RuntimeBuilder},
+    trust::{
+        alg::SigAlg,
+        key_file::SecretKeyFile,
+        mode::LogMode,
+        signing::{SigningConfig, SigningMode},
+    },
     volume_reader::VolumeRead,
     volume_writer::VolumeWrite,
 };
@@ -36,18 +46,41 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let number = |arg: &str| arg.parse::<u32>().expect("a number");
+    let open =
+        |key: Option<&str>| key.map(|key| Arc::new(SecretKeyFile::load(key.as_ref()).unwrap()));
     match args[..] {
-        ["run", remote, store, rounds] => run(remote, store, number(rounds)),
-        ["recover", remote, store, committed, pushed] => {
-            recover(remote, store, number(committed), number(pushed))
+        ["run", remote, store, rounds, ref key @ ..] if key.len() < 2 => {
+            run(remote, store, number(rounds), open(key.first().copied()))
         }
-        _ => panic!("usage: pusher run|recover <remote-dir> <store-dir> <number>..."),
+        ["recover", remote, store, committed, pushed, ref key @ ..] if key.len() < 2 => recover(
+            remote,
+            store,
+            number(committed),
+            number(pushed),
+            open(key.first().copied()),
+        ),
+        ["key", path] => {
+            let key = SecretKeyFile::generate(SigAlg::DEFAULT, "crash test".into()).unwrap();
+            key.create(path.as_ref()).unwrap();
+        }
+        _ => panic!("usage: pusher run|recover <remote-dir> <store-dir> <number>... [key-file]"),
     }
 }
 
-fn client(remote: &str, storage: FjallStorage) -> Runtime {
+type Key = Option<Arc<SecretKeyFile>>;
+
+fn client(remote: &str, storage: FjallStorage, key: Key) -> Runtime {
     let remote = RemoteConfig::Fs { root: remote.into() }.build().unwrap();
-    Runtime::new(Arc::new(remote), Arc::new(storage), None, true).unwrap()
+    let mut builder =
+        RuntimeBuilder::new(Arc::new(remote), Arc::new(storage)).require_leaf_hashes(true);
+    if let Some(key) = key {
+        let signing = SigningConfig {
+            mode: SigningMode::Sign,
+            ..SigningConfig::default()
+        };
+        builder = builder.signer(key).signing(signing);
+    }
+    builder.build().unwrap()
 }
 
 /// Opens the volume, creating it if a run was stopped before it could.
@@ -112,17 +145,26 @@ fn commit_round(runtime: &Runtime, vid: &VolumeId, round: u32) {
     writer.commit().unwrap();
 }
 
-/// The round a new client gets from the remote.
-fn remote_round(remote: &str) -> u32 {
-    let runtime = client(remote, FjallStorage::open_temporary().unwrap());
+/// The round a new client gets from the remote. If the log is to be a signed
+/// one, it must have been from its first commit on.
+fn remote_round(remote: &str, signed: bool) -> u32 {
+    let runtime = client(remote, FjallStorage::open_temporary().unwrap(), None);
     let log: LogId = LOG.parse().unwrap();
-    let vid = runtime.volume_open(None, None, Some(log)).unwrap().vid;
+    let vid = runtime
+        .volume_open(None, None, Some(log.clone()))
+        .unwrap()
+        .vid;
     runtime.volume_pull(vid.clone()).unwrap();
-    check_volume(&runtime, &vid)
+    let round = check_volume(&runtime, &vid);
+    match runtime.log_trust(&log).unwrap().mode {
+        LogMode::Signed { genesis_lsn, .. } => assert!(signed && genesis_lsn == LSN::FIRST),
+        _ => assert!(!signed || round == 0, "the log is not signed"),
+    }
+    round
 }
 
-fn run(remote: &str, store: &str, rounds: u32) {
-    let runtime = client(remote, FjallStorage::open(store).unwrap());
+fn run(remote: &str, store: &str, rounds: u32, key: Key) {
+    let runtime = client(remote, FjallStorage::open(store).unwrap(), key);
     let vid = open_volume(&runtime);
     for round in check_volume(&runtime, &vid) + 1..=rounds {
         commit_round(&runtime, &vid, round);
@@ -132,13 +174,14 @@ fn run(remote: &str, store: &str, rounds: u32) {
     }
 }
 
-fn recover(remote: &str, store: &str, committed: u32, pushed: u32) {
-    let published = remote_round(remote);
+fn recover(remote: &str, store: &str, committed: u32, pushed: u32, key: Key) {
+    let signed = key.is_some();
+    let published = remote_round(remote, signed);
     assert!(
         published >= pushed,
         "the remote holds round {published}, but {pushed} was pushed"
     );
-    let runtime = client(remote, FjallStorage::open(store).unwrap());
+    let runtime = client(remote, FjallStorage::open(store).unwrap(), key);
     let vid = open_volume(&runtime);
     let local = check_volume(&runtime, &vid);
     assert!(
@@ -154,11 +197,11 @@ fn recover(remote: &str, store: &str, committed: u32, pushed: u32) {
     let failures = runtime.sync_volumes().unwrap();
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(check_volume(&runtime, &vid), local);
-    assert_eq!(remote_round(remote), local);
+    assert_eq!(remote_round(remote, signed), local);
     assert!(runtime.volume_get(&vid).unwrap().pending_commit().is_none());
 
     commit_round(&runtime, &vid, local + 1);
     runtime.volume_push(vid).unwrap();
-    assert_eq!(remote_round(remote), local + 1);
+    assert_eq!(remote_round(remote, signed), local + 1);
     println!("verified: committed {committed}, pushed {pushed}, recovered {local}");
 }

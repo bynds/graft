@@ -12,8 +12,9 @@ use crate::{
     },
     local::fjall_storage::{
         fjall_typed::{ReadableExt, TypedIter, TypedKeyspace, TypedValIter, WriteBatchExt},
-        keys::PageVersion,
+        keys::{PageVersion, TrustRequestKey},
         log_trust::{LogIntegrity, Serve},
+        pending_trust::{PendingTrust, TrustRequestRecord},
         values::{PageLeaf, StoredCommit},
     },
 };
@@ -29,24 +30,32 @@ use crate::{
     LogicalErr,
     local::fjall_storage::keys::PageKey,
     snapshot::Snapshot,
-    trust::{mode::LogMode, verify::TrustHead},
+    trust::{
+        blocked::LogEvent,
+        head::{HeadFinding, HeadMark},
+        mode::LogMode,
+        verify::TrustHead,
+    },
     volume::{SyncPoint, Volume},
 };
 
+mod blocked;
 pub(crate) mod fetched;
 mod fjall_repr;
 mod fjall_typed;
 mod keys;
 pub(crate) mod log_trust;
+mod neutral;
 mod pending_push;
+mod pending_trust;
 mod values;
 mod write_fence;
 
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
-pub(crate) use write_fence::LogWriteFence;
-#[cfg(test)]
-pub(crate) use write_fence::WriteMode;
+#[cfg(feature = "trust-changes")]
+pub(crate) use pending_trust::{Planned, TrustPlan};
+pub(crate) use write_fence::{LogWriteFence, WriteMode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum FjallStorageErr {
@@ -107,6 +116,14 @@ struct Keyspaces {
     /// while it has a pending commit past `PendingCommit::STAGE_LEGACY`.
     pending_push: TypedKeyspace<VolumeId, Bytes>,
 
+    /// This keyspace holds the trust commit that this client is writing to a
+    /// log, until it is known what became of it.
+    pending_trust: TypedKeyspace<LogId, PendingTrust>,
+
+    /// This keyspace remembers the latest requests to change who may write to
+    /// a log, and what they came to.
+    trust_requests: TypedKeyspace<TrustRequestKey, TrustRequestRecord>,
+
     /// Markers for one-time migrations that have completed.
     meta: TypedKeyspace<ByteString, ()>,
 }
@@ -146,6 +163,8 @@ impl Keyspaces {
                 keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
             pending_push: TypedKeyspace::open(db, "pending_push", keyspace_options)?,
+            pending_trust: TypedKeyspace::open(db, "pending_trust", keyspace_options)?,
+            trust_requests: TypedKeyspace::open(db, "trust_requests", keyspace_options)?,
             meta: TypedKeyspace::open(db, "meta", keyspace_options)?,
         })
     }
@@ -166,13 +185,28 @@ pub struct FjallStorage {
     /// network I/O and act on the volume's pending commit, so they must not
     /// interleave: a pull could otherwise treat a push that is still in
     /// flight as failed and clear its pending record.
-    sync_locks: Mutex<std::collections::HashMap<VolumeId, Arc<tokio::sync::Mutex<()>>>>,
+    sync_locks: LockRegistry<VolumeId>,
+
+    /// One lock per log, held across a whole request to change who may write
+    /// to it. It protects the pending trust commit of the log. Whoever takes
+    /// it together with a volume's sync lock takes the sync lock first.
+    trust_locks: LockRegistry<LogId>,
 
     /// Whether only signed logs with a known anchor may be used.
     signed_only: std::sync::atomic::AtomicBool,
 
     /// How many logs were forgotten since the store was opened.
     forgotten: std::sync::atomic::AtomicU64,
+
+    /// The hash of the object that was last refused in each blocked log.
+    refused_objects: Mutex<std::collections::HashMap<LogId, [u8; 32]>>,
+
+    /// Why the last fetch of a log did not reach its pinned head, and which
+    /// head that was.
+    head_findings: Mutex<std::collections::HashMap<LogId, (HeadMark, HeadFinding)>>,
+
+    /// Where batches announce changes that applications may want to know.
+    log_events: tokio::sync::broadcast::Sender<LogEvent>,
 
     #[cfg(feature = "testutil")]
     fetch_test_hooks: FetchTestHooks,
@@ -188,6 +222,26 @@ pub struct FjallStorage {
 
     #[cfg(test)]
     push_test_hooks: PushTestHooks,
+}
+
+/// Locks that are held while waiting for the network, by what they protect.
+struct LockRegistry<K>(Mutex<std::collections::HashMap<K, Arc<tokio::sync::Mutex<()>>>>);
+
+impl<K> Default for LockRegistry<K> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> LockRegistry<K> {
+    fn get(&self, key: &K) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock();
+        // Drop locks nobody holds or waits on, so the map does not grow with
+        // every key ever used. This runs under the registry lock, so two
+        // operations on one key still share one mutex.
+        locks.retain(|other, lock| other == key || Arc::strong_count(lock) > 1);
+        locks.entry(key.clone()).or_default().clone()
+    }
 }
 
 /// Test-only: what tests of a push replace or run in one store.
@@ -287,8 +341,12 @@ impl FjallStorage {
             ks,
             lock: Default::default(),
             sync_locks: Default::default(),
+            trust_locks: Default::default(),
             signed_only: Default::default(),
             forgotten: Default::default(),
+            refused_objects: Default::default(),
+            head_findings: Default::default(),
+            log_events: tokio::sync::broadcast::Sender::new(blocked::EVENT_CAPACITY),
             #[cfg(feature = "testutil")]
             fetch_test_hooks: Default::default(),
             #[cfg(test)]
@@ -426,12 +484,12 @@ impl FjallStorage {
 
     /// The lock serialising push and pull for one volume.
     pub(crate) fn volume_sync_lock(&self, vid: &VolumeId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.sync_locks.lock();
-        // Drop locks nobody holds or waits on, so the map does not grow with
-        // every volume ever synced. This runs under the registry lock, so two
-        // operations on one volume still share one mutex.
-        locks.retain(|other, lock| other == vid || Arc::strong_count(lock) > 1);
-        locks.entry(vid.clone()).or_default().clone()
+        self.sync_locks.get(vid)
+    }
+
+    /// The lock serialising the requests to change who may write to a log.
+    pub(crate) fn log_trust_lock(&self, log: &LogId) -> Arc<tokio::sync::Mutex<()>> {
+        self.trust_locks.get(log)
     }
 
     pub(crate) fn read(&self) -> ReadGuard<'_> {
@@ -529,22 +587,22 @@ impl FjallStorage {
         logref: LogRef,
         require_leaf_hashes: bool,
     ) -> Result<Option<Volume>, FjallStorageErr> {
+        let reader = self.read();
         // The answer that a commit is not there is one about the log as well.
-        self.read().check_serve(Serve::Log(&logref.log))?;
-        let Some(page_count) = self.read().page_count(&logref.log, logref.lsn)? else {
+        reader.check_serve(Serve::Log(&logref.log))?;
+        let Some(page_count) = reader.page_count(&logref.log, logref.lsn)? else {
             return Ok(None);
         };
         // A volume's own local log holds unpushed writes, which have no
         // remote binding to require.
-        let is_local = self.read().is_local_log(&logref.log)?;
+        let is_local = reader.is_local_log(&logref.log)?;
         let lsns = LSN::FIRST..=logref.lsn;
         let snapshot = if is_local {
             Snapshot::new_local(logref.log, lsns, page_count)
         } else {
             Snapshot::new(logref.log, lsns, page_count)
         };
-        self.volume_from_snapshot(&snapshot, require_leaf_hashes)
-            .map(Some)
+        self.fork(&reader, &snapshot, require_leaf_hashes).map(Some)
     }
 
     /// Forks a snapshot into a new volume.
@@ -557,9 +615,38 @@ impl FjallStorage {
         snapshot: &Snapshot,
         require_leaf_hashes: bool,
     ) -> Result<Volume, FjallStorageErr> {
-        let volume = Volume::new_random();
         let reader = self.read();
         reader.check_serve_snapshot(snapshot)?;
+        self.fork(&reader, snapshot, require_leaf_hashes)
+    }
+
+    /// Makes a new volume that contains what this one does, also what was only
+    /// written here, and shares no log with it.
+    ///
+    /// This is a fork, except that it also works for a volume with local
+    /// changes that was not pulled as far as the pinned head of its log. No pull
+    /// can do that, so nothing else gets those changes out.
+    pub(crate) fn volume_salvage(
+        &self,
+        vid: &VolumeId,
+        require_leaf_hashes: bool,
+    ) -> Result<Volume, FjallStorageErr> {
+        let reader = self.read();
+        let volume = reader.volume(vid)?;
+        reader.check_serve(Serve::Salvage(&volume))?;
+        let snapshot = reader.snapshot_of(volume)?;
+        self.fork(&reader, &snapshot, require_leaf_hashes)
+    }
+
+    /// Copies the commits of a snapshot into a new volume. The caller has
+    /// checked that they may be served.
+    fn fork(
+        &self,
+        reader: &ReadGuard<'_>,
+        snapshot: &Snapshot,
+        require_leaf_hashes: bool,
+    ) -> Result<Volume, FjallStorageErr> {
+        let volume = Volume::new_random();
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
@@ -784,7 +871,11 @@ impl<'a> ReadGuard<'a> {
     pub fn snapshot(&self, vid: &VolumeId) -> Result<Snapshot, FjallStorageErr> {
         let volume = self.volume(vid)?;
         self.check_serve(Serve::Volume(&volume))?;
+        self.snapshot_of(volume)
+    }
 
+    /// The most recent snapshot for a volume that may be served.
+    fn snapshot_of(&self, volume: Volume) -> Result<Snapshot, FjallStorageErr> {
         let remote_lsn = volume.sync().map(|s| s.remote);
         let local_watermark = volume.sync().and_then(|s| s.local_watermark);
 
@@ -1164,9 +1255,19 @@ impl<'a> ReadGuard<'a> {
     }
 }
 
+fn announce(to: &tokio::sync::broadcast::Sender<LogEvent>, events: Vec<LogEvent>) {
+    for event in events {
+        // Fails if nobody listens.
+        let _ = to.send(event);
+    }
+}
+
 pub struct WriteBatch<'a> {
     ks: &'a Keyspaces,
     batch: OwnedWriteBatch,
+    /// Announced once the batch is committed.
+    log_events: Vec<LogEvent>,
+    announce_to: &'a tokio::sync::broadcast::Sender<LogEvent>,
     #[cfg(test)]
     synced_batches: &'a std::sync::atomic::AtomicUsize,
 }
@@ -1178,6 +1279,8 @@ impl<'a> WriteBatch<'a> {
         Self {
             ks,
             batch,
+            log_events: Vec::new(),
+            announce_to: &storage.log_events,
             #[cfg(test)]
             synced_batches: &storage.synced_batches,
         }
@@ -1245,7 +1348,9 @@ impl<'a> WriteBatch<'a> {
     }
 
     pub fn commit(self) -> Result<(), FjallStorageErr> {
-        Ok(self.batch.commit()?)
+        self.batch.commit()?;
+        announce(self.announce_to, self.log_events);
+        Ok(())
     }
 
     /// Commits the batch and syncs the journal before returning, so the
@@ -1259,10 +1364,11 @@ impl<'a> WriteBatch<'a> {
         #[cfg(test)]
         self.synced_batches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(self
-            .batch
+        self.batch
             .durability(Some(fjall::PersistMode::SyncAll))
-            .commit()?)
+            .commit()?;
+        announce(self.announce_to, self.log_events);
+        Ok(())
     }
 }
 
@@ -1377,7 +1483,8 @@ impl<'a> ReadWriteGuard<'a> {
         if let Some(local) = &local
             && !local_elsewhere
             && (self.read.latest_lsn(local)?.is_some()
-                || self.read.log_mode(local)? != LogMode::Unpinned)
+                || self.read.log_mode(local)? != LogMode::Unpinned
+                || self.read.pending_trust(local)?.is_some())
         {
             return Err(conflict(local, "remote", "local"));
         }
@@ -1471,7 +1578,7 @@ impl<'a> ReadWriteGuard<'a> {
 
     pub fn sync_remote_to_local(self, vid: VolumeId) -> Result<(), FjallStorageErr> {
         let volume = self.read.volume(&vid)?;
-        self.read.check_serve(Serve::Volume(&volume))?;
+        self.read.check_serve(Serve::Pull(&volume))?;
 
         // check to see if we have any changes to sync
         let latest_remote = self.read.latest_lsn(&volume.remote)?;
@@ -1483,6 +1590,10 @@ impl<'a> ReadWriteGuard<'a> {
         // check for divergence
         let latest_local = self.read.latest_lsn(&volume.local)?;
         if volume.local_changes(latest_local).is_some() {
+            // commits that change no pages do not get in the way of local ones
+            if self.advance_neutral(&vid)? {
+                return Ok(());
+            }
             // the remote and local logs have diverged
             let status = volume.status(latest_local, latest_remote);
             tracing::debug!("volume {} has diverged; status=`{status}`", volume.vid);
@@ -2073,14 +2184,14 @@ mod tests {
         }
         let last = VolumeId::random();
         drop(storage.volume_sync_lock(&last));
-        assert_eq!(storage.sync_locks.lock().len(), 1);
+        assert_eq!(storage.sync_locks.0.lock().len(), 1);
 
         // A lock still referenced is kept, and shared by the next caller.
         let held_vid = VolumeId::random();
         let held = storage.volume_sync_lock(&held_vid);
         drop(storage.volume_sync_lock(&VolumeId::random()));
         {
-            let locks = storage.sync_locks.lock();
+            let locks = storage.sync_locks.0.lock();
             assert!(locks.contains_key(&held_vid));
             assert!(!locks.contains_key(&last));
         }

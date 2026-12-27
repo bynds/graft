@@ -1,6 +1,9 @@
 //! Which commits this client may write to a log.
 
-use crate::{LogicalErr, core::LogId};
+use crate::{
+    LogicalErr,
+    core::{LogId, logref::LogRef, lsn::LSN},
+};
 
 use super::{FjallStorageErr, ReadGuard};
 use crate::trust::mode::LogMode;
@@ -18,6 +21,9 @@ pub(crate) enum WriteMode {
     Expecting,
     /// Every further commit must be signed.
     Signed,
+    /// The log is known to have a commit that is not stored here. One that
+    /// is written after the stored ones would take the place of another.
+    BehindPin { local: Option<LSN>, pinned: LSN },
     /// The log takes no further commit.
     Retired { successor: LogId },
 }
@@ -34,15 +40,25 @@ pub(crate) struct LogWriteFence {
 }
 
 impl LogWriteFence {
-    /// Whether an unsigned commit may be written to `log`. One that ends up in
-    /// a signed log takes an LSN that no reader accepts and nobody can free.
-    pub(crate) fn check_unsigned(&self, log: &LogId) -> Result<(), LogicalErr> {
-        let log = log.clone();
+    /// Whether `commit`, which is signed or not, may be written to its log. An
+    /// unsigned one that ends up in a signed log takes an LSN that no reader
+    /// accepts and nobody can free. A signed one without the genesis before it
+    /// does the same.
+    ///
+    /// This is about the kind of commit only. Whether its key may sign is
+    /// decided from the keys of the log.
+    pub(crate) fn check(&self, commit: &LogRef, is_signed: bool) -> Result<(), LogicalErr> {
+        let log = commit.log.clone();
         match &self.mode {
+            WriteMode::Unpinned if is_signed => Err(LogicalErr::UnsignedLog { log }),
             WriteMode::Unpinned => Ok(()),
+            WriteMode::Signed if is_signed => Ok(()),
+            WriteMode::Signed => Err(LogicalErr::MissingSignature { log, lsn: commit.lsn }),
             WriteMode::AnchorRequired => Err(LogicalErr::AnchorRequired { log }),
             WriteMode::Expecting => Err(LogicalErr::AnchorPending { log }),
-            WriteMode::Signed => Err(LogicalErr::SignedPushUnsupported { log }),
+            WriteMode::BehindPin { local, pinned } => {
+                Err(LogicalErr::HeadPending { log, local: *local, pinned: *pinned })
+            }
             WriteMode::Retired { successor } => {
                 Err(LogicalErr::LogRetired { log, successor: successor.clone() })
             }
@@ -62,7 +78,13 @@ impl ReadGuard<'_> {
         let status = self.log_status(log)?;
         let mode = match (status.mode, status.retired) {
             (_, Some(successor)) => WriteMode::Retired { successor },
-            (LogMode::Signed { .. }, None) => WriteMode::Signed,
+            (LogMode::Signed { .. }, None) => match status.pin {
+                Some(pin) => WriteMode::BehindPin {
+                    local: self.latest_lsn(log)?,
+                    pinned: pin.lsn,
+                },
+                None => WriteMode::Signed,
+            },
             (LogMode::Expecting { .. }, None) => WriteMode::Expecting,
             (LogMode::Unpinned, None) if self.storage.requires_signed() => {
                 WriteMode::AnchorRequired

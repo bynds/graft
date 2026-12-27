@@ -34,19 +34,30 @@ use crate::{
     },
     snapshot::Snapshot,
     trust::{
+        blocked::LogEvent,
+        head::HeadMark,
         head_source::HeadSource,
         locator::LogLocator,
         mode::{LogTrustInfo, TrustAudit},
         signer::CommitSigner,
+        signing::SigningConfig,
     },
     volume::{Volume, VolumeStatus},
     volume_reader::VolumeReader,
     volume_writer::VolumeWriter,
 };
 
-use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
+use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
+#[cfg(feature = "trust-changes")]
+use crate::{
+    rt::trust_commit::{TrustChange, TrustRequest},
+    trust::{
+        payload::Op,
+        request::{RequestId, TrustOutcome},
+    },
+};
 
 type Result<T> = std::result::Result<T, GraftErr>;
 
@@ -226,9 +237,29 @@ impl RuntimeBuilder {
         self
     }
 
-    /// **Has no effect yet:** commits are not signed.
+    /// Signs the commits to signed logs with this key. Whether it may write to
+    /// a log, and change its keys, is up to the keys of the log.
+    ///
+    /// A push asks for a signature for each commit that it writes, and that can
+    /// be several. It must get it at once, see
+    /// [`SignErr::Pending`](crate::trust::signer::SignErr::Pending).
     pub fn signer(mut self, signer: Arc<dyn CommitSigner>) -> Self {
         self.signer = Some(signer);
+        self
+    }
+
+    /// Sets whether and how this client creates signed logs. With
+    /// [`SigningMode::Sign`] the first push to a log that has no commits makes
+    /// it a signed one, and a push to a log with unsigned commits either does
+    /// that too (`upgrade_existing`) or fails with
+    /// [`LogicalErr::UnsignedLog`].
+    ///
+    /// A push to a signed log is signed in any case. `key_file` is not read:
+    /// pass its key to [`Self::signer`].
+    ///
+    /// [`SigningMode::Sign`]: crate::trust::signing::SigningMode::Sign
+    pub fn signing(mut self, signing: SigningConfig) -> Self {
+        self.config.signing = signing;
         self
     }
 
@@ -247,9 +278,15 @@ impl RuntimeBuilder {
     /// Starts the runtime and its background tasks.
     ///
     /// Returns an error if the Tokio runtime or its thread cannot be created,
-    /// and an `Unsupported` error for autosync on wasm (see [`Runtime::new`]).
+    /// an `Unsupported` error for autosync on wasm (see [`Runtime::new`]), and
+    /// an `InvalidInput` error if the signing settings contradict each other or
+    /// need a signer that was not given.
     pub fn build(self) -> std::io::Result<Runtime> {
         check_autosync_supported(self.autosync)?;
+        self.config
+            .signing
+            .validate(self.signer.as_deref(), self.config.require_signed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
         let (tokio_rt, driver) = match self.tokio_rt {
             Some(handle) => (handle, None),
             None => {
@@ -596,12 +633,35 @@ impl Runtime {
         Ok(reader.with_log_boundary(reader.volume(vid)?)?)
     }
 
+    /// Makes a new volume, with logs of its own, that contains what this one
+    /// does, also what was only written here.
+    ///
+    /// This works like [`Self::volume_from_snapshot`], and also where nothing
+    /// else does: when the volume has diverged, and its remote log has reached a
+    /// pinned head ([`Self::pin_head`]) that the volume cannot be pulled to.
+    /// Reading and writing it is [`LogicalErr::VolumeDiverged`] from then on.
+    /// Apply what is needed of the copy to a new volume on the log.
+    ///
+    /// Pages that are not cached are fetched when the copy is read, so hydrate it
+    /// if the remote may lose them. Fails with [`LogicalErr::HeadPending`] while
+    /// a pinned head of the log is not fetched, and for a volume that only needs
+    /// a pull.
+    pub fn volume_salvage(&self, vid: &VolumeId) -> Result<Volume> {
+        Ok(self
+            .storage()
+            .volume_salvage(vid, self.require_leaf_hashes())?)
+    }
+
     /// removes a volume but leaves the underlying logs in place
     pub fn volume_delete(&self, vid: &VolumeId) -> Result<()> {
         Ok(self.storage().volume_delete(vid)?)
     }
 
     /// fetches the latest changes to the remote and then pulls them into the volume
+    ///
+    /// If the log is blocked ([`LogicalErr::SlotBlocked`]), that is the error,
+    /// but the volume has the commits before the blocked LSN then, unless a
+    /// pinned head is missing.
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
@@ -611,12 +671,35 @@ impl Runtime {
         self.block_on(async move {
             resolve_pending(&ctx, &vid, &sync_guard).await?;
             let log = ctx.storage.read().volume(&vid)?.remote;
-            fetch_whole_log(&ctx, log).await?;
-            Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
+            let fetched = fetch_whole_log(&ctx, log).await;
+            if !matches!(
+                fetched,
+                Ok(()) | Err(GraftErr::Logical(LogicalErr::SlotBlocked { .. }))
+            ) {
+                return fetched;
+            }
+            let pulled = ctx.storage.read_write().sync_remote_to_local(vid);
+            // Below a pinned head nothing is pulled, and the block is why the
+            // log does not get there.
+            if fetched.is_err()
+                && let Err(FjallStorageErr::LogicalErr(LogicalErr::HeadPending { .. })) = pulled
+            {
+                return fetched;
+            }
+            pulled?;
+            fetched
         })?
     }
 
-    /// Pushes the volume's local commits to the remote.
+    /// Pushes the volume's local commits to the remote, as one commit or
+    /// several.
+    ///
+    /// If the remote log is a signed one, each of them is signed first. If that
+    /// is not possible, because there is no signer
+    /// ([`LogicalErr::SignerRequired`]), its key may not write to the log
+    /// ([`LogicalErr::SignerNotAuthorised`]) or it fails ([`GraftErr::Sign`]),
+    /// nothing of that commit is uploaded. The commits before it stay pushed,
+    /// and the next push goes on from there.
     pub fn volume_push(&self, vid: VolumeId) -> Result<()> {
         self.run_action(RemoteCommit { vid })
     }
@@ -639,6 +722,11 @@ impl Runtime {
         let volume = reader.volume(vid)?;
         let latest_local = reader.latest_lsn(&volume.local)?;
         let latest_remote = reader.latest_lsn(&volume.remote)?;
+        // Commits that change no pages are nothing to pull.
+        let volume = match reader.neutral_sync(&volume)? {
+            Some(sync) => volume.with_sync(Some(sync)),
+            None => volume,
+        };
         Ok(volume.status(latest_local, latest_remote))
     }
 
@@ -663,7 +751,9 @@ impl Runtime {
     /// yet.
     ///
     /// If the anchor of the log is pinned, its genesis must be found the first
-    /// time, and `max_lsn` must be `None` until then.
+    /// time, and `max_lsn` must be `None` until then. If a head is pinned, it
+    /// must be found if `max_lsn` does not come before it, see
+    /// [`Self::pin_head`].
     pub fn fetch_log(
         &self,
         log: LogId,
@@ -710,18 +800,80 @@ impl Runtime {
         Ok(self.storage().read_write().pin_anchor(log, anchor)?)
     }
 
-    /// Pins the anchor of the locator, if it has one. Do this before the log
-    /// is used in any other way.
+    /// Pins the anchor of the locator, and its head, if it has them. If either
+    /// cannot be pinned, neither is. Do this before the log is used in any other
+    /// way.
+    ///
+    /// Can be repeated with the same locator, for example at every start, also
+    /// while a push is not finished.
     pub fn pin_locator(&self, locator: &LogLocator) -> Result<()> {
-        match locator.anchor {
-            Some(anchor) => self.pin_anchor(&locator.log, anchor),
-            None => Ok(()),
+        let LogLocator { log, anchor, head } = locator;
+        let writer = self.storage().read_write();
+        match (anchor, head) {
+            (Some(anchor), Some(head)) => writer.pin_anchor_and_head(log, *anchor, head)?,
+            (Some(anchor), None) => writer.pin_anchor(log, *anchor)?,
+            // Has no text form.
+            (None, Some(_)) => return Err(LogicalErr::AnchorRequired { log: log.clone() }.into()),
+            (None, None) => {}
         }
+        Ok(())
+    }
+
+    /// Requires a signed log to have this commit, which another client has seen
+    /// in it. That client got it from [`Self::head_mark`].
+    ///
+    /// A store that leaves out the newest commits of a log is otherwise taken
+    /// for one that never had them. With this, nothing of the log is served,
+    /// and volumes on it cannot be written to or pushed, until the commit has
+    /// been fetched. Then each volume can be used once it is pulled that far,
+    /// also a snapshot of it that was made before. Not covered are pages that are
+    /// cached and read through such a snapshot, and commits that are read by
+    /// their LSN. The log may have further commits.
+    ///
+    /// A fetch fails with [`RemoteErr::HeadWithheld`] if the remote has less,
+    /// and with [`LogicalErr::HeadConflict`] if it has another commit at this
+    /// LSN.
+    ///
+    /// A mark with a higher LSN replaces one that was not reached, which is then
+    /// never compared with anything. This fails with
+    /// - [`LogicalErr::AnchorRequired`] if no anchor of the log is known,
+    /// - [`LogicalErr::InvalidHeadMark`] if the LSN is below that of a head that
+    ///   is pinned already or of the genesis,
+    /// - [`LogicalErr::HeadConflict`] if another commit is stored or pinned at
+    ///   the LSN. If the stored one is wrong, delete the volumes on the log and
+    ///   call [`Self::log_forget`],
+    /// - [`LogicalErr::PushPending`] while a push or a change of the keys is not
+    ///   finished, unless the mark changes nothing.
+    ///
+    /// [`RemoteErr::HeadWithheld`]: crate::remote::RemoteErr::HeadWithheld
+    pub fn pin_head(&self, log: &LogId, head: &HeadMark) -> Result<()> {
+        Ok(self.storage().read_write().pin_head(log, head)?)
+    }
+
+    /// Takes back [`Self::pin_head`], for a mark that was wrong. The log is
+    /// served again as it is stored.
+    ///
+    /// Fails with [`LogicalErr::InvalidHeadMark`] unless `head` is exactly the
+    /// one that is pinned and was not fetched yet. What was fetched stays
+    /// required of the volumes.
+    pub fn unpin_head(&self, log: &LogId, head: &HeadMark) -> Result<()> {
+        Ok(self.storage().read_write().unpin_head(log, head)?)
+    }
+
+    /// Returns the newest commit that is stored of a signed log, for another
+    /// client to pin. `None` if the log is not known to be signed.
+    ///
+    /// Take it after the last push. What was not pushed is not in it.
+    ///
+    /// Fails with [`LogicalErr::HeadPending`] while a head is pinned here that
+    /// was not fetched yet: what is stored is known to be old then.
+    pub fn head_mark(&self, log: &LogId) -> Result<Option<HeadMark>> {
+        Ok(self.storage().read().head_mark(log)?)
     }
 
     /// Makes this store forget a remote log: the commits it holds of it, and
-    /// what it knows of its anchor and keys. An anchor cannot be removed in any
-    /// other way.
+    /// what it knows of its anchor, its keys and its pinned head. An anchor
+    /// cannot be removed in any other way.
     ///
     /// Fails with [`LogicalErr::LogInUse`] if a volume uses the log. Snapshots
     /// of deleted volumes that are still around must not be read any more.
@@ -729,9 +881,92 @@ impl Runtime {
         Ok(self.storage().read_write().log_forget(log)?)
     }
 
-    /// Returns the anchor of a log and who may sign its next commit.
+    /// Returns the anchor of a log, who may sign its next commit, and whether
+    /// the log is blocked or lacks a pinned head.
     pub fn log_trust(&self, log: &LogId) -> Result<LogTrustInfo> {
         Ok(self.storage().read().log_trust(log)?)
+    }
+
+    /// Returns what another client needs to use the log: its id, and its anchor
+    /// if one is known. Pass it on over a channel that nobody can tamper with,
+    /// or compare the fingerprint of the anchor on both sides.
+    ///
+    /// The receiver cannot tell whether it is shown an old state of the log.
+    /// To prevent that, set `head` to the [`Self::head_mark`].
+    pub fn log_locator(&self, log: &LogId) -> Result<LogLocator> {
+        let anchor = self.storage().read().log_mode(log)?.anchor().copied();
+        Ok(LogLocator { log: log.clone(), anchor, head: None })
+    }
+
+    /// Receives what happens to logs from now on, whichever call or background
+    /// task finds out. A receiver that falls far behind misses the oldest
+    /// events, and is told so; [`Self::log_trust`] has the current state.
+    pub fn log_events(&self) -> tokio::sync::broadcast::Receiver<LogEvent> {
+        self.storage().log_events()
+    }
+}
+
+/// Changing who may write to a log.
+///
+/// These calls commit to the log on the remote. They need a signer, see
+/// [`RuntimeBuilder::signer`]. If one fails, its commit may still be written
+/// later: call again, with the same request id to learn what became of it. The
+/// next call for the log, whatever it is for, settles it.
+#[cfg(feature = "trust-changes")]
+impl Runtime {
+    /// Makes `log` a signed log, with the key of this client and those in the
+    /// signing settings, and returns its anchor.
+    ///
+    /// Does nothing if this client has already done so. Fails with
+    /// [`LogicalErr::GenesisConflict`] if someone else has, and with
+    /// [`LogicalErr::UnsignedLog`] if the log has commits and
+    /// `signing.upgrade_existing` is not set. With
+    /// [`RuntimeBuilder::require_signed`] the log must not exist, or this fails
+    /// with [`LogicalErr::AnchorRequired`]. A push to the log that is not
+    /// finished has to be finished first.
+    pub fn trust_init(
+        &self,
+        log: &LogId,
+        request_id: Option<RequestId>,
+    ) -> Result<([u8; 32], TrustOutcome)> {
+        let outcome = self.change_trust(log, request_id, TrustChange::Init)?;
+        match self.log_trust(log)?.mode.anchor() {
+            Some(anchor) => Ok((*anchor, outcome)),
+            // Forgotten meanwhile.
+            None => Err(LogicalErr::UnsignedLog { log: log.clone() }.into()),
+        }
+    }
+
+    /// Carries out `ops`, in order and all together, on the keys and the policy
+    /// of a signed log. The key of this client must have the root role.
+    ///
+    /// Operations whose effect the log already has are left out, so a call can
+    /// be repeated. If none remains, nothing is written. Use a request id to
+    /// tell apart a change made by an earlier call from one made by others.
+    ///
+    /// A key that is added can sign from the next commit on, and one that is
+    /// revoked cannot. Revoking a key does not take away its holder's access to
+    /// the remote.
+    pub fn trust_commit(
+        &self,
+        log: &LogId,
+        ops: Vec<Op>,
+        request_id: Option<RequestId>,
+    ) -> Result<TrustOutcome> {
+        self.change_trust(log, request_id, TrustChange::Ops(ops))
+    }
+
+    fn change_trust(
+        &self,
+        log: &LogId,
+        request_id: Option<RequestId>,
+        change: TrustChange,
+    ) -> Result<TrustOutcome> {
+        let id = request_id.unwrap_or_else(RequestId::random);
+        let span = tracing::debug_span!("Runtime::change_trust", %log, request = %id);
+        let request = TrustRequest::new(log.clone(), id, change);
+        let ctx = self.inner.ctx.clone();
+        self.block_on(async move { request.run(&ctx).await }.instrument(span))?
     }
 }
 
@@ -1727,7 +1962,26 @@ mod tests {
     fn builder_fills_the_context() {
         #[derive(Debug)]
         struct Host;
-        impl crate::trust::signer::CommitSigner for Host {}
+        impl crate::trust::signer::CommitSigner for Host {
+            fn public_key(&self) -> crate::trust::key::PublicKeyRecord {
+                let key = crate::trust::fixtures::key_without_secret(1);
+                crate::trust::key::PublicKeyRecord {
+                    alg: key.alg,
+                    public_key: key.public_key,
+                    label: key.label,
+                }
+            }
+
+            fn sign<'a>(
+                &'a self,
+                _message: &'a [u8],
+            ) -> futures::future::BoxFuture<
+                'a,
+                std::result::Result<bytes::Bytes, crate::trust::signer::SignErr>,
+            > {
+                unreachable!("nothing is signed")
+            }
+        }
         impl crate::trust::head_source::HeadSource for Host {}
         impl crate::rt::notify::SyncNotifier for Host {}
 

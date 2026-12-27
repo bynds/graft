@@ -3,9 +3,10 @@ use assert_matches::assert_matches;
 use super::*;
 use crate::trust::testdata;
 
-const PAIRS: [(SigAlg, &str); 2] = [
+const PAIRS: [(SigAlg, &str); 3] = [
     (SigAlg::PairMlDsa65P256, testdata::PAIR_16),
     (SigAlg::PairMlDsa65Ed25519, testdata::PAIR_17),
+    (SigAlg::PairMlDsa65P384, testdata::PAIR_20),
 ];
 
 fn public_key_record(alg: SigAlg, file: &str) -> PublicKeyRecord {
@@ -85,16 +86,18 @@ fn key_text_rejected() {
     );
 
     let reject = |record: PublicKeyRecord| parse(&record.to_string()).unwrap_err();
-    for alg in [0, 1, 4, 18, 48, 0x1_0010] {
+    for alg in [0, 1, 4, 18, 19, 21, 48, 0x1_0010, 0x1_0014] {
         assert_eq!(
             reject(PublicKeyRecord { alg, ..record.clone() }),
             KeyErr::Alg(AlgErr::Unsupported(alg))
         );
     }
-    assert_matches!(
-        reject(PublicKeyRecord { alg: 17, ..record.clone() }),
-        KeyErr::Alg(AlgErr::PublicKeyLength { .. })
-    );
+    for alg in [17, 20] {
+        assert_matches!(
+            reject(PublicKeyRecord { alg, ..record.clone() }),
+            KeyErr::Alg(AlgErr::PublicKeyLength { .. })
+        );
+    }
     assert_eq!(
         reject(PublicKeyRecord { label: "x".repeat(65), ..record }),
         KeyErr::LabelTooLong(65)
@@ -103,9 +106,19 @@ fn key_text_rejected() {
 
 #[test]
 fn key_record_validation() {
+    for (alg, file) in PAIRS {
+        let valid = public_key_record(alg, file).with_roles(ROLE_ROOT | ROLE_WRITER);
+        let value = u32::from(alg);
+        assert_eq!(valid.validate(&[value]), Ok(alg));
+        assert_eq!(valid.validate(&[16, 17, 20]), Ok(alg));
+        let others: Vec<u32> = [16, 17, 20].into_iter().filter(|v| *v != value).collect();
+        assert_eq!(valid.validate(&others), Err(KeyErr::AlgNotAllowed(alg)));
+        let encoded = valid.encode_to_vec();
+        assert_eq!(KeyRecord::decode_canonical(&encoded[..]), Ok(valid));
+    }
+
     let (alg, file) = PAIRS[0];
     let valid = public_key_record(alg, file).with_roles(ROLE_ROOT | ROLE_WRITER);
-    assert_eq!(valid.validate(&[16, 17]), Ok(alg));
     assert_eq!(valid.validate(&[17]), Err(KeyErr::AlgNotAllowed(alg)));
     // A reserved value is refused even if a policy lists it.
     let reserved = KeyRecord { alg: 1, ..valid.clone() };
@@ -119,19 +132,16 @@ fn key_record_validation() {
     }
     let mut key = valid.public_key.to_vec();
     key[2016] ^= 1;
-    let off_curve = KeyRecord { public_key: key.into(), ..valid.clone() };
+    let off_curve = KeyRecord { public_key: key.into(), ..valid };
     assert_matches!(
         off_curve.validate(&[16]),
         Err(KeyErr::Alg(AlgErr::InvalidPublicKey(_)))
     );
-
-    let encoded = valid.encode_to_vec();
-    assert_eq!(KeyRecord::decode_canonical(&encoded[..]), Ok(valid));
 }
 
 #[test]
 fn component_key_reuse_rejected() {
-    // The two vectors have the same ML-DSA-65 key.
+    // The vectors have the same ML-DSA-65 key.
     let first = public_key_record(PAIRS[0].0, PAIRS[0].1).with_roles(ROLE_ROOT);
     let second = public_key_record(PAIRS[1].0, PAIRS[1].1).with_roles(ROLE_WRITER);
     let reused = |record: &KeyRecord| Err(KeyErr::ComponentReuse(record.key_id().unwrap()));
@@ -152,5 +162,20 @@ fn component_key_reuse_rejected() {
     assert_eq!(
         same_classical.check_components_unused([&second, &first]),
         reused(&first)
+    );
+
+    // The same for a P-384 key.
+    let third = public_key_record(PAIRS[2].0, PAIRS[2].1).with_roles(ROLE_WRITER);
+    assert_eq!(third.check_components_unused([&first]), reused(&first));
+    let mut key = third.public_key.to_vec();
+    key[0] ^= 1;
+    let same_classical = KeyRecord { public_key: key.into(), ..third.clone() };
+    assert_eq!(
+        same_classical.check_components_unused([&first, &second]),
+        Ok(())
+    );
+    assert_eq!(
+        same_classical.check_components_unused([&third]),
+        reused(&third)
     );
 }

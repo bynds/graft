@@ -26,6 +26,7 @@ right one.
 |---|---|
 | `decode_commit` | Arbitrary bytes, decoded as a commit object. |
 | `decode_trust` | The trust payload of a signed commit: a genesis record, or operations, which are applied to a fixed state. An accepted payload must encode to the input again, as it may have one encoding only. |
+| `parse_locator` | The text of a log locator, with or without an anchor and a head, and of a head on its own. An accepted text must be what the value is written as. |
 | `decode_pageset` | A seed selector byte, a flag byte and a page set body. The harness appends a valid checksum footer to the body and puts it into a copy of a valid seed commit, so mutations get past the outer decoder and the checksum and reach the page set decoder. Flags drop the frames or leaf hashes, set the page count to the maximum, or keep the body's own footer. |
 | `pageset_model` | Two page set bodies and a list of operations. Every read of an accepted set, in encoded and owned form, and every operation on it must agree with a `BTreeSet`. |
 
@@ -73,6 +74,7 @@ $B/decode_commit corpus/decode_commit seeds/decode_commit \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \
     -max_total_time=1800 -timeout=10 -rss_limit_mb=2048 -max_len=65536
 $B/decode_trust corpus/decode_trust seeds/decode_trust -max_len=65536
+$B/parse_locator corpus/parse_locator seeds/parse_locator -max_len=256
 $B/decode_pageset corpus/decode_pageset seeds/decode_pageset \
     -artifact_prefix=artifacts/decode_pageset/ -fork=3 \
     -ignore_crashes=1 -ignore_timeouts=1 -ignore_ooms=1 \

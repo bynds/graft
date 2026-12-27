@@ -54,7 +54,8 @@ the client checks them. The checks establish three properties:
   or serve incomplete data. Most of this causes fetch errors, not silent
   corruption. Withholding the newest commits is different: a missing next
   commit looks like the end of the log, so the fetch succeeds with a stale
-  view.
+  view. A client of a signed log that was told of a newer commit detects this,
+  see [Pinned heads](#pinned-heads). One that was told nothing does not.
 - **Side channels** -- page sizes, access patterns, and timing are not
   protected.
 - **The device of the user** -- local files are not encrypted or signed. In a
@@ -171,10 +172,30 @@ hash is made from other bytes than the ones above
 has unsigned commits up to its genesis, and signed ones from there on. A fetch
 verifies each signed commit: its structure, that it follows the commit before
 it, its hash, that its key may sign, and the signature
-(`crates/graft/src/local/fjall_storage/fetched.rs`). This version cannot write
-signed commits, so it refuses to push to a log that is signed, that has a pinned
-anchor or that is retired, and with `require_signed` to every log without an
-anchor. A push with nothing to upload succeeds in any case.
+(`crates/graft/src/local/fjall_storage/fetched.rs`).
+
+What a push writes depends on what is stored of the log
+(`crates/graft/src/rt/action/remote_commit.rs`). A signed log only gets signed
+commits, and a log that is not known to be signed only unsigned ones. The mode
+of the log is read again in the transaction that records the push, so it cannot
+change in between. A push is refused if there is no signer, if the key of the
+signer may not write to the log, if the log is retired, or if its anchor is
+pinned and the genesis is not verified yet. With `require_signed` it is also
+refused for every log without a known anchor. A push with nothing to upload
+succeeds in any case.
+
+The commit of a push to a signed log is built first, then signed, and then
+verified the way a reader will verify it. Only after that is it recorded, and
+only after that is anything uploaded. If it has to be sent again, the recorded
+bytes are, so a signature is never made twice for one commit. Once the remote has
+it, it is stored by the path that stores fetched commits, together with the new
+sync point of the volume.
+
+*Trust commits* say who may write to the log and change no pages
+(`crates/graft/src/rt/trust_commit.rs`). The first one is the genesis. A client
+with `signing.mode = "sign"` writes it when it first pushes something to a log
+without commits. A volume moves past trust commits without a pull, so they do
+not make a volume with unpushed commits diverge.
 
 This two-phase structure (leaf hashes -> index-bound nodes -> Merkle root ->
 `CommitHash`) means:
@@ -307,6 +328,89 @@ read, and is accepted or rejected as a whole. When a commit is invalid, the
 chunks before it stay stored and nothing from its own chunk is, so the
 local copy is still an unbroken prefix of the remote log. A fetch reports
 success only once the remote has no further commit up to the requested LSN.
+
+Each commit after the genesis of a signed log is verified with what comes
+before it only. So once the log is known to be signed, a commit that is
+rejected does not take the valid ones of its chunk with it: they are stored,
+and the head is the commit before the rejected one. The log is then *blocked*
+at that LSN, because objects are only ever created and every reader refuses this
+one. The fetch fails with `SlotBlocked`, and the record of the log keeps the
+LSN, whether the object is malformed or a commit that fails verification, the
+hash of the object and the time (`crates/graft/src/trust/blocked.rs`). A failed
+request never blocks a log.
+
+What is stored of a blocked log is read and changed locally as before, and a
+pull applies it. Each fetch asks for the object at the blocked LSN again. If it
+is the one that this process has refused already, that is the result. A push
+fetches first and uploads nothing while the log is blocked, and one that is
+pending stays so until the object is gone. The record is cleared when the object
+is found to be gone, or together with storing a commit in its place.
+`Runtime::log_trust` and `pragma graft_status` show it, and
+`Runtime::log_events` announces when a log gets blocked and when it no longer
+is. Graft does not remove the object.
+
+A chunk that holds the genesis ends with it, so everything after the genesis is
+handled this way, also by a client that had nothing of the log. If a commit up to
+the genesis is rejected, nothing of its chunk is stored, and the log does not
+count as blocked.
+
+#### Pinned heads
+
+A store that leaves out the newest commits of a log looks like one that never had
+them. The store cannot be asked about that, so the client has to know from
+elsewhere how long the log is. The hash of a signed commit covers its log, its
+LSN and the hash of the commit before it. So a *head mark*, the LSN and the hash of
+one signed commit, stands for everything up to there
+(`crates/graft/src/trust/head.rs`).
+
+A host that moves to another machine calls `Runtime::head_mark` after its last
+push and passes the mark on in the locator, `<LogId>#<anchor>@<lsn>-<hash>`. The
+new machine calls `Runtime::pin_locator`, which stores the anchor and the mark in
+one batch, or neither. A mark can also be pinned on a log that is in use already
+(`Runtime::pin_head`). There is one for each log, in the record of the log, always
+above the newest stored commit, and only on a log with an anchor.
+
+While a head is pinned:
+
+- Nothing of the log is served, not even what is stored, and volumes on it take
+  no local commits. The error is `HeadPending`, or `AnchorPending` as long as the
+  genesis is missing as well.
+- Nothing is written to the log. That is part of what is read again in the
+  transaction that records a push or a trust commit. While one of these is
+  recorded and not settled, no head can be pinned, except one that changes
+  nothing.
+- A fetch that is meant to reach the pinned LSN and finds no next commit before it
+  fails with `HeadWithheld`. What it found is stored.
+- A fetched commit at the pinned LSN is verified like every other one, and then
+  its hash is compared. If it is another one, the fetch fails with `HeadConflict`.
+  In a log that is known to be signed the commits before it are stored. The log
+  does not count as blocked, as the object is a valid commit and must not be
+  removed.
+
+The mark is removed together with storing its commit, and its LSN is kept as the
+*floor* of the log. A volume shows a log only up to its own sync point, so the log
+having the commit is not enough: a volume, and also a snapshot that exists
+already, is refused with `HeadPending` until it goes as far as the floor. Trust
+commits do not count, as they change no pages. A pull is what gets a volume there,
+so it is exempt from this rule, but not from the others. Commits that the
+application asks for by their LSN (`get_commit`, `volume_from_logref`) are not held
+to the floor. Pages that are cached can still be read through a reader that was
+opened before.
+
+A volume with local commits that would have to be pulled to get to the floor has
+diverged, and is refused with `VolumeDiverged`. `Runtime::volume_salvage` copies it,
+with its local commits, into a new volume on no known log. `pragma graft_salvage`
+does the same for the volume of a connection, which stays on the original. Pages
+that are not cached are fetched when the copy is read or hydrated.
+
+A mark that was wrong is removed with `Runtime::unpin_head`, which has to be given
+exactly that mark. The floor stays until the log is forgotten. If a commit that is
+stored contradicts a mark, it cannot be told here which is wrong: the way out is
+to delete the volumes on the log and to call `Runtime::log_forget`.
+
+This says nothing about commits after the pinned one. A mark is as good as the
+channel it came through: whoever can replace it by an older one can have an older
+state shown.
 
 A rejected chunk still records the earliest LSN in it whose binding
 verified, so a later fetch cannot accept a commit without one at or above
@@ -480,8 +584,10 @@ nothing, and the delete holds the lock while it runs. The push plan is checked
 again in the transaction that records the push: the volume must still name the
 planned local and remote logs and have the same sync point and no pending push,
 the remote head must still be the planned commit, and the log must still take
-unsigned commits, judging by the trust mode that is stored with it
-(`crates/graft/src/local/fjall_storage/write_fence.rs`). If not, nothing is written and the push plans again, up to
+the kind of commit that was planned, signed or unsigned, judging by the trust
+mode that is stored with it
+(`crates/graft/src/local/fjall_storage/write_fence.rs`). A change of the keys of
+a signed log moves its head, so it counts too. If not, nothing is written and the push plans again, up to
 three times, before it fails with `PlanStale` (`SQLITE_BUSY`). A remote log that
 moved under local changes returns `VolumeDiverged`. A push completes only as the
 attempt it was recorded as; otherwise completion returns `PendingSuperseded`.
@@ -581,13 +687,24 @@ a second version of this one. If the store refuses the commit and yet holds
 nothing there, the push fails with `VolumeConcurrentWrite` after a few attempts
 and stays pending.
 
-The anchor of a log cannot be pinned while a push to it is pending, because its
-unsigned commit may still arrive. A client that sets `require_signed` makes no
-request for a log without an anchor. So if it opens a store in which such a
-push is pending, it can neither finish the push nor pin the anchor. Push, pull
-and pin then fail with `UnsignedPushPending`, make no request and leave the
-record and the local commits alone. The way out is to open the store without
-`require_signed` and to push or pull the volume.
+A trust commit is written in the same way, with a record of its own for each log.
+The record is deleted in the batch that stores the commit as part of the log,
+whether its request was answered or a fetch found it, and that batch also notes
+what became of the request that led to it. A caller that repeats a request with
+the same id gets this answer. A log is not made a signed one while a push to it
+is pending. Deleting a volume deletes the record of its push, whose commit may
+still arrive. It cannot follow the genesis: it was built for the first free LSN
+or an earlier one, and the genesis takes the first free LSN. Whichever arrives
+first gets it, and the other is refused.
+
+The anchor of a log cannot be pinned while a push to it is pending, because the
+unsigned commit may still arrive, or while a genesis that this client wrote to
+it is. A client that sets `require_signed` makes no request for a log without
+an anchor. So if it opens a store in which such a push is pending, it can
+neither finish the push nor pin the anchor. Push, pull and pin then fail with
+`UnsignedPushPending`, make no request and leave the record and the local
+commits alone. The way out is to open the store without `require_signed` and to
+push or pull the volume.
 
 A push that an earlier version left pending has no recorded bytes. For such a
 push, recovery

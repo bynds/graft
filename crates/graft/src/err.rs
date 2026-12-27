@@ -1,6 +1,8 @@
 use crate::core::commit_hash::CommitHash;
 use crate::core::lsn::LSN;
 use crate::core::{LogId, PageIdx, SegmentId, VolumeId};
+use crate::trust::{blocked::BlockCause, request::RequestId, signer::SignErr};
+use crate::trust::{head::HeadMark, locator::format_anchor};
 use crate::{local::fjall_storage::FjallStorageErr, remote::RemoteErr};
 
 #[derive(Debug, thiserror::Error)]
@@ -13,6 +15,9 @@ pub enum GraftErr {
 
     #[error(transparent)]
     Logical(#[from] LogicalErr),
+
+    #[error(transparent)]
+    Sign(#[from] SignErr),
 }
 
 impl From<FjallStorageErr> for GraftErr {
@@ -147,7 +152,9 @@ pub enum LogicalErr {
     #[error("The genesis record of log {log} does not describe the commits before it")]
     PriorHistoryMismatch { log: LogId },
 
-    #[error("The key that signed commit {commit} was not allowed to")]
+    /// The commit was fetched, or it is the one that this client was about to
+    /// sign.
+    #[error("The key for signing commit {commit} is not allowed to sign it")]
     SignerNotAuthorised { commit: crate::core::logref::LogRef },
 
     #[error("Commit {commit} has the wrong trust state digest")]
@@ -179,8 +186,8 @@ pub enum LogicalErr {
     BootstrapTooLarge { log: LogId, held_bytes: u64 },
 
     #[error(
-        "Log {log} has no configured anchor, and this client is set to use signed logs only. \
-         Pin the anchor of the log first"
+        "Log {log} has no configured anchor. That is needed to use it if this client is set to \
+         use signed logs only, and to pin a head of it. Pin the anchor of the log first"
     )]
     AnchorRequired { log: LogId },
 
@@ -190,10 +197,7 @@ pub enum LogicalErr {
     )]
     AnchorPending { log: LogId },
 
-    #[error("Log {log} is signed. This version of Graft cannot write to it")]
-    SignedPushUnsupported { log: LogId },
-
-    #[error("Log {log} has a push that is not finished. Finish it before pinning an anchor")]
+    #[error("Log {log} has a push or a change of its keys that is not finished. Finish it first")]
     PushPending { log: LogId },
 
     #[error(
@@ -203,11 +207,85 @@ pub enum LogicalErr {
     )]
     UnsignedPushPending { log: LogId },
 
+    #[error(
+        "Log {log} was created by someone else, whose anchor is {}",
+        format_anchor(anchor)
+    )]
+    GenesisConflict { log: LogId, anchor: [u8; 32] },
+
+    #[error("Others kept writing to log {log} while its keys were to be changed. Try again")]
+    TrustCommitConflict { log: LogId },
+
+    #[error("The request id {request_id} was used for another request to change log {log}")]
+    TrustRequestMismatch { log: LogId, request_id: RequestId },
+
+    #[error(
+        "Log {log} is not signed. A log that has commits is made a signed one only with the \
+         setting signing.upgrade_existing"
+    )]
+    UnsignedLog { log: LogId },
+
+    #[error("Writing to log {log} needs a key to sign with, and this client has none")]
+    SignerRequired { log: LogId },
+
+    #[error(
+        "The signer of this client did not answer at once, and nothing that writes to log {log} \
+         can wait for it"
+    )]
+    SignerCannotWait { log: LogId },
+
     #[error("Log {log} is in use by a volume")]
     LogInUse { log: LogId },
 
     #[error("Log {log} kept changing while fetched commits were stored. Try again")]
     StoreContention { log: LogId },
+
+    /// The commits of the log before `lsn` are stored and can be used. A later
+    /// fetch or push succeeds once the object is removed from the store.
+    #[error(
+        "Log {log} is blocked at LSN {lsn}: {cause}. The commits before it can be used. Nobody \
+         can add to the log until the object store is repaired"
+    )]
+    SlotBlocked {
+        log: LogId,
+        lsn: LSN,
+        cause: BlockCause,
+    },
+
+    #[error("The head cannot be pinned or unpinned on log {log}: {reason}")]
+    InvalidHeadMark { log: LogId, reason: &'static str },
+
+    /// The log has another commit than it should. It cannot be told from here
+    /// which of the two is wrong.
+    #[error(
+        "Log {log} was expected to have the commit {}, but the one there is {}",
+        HeadMark { lsn: *lsn, hash: claimed.clone() },
+        stored.clone().map_or_else(
+            || "an old one without a hash".into(),
+            |hash| HeadMark { lsn: *lsn, hash }.to_string()
+        )
+    )]
+    HeadConflict {
+        log: LogId,
+        lsn: LSN,
+        /// The hash of the commit that is stored or was fetched, if it has one.
+        stored: Option<CommitHash>,
+        /// The hash that the pinned commit has.
+        claimed: CommitHash,
+    },
+
+    #[error(
+        "Log {log} is known to have a commit at LSN {pinned}, and what is here ends {}. Pull the \
+         log first",
+        ends_at(*local)
+    )]
+    HeadPending {
+        log: LogId,
+        /// How far the log is stored or, if that is far enough, how far the
+        /// volume or the snapshot goes.
+        local: Option<LSN>,
+        pinned: LSN,
+    },
 
     #[error("Volume {vid} changed while a push of it was being prepared")]
     PlanStale { vid: VolumeId },
@@ -231,6 +309,10 @@ pub enum LogicalErr {
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
+}
+
+pub(crate) fn ends_at(local: Option<LSN>) -> String {
+    local.map_or_else(|| "before the first".into(), |lsn| format!("at LSN {lsn}"))
 }
 
 fn scanned(through: Option<LSN>) -> String {

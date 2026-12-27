@@ -110,11 +110,20 @@ impl Databases {
             // schema, and SQL from damaging a database on purpose.
             connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
             connection.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-            // As the documentation of Graft recommends.
-            connection.pragma_update(None, "journal_mode", "memory")?;
             Ok(connection)
         };
-        self.open.insert(db, open().map_err(sql_error)?);
+        let connection = open().map_err(sql_error)?;
+        // As the documentation of Graft recommends. The others work as well, and
+        // SQLite reads the database before it changes this. One that diverged and
+        // is below a pinned head cannot be read, but `pragma graft_salvage` has to
+        // reach it, so it is opened all the same.
+        if let Err(err) = connection.pragma_update(None, "journal_mode", "memory") {
+            let err = sql_error(err);
+            if err.code != Code::Diverged {
+                return Err(err);
+            }
+        }
+        self.open.insert(db, connection);
         Ok(())
     }
 

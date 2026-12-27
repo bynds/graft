@@ -215,12 +215,12 @@ fn operations_have_exactly_their_fields() {
 #[cfg(feature = "signer-software")]
 #[test]
 fn trust_payload_limits() {
-    // Pairs with P-256 have the longest keys, and labels can have 64 bytes.
+    // Pairs with P-384 have the longest keys, and labels can have 64 bytes.
     let keys: Vec<_> = (1..=65)
         .map(|seed| KeyRecord {
             label: "x".repeat(64),
             ..super::fixtures::key_record(
-                &super::fixtures::software_key(SigAlg::PairMlDsa65P256, seed),
+                &super::fixtures::software_key(SigAlg::PairMlDsa65P384, seed),
                 ROLE_ROOT,
             )
         })

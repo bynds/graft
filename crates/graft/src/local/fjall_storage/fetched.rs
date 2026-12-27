@@ -4,15 +4,18 @@
 //! because it can take long. Before the commits are written, the lock is taken
 //! and everything the verification depended on is compared. If any of it
 //! changed, the commits are verified again.
+//!
+//! In a signed log each commit is verified with what is before it only. So if
+//! one is rejected, those before it are stored all the same.
 
 use std::{borrow::Cow, collections::BTreeSet, sync::atomic::Ordering};
 
 use super::{
     FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, StoredCommit,
-    fjall_typed::ReadableExt, log_trust::LogIntegrity,
+    fjall_typed::ReadableExt, log_trust::LogIntegrity, pending_push::LandedPush,
 };
 use crate::{
-    LogicalErr,
+    GraftErr, LogicalErr,
     core::{LogId, commit::Commit, commit_hash::CommitHash, logref::LogRef, lsn::LSN},
     trust::{
         genesis::verify_genesis,
@@ -47,6 +50,38 @@ pub(crate) struct StoreOutcome {
     /// Unsigned commits of a log whose anchor is pinned. They are not stored
     /// until a genesis that attests them has been verified with them.
     pub held: Vec<Commit>,
+    /// Why the step was not stored completely, if it was not.
+    pub rejected: Option<Rejection>,
+}
+
+/// What the remote has at `lsn` is not to be stored, and so nothing after it.
+#[derive(Debug)]
+pub(crate) struct Rejection {
+    pub lsn: LSN,
+    pub err: GraftErr,
+}
+
+/// Where a verification stopped.
+#[derive(Debug)]
+enum Stop {
+    /// This commit failed a check.
+    Refused(LSN, LogicalErr),
+    /// At the LSN that the caller rejects.
+    AsTold,
+}
+
+/// One step of a fetch, as it is verified.
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    run: &'a [Commit],
+    /// How many commits at the start of `run` were verified on their own by an
+    /// earlier step.
+    checked: usize,
+    refetched: &'a [Commit],
+    /// See [`FjallStorage::store_valid_prefix`].
+    required_from: Option<LSN>,
+    /// The LSN that the caller rejects.
+    stop_at: Option<LSN>,
 }
 
 /// What a verification depended on besides the commits it was given.
@@ -61,6 +96,9 @@ struct Basis {
 #[derive(Debug)]
 struct Verified {
     basis: Basis,
+    /// How many commits of the run were verified. The others are left out.
+    end: usize,
+    stop: Option<Stop>,
     /// How many commits at the start of the run are stored already.
     known: usize,
     /// The lowest LSN that is seen to have leaf hashes.
@@ -73,26 +111,103 @@ struct Verified {
     trust: Option<TrustHead>,
 }
 
-struct Rejected {
-    err: FjallStorageErr,
+enum FailedWith {
+    Err(FjallStorageErr),
+    /// See [`Stop::AsTold`].
+    AsTold,
+}
+
+impl<E: Into<FjallStorageErr>> From<E> for FailedWith {
+    fn from(err: E) -> Self {
+        Self::Err(err.into())
+    }
+}
+
+/// Nothing of the run may be stored.
+struct Failed {
+    err: FailedWith,
     /// The lowest LSN in the run with verified leaf hashes, if that is to be
     /// remembered although nothing is stored.
     verified_from: Option<LSN>,
 }
 
 impl FjallStorage {
-    /// Verifies one step of a fetch and stores it, as a whole or not at all.
-    /// `required_from` can demand leaf hashes earlier than the log does.
+    /// Verifies one step of a fetch and stores it. `required_from` can demand
+    /// leaf hashes earlier than the log does.
     ///
-    /// If a step of an unsigned log is refused, the boundary of the leaf hashes
-    /// that did verify is kept, so that a later fetch cannot accept a commit
-    /// without them there.
+    /// The caller can reject the commit at an LSN for a reason of its own, be
+    /// it valid or not, or not a commit at all, in which case the step ends
+    /// before it. If the step has a commit there, it is verified, and an error
+    /// it has itself takes precedence. Nothing at or after that LSN is stored.
+    ///
+    /// What becomes of the commits before one that is rejected, by the caller
+    /// or because it fails a check, depends on the log as it was before:
+    ///
+    /// - If it was signed, they are stored, and the outcome names the
+    ///   rejection. The head is then the commit before the rejected one.
+    /// - Otherwise nothing is stored, not even if the step has a valid genesis.
+    ///   A commit that fails a check is an error, and a rejection by the caller
+    ///   is in the outcome. If the log is not known to be signed, the boundary
+    ///   of the leaf hashes that did verify is kept, so that a later fetch
+    ///   cannot accept a commit without them there.
+    ///
+    /// It is always an error, and nothing is stored, if a commit contradicts
+    /// what is stored already.
+    pub(crate) fn store_valid_prefix(
+        &self,
+        log: &LogId,
+        fetched: FetchedCommits,
+        mut rejection: Option<Rejection>,
+        required_from: Option<LSN>,
+    ) -> Result<StoreOutcome> {
+        let stop_at = rejection.as_ref().map(|rejection| rejection.lsn);
+        let (mut outcome, stop) = self.store_step(log, fetched, stop_at, required_from, None)?;
+        outcome.rejected = match stop {
+            None => None,
+            Some(Stop::Refused(lsn, err)) => Some(Rejection { lsn, err: err.into() }),
+            Some(Stop::AsTold) => rejection.take(),
+        };
+        Ok(outcome)
+    }
+
+    /// [`Self::store_valid_prefix`], for a caller that expects every commit to
+    /// be valid. If one is not, that is the error, also if commits before it
+    /// were stored.
+    #[cfg(feature = "trust-changes")]
     pub(crate) fn store_fetched_commits(
         &self,
         log: &LogId,
         fetched: FetchedCommits,
         required_from: Option<LSN>,
     ) -> Result<StoreOutcome> {
+        match self.store_step(log, fetched, None, required_from, None)? {
+            (_, Some(Stop::Refused(_, err))) => Err(err.into()),
+            (outcome, _) => Ok(outcome),
+        }
+    }
+
+    /// Stores the signed commit of a push that the remote has, unless a fetch
+    /// has done so, and completes the push in the same batch.
+    pub(super) fn store_landed_push(&self, landed: LandedPush<'_>, commit: Commit) -> Result<()> {
+        let log = commit.log.clone();
+        let fetched = FetchedCommits {
+            commits: vec![commit],
+            ..FetchedCommits::default()
+        };
+        match self.store_step(&log, fetched, None, None, Some(landed))? {
+            (_, Some(Stop::Refused(_, err))) => Err(err.into()),
+            _ => Ok(()),
+        }
+    }
+
+    fn store_step(
+        &self,
+        log: &LogId,
+        fetched: FetchedCommits,
+        stop_at: Option<LSN>,
+        required_from: Option<LSN>,
+        landed: Option<LandedPush<'_>>,
+    ) -> Result<(StoreOutcome, Option<Stop>)> {
         let FetchedCommits { held, commits, refetched } = fetched;
         #[cfg(feature = "testutil")]
         self.fetch_test_hooks
@@ -104,21 +219,31 @@ impl FjallStorage {
         for _ in 0..=MAX_REPEATS {
             // Read before the snapshot is taken: see `log_forget`.
             let forgotten = self.forgotten.load(Ordering::SeqCst);
-            let verified = self.read().verify_fetched(
-                log,
-                &run,
+            let step = Step {
+                run: &run,
                 checked,
-                &refetched,
+                refetched: &refetched,
                 required_from,
-                forgotten,
-            );
-            let verified = match verified {
+                stop_at,
+            };
+            let mut verified = match self.read().verify_fetched(log, step, forgotten) {
                 Ok(verified) => verified,
-                Err(Rejected { err, verified_from }) => {
+                Err(Failed { err, verified_from }) => {
                     if verified_from.is_some() {
                         self.read_write().keep_boundary(log, verified_from)?;
                     }
-                    return Err(err);
+                    return match err {
+                        FailedWith::Err(err) => Err(err),
+                        FailedWith::AsTold => {
+                            let outcome = StoreOutcome {
+                                stored: 0,
+                                head: self.read().latest_lsn(log)?,
+                                held: Vec::new(),
+                                rejected: None,
+                            };
+                            Ok((outcome, Some(Stop::AsTold)))
+                        }
+                    };
                 }
             };
             #[cfg(test)]
@@ -126,7 +251,8 @@ impl FjallStorage {
             let writer = self.read_write();
             let forgotten = self.forgotten.load(Ordering::SeqCst);
             if writer.read.basis(log, forgotten)? == verified.basis {
-                return writer.store_verified(log, run, verified);
+                let stop = verified.stop.take();
+                return Ok((writer.store_verified(log, run, verified, landed)?, stop));
             }
         }
         Err(LogicalErr::StoreContention { log: log.clone() }.into())
@@ -180,7 +306,7 @@ impl ReadGuard<'_> {
     }
 
     /// The record of the log, or what it will be once it is written.
-    fn integrity_or_legacy(&self, log: &LogId) -> Result<LogIntegrity> {
+    pub(super) fn integrity_or_legacy(&self, log: &LogId) -> Result<LogIntegrity> {
         match self.stored_integrity(log)? {
             Some(record) => Ok(record),
             None => Ok(LogIntegrity {
@@ -192,7 +318,7 @@ impl ReadGuard<'_> {
 
     /// The stored commits up to `last`, oldest first. The content of each is
     /// checked against its hash: a row of an older version may never have been.
-    fn checked_history(
+    pub(super) fn checked_history(
         &self,
         log: &LogId,
         last: Option<LSN>,
@@ -211,7 +337,7 @@ impl ReadGuard<'_> {
     }
 
     /// The trust head of a signed log, which must belong to its newest commit.
-    fn trust_head_at(&self, log: &LogId, head: Option<&Commit>) -> Result<TrustHead> {
+    pub(super) fn trust_head_at(&self, log: &LogId, head: Option<&Commit>) -> Result<TrustHead> {
         let trust = self.trust_head(log)?;
         trust
             .filter(|trust| {
@@ -225,58 +351,60 @@ impl ReadGuard<'_> {
             })
     }
 
-    /// Verifies the commits in `run`, of which the first `checked` were
-    /// verified on their own by an earlier step.
+    /// Verifies the commits of a step.
     fn verify_fetched(
         &self,
         log: &LogId,
-        run: &[Commit],
-        checked: usize,
-        refetched: &[Commit],
-        required_from: Option<LSN>,
+        step: Step<'_>,
         forgotten: u64,
-    ) -> std::result::Result<Verified, Rejected> {
+    ) -> std::result::Result<Verified, Failed> {
         let mut verified_from = None;
-        self.verify_fetched_inner(
-            log,
-            run,
-            checked,
-            refetched,
-            required_from,
-            forgotten,
-            &mut verified_from,
-        )
-        .map_err(|err| Rejected { err, verified_from })
+        self.verify_fetched_inner(log, step, forgotten, &mut verified_from)
+            .map_err(|err| Failed { err, verified_from })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_fetched_inner(
         &self,
         log: &LogId,
-        run: &[Commit],
-        checked: usize,
-        refetched: &[Commit],
-        required_from: Option<LSN>,
+        step: Step<'_>,
         forgotten: u64,
         verified_from: &mut Option<LSN>,
-    ) -> Result<Verified> {
-        self.check_fetch(log)?;
+    ) -> std::result::Result<Verified, FailedWith> {
+        let Step { run, checked, refetched, .. } = step;
+        // The commit that this client wrote was allowed when it was recorded. It
+        // may be the one that makes the log a signed one.
+        if !self.is_own_trust_commit(log, run)? {
+            self.check_fetch(log)?;
+        }
         let basis = self.basis(log, forgotten)?;
         let integrity = self.integrity_or_legacy(log)?;
-        let observed = run
-            .iter()
-            .chain(refetched)
-            .filter(|commit| commit.establishes_leaf_hash_boundary())
-            .map(|commit| commit.lsn)
-            .min();
-        let required_from = [integrity.leaf_hash_min_lsn, observed, required_from]
-            .into_iter()
-            .flatten()
-            .min();
+        let is_signed = integrity.mode.is_signed();
+        let head = self
+            .latest_header(log)?
+            .map(|stored| stored.header.as_predecessor());
+        let head_lsn = head.as_ref().map(|head| head.lsn);
+        let observe = |run: &[Commit]| {
+            run.iter()
+                .chain(refetched)
+                .filter(|commit| commit.establishes_leaf_hash_boundary())
+                .map(|commit| commit.lsn)
+                .min()
+        };
+        let required_from = [
+            integrity.leaf_hash_min_lsn,
+            observe(run),
+            step.required_from,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         // Every LSN that a checkpoint list in this step names. The fetch hands
-        // over each of these commits as well.
+        // over each of these commits as well. A commit after the genesis can
+        // only name itself. If a new one names another, that is its own fault
+        // and not one of the commit it names.
         let referenced: BTreeSet<LSN> = run
             .iter()
+            .filter(|commit| !is_signed || Some(commit.lsn) <= head_lsn)
             .chain(refetched)
             .flat_map(|commit| commit.checkpoints().iter().copied())
             .collect();
@@ -302,10 +430,6 @@ impl ReadGuard<'_> {
             }
         };
 
-        let head = self
-            .latest_header(log)?
-            .map(|stored| stored.header.as_predecessor());
-        let head_lsn = head.as_ref().map(|head| head.lsn);
         let mut verifier = RunVerifier {
             reader: self,
             log,
@@ -317,7 +441,19 @@ impl ReadGuard<'_> {
             previous: head,
             trust: None,
         };
+        let pin = integrity.pin.as_ref();
+        let mut end = run.len();
+        let mut stop = step.stop_at.map(|_| Stop::AsTold);
         for (index, commit) in run.iter().enumerate() {
+            if step.stop_at.is_some_and(|lsn| commit.lsn > lsn) {
+                end = index;
+                break;
+            }
+            // This commit is not part of what is stored if the caller rejects
+            // it, or if another one is pinned.
+            let pinned = pin.filter(|pin| pin.lsn == commit.lsn);
+            let is_told = step.stop_at == Some(commit.lsn);
+            let trust_before = (is_told || pinned.is_some()).then(|| verifier.trust.clone());
             if Some(commit.lsn) <= head_lsn {
                 let stored = self
                     .get_commit(log, commit.lsn)?
@@ -329,13 +465,45 @@ impl ReadGuard<'_> {
             } else {
                 let previous = verifier.previous.as_ref().map(|commit| commit.lsn);
                 if previous.map_or(Some(LSN::FIRST), |lsn| lsn.checked_next()) != Some(commit.lsn) {
-                    return Err(non_contiguous(log, previous, commit.lsn));
+                    return Err(non_contiguous(log, previous, commit.lsn).into());
                 }
                 check_checkpoint(commit)?;
-                verifier.accept(index, commit, index < checked)?;
+                if let Some(err) = verifier.accept(index, commit, index < checked)? {
+                    if !is_signed {
+                        return Err(err.into());
+                    }
+                    end = index;
+                    stop = Some(Stop::Refused(commit.lsn, err));
+                    break;
+                }
+            }
+            // It is valid, but whoever pinned a head has seen another one.
+            if let Some(pin) = pinned.filter(|pin| commit.commit_hash() != Some(&pin.hash)) {
+                let err = LogicalErr::HeadConflict {
+                    log: log.clone(),
+                    lsn: commit.lsn,
+                    stored: commit.commit_hash.clone(),
+                    claimed: pin.hash.clone(),
+                };
+                if !is_signed {
+                    return Err(err.into());
+                }
+                verifier.trust = trust_before.flatten();
+                end = index;
+                stop = Some(Stop::Refused(commit.lsn, err));
+                break;
+            }
+            if let Some(trust) = trust_before.filter(|_| is_told) {
+                verifier.trust = trust;
+                end = index;
+                break;
             }
             note_verified(commit);
         }
+        if !is_signed && stop.is_some() {
+            return Err(FailedWith::AsTold);
+        }
+        let run = run.get(..end).unwrap_or(run);
         for commit in refetched {
             let known = match find(run, commit.lsn) {
                 Some(known) => Cow::Borrowed(known),
@@ -351,8 +519,10 @@ impl ReadGuard<'_> {
         }
         Ok(Verified {
             basis,
+            end,
+            stop,
             known: verifier.known,
-            observed,
+            observed: observe(run),
             required_from,
             mode: verifier.mode,
             trust: verifier.trust,
@@ -442,7 +612,7 @@ impl ReadGuard<'_> {
         })
     }
 
-    fn commit_hash_at(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
+    pub(super) fn commit_hash_at(&self, log: &LogId, lsn: LSN) -> Result<Option<CommitHash>> {
         Ok(self
             .snapshot
             .get(&self.ks().log, &LogRef::new(log.clone(), lsn))?
@@ -468,9 +638,21 @@ struct RunVerifier<'a, 'b> {
 impl RunVerifier<'_, '_> {
     /// Verifies the commit at `index`. `checked` says that its leaf index is
     /// known to match its hash.
-    fn accept(&mut self, index: usize, commit: &Commit, checked: bool) -> Result<()> {
+    ///
+    /// Returns what is wrong with a commit of a signed log. Then nothing has
+    /// changed. Any other error may have to do with more than this commit.
+    fn accept(
+        &mut self,
+        index: usize,
+        commit: &Commit,
+        checked: bool,
+    ) -> Result<Option<LogicalErr>> {
         match self.mode {
-            LogMode::Signed { .. } => self.accept_signed(commit)?,
+            LogMode::Signed { .. } => {
+                if let Some(err) = self.accept_signed(commit)? {
+                    return Ok(Some(err));
+                }
+            }
             _ if commit.is_v2() => self.accept_genesis(index, commit)?,
             // Without leaf hashes it depends on `required_from` whether the
             // commit is acceptable, and that may be lower now.
@@ -478,7 +660,7 @@ impl RunVerifier<'_, '_> {
             _ => commit.verify_leaf_index(self.required_from)?,
         }
         self.previous = Some(commit.as_predecessor());
-        Ok(())
+        Ok(None)
     }
 
     fn accept_genesis(&mut self, index: usize, commit: &Commit) -> Result<()> {
@@ -503,7 +685,7 @@ impl RunVerifier<'_, '_> {
         Ok(())
     }
 
-    fn accept_signed(&mut self, commit: &Commit) -> Result<()> {
+    fn accept_signed(&mut self, commit: &Commit) -> Result<Option<LogicalErr>> {
         let mut trust = match self.trust.take() {
             Some(trust) => trust,
             None => self
@@ -515,12 +697,16 @@ impl RunVerifier<'_, '_> {
             .as_ref()
             .ok_or_else(|| non_contiguous(self.log, None, commit.lsn))?;
         let (reader, log, run) = (self.reader, self.log, self.run);
-        trust.advance(commit, previous, |lsn| match find(run, lsn) {
+        let result = trust.advance(commit, previous, |lsn| match find(run, lsn) {
             Some(other) => Ok(other.commit_hash.clone()),
             None => reader.commit_hash_at(log, lsn),
-        })?;
+        });
         self.trust = Some(trust);
-        Ok(())
+        match result {
+            Ok(()) => Ok(None),
+            Err(FjallStorageErr::LogicalErr(err)) => Ok(Some(err)),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -555,26 +741,43 @@ impl ReadWriteGuard<'_> {
         log: &LogId,
         mut run: Vec<Commit>,
         verified: Verified,
+        landed: Option<LandedPush<'_>>,
     ) -> Result<StoreOutcome> {
         let Verified {
             basis,
+            end,
+            stop: _,
             known,
             observed,
             required_from,
-            mode,
+            mut mode,
             trust,
         } = verified;
+        run.truncate(end);
+        let mut batch = self.read.storage.batch();
+        // After the rejected commits are gone: none of those has landed.
+        self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;
+        if let (Some(landed), Some(commit)) = (&landed, run.last()) {
+            self.stage_signed_push(&mut batch, landed, commit)?;
+        }
         let new = run.split_off(known.min(run.len()));
         let head = basis.head.map(|(lsn, _)| lsn);
         if matches!(mode, LogMode::Expecting { .. }) {
-            return Ok(StoreOutcome { stored: 0, head, held: new });
+            return Ok(StoreOutcome {
+                stored: 0,
+                head,
+                held: new,
+                rejected: None,
+            });
         }
         let stored = new.len();
         let head = new.last().map(|commit| commit.lsn).or(head);
-        let mut batch = self.read.storage.batch();
         self.update_log_integrity(&mut batch, log, |record| {
             record.observe_boundary(observed);
             record.mode = mode;
+            if let Some(head) = head {
+                record.stored_through(head);
+            }
         })?;
         for commit in new {
             let has_binding = commit.establishes_leaf_hash_boundary()
@@ -585,7 +788,12 @@ impl ReadWriteGuard<'_> {
             batch.write_trust_head(log, trust);
         }
         batch.commit()?;
-        Ok(StoreOutcome { stored, head, held: Vec::new() })
+        Ok(StoreOutcome {
+            stored,
+            head,
+            held: Vec::new(),
+            rejected: None,
+        })
     }
 
     /// Stores commits as a fetch does, for tests that hold no lock.

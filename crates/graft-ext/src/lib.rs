@@ -12,6 +12,7 @@ use config::{Config, FileFormat};
 use graft::{
     remote::RemoteConfig,
     setup::{GraftConfig, setup_graft},
+    trust::signing::SigningConfig,
 };
 use graft_sqlite::vfs::{GraftVfs, escape_format};
 use graft_tracing::{SubscriberInitExt, TracingConsumer, setup_tracing_with_writer};
@@ -51,6 +52,10 @@ pub struct ExtensionConfig {
     /// if true, only signed logs with a pinned anchor are used
     #[serde(default)]
     require_signed: bool,
+
+    /// how this client signs, and whether it creates signed logs
+    #[serde(default)]
+    signing: SigningConfig,
 }
 
 impl ExtensionConfig {
@@ -61,6 +66,7 @@ impl ExtensionConfig {
             autosync: self.autosync,
             require_leaf_hashes: self.require_leaf_hashes,
             require_signed: self.require_signed,
+            signing: self.signing.clone(),
         }
     }
 }

@@ -68,14 +68,13 @@ impl Fixture {
             page_count: PageCount::new(1),
             head: reader.log_head(&self.remote).unwrap(),
             fence: reader.log_write_fence(&self.remote).unwrap(),
+            signing: None,
         }
     }
 
     fn prepare(&self, plan: &PushPlan, commit: &Commit) -> Result<PreparedPush, FjallStorageErr> {
         let pages = vec![(PageIdx::FIRST, Page::test_filled(9))];
-        let bytes = commit.encode_to_bytes();
-        self.storage
-            .prepare_push(plan, commit.clone(), bytes, pages)
+        self.storage.prepare_push(plan, commit.clone(), pages)
     }
 
     /// Everything a push may change.
@@ -272,10 +271,8 @@ fn only_the_prepared_push_is_completed() {
     let f = Fixture::new();
     let commit = page_commit(&f.remote, lsn!(1), 1);
     let push = f.prepare(&f.plan(lsn!(1)), &commit).unwrap();
-    let complete = |attempt: &Bytes, commit: &Commit| {
-        let writer = f.storage.read_write();
-        writer.complete_push(&f.vid, attempt, commit.clone())
-    };
+    let complete =
+        |attempt: &Bytes, commit: &Commit| f.storage.complete_push(&f.vid, attempt, commit.clone());
     let superseded = |result| {
         let err = logical(result);
         assert!(
@@ -333,7 +330,6 @@ fn completion_accepts_only_the_same_stored_commit() {
     f.fetch(commit.clone());
     f.fetch(count_commit(&f.remote, lsn!(2), 1));
     f.storage
-        .read_write()
         .complete_push(&f.vid, &push.attempt, commit)
         .unwrap();
     assert_eq!(f.volume().remote_commit(), Some(lsn!(1)));
@@ -346,9 +342,7 @@ fn completion_accepts_only_the_same_stored_commit() {
     // Same pages and hash, but another segment.
     f.fetch(page_commit(&f.remote, lsn!(1), 2));
     let before = f.state();
-    let writer = f.storage.read_write();
-    let err = logical(writer.complete_push(&f.vid, &push.attempt, commit));
-    drop(writer);
+    let err = logical(f.storage.complete_push(&f.vid, &push.attempt, commit));
     assert!(
         matches!(err, LogicalErr::StoredCommitMismatch { .. }),
         "{err:?}"
@@ -428,6 +422,7 @@ fn a_pending_push_is_settled_by_its_stage() {
         WriteMode::AnchorRequired,
         WriteMode::Expecting,
         WriteMode::Signed,
+        WriteMode::BehindPin { local: None, pinned: lsn!(9) },
         WriteMode::Retired { successor },
     ] {
         f.storage.set_write_fence_for_test(&f.remote, mode, 1);
@@ -437,7 +432,8 @@ fn a_pending_push_is_settled_by_its_stage() {
                 err,
                 LogicalErr::AnchorRequired { .. }
                     | LogicalErr::AnchorPending { .. }
-                    | LogicalErr::SignedPushUnsupported { .. }
+                    | LogicalErr::MissingSignature { .. }
+                    | LogicalErr::HeadPending { .. }
                     | LogicalErr::LogRetired { .. }
             ),
             "{err:?}"

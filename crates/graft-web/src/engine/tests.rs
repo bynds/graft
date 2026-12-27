@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use graft::{
     remote::s3::{HttpRequest, HttpResponse, credentials::Credentials},
     testutil::tempdir,
+    trust::fixtures::RemoteLog,
 };
 
 use super::*;
@@ -135,6 +136,11 @@ fn wrong_requests_are_invalid() {
         json!({ "op": "read", "vid": vid, "pages": [0] }),
         json!({ "op": "read", "vid": vid, "pages": vec![1; MAX_PAGES + 1] }),
         json!({ "op": "write", "vid": vid, "pages": [1] }),
+        json!({ "op": "log-trust", "log": "x" }),
+        json!({ "op": "pin-locator", "locator": "x" }),
+        json!({ "op": "pin-locator", "locator": "x", "head": "x" }),
+        json!({ "op": "pin-head", "log": LogId::random().serialize(), "head": "7-44" }),
+        json!({ "op": "unpin-head", "log": "x", "head": format!("7-{}", "44".repeat(32)) }),
         json!({ "op": "write", "vid": vid, "pages": vec![1; MAX_PAGES + 1] }),
     ] {
         assert_eq!(code(&mut engine, request.clone()), "invalid", "{request}");
@@ -149,6 +155,49 @@ fn wrong_requests_are_invalid() {
         code(&mut engine, json!({ "op": "pull", "vid": unknown })),
         "not-found"
     );
+}
+
+/// A page resumes from a locator with a head, and sees what is missing.
+#[test]
+fn a_head_is_pinned_and_shown() {
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
+    let log = LogId::random().serialize();
+    let (anchor, head) = ("0f".repeat(32), format!("7-{}", "44".repeat(32)));
+    let trust = json!({ "op": "log-trust", "log": log });
+    let mut expected = json!({
+        "mode": "unpinned", "anchor": null, "head": null,
+        "pinnedHead": null, "reachedHead": null, "finding": null,
+    });
+    assert_eq!(ok(&mut engine, trust.clone()), expected);
+    let pin = json!({ "op": "pin-head", "log": log, "head": head });
+    assert_eq!(code(&mut engine, pin.clone()), "failed");
+
+    let locator = format!("{log}#{anchor}@{head}");
+    ok(
+        &mut engine,
+        json!({ "op": "pin-locator", "locator": locator }),
+    );
+    expected["mode"] = "expecting".into();
+    expected["anchor"] = anchor.into();
+    expected["pinnedHead"] = head.clone().into();
+    assert_eq!(ok(&mut engine, trust.clone()), expected);
+    ok(&mut engine, pin);
+    let volume = ok(&mut engine, json!({ "op": "volume-open", "log": log }));
+    let vid = &volume["vid"];
+    let read = json!({ "op": "read", "vid": vid, "pages": [1] });
+    assert_eq!(code(&mut engine, read), "failed");
+    assert_eq!(
+        code(&mut engine, json!({ "op": "pull", "vid": vid })),
+        "integrity"
+    );
+
+    let unpin = json!({ "op": "unpin-head", "log": log, "head": head });
+    ok(&mut engine, unpin.clone());
+    assert_eq!(code(&mut engine, unpin), "invalid");
+    expected["pinnedHead"] = Value::Null;
+    assert_eq!(ok(&mut engine, trust), expected);
 }
 
 /// An S3 remote that cannot be reached: local work goes on, and the errors
@@ -611,4 +660,92 @@ fn values_of_every_type_are_bound_and_returned() {
     let unknown = json!({ "op": "sql", "db": 1, "sql": "SELECT :a", "names": [":b"] });
     let (response, _) = send(&mut engine, unknown, &[Bytes::from_static(&[0])]);
     assert_eq!(response["error"]["code"], "invalid", "{response}");
+}
+
+/// Such a database cannot be read, but its changes must not be lost. This is
+/// how they are got out where there is no Rust API. The module is built without
+/// the feature `trust-changes`, which this does not need.
+#[test]
+fn a_diverged_database_below_the_pinned_head_is_opened_and_salvaged() {
+    fn block_on(future: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future);
+    }
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let mut log = RemoteLog::new(remote.clone(), LogId::random());
+
+    let dir = tempdir().unwrap();
+    let mut engine = engine();
+    database(&mut engine, dir.path());
+    sql(&mut engine, "CREATE TABLE t(a)");
+    let runtime = engine.runtime().unwrap();
+    let vid = runtime.tag_get("main").unwrap().unwrap();
+    let reader = runtime.volume_reader(vid).unwrap();
+    let pages: Vec<_> = reader
+        .page_count()
+        .iter()
+        .map(|index| (index, reader.read_page(index).unwrap()))
+        .collect();
+    block_on(async {
+        log.push_genesis().await;
+        log.push_page_data(pages.len() as u32, &pages).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+    let mut engine = self::engine();
+    engine.runtime = Some(Runtime::new(remote, storage, None, true).unwrap());
+    let locator = format!("{}#{}", log.log(), format_anchor(&log.anchor()));
+    ok(
+        &mut engine,
+        json!({ "op": "pin-locator", "locator": locator }),
+    );
+    let volume = json!({ "op": "volume-open", "tag": "main", "log": log.log().to_string() });
+    let vid = ok(&mut engine, volume)["vid"].clone();
+    ok(&mut engine, json!({ "op": "pull", "vid": vid }));
+    let open = json!({ "op": "database-open", "db": 1, "name": "main" });
+    ok(&mut engine, open.clone());
+    let (response, _) = sql(&mut engine, "INSERT INTO t VALUES (7)");
+    assert!(response.get("ok").is_some(), "{response}");
+    ok(&mut engine, json!({ "op": "database-close", "db": 1 }));
+
+    block_on(log.push_page_data(pages.len() as u32, &pages));
+    let last = log.content.last().unwrap();
+    let head = HeadMark {
+        lsn: last.lsn,
+        hash: last.commit_hash.clone().unwrap(),
+    };
+    let pin = json!({ "op": "pin-head", "log": log.log().to_string(), "head": head.to_string() });
+    ok(&mut engine, pin);
+    // What only needs a pull is not opened.
+    assert_eq!(code(&mut engine, open.clone()), "failed");
+    assert_eq!(
+        code(&mut engine, json!({ "op": "pull", "vid": vid })),
+        "diverged"
+    );
+
+    ok(&mut engine, open);
+    let read = |engine: &mut Engine| sql(engine, "SELECT a FROM t");
+    assert_eq!(read(&mut engine).0["error"]["code"], "diverged");
+    let (response, payload) = sql(&mut engine, "PRAGMA graft_salvage");
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    let text = String::from_utf8_lossy(&payload).into_owned();
+    let (_, copy) = text.split_once("into Volume: ").expect(&text);
+    let copy = copy.lines().next().unwrap();
+    assert_eq!(read(&mut engine).0["error"]["code"], "diverged");
+    let script = format!("PRAGMA graft_switch = \"{copy}\"; PRAGMA graft_hydrate");
+    ok(
+        &mut engine,
+        json!({ "op": "script", "db": 1, "sql": script }),
+    );
+    let (response, payload) = read(&mut engine);
+    assert_eq!(response["ok"]["rows"], 1, "{response}");
+    assert_eq!(payload[..], [&[1][..], &7_i64.to_le_bytes()].concat());
+    // The original is as it was.
+    assert_eq!(
+        code(&mut engine, json!({ "op": "volume-status", "vid": vid })),
+        "diverged"
+    );
 }

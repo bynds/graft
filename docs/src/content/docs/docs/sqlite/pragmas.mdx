@@ -41,7 +41,7 @@ pragma graft_new;
 
 This is a convenience shortcut for `pragma graft_switch` with a randomly generated VolumeId. It creates a fresh, empty database.
 
-### `pragma graft_switch = "local_vid[:local[:remote[#anchor]]]"`
+### `pragma graft_switch = "local_vid[:local[:remote[#anchor[@head]]]]"`
 
 Switches the current connection to a different Volume. You may optionally specify local and remote log ids. If any of the ids don't exist they will be created. Updates the current tag to point at the Volume.
 
@@ -53,7 +53,7 @@ pragma graft_switch = "5rMJkfqcEt-2ei3bXFrcteHv";
 pragma graft_switch="5rMJkf2zHE-2xMqqKcN8RLZh:74ggc1B6R4-2kkvcy9fi4CHJ:74ggc1B6jg-2udz14pbDayZC";
 ```
 
-### `pragma graft_clone = "remote_log_id[#anchor]"`
+### `pragma graft_clone = "remote_log_id[#anchor[@head]]"`
 
 Creates a new local Volume that tracks the specified remote Log. Like `git clone`. Updates the current tag to point at the new Volume.
 
@@ -67,6 +67,8 @@ pragma graft_clone;
 
 If the remote Log is signed, add its anchor after a `#`: 64 lowercase hexadecimal digits. The database can then not be used until `pragma graft_pull` has verified that the Log really has this anchor. `graft_switch` and `graft_checkout` accept an anchor in the same place.
 
+The anchor can be followed by an `@` and a head: a commit that the Log is known to have. This is what `pragma graft_locator = "head"` prints. The database can then not be used until `pragma graft_pull` has reached that commit. If the object store has less of the Log, or something else, `graft_pull` fails and the database stays unusable. Without a head, a store that leaves out the newest commits goes unnoticed.
+
 ### `pragma graft_pin = "anchor"`
 
 Requires the current Volume's remote Log to be signed and to have this anchor. Nothing of the Log is shown any more, not even what is stored locally, until `pragma graft_pull` has verified it. A pinned anchor cannot be replaced.
@@ -77,7 +79,64 @@ This fails while a push of a Volume on this Log is running or was interrupted. F
 pragma graft_pin = "3f7a0c5e9b1d42688a0f6cde21b457903f7a0c5e9b1d42688a0f6cde21b45790";
 ```
 
-This version reads and verifies signed Logs but cannot push to them.
+### `pragma graft_pin_head = "head"`
+
+Requires the current Volume's remote Log to have this commit: its LSN, a hyphen, and its hash as 64 lowercase hexadecimal digits. The Log must have an anchor. If the commit is not there yet, the database cannot be used until `pragma graft_pull` has reached it. A later commit replaces one that was not reached.
+
+```sql
+pragma graft_pin_head = "1024-44a5...";
+```
+
+### `pragma graft_unpin_head = "head"`
+
+Takes back a head that was wrong. It has to be exactly the one that is pinned. This only works as long as the commit was not reached.
+
+```sql
+pragma graft_unpin_head = "1024-44a5...";
+```
+
+### `pragma graft_locator [= "head"]`
+
+Shows what someone else needs to clone the current Volume's remote Log: its id, and its anchor if the Log is signed.
+
+```sql
+pragma graft_locator;
+
+-- To go on with this database on another machine
+pragma graft_locator = "head";
+```
+
+With `head`, the locator ends with the newest commit of the Log that is known here. Whoever clones it is not shown an older state. Push first, as changes that were not pushed are not part of it.
+
+Whoever can change the locator on its way can point its receiver to another Log. So unless the channel is safe, compare the anchor fingerprint that is shown below it on both sides before the locator is used.
+
+### `pragma graft_keys`
+
+Lists the keys of a signed remote Log, revoked ones included, with their roles. A label is chosen by whoever made the key and proves nothing.
+
+```sql
+pragma graft_keys;
+```
+
+### `pragma graft_key_add = "public_key roles"`
+
+Lets another key write to a signed remote Log. The roles are `writer`, `root` for a key that may change the keys of the Log, or `root,writer`. The key of this client must have the role `root`. The public key is what `graft-tool key show` prints. Compare the fingerprint with its owner first: someone in between could have replaced the key.
+
+```sql
+pragma graft_key_add = "gk1:... writer";
+```
+
+This commits to the Log at once. If it fails, call it again: a key that was added already is not added twice.
+
+The owner of the new key has to run `pragma graft_pull` before it can push.
+
+### `pragma graft_key_revoke = "key_id"`
+
+Revokes a key of a signed remote Log. No commit that follows can be signed with it, and it cannot be added again. This does not take away its owner's credentials for the remote. Revoke those as well, and first if you do not trust them.
+
+```sql
+pragma graft_key_revoke = "9c1f...";
+```
 
 ### `pragma graft_fork`
 
@@ -88,6 +147,27 @@ pragma graft_fork;
 ```
 
 The Volume must be fully hydrated (all pages downloaded) before forking.
+
+### `pragma graft_salvage`
+
+Copies the current Volume, with the changes that were not pushed, into a new Volume that has a local Log of its own and tracks no existing remote Log.
+
+This is the way out for a database that has changes of its own and was not pulled as far as a pinned head of its remote Log. The two have diverged, so `pragma graft_pull` cannot get it there, and every statement on it fails. Pragmas still work, and `pragma graft_status` says so.
+
+```sql
+pragma graft_salvage;
+```
+
+Prints the Volume ID of the copy. The connection and the current tag stay on the original, which is not changed. To use the copy, switch to it, and download the pages that it is missing:
+
+```sql
+pragma graft_switch = "5rMJkfPC21-3AHxh6aeSWzCp";
+pragma graft_hydrate;
+```
+
+Unlike `graft_fork`, this does not need a hydrated Volume. Until the copy is hydrated, it reads missing pages from the remote when they are needed, so do that before you discard the original or its remote Log. Then clone the remote Log again with `pragma graft_clone`, and apply to it what you need of the copy.
+
+Fails if `pragma graft_pull` is what the Volume needs: while a pinned anchor or head of the remote Log is not fetched, and if the Volume is behind it without changes of its own.
 
 ## Introspection
 
@@ -118,6 +198,10 @@ pragma graft_status;
 ```
 
 Indicates whether the local Log is ahead, behind, or up-to-date with the remote Log. Suggests actions like `pragma graft_pull` or `pragma graft_push` when appropriate.
+
+Also says if the remote Log is blocked. This happens if the Log is signed and the object store holds something that is not a valid commit where the next one belongs. The database can still be read and changed, but `pragma graft_pull` and `pragma graft_push` fail with `SQLITE_BUSY` until someone removes that object from the store.
+
+If a head of the remote Log is pinned and was not reached, or the Volume was not pulled that far, says so, and what the object store had when it was last asked. Suggests `pragma graft_salvage` if a pull cannot get the Volume there.
 
 ### `pragma graft_snapshot`
 

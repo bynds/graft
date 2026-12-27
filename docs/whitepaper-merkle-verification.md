@@ -1308,7 +1308,8 @@ guarantees. This is a natural extension of the current architecture.
 
 Neither would detect withholding. A fetch stops at the first missing LSN,
 so a remote that hides the newest commits presents what looks like the
-ordinary end of the log, and the fetch succeeds with a stale view.
+ordinary end of the log, and the fetch succeeds with a stale view. A client of
+a signed log that was given the hash of a recent commit does detect it.
 
 ### 7.5 Multi-Party Verification
 

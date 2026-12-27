@@ -7,6 +7,7 @@ use zerocopy::{BigEndian, Immutable, IntoBytes, KnownLayout, TryFromBytes, U32, 
 use crate::{
     local::fjall_storage::fjall_repr::{FjallRepr, FjallReprRef},
     proxy_to_fjall_repr,
+    trust::request::RequestId,
 };
 
 pub trait FjallKeyPrefix {
@@ -147,6 +148,53 @@ proxy_to_fjall_repr!(
     }
 );
 
+/// Key for the `trust_requests` keyspace
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TrustRequestKey {
+    log: LogId,
+    request: RequestId,
+}
+
+impl TrustRequestKey {
+    pub fn new(log: &LogId, request: RequestId) -> Self {
+        Self { log: log.clone(), request }
+    }
+}
+
+impl FjallKeyPrefix for TrustRequestKey {
+    type Prefix = LogId;
+}
+
+#[derive(IntoBytes, TryFromBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+struct SerializedTrustRequestKey {
+    log: LogId,
+    request: [u8; 16],
+}
+
+impl AsRef<[u8]> for SerializedTrustRequestKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+proxy_to_fjall_repr!(
+    encode (TrustRequestKey) using proxy (SerializedTrustRequestKey)
+    into_proxy(me) {
+        SerializedTrustRequestKey {
+            log: me.log,
+            request: *me.request.as_bytes(),
+        }
+    }
+    from_proxy(proxy) {
+        Ok(TrustRequestKey {
+            log: proxy.log.clone(),
+            request: proxy.request.into(),
+        })
+    }
+);
+
 #[cfg(test)]
 mod tests {
     use crate::{
@@ -201,6 +249,13 @@ mod tests {
             LogRef::new(log2.clone(), lsn!(2)),
             LogRef::new(log2, lsn!(1)),
         ]);
+    }
+
+    #[test]
+    fn test_trust_request_key() {
+        test_roundtrip(TrustRequestKey::new(&LogId::random(), RequestId::random()));
+        test_invalid::<TrustRequestKey>(b"");
+        test_invalid::<TrustRequestKey>(LogId::random().as_bytes());
     }
 
     #[test]
