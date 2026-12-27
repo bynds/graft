@@ -183,3 +183,141 @@ fn clean_fails_if_something_is_wrong() {
     assert!(!tool(&["--trusted-keys", path]).success());
     assert!(!tool(&["--bucket", "b", "--fs-root", path, "--trusted-keys", path]).success());
 }
+
+/// A log that its host moved to a new one and retired, with the calls that a
+/// host makes, not with commits made for a test.
+#[test]
+fn clean_after_a_host_moved_to_a_new_log() {
+    use graft::{
+        core::{PageIdx, VolumeId, page::Page},
+        local::fjall_storage::FjallStorage,
+        rt::runtime::{Runtime, RuntimeBuilder, Succeeded},
+        trust::{alg::SigAlg, key_file::SecretKeyFile, locator::LogLocator},
+        volume_reader::VolumeRead,
+        volume_writer::VolumeWrite,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("remote");
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let open = || {
+        let root = root.to_str().unwrap().to_owned();
+        let remote = Arc::new(RemoteConfig::Fs { root }.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let builder = RuntimeBuilder::new(remote, storage).signer(key.clone());
+        builder.require_signed(true).build().unwrap()
+    };
+    let write = |runtime: &Runtime, vid: &VolumeId, pages: &[(u32, u8)]| {
+        let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+        for (page, fill) in pages {
+            let page = PageIdx::try_new(*page).unwrap();
+            writer.write_page(page, Page::test_filled(*fill)).unwrap();
+        }
+        writer.commit().unwrap();
+        runtime.volume_push(vid.clone()).unwrap();
+    };
+    let content = |runtime: &Runtime, vid: &VolumeId| -> Vec<Page> {
+        let snapshot = runtime.volume_snapshot(vid).unwrap();
+        runtime.snapshot_hydrate(snapshot.clone()).unwrap();
+        runtime.verify_snapshot_commit_hashes(&snapshot).unwrap();
+        runtime.verify_snapshot_trust(&snapshot).unwrap().unwrap();
+        let reader = runtime.volume_reader(vid.clone()).unwrap();
+        let pages = reader.page_count().iter();
+        pages.map(|page| reader.read_page(page).unwrap()).collect()
+    };
+    let files = || {
+        let mut files = BTreeSet::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.insert(
+                        path.strip_prefix(&root)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        files
+    };
+    let count = |part: &str| files().iter().filter(|name| name.contains(part)).count();
+
+    // A log with some history, and pages that were replaced.
+    let host = open();
+    let old = host.volume_open(None, None, Some(LogId::random())).unwrap();
+    host.trust_init(&old.remote, None).unwrap();
+    write(&host, &old.vid, &[(1, 1), (2, 1), (3, 1)]);
+    write(&host, &old.vid, &[(2, 2), (5, 2)]);
+    write(&host, &old.vid, &[(1, 3)]);
+    let expected = content(&host, &old.vid);
+    assert_eq!(count("segments/"), 3);
+
+    let Succeeded { volume: new, locator } = host.log_succeed(&old.vid).unwrap();
+    let ticket = locator.to_string();
+    host.log_retire(&new.remote).unwrap();
+    assert_eq!(count("segments/"), 4);
+
+    // The old volume and its logs go from the host as well.
+    host.volume_delete(&old.vid).unwrap();
+    host.log_forget(&old.local).unwrap();
+    host.log_forget(&old.remote).unwrap();
+    assert!(host.reclaim().unwrap().pages > 0);
+
+    let keys = dir.path().join("keys");
+    std::fs::write(&keys, format!("{}\n", key.public_key())).unwrap();
+    let clean = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_graft-tool"));
+        command.arg("clean").arg("--fs-root").arg(&root);
+        command.arg("--trusted-keys").arg(&keys).args(args);
+        command.output().unwrap()
+    };
+    let (old_log, new_log) = (old.remote.serialize(), new.remote.serialize());
+
+    let before = files();
+    let output = clean(&["--delete"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout(&output).contains("retired too recently"),
+        "{output:?}"
+    );
+    assert_eq!(files(), before);
+
+    let output = clean(&["--grace-days", "0", "--delete"]);
+    assert!(output.status.success(), "{output:?}");
+    let out = stdout(&output);
+    // A genesis, three commits with a segment each, and the retirement.
+    assert!(
+        out.contains(&format!("{old_log}: deleted: 5 commits and 3 segments")),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("{new_log}: left alone: in use")),
+        "{out}"
+    );
+    assert_eq!(count(&format!("logs/{old_log}/")), 0);
+    assert_eq!(count(&format!("logs/{new_log}/")), 3);
+    assert_eq!(count("segments/"), 1);
+
+    // The host goes on, and so does one that has nothing but the ticket.
+    assert_eq!(content(&host, &new.vid), expected);
+    write(&host, &new.vid, &[(4, 4)]);
+    let other = open();
+    let locator: LogLocator = ticket.parse().unwrap();
+    other.pin_locator(&locator).unwrap();
+    let resumed = other.volume_open(None, None, Some(locator.log)).unwrap();
+    other.volume_pull(resumed.vid.clone()).unwrap();
+    assert_eq!(content(&other, &resumed.vid), content(&host, &new.vid));
+    assert_eq!(content(&other, &resumed.vid)[..3], expected[..3]);
+
+    // The log that is in use stays, whatever the cleaner is told.
+    let before = files();
+    let output = clean(&["--grace-days", "0", "--delete"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(files(), before);
+}
