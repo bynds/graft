@@ -19,6 +19,10 @@ pub struct JournalReader {
     pub(crate) path: PathBuf,
     pub(crate) reader: BufReader<File>,
     pub(crate) last_valid_pos: u64,
+
+    /// The end of the bytes that were found to be no entry. `None` if there are not
+    /// enough of them to tell.
+    pub(crate) invalid_to: Option<u64>,
 }
 
 impl JournalReader {
@@ -29,6 +33,7 @@ impl JournalReader {
             path: path.as_ref().into(),
             reader: BufReader::new(file),
             last_valid_pos: 0,
+            invalid_to: None,
         })
     }
 }
@@ -42,15 +47,22 @@ impl Iterator for JournalReader {
                 self.last_valid_pos = fail_iter!(self.reader.stream_position());
                 Some(Ok(item))
             }
-            Err(crate::Error::Io(e)) => match e.kind() {
-                // `InvalidData` is an item that contradicts itself, as
-                // one whose header was not written whole does.
-                std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::InvalidData
-                | std::io::ErrorKind::Other => None,
-                _ => Some(Err(crate::Error::Io(e))),
-            },
-            Err(_) => None,
+            Err(crate::Error::Io(e) | crate::Error::Storage(lsm_tree::Error::Io(e))) => {
+                match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => None,
+                    // An item that contradicts itself, as one whose header was not
+                    // written whole does
+                    std::io::ErrorKind::InvalidData => {
+                        self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
+                        None
+                    }
+                    _ => Some(Err(crate::Error::Io(e))),
+                }
+            }
+            Err(_) => {
+                self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
+                None
+            }
         }
     }
 }

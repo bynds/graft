@@ -348,7 +348,8 @@ impl FjallStorage {
     /// If the remote has everything, a new store is the better choice.
     ///
     /// What was given up is in the files that [`FjallStorage::dropped_tails`]
-    /// lists. A store that is not damaged is opened as usual.
+    /// lists. A store that is not damaged is opened as usual. If this fails or is
+    /// interrupted, [`FjallStorage::open`] refuses the store until it is repeated.
     pub fn open_salvaging<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
         Self::open_with_mode(path, JournalRecoveryMode::Salvage)
     }
@@ -372,12 +373,14 @@ impl FjallStorage {
     }
 
     /// What was dropped from the end of the store's journal when it was opened,
-    /// because nothing says that it was synced. Empty after a clean close.
+    /// because nothing says that it was synced, and what was dropped earlier and is
+    /// still kept.
     ///
     /// After a power loss this is mostly what was never promised to be durable.
     /// But if the drive also damaged what was synced last, that can look the same.
     /// Each entry names a file with the dropped bytes, which is kept until the
-    /// store deletes the journal, or drops more from it.
+    /// store deletes the journal, or drops more from it. What
+    /// [`FjallStorage::open_salvaging`] gave up is kept until someone deletes it.
     pub fn dropped_tails(&self) -> &[DroppedTail] {
         self.db.dropped_tails()
     }
@@ -433,7 +436,7 @@ impl FjallStorage {
         builder: fjall::DatabaseBuilder<Database>,
     ) -> Result<Self, FjallStorageErr> {
         let db = builder.open()?;
-        for dropped in db.dropped_tails() {
+        for dropped in db.dropped_tails().iter().filter(|new| !new.is_earlier) {
             tracing::warn!(
                 journal = %dropped.journal.display(),
                 position = dropped.position,

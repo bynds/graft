@@ -269,7 +269,7 @@ browser package takes care of all of it):
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.
 - **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.
-  Each sync adds 77 bytes to them. If the end of a journal is dropped after a power
+  Each sync adds 85 bytes to them. If the end of a journal is dropped after a power
   loss, up to 256 KiB of it are kept in a file until the journal is deleted
   (`Runtime::dropped_tails`).
 

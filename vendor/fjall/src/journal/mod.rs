@@ -5,10 +5,12 @@
 pub mod batch_reader;
 pub mod entry;
 pub mod error;
+pub mod kept;
 pub mod manager;
 pub mod marker;
 pub mod reader;
 pub mod recovery;
+pub mod salvage;
 pub mod tail;
 pub mod writer;
 

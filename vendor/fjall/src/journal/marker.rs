@@ -12,7 +12,8 @@
 //! It is a batch with one item. The item is for the meta keyspace, which nothing
 //! else writes to through the journal, and which no version finds under its id when
 //! it replays a journal. So versions without markers read it and skip it. Its value
-//! is the position of the marker in the file, and a secret.
+//! is the position of the marker in the file, a secret, and a [`SeqnoHash`]. Nothing
+//! else in a journal covers the seqnos.
 //!
 //! The secret is random, and the same for all markers of a journal. Recovery
 //! searches damaged data for markers, and that can hold values which somebody
@@ -22,12 +23,13 @@
 
 use super::entry::Entry;
 use crate::keyspace::InternalKeyspaceId;
-use lsm_tree::{CompressionType, ValueType};
+use lsm_tree::{CompressionType, SeqNo, ValueType};
 use std::hash::{BuildHasher, Hasher};
 
 const META_KEYSPACE: InternalKeyspaceId = 0;
 const KEY: &[u8] = b"synced";
 const SECRET_LEN: usize = 16;
+const HASH_LEN: usize = 8;
 
 const START_LEN: usize = 1 + 4 + 8;
 const ITEM_HEADER_LEN: usize = 1 + 1 + 1 + 8 + 2 + 4 + 4;
@@ -35,7 +37,7 @@ const END_LEN: usize = 1 + 8 + 4;
 
 /// Where the position is in a marker. What is before it never changes.
 const VALUE_AT: usize = START_LEN + ITEM_HEADER_LEN + KEY.len();
-const VALUE_LEN: usize = 8 + SECRET_LEN;
+const VALUE_LEN: usize = 8 + SECRET_LEN + HASH_LEN;
 
 /// The length of a marker.
 pub const MARKER_LEN: usize = VALUE_AT + VALUE_LEN + END_LEN;
@@ -58,11 +60,44 @@ impl Secret {
     }
 }
 
-/// The marker with this secret at this position.
-pub fn encode(secret: Secret, position: u64) -> crate::Result<Vec<u8>> {
+/// A hash of the seqnos of the batches of a journal, in their order. Markers do not
+/// count.
+///
+/// It goes on from one journal to the next, and includes the length of each. The first
+/// marker of a journal has it as it was at the end of the journal before. So it tells
+/// whether that one is complete.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SeqnoHash(u64);
+
+impl SeqnoHash {
+    pub fn add(&mut self, seqno: SeqNo) {
+        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(&seqno.to_le_bytes(), self.0);
+    }
+
+    /// What the journal after one that ends at `position` starts with.
+    #[must_use]
+    pub fn sealed(mut self, position: u64) -> Self {
+        self.add(position);
+        self
+    }
+}
+
+/// What a marker says.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Marker {
+    /// Where it is in the journal.
+    pub position: u64,
+    pub secret: Secret,
+    /// Of the batches before it, in this journal and older ones.
+    pub seqnos: SeqnoHash,
+}
+
+/// The bytes of a marker.
+pub fn encode(marker: Marker) -> crate::Result<Vec<u8>> {
     let mut value = Vec::with_capacity(VALUE_LEN);
-    value.extend_from_slice(&position.to_le_bytes());
-    value.extend_from_slice(&secret.0);
+    value.extend_from_slice(&marker.position.to_le_bytes());
+    value.extend_from_slice(&marker.secret.0);
+    value.extend_from_slice(&marker.seqnos.0.to_le_bytes());
 
     let mut item = Vec::with_capacity(MARKER_LEN);
     Entry::Item {
@@ -90,20 +125,18 @@ pub fn encode(secret: Secret, position: u64) -> crate::Result<Vec<u8>> {
     Ok(marker)
 }
 
-/// The position and the secret in the item of a marker, if it is one.
-pub fn from_item(
-    keyspace_id: InternalKeyspaceId,
-    key: &[u8],
-    value: &[u8],
-) -> Option<(u64, Secret)> {
+/// What the item of a marker says, if it is one.
+pub fn from_item(keyspace_id: InternalKeyspaceId, key: &[u8], value: &[u8]) -> Option<Marker> {
     if keyspace_id != META_KEYSPACE || key != KEY || value.len() != VALUE_LEN {
         return None;
     }
-    let (position, secret) = value.split_at(8);
-    Some((
-        u64::from_le_bytes(position.try_into().ok()?),
-        Secret(secret.try_into().ok()?),
-    ))
+    let (position, rest) = value.split_at(8);
+    let (secret, seqnos) = rest.split_at(SECRET_LEN);
+    Some(Marker {
+        position: u64::from_le_bytes(position.try_into().ok()?),
+        secret: Secret(secret.try_into().ok()?),
+        seqnos: SeqnoHash(u64::from_le_bytes(seqnos.try_into().ok()?)),
+    })
 }
 
 /// Finds markers in bytes that may be anything.
@@ -116,7 +149,11 @@ pub struct Finder {
 impl Finder {
     /// Without a `secret`, any marker is found that is complete.
     pub fn new(secret: Option<Secret>) -> crate::Result<Self> {
-        let mut prefix = encode(Secret([0; SECRET_LEN]), 0)?;
+        let mut prefix = encode(Marker {
+            position: 0,
+            secret: Secret([0; SECRET_LEN]),
+            seqnos: SeqnoHash::default(),
+        })?;
         prefix.truncate(VALUE_AT);
         Ok(Self { prefix, secret })
     }
@@ -127,14 +164,14 @@ impl Finder {
             if window[0] != self.prefix[0] || !window.starts_with(&self.prefix) {
                 continue;
             }
-            let Some((claimed, secret)) =
+            let Some(marker) =
                 from_item(META_KEYSPACE, KEY, &window[VALUE_AT..VALUE_AT + VALUE_LEN])
             else {
                 continue;
             };
-            if claimed == position + at as u64
-                && self.secret.is_none_or(|expected| expected == secret)
-                && window == encode(secret, claimed)?
+            if marker.position == position + at as u64
+                && self.secret.is_none_or(|expected| expected == marker.secret)
+                && window == encode(marker)?
             {
                 return Ok(true);
             }
@@ -145,12 +182,21 @@ impl Finder {
 
 /// Whether `bytes`, the last ones at `position` in a journal, can be what is there
 /// of a marker that was not written to the end. The secret is not known if that was
-/// the first marker of the journal.
-pub fn is_torn(bytes: &[u8], secret: Option<Secret>, position: u64) -> crate::Result<bool> {
-    if bytes.len() > MARKER_LEN || (secret.is_none() && position > 0) {
+/// the first marker of the journal, wherever that is.
+pub fn is_torn(
+    bytes: &[u8],
+    secret: Option<Secret>,
+    seqnos: SeqnoHash,
+    position: u64,
+) -> crate::Result<bool> {
+    if bytes.len() > MARKER_LEN {
         return Ok(false);
     }
-    let marker = encode(secret.unwrap_or(Secret([0; SECRET_LEN])), position)?;
+    let marker = encode(Marker {
+        position,
+        secret: secret.unwrap_or(Secret([0; SECRET_LEN])),
+        seqnos,
+    })?;
     let unknown = VALUE_AT + 8..MARKER_LEN - 4;
     Ok(bytes.iter().enumerate().all(|(at, &byte)| {
         byte == 0 || byte == marker[at] || (secret.is_none() && unknown.contains(&at))

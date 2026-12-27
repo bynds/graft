@@ -4,7 +4,7 @@
 
 use super::{
     entry::{serialize_marker_item, Entry},
-    marker::{self, Secret},
+    marker::{self, Marker, Secret, SeqnoHash},
 };
 use crate::{
     batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
@@ -38,6 +38,9 @@ pub struct Writer {
     /// What the sync markers of this journal have in common. `None` only until a
     /// recovered journal is resumed.
     secret: Option<Secret>,
+
+    /// Of the batches in this journal and older ones
+    seqnos: SeqnoHash,
 
     /// Whether anything was written since the last sync marker.
     is_unmarked: bool,
@@ -81,6 +84,12 @@ impl Writer {
 
     pub fn pos(&mut self) -> crate::Result<u64> {
         self.file.stream_position().map_err(Into::into)
+    }
+
+    /// How much of the journal the file has, without what is still buffered.
+    #[cfg(test)]
+    pub fn written(&mut self) -> crate::Result<u64> {
+        self.file.get_ref().stream_position().map_err(Into::into)
     }
 
     pub fn len(&self) -> crate::Result<u64> {
@@ -142,7 +151,8 @@ impl Writer {
         // added to this one.
         self.is_torn = true;
 
-        let mut next = Self::create_new(new_path.clone())?;
+        let seqnos = self.seqnos.sealed(self.pos()?);
+        let mut next = Self::create(new_path.clone(), seqnos)?;
         next.set_compression(self.compression, self.compression_threshold);
 
         // IMPORTANT: fsync folder on Unix
@@ -161,14 +171,17 @@ impl Writer {
     ///
     /// If that fails, there is no file afterwards.
     pub fn create_new<P: Into<PathBuf>>(path: P) -> crate::Result<Self> {
-        let path = path.into();
+        Self::create(path.into(), SeqnoHash::default())
+    }
 
+    /// The same for a journal that follows others, whose seqnos are given.
+    fn create(path: PathBuf, seqnos: SeqnoHash) -> crate::Result<Self> {
         let file = File::create_new(&path).inspect_err(|e| {
             log::error!("Failed to create journal file at {}: {e:?}", path.display());
         })?;
 
         let secret = Secret::random();
-        Self::initialize(&file, secret).inspect_err(|e| {
+        Self::initialize(&file, secret, seqnos).inspect_err(|e| {
             log::error!(
                 "Failed to initialize journal file at {}: {e:?}",
                 path.display()
@@ -182,6 +195,7 @@ impl Writer {
             buf: Vec::new(),
             is_buffer_dirty: false,
             secret: Some(secret),
+            seqnos,
             is_unmarked: false,
             is_marker_unsynced: false,
             is_torn: false,
@@ -190,10 +204,14 @@ impl Writer {
         })
     }
 
-    fn initialize(mut file: &File, secret: Secret) -> crate::Result<()> {
+    fn initialize(mut file: &File, secret: Secret, seqnos: SeqnoHash) -> crate::Result<()> {
         file.set_len(PRE_ALLOCATED_BYTES)?;
         // Tells the secret of the journal
-        file.write_all(&marker::encode(secret, 0)?)?;
+        file.write_all(&marker::encode(Marker {
+            position: 0,
+            secret,
+            seqnos,
+        })?)?;
         file.sync_all()?;
         Ok(())
     }
@@ -218,6 +236,7 @@ impl Writer {
             buf: Vec::new(),
             is_buffer_dirty: false,
             secret: None,
+            seqnos: SeqnoHash::default(),
             is_unmarked: false,
             is_marker_unsynced: false,
             is_torn: false,
@@ -325,7 +344,13 @@ impl Writer {
             .file
             .stream_position()
             .map_err(Into::into)
-            .and_then(|position| marker::encode(secret, position));
+            .and_then(|position| {
+                marker::encode(Marker {
+                    position,
+                    secret,
+                    seqnos: self.seqnos,
+                })
+            });
         let marker = match marked {
             Ok(marker) => marker,
             Err(e) => {
@@ -359,11 +384,15 @@ impl Writer {
     pub(crate) fn resume(
         &mut self,
         secret: Option<Secret>,
+        seqnos: SeqnoHash,
         ends_with_marker: bool,
     ) -> std::io::Result<()> {
-        self.file.seek(std::io::SeekFrom::End(0))?;
+        let len = self.file.seek(std::io::SeekFrom::End(0))?;
         self.secret = Some(secret.unwrap_or_else(Secret::random));
-        self.is_unmarked = !ends_with_marker;
+        self.seqnos = seqnos;
+        // IMPORTANT: An empty journal gets no marker. One at the start says where the
+        // journal before it ends, and that is not known here.
+        self.is_unmarked = !ends_with_marker && len > 0;
         self.mark_synced();
         Ok(())
     }
@@ -372,6 +401,7 @@ impl Writer {
     fn write_start(&mut self, item_count: u32, seqno: SeqNo) -> Result<usize, crate::Error> {
         debug_assert!(self.buf.is_empty());
 
+        self.seqnos.add(seqno);
         Entry::Start { item_count, seqno }.encode_into(&mut self.buf)?;
 
         self.file.write_all(&self.buf)?;

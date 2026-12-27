@@ -22,8 +22,8 @@ pub enum RecoveryMode {
     ///
     /// What the journals have up to the damage is recovered, and everything after
     /// it is given up, including later journals and including what was durable. It
-    /// is set aside in files next to the journals, and listed by
-    /// [`Database::dropped_tails`](crate::Database::dropped_tails).
+    /// is set aside in files next to the journals, which are never deleted, and listed
+    /// by [`Database::dropped_tails`](crate::Database::dropped_tails).
     ///
     /// What was flushed to tables before stays, also what is newer than the
     /// damage. So a keyspace can have a write and another lack an older one, even
@@ -57,9 +57,18 @@ pub enum RecoveryError {
     /// not what a power loss leaves behind, and what is lost was durable
     DamagedAfterSync,
 
-    /// The end of a journal is damaged, and nothing of it is missing, so this is
-    /// not what a power loss leaves behind. It may have been durable
+    /// The end of a journal has something that nobody wrote there, and nothing before
+    /// it is missing, so this is not what a power loss leaves behind. It may have been
+    /// durable
     Damaged,
+
+    /// There is no journal between two others, so what it had is lost
+    MissingJournal,
+
+    /// Opening the database with
+    /// [`JournalRecoveryMode::Salvage`](crate::JournalRecoveryMode::Salvage) failed
+    /// half-way, or was interrupted, and has to be repeated
+    SalvageInterrupted,
 
     /// An unparseable journal file name was encountered
     InvalidFileName,

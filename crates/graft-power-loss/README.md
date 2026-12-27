@@ -119,13 +119,13 @@ that the deletion of a journal is synced is checked in the trace itself
 
 The harness does not damage data that was synced. What the store makes of that is
 tested in `vendor/fjall/src/journal/damage_test.rs`, together with random power
-losses over several journals. Damage is an error, with one exception that no store
-without checks by the drive can avoid. If a power loss took the note that the last
-commit was synced, and that commit is damaged so that it looks like a write that was
-not finished (a sector of zeros, or a damaged end), it is dropped. The engine as
-released reported some of these cases, at the price of refusing to open after many
-ordinary power losses. What is dropped is kept in a file, logged, and listed by
-`Runtime::dropped_tails`. See "What this cannot detect" in `vendor/README.md`.
+losses. Damage to a commit is an error as long as the note behind it is there which
+says that it was synced. If a power loss took that note, damage that can also be a
+write that was not finished is dropped, kept in a file, logged, and listed by
+`Runtime::dropped_tails`. In a few cases nothing is left that could be reported. The
+engine as released reported some of what is dropped as an error, at the price of
+refusing to open after many ordinary power losses. "What this cannot detect" in
+`vendor/README.md` has the exact list.
 
 ## What this does not show
 

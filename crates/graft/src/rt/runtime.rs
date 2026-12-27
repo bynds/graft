@@ -543,8 +543,8 @@ impl Runtime {
         Ok(self.storage().sync_local()?)
     }
 
-    /// What the store dropped when it was opened, see
-    /// [`FjallStorage::dropped_tails`]. It is also logged as a warning.
+    /// What the store dropped when it was opened, now or earlier, see
+    /// [`FjallStorage::dropped_tails`]. What is new is also logged as a warning.
     pub fn dropped_tails(&self) -> &[DroppedTail] {
         self.storage().dropped_tails()
     }

@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::{tail, writer::Writer};
+use super::{kept, writer::Writer};
 use crate::{file::fsync_directory, Keyspace};
 use lsm_tree::{AbstractTree, SeqNo};
 use std::{path::PathBuf, sync::MutexGuard};
@@ -173,7 +173,7 @@ impl JournalManager {
                 fsync_directory(folder)?;
             }
 
-            if let Err(e) = tail::remove_kept(&item.path) {
+            if let Err(e) = kept::remove(&item.path) {
                 // The next recovery removes it.
                 log::warn!("Failed to remove what was kept of a journal: {e:?}");
             }

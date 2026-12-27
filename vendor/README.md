@@ -202,37 +202,66 @@ not have, and do not compile for it.
 - *Sync markers.* After each sync of a journal a marker is written to it, which says
   that everything before it was synced. It is a batch with one item for the meta
   keyspace, which the release reads and skips. The item holds the marker's position
-  in the file and a random secret of the journal, so that a value that somebody
-  chose cannot contain anything that is taken for one. The first marker is the start
-  of the file. A marker takes 77 bytes, and is itself synced only with what is
-  written next, or when the journal is sealed or closed. One that cannot be written
-  is no error: the commit before it is synced.
-- *What recovery makes of the end of a journal.* All journals are read before
-  anything is changed; an open that fails with `JournalRecovery` leaves every file as
-  it was. What follows the last valid batch
-  - is **an error** if a marker comes after it (`DamagedAfterSync`), if a later journal
-    has data, as a journal is synced before the next one is started, or if nothing
-    of it is missing, which is damage and not what a power loss leaves: a journal is
-    only written where the file has zeroes, so a part that did not reach the disk
-    still has them (`ChecksumMismatch`, `InsufficientLength`, `TooManyItems` or
-    `Damaged`);
-  - is **dropped** otherwise. The bytes are kept in `<journal>.<position>.dropped`,
-    up to 16 MiB, or 256 KiB on WASI. The file is replaced when more is dropped from
-    the same journal, and removed when that is deleted. `Database::dropped_tails`
-    lists what was dropped by this open, and logs warn of it. If bytes that may be
-    more than one torn write cannot be kept, the database is not opened.
-- *What this cannot detect.* A power loss can take the marker behind what was synced
-  last. If that data was then damaged as well, in a way that looks like a write that
-  was not finished, it is dropped, kept and reported, but not an error: if a whole
-  sector of it reads as zeroes, or the last 13 bytes of its last batch are damaged.
-  The release reported some of that: a sector of zeroes within one value, for
-  example. It could not tell it from a power loss either, and refused to open the
-  database after both. The sequence number of a batch is not covered by its
-  checksum, as in the release.
-- *Older versions.* The release can open and continue a database with markers and
-  `.dropped` files, and this version one without. What the release adds to a journal
-  has no markers, so of the rules above only the last two find damage in it. The
-  release drops the ends of journals without keeping them.
+  in the file, a random secret of the journal, so that a value that somebody chose
+  cannot contain anything that is taken for one, and a hash of the sequence numbers of
+  all batches before it, which the checksums of batches do not cover. A journal starts
+  with a marker, whose hash also covers the length of the journal before it. A marker
+  takes 85 bytes, and is itself synced only with what is written next, or when the
+  journal is sealed or closed. One that cannot be written is no error: the commit
+  before it is synced.
+- *What recovery makes of journals.* All are read before anything is changed; an open
+  that fails with `JournalRecovery` leaves every file as it was. The model is that
+  storage keeps or loses whole sectors of 512 bytes, each as it was at some moment
+  since the last sync, and that a file system returns zeroes for what was not written.
+  A power loss is then never an error. It is an error if
+  - a marker follows what is wrong, or contradicts the sequence numbers before it
+    (`DamagedAfterSync`);
+  - anything has to be dropped from a journal that is not the last one, as each is
+    synced before the next one is started, or it does not end where the first marker
+    of the next one says (`DamagedAfterSync`);
+  - there is no journal between two others (`MissingJournal`);
+  - something is wrong with a batch, and all of its bytes up to there certainly reached
+    the disk (`ChecksumMismatch`, `InsufficientLength`, `TooManyItems` or `Damaged`).
+    A journal is only written where the file has zeroes, so a sector whose last byte is
+    not zero is complete, and so is the last one up to any byte that is not zero. As a
+    tolerance for network file systems, 32 zeroes in a row count as a missing write.
+
+  Anything else after the last valid batch is dropped. It is kept in
+  `<journal>.<position>.torn`, if it is the beginning of one batch, or `.damaged`, up
+  to 16 MiB, or 256 KiB on WASI. The file is replaced when more is dropped from the
+  same journal, and removed when that is deleted. If it cannot be written the database
+  is opened nevertheless, as this is what an ordinary power loss leaves.
+  `Database::dropped_tails` lists what this open dropped, and all such files that are
+  still there from earlier ones.
+- *What this cannot detect.* Damage before a marker that is still there is always an
+  error. The marker behind what was synced last can be missing: a power loss can take
+  it, or the same bad sector. What is damaged between the last marker that is there and
+  the end is then
+  - dropped, kept and listed, but no error, if the batch with the damage has a sector
+    whose last byte is zero, or 32 zeroes in a row, between its start and the place
+    where it is found to be wrong (so also if it lost a sector), or if it now
+    looks longer than the journal: a key length, value length, tag or number of items
+    that is damaged, or one of the last 13 bytes of the last batch;
+  - not noticed at all if it is the sequence number of a batch, or if nothing but
+    zeroes is left from the start of a batch on. A single bad sector does that if it
+    starts at the end of a batch or within a marker, and everything behind that, with
+    the last marker, lies in it.
+
+  Also not noticed: that the oldest, the newest or all journals are gone, and that a
+  sealed journal ends too early between two batches, if the first marker of the next
+  journal is lost or that was created by the release.
+
+  The other way round, there are three ways to be refused without damage: a file
+  system that returns old contents of the disk for what was not written; one that loses
+  a write of less than 32 bytes in the middle of a sector and keeps a later one; and a
+  journal without any marker before the end of its valid part, as the release writes
+  them, that lost a sector and has a value behind that with a whole marker at its own
+  position in the file, which only somebody who knows that position can make.
+- *Older versions.* The release can open and continue a database with markers, and
+  this version one without. What the release adds to a journal has no markers, so only
+  the last of the rules above finds damage in it, until this version opens the journal
+  and writes one. The release ignores the files with dropped bytes and an unfinished
+  salvage, and drops the ends of journals without keeping them.
 - *A failed sync ends the use of a database.* The journal refuses every write and sync
   after one that failed, and the database is poisoned while the journal is still
   locked. In the release a commit on another thread could be synced and acknowledged
@@ -243,7 +272,15 @@ not have, and do not compile for it.
   database can find that out, so after a failed sync the disk needs a look first.
 - `DatabaseBuilder::journal_recovery_mode` with `JournalRecoveryMode::Salvage` opens
   a database whose journal is damaged, and gives up everything after the damage. It
-  is never the default.
+  is never the default. What it gives up is copied or renamed to
+  `<journal>.<position>.salvaged` before anything is removed, and those files are never
+  deleted or replaced. While it is under way there is a file `salvage.unfinished`; if
+  it fails or is interrupted, only another salvage opens the database
+  (`SalvageInterrupted`). If a sequence number is wrong, everything since the marker
+  before it is given up, as nothing says which one it is.
+- Not changed: `Keyspace::clear` removes the tables of a keyspace when the clear is
+  written to the journal but not synced, so a power loss can bring the state before it
+  back only in part. Graft does not use it.
 - The directories of new blob files (`lsm-tree`) and keyspaces are synced, as those of
   tables, versions and journals are in the release. The directory of the database is
   also synced after a journal is deleted, so that an old one cannot come back without

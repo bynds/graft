@@ -153,7 +153,7 @@ pub use {
     iter::Iter,
     journal::{
         error::{RecoveryError as JournalRecoveryError, RecoveryMode as JournalRecoveryMode},
-        tail::{DroppedTail, DroppedTailKind},
+        kept::{DroppedTail, DroppedTailKind},
         writer::PersistMode,
     },
     keyspace::{options::CreateOptions as KeyspaceCreateOptions, Keyspace},

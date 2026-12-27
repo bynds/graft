@@ -10,9 +10,10 @@ use crate::{
     flush::manager::FlushManager,
     journal::{
         error::RecoveryMode,
+        kept::{self, DroppedTail},
         manager::JournalManager,
         recovery::list_journals,
-        tail::{self, DroppedTail},
+        salvage, tail,
         writer::PersistMode,
         Journal,
     },
@@ -375,9 +376,11 @@ impl Database {
     }
 
     /// Returns what was dropped from the end of the journals when this database was
-    /// opened, because nothing says that it was synced.
+    /// opened, because nothing says that it was synced, and what was dropped earlier
+    /// and is still kept.
     ///
-    /// Empty after a clean close, and mostly also after a crash of the process.
+    /// After a clean close, and mostly also after a crash of the process, nothing is
+    /// dropped.
     #[must_use]
     pub fn dropped_tails(&self) -> &[DroppedTail] {
         self.dropped_tails.get().map_or(&[], Vec::as_slice)
@@ -608,8 +611,11 @@ impl Database {
         // IMPORTANT: Everything below changes files, so a damaged journal has to be
         // found before.
         let mut dropped_tails = match config.journal_recovery_mode {
-            RecoveryMode::Salvage => tail::salvage(&list_journals(&config.path)?)?,
-            RecoveryMode::TolerateCorruptTail => vec![],
+            RecoveryMode::Salvage => salvage::salvage(&config.path)?,
+            RecoveryMode::TolerateCorruptTail => {
+                salvage::check_finished(&config.path)?;
+                vec![]
+            }
         };
         let checked_journals = tail::check(&list_journals(&config.path)?)?;
 
@@ -803,23 +809,32 @@ impl Database {
                 // All journals were replayed. What was read of them is synced, by whoever
                 // wrote it or above.
                 for journal in &checked_journals {
-                    dropped_tails.extend(journal.truncate()?);
+                    dropped_tails.extend(journal.keep_dropped()?);
+                    journal.truncate()?;
                 }
-                db.dropped_tails.set(dropped_tails).ok();
 
                 if let Some(active) = checked_journals.last() {
-                    db.supervisor
-                        .journal
-                        .get_writer()?
-                        .resume(active.secret, active.ends_with_marker)?;
+                    db.supervisor.journal.get_writer()?.resume(
+                        active.secret,
+                        active.seqnos,
+                        active.ends_with_marker,
+                    )?;
                 }
                 if let Some(oldest) = checked_journals.first() {
-                    tail::remove_kept_before(&oldest.path)
+                    kept::remove_before(&oldest.path)
                         .inspect_err(|e| {
                             log::warn!("Failed to remove what was kept of old journals: {e:?}");
                         })
                         .ok();
                 }
+
+                // What is still there from before
+                for earlier in kept::list(&db.config.path)? {
+                    if !dropped_tails.iter().any(|new| new.kept == earlier.kept) {
+                        dropped_tails.push(earlier);
+                    }
+                }
+                db.dropped_tails.set(dropped_tails).ok();
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();

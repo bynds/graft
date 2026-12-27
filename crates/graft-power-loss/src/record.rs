@@ -235,8 +235,8 @@ mod tests {
             let options = fjall::KeyspaceCreateOptions::default;
             db.keyspace("items", options).unwrap();
         }
-        // An empty journal after an empty journal.
-        fs::copy(path.join("0.jnl"), path.join("1.jnl")).unwrap();
+        // An empty journal after an empty journal, as the release leaves it.
+        fs::write(path.join("1.jnl"), [0; 4096]).unwrap();
 
         let mut command = Command::new(std::env::current_exe().unwrap());
         command

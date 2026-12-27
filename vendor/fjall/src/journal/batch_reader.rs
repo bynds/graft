@@ -3,7 +3,7 @@
 // (found in the LICENSE-* files in the repository)
 
 use super::{
-    marker::{self, Secret},
+    marker::{self, Secret, SeqnoHash},
     reader::JournalReader,
 };
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
@@ -41,9 +41,15 @@ pub struct JournalBatchReader {
 
     /// What the sync markers of this journal have in common, once there was one.
     secret: Option<Secret>,
-    /// The end of the last marker.
-    marked_to: Option<u64>,
+    /// The end of the last marker, and what it says of the seqnos.
+    marked_to: Option<(u64, SeqnoHash)>,
+    /// What the marker at the very start says, which every journal has that was
+    /// created by a version with markers.
+    first_seqnos: Option<SeqnoHash>,
+    seqnos: SeqnoHash,
+
     is_done: bool,
+    invalid_to: Option<u64>,
     error: Option<JournalRecoveryError>,
 }
 
@@ -60,7 +66,10 @@ impl JournalBatchReader {
             batch_counter: 0,
             secret: None,
             marked_to: None,
+            first_seqnos: None,
+            seqnos: SeqnoHash::default(),
             is_done: false,
+            invalid_to: None,
             error: None,
         }
     }
@@ -78,7 +87,25 @@ impl JournalBatchReader {
 
     /// Whether a sync marker is the last thing in the journal.
     pub fn ends_with_marker(&self) -> bool {
-        self.marked_to == Some(self.last_valid_pos)
+        self.marked_to
+            .is_some_and(|(position, _)| position == self.last_valid_pos)
+    }
+
+    /// The hash of the seqnos of all older journals, if this one was created by a
+    /// version with sync markers.
+    pub fn first_seqnos(&self) -> Option<SeqnoHash> {
+        self.first_seqnos
+    }
+
+    /// The hash of the seqnos up to the last valid batch.
+    pub fn seqnos(&self) -> SeqnoHash {
+        self.seqnos
+    }
+
+    /// The end of the bytes that cannot follow the last valid batch, whatever comes
+    /// after them. `None` if the journal just ends, within a batch or not.
+    pub fn invalid_to(&self) -> Option<u64> {
+        self.invalid_to
     }
 
     /// What is wrong with the batch at which the reader stopped, if it has a start
@@ -87,24 +114,33 @@ impl JournalBatchReader {
         self.error
     }
 
+    /// Stops at an entry that does not belong where it is.
     fn stop(&mut self, error: Option<JournalRecoveryError>) {
         self.is_done = true;
+        self.invalid_to = Some(self.reader.last_valid_pos);
         self.error = error;
+    }
+
+    /// Stops at a marker that contradicts the seqnos of the batches between it and
+    /// the marker before it. Nothing says which one is wrong.
+    fn stop_at_seqnos(&mut self) {
+        self.stop(Some(JournalRecoveryError::DamagedAfterSync));
+        (self.last_valid_pos, self.seqnos) = self.marked_to.unwrap_or_default();
     }
 }
 
 impl JournalBatchReader {
-    /// Whether the batch that was just read is a sync marker, which starts at
-    /// `start`. The first one tells the secret.
-    fn is_marker(&mut self, start: u64) -> bool {
+    /// What the batch that was just read says of the seqnos, if it is a sync marker,
+    /// which starts at `start`. The first one tells the secret.
+    fn marker(&mut self, start: u64) -> Option<SeqnoHash> {
         let [item] = self.items.as_slice() else {
-            return false;
+            return None;
         };
-        let Some((position, secret)) = marker::from_item(item.keyspace_id, &item.key, &item.value)
-        else {
-            return false;
-        };
-        position == start && *self.secret.get_or_insert(secret) == secret
+        let marker = marker::from_item(item.keyspace_id, &item.key, &item.value)?;
+        if marker.position != start || *self.secret.get_or_insert(marker.secret) != marker.secret {
+            return None;
+        }
+        Some(marker.seqnos)
     }
 }
 
@@ -119,7 +155,8 @@ impl Iterator for JournalBatchReader {
 
         loop {
             let Some(item) = self.reader.next() else {
-                self.stop(None);
+                self.is_done = true;
+                self.invalid_to = self.reader.invalid_to;
                 return None;
             };
             let item = fail_iter!(item);
@@ -174,11 +211,21 @@ impl Iterator for JournalBatchReader {
 
                     self.last_valid_pos = journal_file_pos;
 
-                    if self.is_marker(start) {
+                    if let Some(seqnos) = self.marker(start) {
                         self.items.clear();
-                        self.marked_to = Some(journal_file_pos);
+                        if start == 0 {
+                            self.first_seqnos = Some(seqnos);
+                            self.seqnos = seqnos;
+                        }
+                        if seqnos != self.seqnos {
+                            log::error!("Invalid batch: a seqno is not as it was synced");
+                            self.stop_at_seqnos();
+                            return None;
+                        }
+                        self.marked_to = Some((journal_file_pos, seqnos));
                         continue;
                     }
+                    self.seqnos.add(self.batch_seqno);
 
                     let items = std::mem::take(&mut self.items);
                     let cleared_keyspaces = std::mem::take(&mut self.cleared_keyspaces);

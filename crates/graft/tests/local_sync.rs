@@ -149,7 +149,8 @@ fn a_damaged_journal_is_reported() {
         );
         assert_eq!(read(&runtime, &vid), Page::test_filled(2));
     }
-    assert!(runtime(dir.path(), true).dropped_tails().is_empty());
+    // It stays listed as long as the file with it is there.
+    assert!(runtime(dir.path(), true).dropped_tails()[0].is_earlier);
 
     bytes[first + 100] ^= 1;
     std::fs::write(&journal, &bytes).unwrap();
@@ -164,6 +165,12 @@ fn a_damaged_journal_is_reported() {
     assert_eq!(storage.dropped_tails()[0].kind, DroppedTailKind::Salvaged);
     drop(storage);
     let runtime = runtime(dir.path(), true);
+    assert!(
+        runtime
+            .dropped_tails()
+            .iter()
+            .any(|dropped| dropped.is_earlier && dropped.kind == DroppedTailKind::Salvaged)
+    );
     assert_eq!(read(&runtime, &vid), Page::test_filled(1));
     commit(&runtime, &vid, 3).unwrap();
 }
