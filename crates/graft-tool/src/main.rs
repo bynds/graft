@@ -3,6 +3,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use graft::core::{LogId, SegmentId, VolumeId};
 
+#[cfg(feature = "cleaner")]
+mod clean;
 #[cfg(feature = "signer-software")]
 mod key;
 
@@ -18,6 +20,10 @@ enum Tool {
     #[cfg(feature = "signer-software")]
     #[command(subcommand)]
     Key(key::KeyCommand),
+    /// Delete logs from a remote that were retired, and whose content has moved
+    /// to another log
+    #[cfg(feature = "cleaner")]
+    Clean(clean::CleanArgs),
 }
 
 #[derive(Parser)]
@@ -40,6 +46,13 @@ fn main() -> ExitCode {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+        }
+        #[cfg(feature = "cleaner")]
+        Tool::Clean(args) => {
+            return clean::run(args).unwrap_or_else(|err| {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            });
         }
     }
     ExitCode::SUCCESS

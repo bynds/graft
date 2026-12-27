@@ -14,10 +14,14 @@ graft = { path = "../graft" }
 clap = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
+graft = { path = "../graft", features = ["testutil"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
-default = ["signer-software"]
+default = ["cleaner", "signer-software"]
+# `graft-tool clean`.
+cleaner = ["graft/cleaner"]
 # `graft-tool key`.
 signer-software = ["graft/signer-software"]
 

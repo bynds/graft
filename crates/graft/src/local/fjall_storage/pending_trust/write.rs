@@ -9,10 +9,10 @@ use crate::{
     trust::{
         genesis::{PriorHistory, verify_genesis},
         key::{KeyRecord, PublicKeyRecord, ROLE_ROOT},
-        payload::{DecodedPayload, MAX_OPS, Op, TrustPayload},
+        payload::{DecodedPayload, MAX_OPS, Op, Succession, TrustPayload},
         request::TrustOutcome,
         signer::seal,
-        signing::SigningConfig,
+        signing::InitialTrust,
         state::TrustState,
     },
 };
@@ -63,15 +63,17 @@ impl ReadGuard<'_> {
             .get(&self.ks().trust_requests, &TrustRequestKey::new(log, id))
     }
 
-    /// Plans the commit that makes `log` a signed one.
+    /// Plans the commit that makes `log` a signed one. There is no `initial` if
+    /// this client has no signer. `upgrade` allows it for a log with unsigned
+    /// commits.
     ///
     /// A client that uses signed logs only has to make sure that the remote has
     /// nothing of the log before it does this.
     pub(crate) fn plan_genesis(
         &self,
         log: &LogId,
-        signing: &SigningConfig,
-        signer: Option<PublicKeyRecord>,
+        initial: Option<InitialTrust>,
+        upgrade: bool,
         required_from: Option<LSN>,
     ) -> Result<Planned> {
         let head = self.log_head(log)?;
@@ -92,12 +94,12 @@ impl ReadGuard<'_> {
             if self.storage.requires_signed() {
                 return Err(LogicalErr::AnchorRequired { log: log.clone() }.into());
             }
-            if !signing.upgrade_existing {
+            if !upgrade {
                 return Err(LogicalErr::UnsignedLog { log: log.clone() }.into());
             }
         }
 
-        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
+        let initial = initial.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
         let previous = self.latest_predecessor(log)?;
         let lsn = next_lsn(previous.as_ref());
         let boundary = self.integrity_or_legacy(log)?.leaf_hash_min_lsn;
@@ -106,9 +108,9 @@ impl ReadGuard<'_> {
         for commit in self.checked_history(log, lsn.checked_prev(), required_from) {
             prior.push(&commit?)?;
         }
-        let genesis = signing.genesis(signer, log, lsn, prior.finish()?);
+        let genesis = initial.genesis(log, lsn, prior.finish()?);
         let invalid = |reason: &'static str| {
-            tracing::error!(%log, reason, "the signing settings make no valid genesis record");
+            tracing::error!(%log, reason, "the initial keys make no valid genesis record");
             LogicalErr::InvalidTrustPayload { commit: LogRef::new(log.clone(), lsn) }
         };
         genesis.validate(log, lsn).map_err(invalid)?;
@@ -159,33 +161,10 @@ impl ReadGuard<'_> {
         ops: &[Op],
         signer: Option<PublicKeyRecord>,
     ) -> Result<Planned> {
-        match self.log_mode(log)? {
-            LogMode::Signed { .. } => {}
-            LogMode::Expecting { .. } => {
-                return Err(LogicalErr::AnchorPending { log: log.clone() }.into());
-            }
-            LogMode::Unpinned => {
-                return Err(LogicalErr::UnsignedLog { log: log.clone() }.into());
-            }
-        }
-        let previous = self.latest_predecessor(log)?;
-        let state = self.trust_head_at(log, previous.as_ref())?.state;
-        if let Some(successor) = &state.retired {
-            return Err(LogicalErr::LogRetired {
-                log: log.clone(),
-                successor: successor.log.clone(),
-            }
-            .into());
-        }
+        let (previous, state) = self.signed_state(log)?;
         let lsn = next_lsn(previous.as_ref());
         let commit = LogRef::new(log.clone(), lsn);
-        self.log_write_fence(log)?.check(&commit, true)?;
-        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
-        let signer = signer
-            .key_id()
-            .ok()
-            .and_then(|id| state.usable_key(&id, signer.alg, ROLE_ROOT))
-            .ok_or_else(|| LogicalErr::SignerNotAuthorised { commit: commit.clone() })?;
+        let signer = self.check_signer(&commit, &state, signer, ROLE_ROOT)?;
 
         let invalid = |reason: &'static str| {
             tracing::warn!(%log, reason, "refused to change the keys of a log");
@@ -206,9 +185,129 @@ impl ReadGuard<'_> {
         if ops.len() > MAX_OPS {
             return Err(invalid("too many operations").into());
         }
+        self.plan_ops_commit(log, previous.as_ref(), ops, &next, signer)
+    }
+
+    /// Plans the commit that says which log continues `log`, or which one `log`
+    /// continues: `op` is the only operation of its commit.
+    ///
+    /// A log ends only at the commit that its successor continues. If it has
+    /// others by now, they would be lost.
+    pub(crate) fn plan_succession(
+        &self,
+        log: &LogId,
+        op: Op,
+        signer: Option<PublicKeyRecord>,
+    ) -> Result<Planned> {
+        let (previous, state) = self.signed_state(log)?;
+        let lsn = next_lsn(previous.as_ref());
+        let commit = LogRef::new(log.clone(), lsn);
+        let head = lsn.checked_prev().unwrap_or(LSN::FIRST);
+        let (other, recorded) = match &op {
+            Op::Retire(other) => (other, state.retired.as_ref()),
+            Op::Succeed(other) => (other, state.succeeds.as_ref().map(|from| &from.log)),
+            Op::AddKey(_) | Op::RevokeKey(_) | Op::SetPolicy(_) => {
+                return Err(LogicalErr::InvalidTrustPayload { commit }.into());
+            }
+        };
+        if let Some(recorded) = recorded {
+            check_same_succession(log, recorded, other)?;
+            return Ok(Planned::Unchanged { head });
+        }
+        let signer = self.check_signer(&commit, &state, signer, ROLE_ROOT)?;
+        if matches!(op, Op::Retire(_)) {
+            self.check_ends_at(log, head, other)?;
+        }
+        let ops = vec![op];
+        let next = state.apply(log, lsn, &ops).map_err(|reason| {
+            tracing::warn!(%log, reason, "refused to connect a log to another one");
+            LogicalErr::InvalidTrustPayload { commit }
+        })?;
+        self.plan_ops_commit(log, previous.as_ref(), ops, &next, signer)
+    }
+
+    /// Fails unless `log`, whose newest commit is at `head`, ends with the
+    /// commit from which `successor` continues it.
+    fn check_ends_at(&self, log: &LogId, head: LSN, successor: &Succession) -> Result<()> {
+        let through = successor.through_lsn;
+        let stored = self.commit_hash_at(log, through)?;
+        let claimed = CommitHash::try_from(successor.through_hash)
+            .map_err(|_| DecodeErr::InvalidRecord("a succession without a commit hash"))?;
+        if head >= through && stored.as_ref() != Some(&claimed) {
+            return Err(LogicalErr::HeadConflict {
+                log: log.clone(),
+                lsn: through,
+                stored,
+                claimed,
+            }
+            .into());
+        }
+        if head != through {
+            return Err(LogicalErr::SuccessorOutdated {
+                log: log.clone(),
+                successor: successor.log.clone(),
+                through,
+                head,
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// The newest stored commit of a signed log, and who may sign the next.
+    pub(crate) fn signed_state(&self, log: &LogId) -> Result<(Option<Commit>, TrustState)> {
+        match self.log_mode(log)? {
+            LogMode::Signed { .. } => {}
+            LogMode::Expecting { .. } => {
+                return Err(LogicalErr::AnchorPending { log: log.clone() }.into());
+            }
+            LogMode::Unpinned => {
+                return Err(LogicalErr::UnsignedLog { log: log.clone() }.into());
+            }
+        }
+        let previous = self.latest_predecessor(log)?;
+        let state = self.trust_head_at(log, previous.as_ref())?.state;
+        Ok((previous, state))
+    }
+
+    /// Returns the record of `signer` if it may sign `commit`, the next one
+    /// after `state`, in this role.
+    pub(crate) fn check_signer<'state>(
+        &self,
+        commit: &LogRef,
+        state: &'state TrustState,
+        signer: Option<PublicKeyRecord>,
+        role: u32,
+    ) -> Result<&'state KeyRecord> {
+        let log = &commit.log;
+        if let Some(successor) = &state.retired {
+            return Err(LogicalErr::LogRetired {
+                log: log.clone(),
+                successor: successor.log.clone(),
+            }
+            .into());
+        }
+        self.log_write_fence(log)?.check(commit, true)?;
+        let signer = signer.ok_or_else(|| LogicalErr::SignerRequired { log: log.clone() })?;
+        let key = signer
+            .key_id()
+            .ok()
+            .and_then(|id| state.usable_key(&id, signer.alg, role));
+        Ok(key.ok_or_else(|| LogicalErr::SignerNotAuthorised { commit: commit.clone() })?)
+    }
+
+    /// The plan for a commit with `ops` after `previous`, which leads to `next`.
+    fn plan_ops_commit(
+        &self,
+        log: &LogId,
+        previous: Option<&Commit>,
+        ops: Vec<Op>,
+        next: &TrustState,
+        signer: &KeyRecord,
+    ) -> Result<Planned> {
         let trust = TrustPayload::from_ops(ops).encode_to_bytes();
         Ok(Planned::Write(Box::new(TrustPlan {
-            commit: unsigned_trust_commit(log, previous.as_ref(), trust, &next, signer)?,
+            commit: unsigned_trust_commit(log, previous, trust, next, signer)?,
             signer: signer.clone(),
             anchor: Bytes::new(),
             head: self.log_head(log)?,
@@ -242,6 +341,22 @@ impl ReadGuard<'_> {
             _ => Err(unusable.into()),
         }
     }
+}
+
+/// Fails if a log that is connected to `recorded` was to be to `offered`.
+pub(crate) fn check_same_succession(
+    log: &LogId,
+    recorded: &Succession,
+    offered: &Succession,
+) -> std::result::Result<(), LogicalErr> {
+    if recorded == offered {
+        return Ok(());
+    }
+    Err(LogicalErr::SuccessionConflict {
+        log: log.clone(),
+        recorded: recorded.log.clone(),
+        offered: offered.log.clone(),
+    })
 }
 
 fn next_lsn(previous: Option<&Commit>) -> LSN {

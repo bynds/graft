@@ -20,6 +20,8 @@ pub mod rt {
     mod trust_commit;
 }
 
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+pub mod cleaner;
 pub mod core;
 pub mod err;
 pub mod oracle;

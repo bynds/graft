@@ -130,38 +130,52 @@ impl SigningConfig {
     }
 }
 
+/// The policy and the keys that a new signed log starts with.
 #[cfg(feature = "trust-changes")]
-impl SigningConfig {
+#[derive(Debug, Clone)]
+pub(crate) struct InitialTrust {
+    pub policy: TrustPolicy,
+    /// The first one belongs to whoever creates the log.
+    pub keys: Vec<KeyRecord>,
+}
+
+#[cfg(feature = "trust-changes")]
+impl InitialTrust {
     /// The genesis record that makes `log` a signed one at `lsn`.
-    pub(crate) fn genesis(
-        &self,
-        signer: PublicKeyRecord,
-        log: &LogId,
-        lsn: LSN,
-        prior_digest: [u8; 32],
-    ) -> Genesis {
-        let own = signer.with_roles(ROLE_ROOT | ROLE_WRITER);
-        let others = self.initial_keys.iter().cloned();
-        let others = others.map(|initial| initial.key.with_roles(initial.roles.bits()));
-        let keys: Vec<KeyRecord> = std::iter::once(own).chain(others).collect();
+    pub(crate) fn genesis(self, log: &LogId, lsn: LSN, prior_digest: [u8; 32]) -> Genesis {
         Genesis {
             version: GENESIS_VERSION,
             log: log.copy_to_bytes(),
             genesis_lsn: lsn.to_u64(),
             prior_digest: Bytes::copy_from_slice(&prior_digest),
+            policy: self.policy,
+            keys: self.keys,
+            nonce: Bytes::copy_from_slice(&rand::random::<[u8; 16]>()),
+        }
+    }
+}
+
+#[cfg(feature = "trust-changes")]
+impl SigningConfig {
+    /// What a log that `signer` creates with these settings starts with.
+    pub(crate) fn initial_trust(&self, signer: PublicKeyRecord) -> InitialTrust {
+        let own = signer.with_roles(ROLE_ROOT | ROLE_WRITER);
+        let others = self.initial_keys.iter().cloned();
+        let others = others.map(|initial| initial.key.with_roles(initial.roles.bits()));
+        InitialTrust {
             policy: TrustPolicy {
                 allowed_algs: self.allowed_algs.clone(),
                 min_roots: self.min_roots,
             },
-            keys,
-            nonce: Bytes::copy_from_slice(&rand::random::<[u8; 16]>()),
+            keys: std::iter::once(own).chain(others).collect(),
         }
     }
 
     /// Checks that a log can be created with these settings.
     fn validate_new_logs(&self, signer: PublicKeyRecord) -> Result<(), String> {
         let log = LogId::random();
-        self.genesis(signer, &log, LSN::FIRST, [0; 32])
+        self.initial_trust(signer)
+            .genesis(&log, LSN::FIRST, [0; 32])
             .validate(&log, LSN::FIRST)
             .map_err(|reason| format!("the signing settings make no valid log: {reason}"))
     }

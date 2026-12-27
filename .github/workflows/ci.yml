@@ -824,7 +824,7 @@ jobs:
           set -euo pipefail
           cargo llvm-cov --no-report \
             --package graft --package fjall-mem --package graft-store-check \
-            --features graft/testutil,graft/fuzzing,graft/signer-software
+            --features graft/testutil,graft/fuzzing,graft/signer-software,graft/cleaner
           cargo llvm-cov --no-report --package graft-test
 
       - name: Write the coverage report

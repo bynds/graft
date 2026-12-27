@@ -986,3 +986,77 @@ fn what_need_not_be_salvaged_is_refused() {
     first.shutdown().unwrap();
     other.shutdown().unwrap();
 }
+
+/// A database moves to a new log with two pragmas, and the old log ends.
+#[test]
+fn a_database_is_moved_to_a_new_log() {
+    ensure_test_env();
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .unwrap();
+    let busy = |result: rusqlite::Result<String>| {
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(ErrorCode::DatabaseBusy),
+            "{err}"
+        );
+    };
+    busy(pragma(&conn, "succeed"));
+    pragma(&conn, "push").unwrap();
+    assert_denied(pragma(&conn, "retire"));
+    let old = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let old_log = old.split('#').next().unwrap();
+    let old_vid = first.tag_get("main").unwrap().unwrap();
+
+    conn.execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    pragma(&conn, "succeed").unwrap_err();
+    pragma(&conn, "retire").unwrap_err();
+    conn.execute_batch("COMMIT").unwrap();
+
+    let locator = pragma(&conn, "succeed").unwrap();
+    let shown = pragma(&conn, "locator = 'head'").unwrap();
+    assert_eq!(locator, first_line(&shown));
+    assert_ne!(first.tag_get("main").unwrap(), Some(old_vid.clone()));
+    assert_eq!(count(&conn).unwrap(), 1);
+
+    // Someone still uses the old log, so it does not end yet.
+    let (other, conn2) = host(&remote, &storage(), &key);
+    pragma(&conn2, &format!("clone = '{old}'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    pragma(&conn2, "push").unwrap();
+    let err = pragma(&conn, "retire").unwrap_err();
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::ConstraintViolation),
+        "{err}"
+    );
+    pragma(&conn, &format!("switch = '{old_vid}'")).unwrap();
+    pragma(&conn, "pull").unwrap();
+    let locator = pragma(&conn, "succeed").unwrap();
+    let new_log = locator.split('#').next().unwrap();
+    let expected = format!("Retired Log {old_log}. It continues in Log {new_log}");
+    for _ in 0..2 {
+        assert_eq!(pragma(&conn, "retire").unwrap(), expected);
+    }
+    conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    pragma(&conn, "push").unwrap();
+
+    conn2.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    let err = pragma(&conn2, "push").unwrap_err();
+    assert!(err.to_string().contains(new_log), "{err}");
+    assert_denied(pragma(&conn2, "push"));
+    pragma(&conn2, &format!("clone = '{locator}'")).unwrap();
+    pragma(&conn2, "pull").unwrap();
+    assert_eq!(count(&conn2).unwrap(), 3);
+    pragma(&conn2, "hydrate").ok();
+    let audit = pragma(&conn2, "audit").unwrap();
+    assert!(audit.contains("(100%)"), "{audit}");
+    drop((conn, conn2));
+    first.shutdown().unwrap();
+    other.shutdown().unwrap();
+}

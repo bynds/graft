@@ -51,6 +51,8 @@ mod neutral;
 mod pending_push;
 mod pending_trust;
 mod reclaim;
+#[cfg(feature = "trust-changes")]
+pub(crate) mod succession;
 mod values;
 mod write_fence;
 
@@ -58,7 +60,7 @@ pub use fjall::{DroppedTail, DroppedTailKind};
 pub use pending_push::FencedCommit;
 pub(crate) use pending_push::{PreparedPush, PushPlan, Settled};
 #[cfg(feature = "trust-changes")]
-pub(crate) use pending_trust::{Planned, TrustPlan};
+pub(crate) use pending_trust::{Planned, TrustPlan, check_same_succession};
 pub use reclaim::ReclaimStats;
 pub(crate) use write_fence::{LogWriteFence, WriteMode};
 
