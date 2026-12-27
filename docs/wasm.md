@@ -136,7 +136,11 @@ CORS was the reason. Their console does.
   `locked` after `lockTimeout`. There is no read-only mode. Use one tab as the
   owner, or give each tab a store of its own.
 - **Durability**: `write` and SQL commits are flushed before they are
-  acknowledged. A push syncs what it needs for its recovery first.
+  acknowledged. A push syncs what it needs for its recovery first. The package
+  does the flushing, once after each request, and not `sync_local_commits`, which
+  is off in the module and not needed: `pragma graft_sync_local` and
+  `pragma graft_sync_local_commits` work, and add nothing but time. If a flush
+  fails, the request fails, and the store is opened again from what is on disk.
 - **Quota**: when the browser refuses to store more, requests fail with `quota`.
   What is stored can still be read, for which the store keeps 8 MiB in reserve. A
   small change can still be pushed. Open databases are closed.
@@ -253,8 +257,13 @@ browser package takes care of all of it):
   another instance is alive corrupts the store.
 - **Durability** is what it is natively. A local commit is handed to the host
   before `commit` returns, so it survives the end of the instance; a push syncs
-  its record of the pending commit before it sends anything. Whether data survives the crash of the
-  machine depends on what the host does for `fd_sync`.
+  its record of the pending commit before it sends anything.
+  `RuntimeBuilder::sync_local_commits` calls `fd_sync` before each commit returns,
+  and `Runtime::sync_local` does so for everything written before it. Whether
+  that data survives the crash of the machine depends on what the host does for
+  `fd_sync`. The names of new files need a sync of their directory, for which
+  not every host has a call. If `fd_sync` fails, the store refuses writes until
+  it is opened again.
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.
 - **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.

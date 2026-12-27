@@ -72,6 +72,15 @@ pub enum FjallStorageErr {
     #[error("I/O Error: {0}")]
     IoErr(#[from] std::io::Error),
 
+    /// A local commit or [`FjallStorage::sync_local`] could not get the journal
+    /// to disk. The store refuses every write from then on, until it is opened
+    /// again.
+    #[error(
+        "the local store could not be synced to disk, and accepts no more writes until it is \
+         opened again: {0}"
+    )]
+    SyncErr(#[source] fjall::Error),
+
     #[error("batch commit precondition failed")]
     BatchPreconditionErr,
 
@@ -153,6 +162,37 @@ pub(crate) fn tempdir() -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir()
 }
 
+/// The directories that opening a store at `path` will create: `path` and its
+/// ancestors, as far as they do not exist.
+#[cfg(unix)]
+fn missing_directories(path: &Path) -> std::io::Result<Vec<&Path>> {
+    let mut missing = Vec::new();
+    for directory in path.ancestors() {
+        if directory.as_os_str().is_empty() || directory.try_exists()? {
+            break;
+        }
+        missing.push(directory);
+    }
+    Ok(missing)
+}
+
+/// Syncs the names of the directories that hold the store at `path`. fjall
+/// syncs what is in them, but neither the names of those in `created` nor the
+/// ones of its keyspaces. Without its directory a synced journal is lost.
+#[cfg(unix)]
+fn sync_directories(path: &Path, created: &[&Path]) -> std::io::Result<()> {
+    let sync = |directory: &Path| std::fs::File::open(directory)?.sync_all();
+    sync(&path.join("keyspaces"))?;
+    for directory in created {
+        match directory.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => sync(Path::new("."))?,
+            Some(parent) => sync(parent)?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 impl Keyspaces {
     fn open(db: &fjall::Database) -> Result<Self, FjallStorageErr> {
         Ok(Self {
@@ -221,8 +261,12 @@ pub struct FjallStorage {
     before_store: Mutex<Option<BeforeStoreHook>>,
 
     /// Test-only: how many batches were committed with synced durability.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testutil"))]
     synced_batches: std::sync::atomic::AtomicUsize,
+
+    /// Test-only: how often `sync_local` ran.
+    #[cfg(any(test, feature = "testutil"))]
+    local_syncs: std::sync::atomic::AtomicUsize,
 
     #[cfg(test)]
     push_test_hooks: PushTestHooks,
@@ -308,7 +352,13 @@ impl FjallStorage {
     /// the store then stays locked until the host, which alone can know that
     /// no other instance uses it, calls [`FjallStorage::remove_stale_owner`].
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, FjallStorageErr> {
-        Self::open_from_builder(Self::builder(path))
+        let path = path.as_ref();
+        #[cfg(unix)]
+        let created = missing_directories(path)?;
+        let storage = Self::open_from_builder(Self::builder(path))?;
+        #[cfg(unix)]
+        sync_directories(path, &created)?;
+        Ok(storage)
     }
 
     fn builder<P: AsRef<Path>>(path: P) -> fjall::DatabaseBuilder<Database> {
@@ -359,8 +409,10 @@ impl FjallStorage {
             fetch_test_hooks: Default::default(),
             #[cfg(test)]
             before_store: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testutil"))]
             synced_batches: Default::default(),
+            #[cfg(any(test, feature = "testutil"))]
+            local_syncs: Default::default(),
             #[cfg(test)]
             push_test_hooks: Default::default(),
             #[cfg(test)]
@@ -515,6 +567,44 @@ impl FjallStorage {
     /// will block.
     pub(crate) fn read_write(&self) -> ReadWriteGuard<'_> {
         ReadWriteGuard::open(self)
+    }
+
+    /// Syncs the journal, so that every write that was acknowledged before this
+    /// was called survives power loss once it returns `Ok`.
+    ///
+    /// An error is final, see [`FjallStorageErr::SyncErr`]: after a failed
+    /// fsync Linux may drop what was not written and report success the next
+    /// time, so trying again proves nothing.
+    pub fn sync_local(&self) -> Result<(), FjallStorageErr> {
+        // fjall marks the store as failed after it has released the journal.
+        // Every synced batch of Graft is committed under this lock, so none
+        // can get in between and take its own sync for a good one.
+        let _permit = self.lock.lock();
+        #[cfg(any(test, feature = "testutil"))]
+        self.local_syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.db
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(FjallStorageErr::SyncErr)?;
+        // The store may have failed while this waited for the journal, and
+        // the sync above then says nothing about the writes before it. This
+        // checks that again and has nothing to write.
+        self.db
+            .persist(fjall::PersistMode::Buffer)
+            .map_err(FjallStorageErr::SyncErr)
+    }
+
+    /// Test-only: how many batches were committed with synced durability.
+    #[cfg(feature = "testutil")]
+    pub fn synced_batches_for_test(&self) -> usize {
+        self.synced_batches
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Test-only: how often [`Self::sync_local`] ran.
+    #[cfg(feature = "testutil")]
+    pub fn local_syncs_for_test(&self) -> usize {
+        self.local_syncs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn write_page(
@@ -1290,7 +1380,7 @@ pub struct WriteBatch<'a> {
     /// Announced once the batch is committed.
     log_events: Vec<LogEvent>,
     announce_to: &'a tokio::sync::broadcast::Sender<LogEvent>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testutil"))]
     synced_batches: &'a std::sync::atomic::AtomicUsize,
 }
 
@@ -1303,7 +1393,7 @@ impl<'a> WriteBatch<'a> {
             batch,
             log_events: Vec::new(),
             announce_to: &storage.log_events,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testutil"))]
             synced_batches: &storage.synced_batches,
         }
     }
@@ -1383,7 +1473,7 @@ impl<'a> WriteBatch<'a> {
     /// cost about the same; fsync does not depend on how a filesystem
     /// interprets fdatasync.
     pub fn commit_synced(self) -> Result<(), FjallStorageErr> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "testutil"))]
         self.synced_batches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.batch
@@ -1549,6 +1639,24 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
     ) -> Result<Snapshot, FjallStorageErr> {
+        self.commit_with(vid, snapshot, page_count, pages, false)
+    }
+
+    /// Like [`Self::commit`]. With `synced` the commit, and everything written
+    /// before it, survives power loss once this returns `Ok`. Nobody can read
+    /// the commit before it is synced.
+    ///
+    /// If the sync fails ([`FjallStorageErr::SyncErr`]), the commit is not
+    /// visible, but it can be in the journal, and then it is there when the
+    /// store is opened again.
+    pub fn commit_with(
+        self,
+        vid: &VolumeId,
+        snapshot: Snapshot,
+        page_count: PageCount,
+        pages: BTreeMap<PageIdx, Page>,
+        synced: bool,
+    ) -> Result<Snapshot, FjallStorageErr> {
         // Verify that the commit was constructed using the latest snapshot for
         // the volume.
         if !self.read.is_latest_snapshot(vid, &snapshot)? {
@@ -1589,7 +1697,14 @@ impl<'a> ReadWriteGuard<'a> {
             batch.write_page(sid.clone(), pageidx, page);
         }
         batch.write_commit(commit);
-        batch.commit()?;
+        if synced {
+            batch.commit_synced().map_err(|err| match err {
+                FjallStorageErr::FjallErr(err) => FjallStorageErr::SyncErr(err),
+                err => err,
+            })?;
+        } else {
+            batch.commit()?;
+        }
 
         // open a new ReadGuard to read an updated snapshot
         // since we are holding a read_write lock, we know that no other thread

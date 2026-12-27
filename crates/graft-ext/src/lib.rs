@@ -53,6 +53,10 @@ pub struct ExtensionConfig {
     #[serde(default)]
     require_signed: bool,
 
+    /// if true, local commits are synced to disk before they are acknowledged
+    #[serde(default)]
+    sync_local_commits: bool,
+
     /// how this client signs, and whether it creates signed logs
     #[serde(default)]
     signing: SigningConfig,
@@ -66,6 +70,7 @@ impl ExtensionConfig {
             autosync: self.autosync,
             require_leaf_hashes: self.require_leaf_hashes,
             require_signed: self.require_signed,
+            sync_local_commits: self.sync_local_commits,
             signing: self.signing.clone(),
         }
     }
