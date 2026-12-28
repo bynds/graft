@@ -11,7 +11,7 @@
 //! workload compares the files it left with what the trace says they contain.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io,
     os::unix::{fs::FileExt, process::CommandExt},
@@ -43,6 +43,14 @@ struct Call {
     sync: Option<u32>,
 }
 
+/// What a thread that has stopped is to do.
+enum Next {
+    /// To go on, with this signal if it is not 0
+    GoOn(c_int),
+    /// To end its process
+    End,
+}
+
 #[derive(Debug, Default)]
 pub struct Recorder {
     root: PathBuf,
@@ -60,7 +68,7 @@ pub struct Recorder {
     /// How many calls would have changed something.
     changes: u64,
     /// Threads whose call was refused as the disk is full.
-    refused: std::collections::HashSet<pid_t>,
+    refused: HashSet<pid_t>,
     /// Calls that the recorder cannot represent.
     pub violations: Vec<String>,
 }
@@ -150,10 +158,21 @@ impl Recorder {
     pub fn run(&mut self, command: &mut Command) -> io::Result<ExitStatus> {
         // SAFETY: the hook makes one system call and allocates nothing.
         unsafe {
-            command.pre_exec(|| ptrace(libc::PTRACE_TRACEME, 0, 0, 0).map(|_| ()));
+            command.pre_exec(|| try_ptrace(libc::PTRACE_TRACEME, 0, 0, 0).map(|_| ()));
         }
         let child = command.spawn()?;
         let leader = pid_t::try_from(child.id()).expect("a pid");
+        let result = self.follow(leader);
+        if result.is_err() {
+            // Nothing may be left of it for the next one that this thread waits for.
+            // SAFETY: it takes no pointers, and the process was not waited for.
+            unsafe { libc::kill(leader, libc::SIGKILL) };
+            while wait().is_ok_and(|(tid, status)| tid != leader || libc::WIFSTOPPED(status)) {}
+        }
+        result
+    }
+
+    fn follow(&mut self, leader: pid_t) -> io::Result<ExitStatus> {
         // The process stops once it runs the new program.
         let (_, status) = wait()?;
         assert!(libc::WIFSTOPPED(status), "the process did not start");
@@ -164,30 +183,83 @@ impl Recorder {
             | libc::PTRACE_O_EXITKILL;
         ptrace(libc::PTRACE_SETOPTIONS, leader, 0, options as usize)?;
         resume(leader, 0)?;
-        let mut known = std::collections::HashSet::from([leader]);
+        let mut known = HashSet::from([leader]);
+        // Threads of the process that go on when they have stopped.
+        let mut threads = HashSet::from([leader]);
+        // A thread that ends the process kills the others wherever they are, also between
+        // a call that they made and the stop that tells of it. So it has to wait until
+        // each of them has stopped for good, and what they did is known.
+        let mut ending = None;
+        // What failed first because a thread was gone.
+        let mut gone = None;
         loop {
             let (tid, status) = wait()?;
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 self.calls.remove(&tid);
+                threads.remove(&tid);
                 if tid == leader {
-                    return Ok(std::os::unix::process::ExitStatusExt::from_raw(status));
+                    let status: ExitStatus =
+                        std::os::unix::process::ExitStatusExt::from_raw(status);
+                    // A process that is killed loses its threads at any time. One that ends
+                    // by itself does not, and something is missing.
+                    return match gone {
+                        Some(err) if status.success() => Err(err),
+                        _ => Ok(status),
+                    };
                 }
-                continue;
+            } else {
+                let is_new = known.insert(tid);
+                if is_new && Path::new(&format!("/proc/{leader}/task/{tid}")).exists() {
+                    threads.insert(tid);
+                }
+                match self.stopped(tid, leader, status, is_new, ending.is_some()) {
+                    Ok(Next::End) if threads.remove(&tid) => {
+                        ending = Some(tid);
+                        for &thread in &threads {
+                            stop(leader, thread)?;
+                        }
+                    }
+                    // A call that begins is not made if the thread never goes on.
+                    Ok(_) if ending.is_some() && threads.remove(&tid) => {}
+                    Ok(Next::GoOn(signal)) => resume(tid, signal)?,
+                    // Another process
+                    Ok(Next::End) => resume(tid, 0)?,
+                    Err(err) if is_gone(tid) => {
+                        threads.remove(&tid);
+                        gone.get_or_insert(err);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
-            let signal = libc::WSTOPSIG(status);
-            let event = status >> 16;
-            let mut deliver = 0;
-            if signal == libc::SIGTRAP | 0x80 {
-                self.syscall_stop(tid, leader)?;
-            } else if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
-                self.violation("the workload started a process, whose calls are not followed");
-            } else if known.insert(tid) && signal == libc::SIGSTOP {
-                // A new thread begins with this stop.
-            } else if event == 0 {
-                deliver = signal;
+            if threads.is_empty()
+                && let Some(thread) = ending
+            {
+                // Does nothing if it was done before.
+                resume(thread, 0)?;
             }
-            resume(tid, deliver)?;
         }
+    }
+
+    /// Records what a stop of a thread tells.
+    fn stopped(
+        &mut self,
+        tid: pid_t,
+        leader: pid_t,
+        status: c_int,
+        is_new: bool,
+        is_ending: bool,
+    ) -> io::Result<Next> {
+        let signal = libc::WSTOPSIG(status);
+        let event = status >> 16;
+        if signal == libc::SIGTRAP | 0x80 {
+            return self.syscall_stop(tid, leader, is_ending);
+        }
+        if event == libc::PTRACE_EVENT_FORK || event == libc::PTRACE_EVENT_VFORK {
+            self.violation("the workload started a process, whose calls are not followed");
+        }
+        // A new thread begins with a stop that is not for it.
+        let is_first = is_new && signal == libc::SIGSTOP;
+        Ok(Next::GoOn(if event == 0 && !is_first { signal } else { 0 }))
     }
 
     fn violation(&mut self, what: impl Into<String>) {
@@ -197,7 +269,7 @@ impl Recorder {
         }
     }
 
-    fn syscall_stop(&mut self, tid: pid_t, pid: pid_t) -> io::Result<()> {
+    fn syscall_stop(&mut self, tid: pid_t, pid: pid_t, is_ending: bool) -> io::Result<Next> {
         // SAFETY: the kernel fills in as much of the struct as it knows, and
         // all zeros are valid for it.
         let mut info: libc::ptrace_syscall_info = unsafe { std::mem::zeroed() };
@@ -205,7 +277,7 @@ impl Recorder {
         let address = &raw mut info as usize;
         ptrace(libc::PTRACE_GET_SYSCALL_INFO, tid, size, address)?;
         match info.op {
-            libc::PTRACE_SYSCALL_INFO_ENTRY => {
+            libc::PTRACE_SYSCALL_INFO_ENTRY if !is_ending => {
                 // SAFETY: this member is the valid one for this `op`.
                 let entry = unsafe { info.u.entry };
                 let mut call = Call {
@@ -213,13 +285,16 @@ impl Recorder {
                     args: entry.args,
                     sync: None,
                 };
+                if call.number == libc::SYS_exit_group {
+                    return Ok(Next::End);
+                }
                 if self.is_change(&call, &Process { pid })? {
                     self.changes += 1;
                     if self.space.is_some_and(|space| self.changes > space) {
                         // No call has this number, so nothing is done.
                         set_register(tid, Register::Call, -1)?;
                         self.refused.insert(tid);
-                        return Ok(());
+                        return Ok(Next::GoOn(0));
                     }
                 }
                 self.enter(&mut call);
@@ -229,7 +304,8 @@ impl Recorder {
                 // SAFETY: as above.
                 let exit = unsafe { info.u.exit };
                 if self.refused.remove(&tid) {
-                    return set_register(tid, Register::Result, -i64::from(libc::ENOSPC));
+                    set_register(tid, Register::Result, -i64::from(libc::ENOSPC))?;
+                    return Ok(Next::GoOn(0));
                 }
                 if let Some(call) = self.calls.remove(&tid)
                     && exit.is_error == 0
@@ -239,7 +315,7 @@ impl Recorder {
             }
             _ => {}
         }
-        Ok(())
+        Ok(Next::GoOn(0))
     }
 
     fn fd(&self, arg: u64) -> Option<&Fd> {
@@ -573,26 +649,36 @@ struct Process {
 }
 
 impl Process {
+    /// Reads one of its files in `/proc`.
+    fn proc<T>(&self, name: &str, read: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+        let path = format!("/proc/{}/{name}", self.pid);
+        read(Path::new(&path)).map_err(|err| failed(format!("reading {path}"), &err))
+    }
+
     fn read(&self, address: u64, buffer: &mut [u8]) -> io::Result<()> {
-        File::open(format!("/proc/{}/mem", self.pid))?.read_exact_at(buffer, address)
+        self.proc("mem", |path| {
+            File::open(path)?.read_exact_at(buffer, address)
+        })
     }
 
     fn string(&self, address: u64) -> io::Result<String> {
-        let memory = File::open(format!("/proc/{}/mem", self.pid))?;
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 256];
-        loop {
-            // Short if the next page is not mapped.
-            let read = memory.read_at(&mut chunk, address + bytes.len() as u64)?;
-            if let Some(end) = chunk[..read].iter().position(|&byte| byte == 0) {
-                bytes.extend_from_slice(&chunk[..end]);
-                return String::from_utf8(bytes).map_err(io::Error::other);
+        self.proc("mem", |path| {
+            let memory = File::open(path)?;
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 256];
+            loop {
+                // Short if the next page is not mapped.
+                let read = memory.read_at(&mut chunk, address + bytes.len() as u64)?;
+                if let Some(end) = chunk[..read].iter().position(|&byte| byte == 0) {
+                    bytes.extend_from_slice(&chunk[..end]);
+                    return String::from_utf8(bytes).map_err(io::Error::other);
+                }
+                if read == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                bytes.extend_from_slice(&chunk[..read]);
             }
-            if read == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-        }
+        })
     }
 
     /// The first `len` bytes of a buffer, or of an array of `count` buffers.
@@ -616,24 +702,71 @@ impl Process {
 
     /// The position of a descriptor, after the call that moved it.
     fn position(&self, fd: i32) -> io::Result<u64> {
-        let info = std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}", self.pid))?;
+        let info = self.proc(&format!("fdinfo/{fd}"), |path| {
+            std::fs::read_to_string(path)
+        })?;
         info.lines()
             .find_map(|line| line.strip_prefix("pos:")?.trim().parse().ok())
             .ok_or_else(|| io::Error::other("no position"))
     }
 
     fn cwd(&self) -> io::Result<PathBuf> {
-        std::fs::read_link(format!("/proc/{}/cwd", self.pid))
+        self.proc("cwd", |path| std::fs::read_link(path))
     }
 }
 
-fn ptrace(request: libc::c_uint, pid: pid_t, address: usize, data: usize) -> io::Result<c_long> {
+/// Says what has failed, and on which process.
+fn failed(what: String, err: &io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{what}: {err}"))
+}
+
+fn ptrace(request: libc::c_uint, tid: pid_t, address: usize, data: usize) -> io::Result<c_long> {
+    try_ptrace(request, tid, address, data).map_err(|err| {
+        let name = match request {
+            libc::PTRACE_SETOPTIONS => "PTRACE_SETOPTIONS",
+            libc::PTRACE_GET_SYSCALL_INFO => "PTRACE_GET_SYSCALL_INFO",
+            libc::PTRACE_GETREGS => "PTRACE_GETREGS",
+            libc::PTRACE_SETREGS => "PTRACE_SETREGS",
+            _ => "another request",
+        };
+        failed(format!("ptrace({name}) of thread {tid}"), &err)
+    })
+}
+
+fn try_ptrace(
+    request: libc::c_uint,
+    tid: pid_t,
+    address: usize,
+    data: usize,
+) -> io::Result<c_long> {
     // SAFETY: the callers pass what the request takes.
-    let result = unsafe { libc::ptrace(request, pid, address as *mut c_void, data as *mut c_void) };
+    let result = unsafe { libc::ptrace(request, tid, address as *mut c_void, data as *mut c_void) };
     if result == -1 {
         Err(io::Error::last_os_error())
     } else {
         Ok(result)
+    }
+}
+
+/// Whether a thread that had stopped was killed since.
+fn is_gone(tid: pid_t) -> bool {
+    let mut signal = [0_u64; 16];
+    let address = signal.as_mut_ptr() as usize;
+    // Whatever it stopped for, only this error says that it is not stopped.
+    try_ptrace(libc::PTRACE_GETSIGINFO, tid, 0, address)
+        .is_err_and(|err| err.raw_os_error() == Some(libc::ESRCH))
+}
+
+/// Makes a thread stop, which `wait` tells of.
+fn stop(pid: pid_t, tid: pid_t) -> io::Result<()> {
+    // SAFETY: it takes no pointers.
+    if unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, libc::SIGSTOP) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        // It has ended, which `wait` tells of as well.
+        err if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        err => Err(failed(format!("tgkill of thread {tid} of {pid}"), &err)),
     }
 }
 
@@ -669,10 +802,14 @@ fn set_register(_: pid_t, _: Register, _: i64) -> io::Result<()> {
 }
 
 fn resume(tid: pid_t, signal: c_int) -> io::Result<()> {
-    match ptrace(libc::PTRACE_SYSCALL, tid, 0, signal as usize) {
-        // It was killed while it was stopped, by the exit of its process.
+    match try_ptrace(libc::PTRACE_SYSCALL, tid, 0, signal as usize) {
+        // It was killed while it was stopped, after what it did had been recorded.
         Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-        result => result.map(|_| ()),
+        Err(err) => Err(failed(
+            format!("ptrace(PTRACE_SYSCALL) of thread {tid}"),
+            &err,
+        )),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -687,7 +824,7 @@ fn wait() -> io::Result<(pid_t, c_int)> {
         }
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
+            return Err(failed("waitpid".into(), &err));
         }
     }
 }
@@ -728,6 +865,9 @@ mod tests {
         file.write_all(b"one").unwrap();
         let fd = file.as_raw_fd();
         let how = std::env::var(HOW).unwrap();
+        if let Some((end, micros)) = how.split_once(' ') {
+            end_while_threads_write(&dir, end, micros.parse().unwrap());
+        }
         // SAFETY: the arguments are valid for each call, and the mapping is
         // within the file.
         let result = unsafe {
@@ -760,6 +900,76 @@ mod tests {
             }
         };
         assert!(result >= 0, "{}", io::Error::last_os_error());
+    }
+
+    /// Ends this process while its threads are at any point of their calls, and start
+    /// others.
+    fn end_while_threads_write(dir: &str, end: &str, micros: u64) -> ! {
+        for thread in 0..4 {
+            let mut file = std::fs::File::create(format!("{dir}/thread-{thread}")).unwrap();
+            std::thread::spawn(move || {
+                loop {
+                    file.write_all(b"abc").unwrap();
+                    std::thread::spawn(|| ());
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_micros(micros));
+        if end == "kill" {
+            // SAFETY: it takes no pointers.
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        }
+        std::process::exit(0);
+    }
+
+    fn record_end(end: &str, round: u64) -> (Recorder, io::Result<ExitStatus>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut recorder = Recorder::new(&root, &[]);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "tracer::tests::child"])
+            .env(DIR, &root)
+            .env(HOW, format!("{end} {}", round * 37 % 3000))
+            .stdout(std::process::Stdio::null());
+        let status = recorder.run(&mut command);
+        (recorder, status, dir)
+    }
+
+    /// How often the tests end a process at some point, more with `POWER_LOSS_ENDS`.
+    fn ends() -> u64 {
+        std::env::var("POWER_LOSS_ENDS").map_or(100, |ends| ends.parse().unwrap())
+    }
+
+    /// Whatever its threads do then, all that they did is recorded.
+    #[test]
+    fn a_process_that_ends_with_running_threads() {
+        for round in 0..ends() {
+            let (recorder, status, dir) = record_end("exit", round);
+            let status = status.unwrap_or_else(|err| panic!("round {round}: {err}"));
+            assert!(status.success(), "round {round}: {status}");
+            assert_eq!(recorder.violations, [""; 0]);
+            for (name, fd) in &recorder.names {
+                let Fd::File(id) = fd else { continue };
+                let written = recorder.events.iter().filter_map(|event| match event {
+                    Event::Write { file, data, .. } if file == id => Some(data.len),
+                    _ => None,
+                });
+                let len = std::fs::metadata(dir.path().join(name)).unwrap().len();
+                assert_eq!(written.sum::<usize>() as u64, len, "round {round}: {name}");
+            }
+        }
+    }
+
+    /// That is how it ended, and no failure of the harness.
+    #[test]
+    fn a_process_that_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        for round in 0..ends() {
+            let (_, status, _dir) = record_end("kill", round);
+            let status = status.unwrap_or_else(|err| panic!("round {round}: {err}"));
+            assert_eq!(status.signal(), Some(libc::SIGKILL), "round {round}");
+        }
     }
 
     trait IntoRaw {

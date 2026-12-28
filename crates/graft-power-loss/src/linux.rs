@@ -8,7 +8,7 @@ use crate::{
     check,
     disk::{Metadata, Rules},
     engine,
-    explore::{Cut, Report, Settings, explore, replay},
+    explore::{Cut, HARNESS_FAILED, Report, Settings, explore, replay},
     record::record,
     script::{Plan, SCRIPTS, script},
     trace::Trace,
@@ -386,6 +386,9 @@ fn selftest(settings: &Settings) -> Result<bool> {
             })
         };
         match finding {
+            Some(finding) if finding.contains(HARNESS_FAILED) => {
+                return Err(format!("{} ({}), {finding}", fault.name, fault.workload).into());
+            }
             Some(finding) => {
                 let finding: String = finding.chars().take(180).collect();
                 println!("caught: {} ({}), {finding}", fault.name, fault.workload);

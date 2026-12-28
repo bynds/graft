@@ -303,8 +303,9 @@ impl Work {
     }
 
     /// Waits until all memtables are flushed that are to be. A worker may still be about to
-    /// start another journal.
-    fn wait_for_flushes(&self) -> Result {
+    /// start another journal. An error if that takes longer than `limit`, as when a worker
+    /// has failed.
+    fn wait_for_flushes(&self, limit: Duration) -> Result {
         for (keyspace, (_, memtable)) in self.keyspaces.iter().zip(&KEYSPACES) {
             // One that was recovered can be larger, and is only sealed by the next write.
             if keyspace.tree.active_memtable().size() > *memtable {
@@ -312,7 +313,12 @@ impl Work {
             }
         }
         let is_flushed = |keyspace: &Keyspace| keyspace.tree.sealed_memtable_count() == 0;
+        let start = std::time::Instant::now();
         while !self.keyspaces.iter().all(is_flushed) {
+            if start.elapsed() > limit {
+                let state = self.db.persist(PersistMode::Buffer);
+                return Err(format!("the flushes do not end, and a write gets {state:?}").into());
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(())
@@ -321,7 +327,7 @@ impl Work {
     /// Makes every sync of the newest journal fail from now on. Its descriptor becomes one
     /// of something that cannot be synced.
     fn break_journal(&mut self, root: &Path) -> Result {
-        self.wait_for_flushes()?;
+        self.wait_for_flushes(Duration::from_secs(60))?;
         let mut newest = None;
         for entry in fs::read_dir("/proc/self/fd")? {
             let entry = entry?;
@@ -879,4 +885,26 @@ pub fn replay(dir: &Path, trace: &Trace, cut: Cut, keep: Option<&Path>) -> Resul
     image.save(&temporary.path().join("root"))?;
     let checked = check_image(temporary.path(), seed, &known)?;
     Ok(checked.err().into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As after a flush that failed: it must not look like a workload that takes long.
+    #[test]
+    fn flushes_that_do_not_end_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // With one worker
+        let mut work = Work::open(dir.path(), 0, 1).unwrap();
+        work.commit(false).unwrap();
+        let limit = Duration::from_millis(50);
+        let tree = work.keyspaces[0].tree.clone();
+        let lock = tree.get_flush_lock();
+        work.keyspaces[0].rotate_memtable().unwrap();
+        let err = work.wait_for_flushes(limit).unwrap_err().to_string();
+        assert!(err.contains("do not end"), "{err}");
+        drop(lock);
+        work.wait_for_flushes(Duration::from_secs(60)).unwrap();
+    }
 }
