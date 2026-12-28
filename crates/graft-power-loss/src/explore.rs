@@ -28,6 +28,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// How many failures of one exploration are kept in full.
 const KEPT_FAILURES: usize = 20;
 
+/// How a finding begins that says nothing about the store.
+pub const HARNESS_FAILED: &str = "the harness failed";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub seed: u64,
@@ -519,7 +522,7 @@ fn explore_trace(
                     let Ok(job) = job else { return };
                     let findings = match check_image(&job, settings) {
                         Ok(findings) => findings,
-                        Err(err) => vec![format!("the harness failed: {err}")],
+                        Err(err) => vec![format!("{HARNESS_FAILED}: {err}")],
                     };
                     if findings.is_empty() {
                         continue;
