@@ -2027,6 +2027,27 @@ fn note_of_a_closed_database() -> crate::Result<()> {
     Ok(())
 }
 
+/// A batch without changes still says whether what was written before is durable.
+#[test]
+fn empty_batch() -> crate::Result<()> {
+    let folder = tempdir()?;
+    let (db, keyspace) = open(folder.path())?;
+    fill(&keyspace, 0..1)?;
+    let end = db.supervisor.journal.get_writer()?.pos()?;
+    db.batch().commit()?;
+    assert_eq!(end, db.supervisor.journal.get_writer()?.pos()?);
+    db.batch().durability(Some(PersistMode::SyncAll)).commit()?;
+    let marked = db.supervisor.journal.get_writer()?.pos()?;
+    assert_eq!(end + MARKER_LEN as u64, marked);
+
+    db.is_poisoned.poison();
+    for mode in [None, Some(PersistMode::SyncAll)] {
+        let result = db.batch().durability(mode).commit();
+        assert!(matches!(result, Err(Error::Poisoned)));
+    }
+    Ok(())
+}
+
 /// Replaying a clear removes tables, but not those that are newer than it.
 #[test]
 fn ingestion_after_a_clear() -> crate::Result<()> {

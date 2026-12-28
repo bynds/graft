@@ -124,11 +124,11 @@ impl SecretKeyFile {
         let limit = SECRET_KEY_PREFIX.len() + key::MAX_BASE58_LEN;
         (&file).take(limit as u64).read_to_string(&mut text)?;
         // Whoever created it may have been killed before its name was durable, and what
-        // is done with the key would outlive it. If this is not possible, say on a
-        // read-only file system, there is nothing to make up for.
-        if let Err(err) = file.sync_all().and_then(|()| sync_name(path)) {
-            tracing::debug!(%err, "cannot sync a key file");
-        }
+        // is done with the key would outlive it.
+        #[cfg(unix)]
+        file.sync_all()
+            .and_then(|()| sync_name(path))
+            .or_else(ignore_unsyncable)?;
         Ok(Self::from_text(text.trim_end())?)
     }
 
@@ -161,6 +161,21 @@ impl CommitSigner for SecretKeyFile {
         Box::pin(future::ready(
             signature.map_err(|err| SignErr::Failed(err.to_string())),
         ))
+    }
+}
+
+/// Ignores that a file cannot be synced where this process could not have made it: on a
+/// read-only file system, in somebody else's directory, or on something that has no disk.
+/// A failure to write it is an error.
+#[cfg(unix)]
+fn ignore_unsyncable(err: io::Error) -> io::Result<()> {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    match err.kind() {
+        InvalidInput | PermissionDenied | ReadOnlyFilesystem | Unsupported => {
+            tracing::debug!(%err, "cannot sync a key file");
+            Ok(())
+        }
+        _ => Err(err),
     }
 }
 

@@ -5,6 +5,7 @@
 use lsm_tree::SequenceNumberCounter;
 
 use crate::{
+    compaction::manager::CompactionManager,
     db::Keyspaces,
     flush::manager::FlushManager,
     journal::{manager::JournalManager, Journal},
@@ -22,6 +23,7 @@ pub struct SupervisorInner {
 
     pub(crate) write_buffer_size: WriteBufferManager,
     pub(crate) flush_manager: FlushManager,
+    pub(crate) compactions: CompactionManager,
 
     pub seqno: SequenceNumberCounter,
 

@@ -98,16 +98,22 @@ impl WriteBatch {
     /// Will return `Err` if an IO error occurs.
     #[allow(clippy::missing_panics_doc)]
     pub fn commit(mut self) -> crate::Result<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-
         log::trace!("batch: Acquiring journal writer");
         let mut journal_writer = self.db.supervisor.journal.get_writer()?;
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.db.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);
+        }
+
+        if self.is_empty() {
+            // There is nothing to write, but what was written before may have to be synced.
+            if let Some(mode @ (PersistMode::SyncData | PersistMode::SyncAll)) = self.durability {
+                journal_writer
+                    .persist(mode)
+                    .inspect_err(|_| self.db.is_poisoned.poison())?;
+            }
+            return Ok(());
         }
 
         let batch_seqno = self.db.supervisor.seqno.next();

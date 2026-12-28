@@ -195,3 +195,24 @@ fn key_file_mode() {
     assert!(generate(SigAlg::DEFAULT).create(&link).is_err());
     assert!(!dir.path().join("target").exists());
 }
+
+/// A key file that cannot be written to the disk is an error, and one that is where nobody
+/// writes is not.
+#[cfg(unix)]
+#[test]
+fn a_key_file_that_cannot_be_synced() {
+    use std::io::{Error, ErrorKind};
+
+    for kind in [
+        ErrorKind::ReadOnlyFilesystem,
+        ErrorKind::PermissionDenied,
+        ErrorKind::InvalidInput,
+        ErrorKind::Unsupported,
+    ] {
+        ignore_unsyncable(Error::from(kind)).unwrap();
+    }
+    const EIO: i32 = 5;
+    let failed = ignore_unsyncable(Error::from_raw_os_error(EIO)).unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(EIO));
+    ignore_unsyncable(Error::from(ErrorKind::StorageFull)).unwrap_err();
+}

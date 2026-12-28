@@ -329,12 +329,15 @@ not have, and do not compile for it.
 - *A full disk does not keep a database from being opened.* Some file systems, like
   btrfs, need space even to write over old bytes. If any step of an open fails because
   the disk or a quota is full, the database is opened again without writing, syncing or
-  deleting anything. `Database::is_read_only` tells, and every write and sync fails with
+  deleting anything. What the first attempt had done until then stays, as after a crash in
+  the middle of an open: it can have synced folders, copied journals, deleted `closed` and
+  what older versions and orphaned tables had left, and dropped the end of the last
+  journal, but nothing that is needed to read the database. `Database::is_read_only` tells, and every write and sync fails with
   `Error::OpenedReadOnly`. It stays like that until it is opened again. What it shows
   is what can be read: after a failed write, some of that may only be in memory and be
   gone after a power loss. Other errors, such as `EIO`, still fail the open. So does a
   full disk if the database is new, was cleared and that was not replayed yet, or is to
-  be salvaged.
+  be salvaged, and on WASI if there is no space for the empty file `lock.owner`.
 - *What this relies on* the system for:
   - A sync fails if a write to that file failed since the descriptor was opened (Linux
     since 4.13), also if the system wrote the page by itself before.
@@ -357,10 +360,19 @@ not have, and do not compile for it.
   the release or an earlier revision of these patches after a failure or a kill. What
   that one acknowledged can be lost if the power fails before this version opens the
   database.
-- A worker never waits for space in its own queue. In the release all of them could wait
-  for each other, with one worker after about a thousand messages, and the database stood
-  still. Now a flush that cannot be announced is done after one of the messages that fill
-  the queue.
+- *Work for the workers is never lost, and none waits for another.* In the release the
+  queue of messages said what to do, and had space for a thousand. All workers could wait
+  for space in it, and requests to compact were dropped if there was none. With small
+  memtables and few workers, writers then waited forever for a compaction that nobody had
+  been told to do. Now messages only wake workers. What there is to flush and which
+  keyspaces to compact is kept apart from them, each compaction that changed something
+  asks for another one, and a writer that has to wait asks for one as well. Writers that
+  wait also end if a worker has failed.
+- When the last handle of a database is dropped, its journal is synced and closed before
+  the lock of the database is released. In the release a worker thread could still do that
+  after `drop` had returned.
+- A batch without changes fails on a database that cannot be written to, and syncs if
+  that was asked for. The release returned `Ok` for it in any case.
 - The replay of a `Keyspace::clear` does not remove tables that are newer than it. The
   release lost what was ingested after a clear, as no journal has that.
 - `DatabaseBuilder::journal_recovery_mode` with `JournalRecoveryMode::Salvage` opens

@@ -11,15 +11,19 @@ use lsm_tree::MemtableId;
 use std::{
     borrow::Cow,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicUsize,
+            Ordering::{Relaxed, Release},
+        },
         Arc, Mutex,
     },
     thread::JoinHandle,
 };
 
+/// Wakes a worker. What there is to flush and to compact is not in here.
 pub enum WorkerMessage {
     Flush,
-    Compact(Keyspace),
+    Compact,
     Close,
     RotateMemtable(Keyspace, MemtableId),
 }
@@ -31,7 +35,7 @@ impl std::fmt::Debug for WorkerMessage {
             "{}",
             match self {
                 Self::Flush => Cow::Borrowed("WorkerMessage:Flush"),
-                Self::Compact(k) => Cow::Owned(format!("WorkerMessage:Compact({:?})", k.name)),
+                Self::Compact => Cow::Borrowed("WorkerMessage:Compact"),
                 Self::Close => Cow::Borrowed("WorkerMessage:Close"),
                 Self::RotateMemtable(k, memtable_id) =>
                     Cow::Owned(format!("WorkerMessage:Rotate({:?}, {memtable_id})", k.name)),
@@ -95,6 +99,12 @@ impl WorkerPool {
                         // closing forever.
                         let _counter_guard = ActiveThreadGuard(thread_counter);
 
+                        // IMPORTANT: These drop before the counter. Whoever drops the
+                        // database waits for that, and nobody may have the journal then:
+                        // the last one syncs it.
+                        let poison_dart = poison_dart;
+                        let worker_state = worker_state;
+
                         loop {
                             match worker_tick(&worker_state) {
                                 Ok(should_abort) => {
@@ -154,7 +164,7 @@ struct ActiveThreadGuard(Arc<AtomicUsize>);
 
 impl Drop for ActiveThreadGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        self.0.fetch_sub(1, Release);
     }
 }
 
@@ -165,6 +175,19 @@ struct WorkerState {
     rx: flume::Receiver<WorkerMessage>,
     sender: flume::Sender<WorkerMessage>,
     stats: Arc<Stats>,
+}
+
+/// Makes workers that end take a while.
+#[cfg(test)]
+static ENDS_SLOWLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        if ENDS_SLOWLY.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
 fn worker_tick(ctx: &WorkerState) -> crate::Result<bool> {
@@ -242,27 +265,45 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
             let journal_writer = keyspace.supervisor.journal.get_writer()?;
             keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
         }
-        // The tasks are done below.
-        WorkerMessage::Flush => {}
-        WorkerMessage::Compact(keyspace) => {
-            // NOTE: Let one worker prioritize flushing if there are pending flushes
-            if ctx.pool_size > 1 && ctx.worker_id == 0 {
-                ctx.sender.try_send(WorkerMessage::Compact(keyspace)).ok();
-            } else {
-                run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
-            }
-        }
+        // What there is to do is done below.
+        WorkerMessage::Flush | WorkerMessage::Compact => {}
     }
 
     // IMPORTANT: After every message, and all of them. Nobody waits for space in the queue
     // of messages, as a worker that did would wait for itself. So there may be no message
     // for a task, but then the queue was full, and one of those that were in it is handled
     // after this task was added.
-    while let Some(task) = ctx.supervisor.flush_manager.dequeue() {
-        flush(ctx, &task)?;
+    flush_all(ctx)?;
+
+    // NOTE: Let one worker prioritize flushing if there are pending flushes
+    if ctx.pool_size > 1 && ctx.worker_id == 0 {
+        // The message may have been meant for another one.
+        if ctx.supervisor.compactions.needs(ctx.pool_size - 1) {
+            ctx.sender.try_send(WorkerMessage::Compact).ok();
+        }
+        return Ok(false);
+    }
+
+    ctx.supervisor.compactions.begin();
+    while let Some(keyspace) = ctx.supervisor.compactions.next() {
+        let version = keyspace.tree.current_version().id();
+        run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
+        // There may be more to do, until there is nothing.
+        if keyspace.tree.current_version().id() != version {
+            ctx.supervisor.compactions.request(&keyspace, 1);
+        }
+        drop(keyspace);
+        flush_all(ctx)?;
     }
 
     Ok(false)
+}
+
+fn flush_all(ctx: &WorkerState) -> crate::Result<()> {
+    while let Some(task) = ctx.supervisor.flush_manager.dequeue() {
+        flush(ctx, &task)?;
+    }
+    Ok(())
 }
 
 fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
@@ -327,11 +368,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
         &ctx.stats,
     )?;
 
-    for _ in 0..ctx.pool_size {
-        ctx.sender
-            .try_send(WorkerMessage::Compact(task.keyspace.clone()))
-            .ok();
-    }
+    task.keyspace.request_compaction(ctx.pool_size);
 
     ctx.supervisor
         .journal_manager
@@ -382,7 +419,7 @@ mod tests {
             );
             let item = db.worker_pool.rx.try_recv().expect("should get message");
             assert!(
-                matches!(item, WorkerMessage::Compact(_)),
+                matches!(item, WorkerMessage::Compact),
                 "worker message should be compaction request",
             );
         }
@@ -419,8 +456,10 @@ mod tests {
                     ks.insert([round], "x")?;
                     let id = ks.tree.active_memtable().id();
                     let start = Instant::now();
+                    // One compaction makes one table of four, or of more.
                     while ks.tree.active_memtable().id() == id
                         || ks.tree.sealed_memtable_count() > 0
+                        || ks.tree.l0_run_count() > 4
                     {
                         // By the worker
                         ks.request_rotation();
@@ -440,6 +479,204 @@ mod tests {
             result
         });
         result
+    }
+
+    /// A request to compact stays, whether there is space for a message or not.
+    #[test]
+    fn compaction_request_with_a_full_queue() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        while db.worker_pool.sender.try_send(WorkerMessage::Flush).is_ok() {}
+        assert!(!db.supervisor.compactions.needs(1));
+        ks.request_compaction(2);
+        ks.request_compaction(1);
+        assert!(db.supervisor.compactions.needs(1));
+
+        db.supervisor.compactions.begin();
+        for _ in 0..2 {
+            assert!(db.supervisor.compactions.next().is_some());
+            assert!(!db.supervisor.compactions.needs(1), "somebody is at it");
+        }
+        assert!(db.supervisor.compactions.next().is_none());
+        assert!(!db.supervisor.compactions.needs(1));
+        Ok(())
+    }
+
+    /// One request is enough for all that there is to do, on several levels.
+    #[test]
+    fn compaction_goes_on() -> crate::Result<()> {
+        use std::time::{Duration, Instant};
+
+        let folder = tempfile::tempdir()?;
+        let options = || {
+            let strategy = crate::compaction::Leveled::default().with_table_target_size(2_000);
+            KeyspaceCreateOptions::default().compaction_strategy(Arc::new(strategy))
+        };
+        let mut versions = 0;
+        // The first ones go straight to an empty level.
+        for round in 0..6u32 {
+            let before = {
+                let db = Database::builder(&folder)
+                    .worker_threads_unchecked(0)
+                    .open()?;
+                let ks = db.keyspace("default", options)?;
+                // With 30, there would have to be somebody who compacts them.
+                for item in 0..20 * 50u32 {
+                    let key = (round * 1_000 + item).wrapping_mul(2_654_435_761);
+                    ks.insert(key.to_be_bytes(), [1; 100])?;
+                    if item % 50 == 49 {
+                        ks.tree.flush_active_memtable(0)?;
+                    }
+                }
+                ks.tree.current_version().id()
+            };
+            let db = Database::builder(&folder).worker_threads(1).open()?;
+            let ks = db.keyspace("default", options)?;
+            let start = Instant::now();
+            let mut idle = 0;
+            while idle < 10 {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                let is_idle =
+                    !db.supervisor.compactions.needs(usize::MAX) && db.active_compactions() == 0;
+                idle = if is_idle { idle + 1 } else { 0 };
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let version = ks.tree.current_version().id();
+            versions = versions.max(version - before);
+            run_compaction(&ks, &db.supervisor.snapshot_tracker, &db.stats)?;
+            assert_eq!(version, ks.tree.current_version().id(), "more to do");
+        }
+        assert!(versions > 1, "one compaction was always enough");
+        Ok(())
+    }
+
+    /// The worker that does not compact passes the message on, if anybody needs it.
+    #[test]
+    fn message_for_another_worker() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        let first = WorkerState {
+            pool_size: 2,
+            worker_id: 0,
+            supervisor: db.supervisor.clone(),
+            rx: db.worker_pool.rx.clone(),
+            sender: db.worker_pool.sender.clone(),
+            stats: db.stats.clone(),
+        };
+        ks.request_compaction(1);
+        worker_tick(&first)?;
+        assert_eq!(1, first.rx.len());
+        assert!(db.supervisor.compactions.needs(1));
+
+        db.supervisor.compactions.begin();
+        worker_tick(&first)?;
+        assert_eq!(0, first.rx.len(), "the other one is at it");
+        Ok(())
+    }
+
+    /// When the database is dropped, its journal is synced and closed, however long the
+    /// workers take, and then it can be opened.
+    #[test]
+    fn closed_when_dropped() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        ENDS_SLOWLY.store(true, Relaxed);
+        for round in 0..10u8 {
+            let db = Database::builder(&folder).worker_threads(2).open()?;
+            assert!(crate::journal::closed::read(folder.path())?.is_none());
+            db.keyspace("default", KeyspaceCreateOptions::default)?
+                .insert([round], "x")?;
+
+            // Nobody else can have it before that, whoever still holds the journal.
+            let supervisor = db.supervisor.clone();
+            drop(db);
+            let opened = Database::builder(&folder).open();
+            assert!(matches!(opened, Err(crate::Error::Locked)));
+            drop(supervisor);
+            assert!(crate::journal::closed::read(folder.path())?.is_some());
+
+            let db = Database::builder(&folder).worker_threads(2).open()?;
+            drop(db);
+            assert!(crate::journal::closed::read(folder.path())?.is_some());
+        }
+        ENDS_SLOWLY.store(false, Relaxed);
+        Ok(())
+    }
+
+    /// So many tables that writers are stopped until they are compacted. With tiny
+    /// memtables, there are many more messages than the queue has space for.
+    #[test]
+    fn writers_never_stop_for_good() -> crate::Result<()> {
+        use std::{
+            sync::atomic::AtomicU64,
+            time::{Duration, Instant},
+        };
+
+        for (workers, keyspaces) in [(1, 4), (2, 6)] {
+            let folder = tempfile::tempdir()?;
+            let db = Database::builder(&folder).worker_threads(workers).open()?;
+            let options = || KeyspaceCreateOptions::default().max_memtable_size(2_000);
+            let keyspaces = (0..keyspaces)
+                .map(|id| db.keyspace(&format!("{id}"), options))
+                .collect::<crate::Result<Vec<_>>>()?;
+            let running = AtomicUsize::new(0);
+            let written = AtomicU64::new(0);
+            let start = Instant::now();
+
+            std::thread::scope(|scope| {
+                for thread in 0..keyspaces.len() as u64 * 3 {
+                    let keyspace = &keyspaces[thread as usize % keyspaces.len()];
+                    running.fetch_add(1, Relaxed);
+                    let (running, written) = (&running, &written);
+                    scope.spawn(move || {
+                        let mut key = thread;
+                        while start.elapsed() < Duration::from_secs(4) {
+                            key = key
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            if keyspace.insert(key.to_be_bytes(), [1; 100]).is_err() {
+                                break;
+                            }
+                            written.fetch_add(1, Relaxed);
+                        }
+                        running.fetch_sub(1, Relaxed);
+                    });
+                }
+                while running.load(Relaxed) > 0 {
+                    if start.elapsed() > Duration::from_secs(60) {
+                        // Ends those that wait
+                        db.is_poisoned.poison();
+                        panic!("{running:?} writers wait forever, after {written:?} writes");
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            // Everything is flushed and compacted, also when nobody writes any more.
+            let is_idle = || {
+                let is_flushed = |ks: &Keyspace| ks.tree.sealed_memtable_count() == 0;
+                keyspaces.iter().all(is_flushed)
+                    && !db.supervisor.compactions.needs(usize::MAX)
+                    && db.active_compactions() == 0
+            };
+            let mut idle = 0;
+            while idle < 10 {
+                assert!(start.elapsed() < Duration::from_secs(60), "work is lost");
+                idle = if is_idle() { idle + 1 } else { 0 };
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for keyspace in &keyspaces {
+                let version = keyspace.tree.current_version().id();
+                run_compaction(keyspace, &db.supervisor.snapshot_tracker, &db.stats)?;
+                assert_eq!(version, keyspace.tree.current_version().id(), "more to do");
+            }
+        }
+        Ok(())
     }
 
     /// Inline maintenance does everything background workers do, on the writing

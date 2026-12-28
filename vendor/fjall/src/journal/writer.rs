@@ -294,8 +294,9 @@ impl Writer {
         };
         closed::write(self.path.parent().expect("should have parent"), last)
             .inspect_err(|e| {
-                // The next recovery copies the journal then.
-                log::warn!("Failed to note that the database is closed: {e:?}");
+                // The next recovery copies the journal then. A temporary database is deleted
+                // before.
+                log::debug!("Failed to note that the database is closed: {e:?}");
             })
             .ok();
         Ok(())

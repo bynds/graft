@@ -21,7 +21,7 @@ mod damage_test;
 mod test;
 
 use self::writer::PersistMode;
-use crate::file::fsync_directory;
+use crate::{file::fsync_directory, locked_file::LockedFileGuard};
 use batch_reader::JournalBatchReader;
 use lsm_tree::CompressionType;
 use reader::JournalReader;
@@ -35,6 +35,10 @@ use writer::Writer;
 pub struct Journal {
     writer: Mutex<Writer>,
     is_read_only: bool,
+
+    /// So that nobody opens the database before the journal was closed. This is dropped
+    /// after that.
+    lock_file: Option<LockedFileGuard>,
 }
 
 impl std::fmt::Debug for Journal {
@@ -86,6 +90,7 @@ impl Journal {
         Ok(Self {
             writer: Mutex::new(Writer::from_file(path)?),
             is_read_only: false,
+            lock_file: None,
         })
     }
 
@@ -113,6 +118,7 @@ impl Journal {
         Ok(Self {
             writer: Mutex::new(writer),
             is_read_only: false,
+            lock_file: None,
         })
     }
 
@@ -127,6 +133,12 @@ impl Journal {
             return Err(crate::Error::OpenedReadOnly);
         }
         self.writer.lock().map_err(|_| crate::Error::Poisoned)
+    }
+
+    /// Keeps the lock of the database until the journal is closed.
+    pub(crate) fn with_lock(mut self, lock_file: LockedFileGuard) -> Self {
+        self.lock_file = Some(lock_file);
+        self
     }
 
     /// Refuses to hand out write access from now on.

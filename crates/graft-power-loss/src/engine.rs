@@ -302,9 +302,26 @@ impl Work {
         Ok(())
     }
 
+    /// Waits until all memtables are flushed that are to be. A worker may still be about to
+    /// start another journal.
+    fn wait_for_flushes(&self) -> Result {
+        for (keyspace, (_, memtable)) in self.keyspaces.iter().zip(&KEYSPACES) {
+            // One that was recovered can be larger, and is only sealed by the next write.
+            if keyspace.tree.active_memtable().size() > *memtable {
+                keyspace.rotate_memtable()?;
+            }
+        }
+        let is_flushed = |keyspace: &Keyspace| keyspace.tree.sealed_memtable_count() == 0;
+        while !self.keyspaces.iter().all(is_flushed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
     /// Makes every sync of the newest journal fail from now on. Its descriptor becomes one
-    /// of something that cannot be synced. There must be no workers.
+    /// of something that cannot be synced.
     fn break_journal(&mut self, root: &Path) -> Result {
+        self.wait_for_flushes()?;
         let mut newest = None;
         for entry in fs::read_dir("/proc/self/fd")? {
             let entry = entry?;
@@ -327,7 +344,7 @@ impl Work {
         if unsafe { libc::dup2(broken.as_raw_fd(), journal) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        self.mark(Mark::SyncFailed)
+        Ok(())
     }
 }
 
@@ -339,15 +356,32 @@ pub fn work(root: &Path, seed: u64, run: u64, commits: u64) -> Result {
     let end = work.next + commits;
     while work.next < end {
         match random.below(12) {
-            0 if has_workers => work.commit_during_flush(&mut random)?,
+            0 if has_workers && random.below(2) == 0 => work.commit_during_flush(&mut random)?,
             0 => {
                 // What was committed since the last sync is only in memory, or only the note
                 // that it was synced. The database is closed and opened again, by one who
                 // was told of the failure or by one who was not.
                 work.commit(random.below(2) == 0)?;
                 work.break_journal(root)?;
-                if random.below(2) == 0 && work.db.persist(PersistMode::SyncAll).is_ok() {
-                    return Err("a sync that must fail succeeded".into());
+                let choice = random.below(3);
+                if has_workers {
+                    // One of them may have started a new journal in between, and then nothing
+                    // has failed. Whether this does tells.
+                    if work.db.persist(PersistMode::SyncAll).is_err() {
+                        work.mark(Mark::SyncFailed)?;
+                    }
+                    drop(work);
+                    work = Work::open(root, seed, run)?;
+                    continue;
+                }
+                work.mark(Mark::SyncFailed)?;
+                match choice {
+                    0 if work.db.persist(PersistMode::SyncAll).is_ok() => {
+                        return Err("a sync that must fail succeeded".into());
+                    }
+                    // A flush finds out.
+                    1 => drop(work.keyspaces[0].rotate_memtable()),
+                    _ => {}
                 }
                 drop(work);
                 work = Work::open(root, seed, run)?;

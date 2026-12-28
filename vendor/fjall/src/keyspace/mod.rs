@@ -855,7 +855,9 @@ impl Keyspace {
     }
 
     fn check_write_halt(&self) {
-        while self.tree.l0_run_count() >= 30 {
+        while self.tree.l0_run_count() >= 30 && !self.is_poisoned.is_poisoned() {
+            // Nobody else may write, so nothing else asks for one.
+            self.request_compaction(1);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -877,7 +879,8 @@ impl Keyspace {
             throttled = true;
         }
 
-        while self.tree.sealed_memtable_count() >= 4 {
+        // No worker is left if one has failed.
+        while self.tree.sealed_memtable_count() >= 4 && !self.is_poisoned.is_poisoned() {
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
@@ -887,6 +890,14 @@ impl Keyspace {
         }
 
         throttled
+    }
+
+    /// Has this keyspace compacted by up to so many workers, until nothing is left to do.
+    pub(crate) fn request_compaction(&self, workers: usize) {
+        self.supervisor.compactions.request(self, workers);
+        for _ in 0..workers {
+            self.worker_messager.try_send(WorkerMessage::Compact).ok();
+        }
     }
 
     pub(crate) fn request_rotation(&self) {

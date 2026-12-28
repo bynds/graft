@@ -5,6 +5,7 @@
 use crate::{
     batch::WriteBatch,
     builder::Openable,
+    compaction::manager::CompactionManager,
     db_config::Config,
     file::{
         fsync_directory, BLOBS_FOLDER, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER,
@@ -86,9 +87,11 @@ impl Drop for DatabaseInner {
 
         while self
             .active_thread_counter
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
+            // Or a worker would go on until there is nothing to compact.
+            self.supervisor.compactions.clear();
             let _ = self.worker_pool.rx.drain().count();
             let _ = self.worker_pool.sender.try_send(WorkerMessage::Close);
             std::thread::sleep(std::time::Duration::from_micros(10));
@@ -99,6 +102,7 @@ impl Drop for DatabaseInner {
 
         // IMPORTANT: Break cyclic Arcs
         self.supervisor.flush_manager.clear();
+        self.supervisor.compactions.clear();
         self.supervisor
             .keyspaces
             .write()
@@ -780,11 +784,11 @@ impl Database {
 
         let sealed_journals = journal_recovery.sealed;
 
-        let active_journal = if config.is_read_only {
-            Arc::new(journal_recovery.active.read_only())
-        } else {
-            Arc::new(journal_recovery.active)
-        };
+        let mut active_journal = journal_recovery.active.with_lock(lock_file.clone());
+        if config.is_read_only {
+            active_journal = active_journal.read_only();
+        }
+        let active_journal = Arc::new(active_journal);
 
         let journal_manager = JournalManager::new();
 
@@ -828,6 +832,7 @@ impl Database {
             db_config: config.clone(),
             keyspaces,
             flush_manager: FlushManager::new(),
+            compactions: CompactionManager::default(),
             write_buffer_size: WriteBufferManager::default(),
             snapshot_tracker: SnapshotTracker::new(visible_seqno),
             journal: active_journal,
@@ -1055,10 +1060,7 @@ impl Database {
                     keyspace.name(),
                 );
 
-                keyspace
-                    .worker_messager
-                    .try_send(WorkerMessage::Compact(keyspace.clone()))
-                    .ok();
+                keyspace.request_compaction(1);
             }
         }
 
@@ -1126,10 +1128,12 @@ impl Database {
 
         let active_journal_path = journal_folder_path.join("0.jnl");
         tail::prepare_new(journal_folder_path, &keyspaces_folder_path)?;
-        let journal = Journal::create_new(&active_journal_path)?.with_compression(
-            config.journal_compression_type,
-            config.journal_compression_threshold,
-        );
+        let journal = Journal::create_new(&active_journal_path)?
+            .with_compression(
+                config.journal_compression_type,
+                config.journal_compression_threshold,
+            )
+            .with_lock(lock_file.clone());
         let journal = Arc::new(journal);
 
         // NOTE: Lastly, fsync version marker, which contains the version
@@ -1187,6 +1191,7 @@ impl Database {
             db_config: config.clone(),
             keyspaces,
             flush_manager: FlushManager::new(),
+            compactions: CompactionManager::default(),
             write_buffer_size: WriteBufferManager::default(),
             snapshot_tracker: SnapshotTracker::new(visible_seqno),
             journal,

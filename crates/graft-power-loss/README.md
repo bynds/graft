@@ -95,7 +95,7 @@ wait between its sync of the journal and its flush, while there are commits. Thr
 rarely meet like that by themselves, and an engine that then wrote too much to a table
 passed thousands of cuts without it.
 
-Without workers, a sync of the journal fails now and then, and the database is closed and
+A sync of the journal fails now and then, and the database is closed and
 opened again in the same process. What was not synced by then is still in memory, but no
 later sync writes it, as on Linux: it may be missing after a power cut, whatever is
 synced afterwards. The same goes for all that is written to those blocks later, as ext4
