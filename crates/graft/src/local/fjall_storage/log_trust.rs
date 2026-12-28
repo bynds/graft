@@ -922,8 +922,8 @@ impl ReadWriteGuard<'_> {
         let blocked = self.read.blocked_slot(log)?;
         batch.log_events.extend(events(log, blocked.as_ref(), None));
         #[cfg(not(target_family = "wasm"))]
-        for key in snapshot.prefix(&ks.copied_from, log).keys() {
-            batch.batch.remove_typed(&ks.copied_from, key?);
+        for key in self.read.notes_about(log) {
+            batch.batch.remove_typed(&ks.meta, key?);
         }
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());

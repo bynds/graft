@@ -141,7 +141,7 @@ impl ReadGuard<'_> {
             return Ok(Some(commit.clone()));
         }
         #[cfg(not(target_family = "wasm"))]
-        if let Some(origin) = self.snapshot.get(&self.ks().copied_from, commit)?
+        if let Some(origin) = self.noted_origin(commit)?
             && self.snapshot.contains_key(&self.ks().log, &origin)?
             && self.is_fetched_log(&origin.log)?
         {

@@ -390,6 +390,8 @@ fn only_what_was_not_pushed_is_carried_over() {
 }
 
 /// The log is retired while a commit to it is on its way, which takes its place.
+// The signer calls Graft from inside a push. That needs another thread for the runtime.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_push_that_lost_to_the_retirement_is_carried_over() {
     let bucket = Bucket::new();
@@ -488,8 +490,16 @@ fn autosync_follows_and_then_pushes() {
     assert_eq!(writer.current(), *new.log());
     new.pull().unwrap();
     assert_eq!(new.content(), writer.content());
+}
 
-    // In the background, for a client that only reads.
+/// The same in the background, for a client that only reads.
+// There are no background threads on wasm.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn autosync_follows_in_the_background() {
+    let (bucket, key) = (Bucket::new(), new_key());
+    let old = Client::owner(&bucket, &key);
+    let new = old.rotate();
     let builder = Client::builder(&bucket, None).follow_successors(true);
     let builder = builder.autosync(Some(std::time::Duration::from_millis(10)));
     let reader = Client::open(builder.build().unwrap(), old.log());
@@ -502,6 +512,8 @@ fn autosync_follows_and_then_pushes() {
 }
 
 /// Credentials can be good for one log only.
+// WASI has no permissions to take away.
+#[cfg(unix)]
 #[test]
 fn a_successor_that_is_out_of_reach_leaves_the_volume_where_it_is() {
     use std::os::unix::fs::PermissionsExt;
@@ -539,6 +551,13 @@ fn a_successor_that_is_out_of_reach_leaves_the_volume_where_it_is() {
     assert_eq!(reader.content(), new.content());
 }
 
+/// Runs a fixture without threads, which WASI does not have. Graft is not called from
+/// inside.
+fn wait<T>(future: impl Future<Output = T>) -> T {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap().block_on(future)
+}
+
 /// A retired log and the one it names, made by hand.
 struct Pair {
     bucket: Bucket,
@@ -562,24 +581,24 @@ impl Pair {
     const PAGES: [(u32, u8); 2] = [(1, 1), (2, 2)];
 
     /// `pages` is what the new log begins with.
-    async fn new(page_count: u32, pages: &[(u32, u8)]) -> Self {
+    fn new(page_count: u32, pages: &[(u32, u8)]) -> Self {
         let bucket = Bucket::new();
         let mut old = RemoteLog::new(bucket.remote(), LogId::random());
         let mut new = RemoteLog::new(bucket.remote(), LogId::random());
-        old.push_genesis().await;
-        old.push_pages(3, &Self::PAGES).await;
-        new.push_genesis().await;
-        new.push_pages(page_count, pages).await;
+        wait(old.push_genesis());
+        wait(old.push_pages(3, &Self::PAGES));
+        wait(new.push_genesis());
+        wait(new.push_pages(page_count, pages));
         Self { bucket, old, new }
     }
 
     /// Links the two, after `change` was made to what each says of the other.
-    async fn link(&mut self, change: impl FnOnce(&mut Succession, &mut Succession)) {
+    fn link(&mut self, change: impl FnOnce(&mut Succession, &mut Succession)) {
         let mut succeed = link(&self.old, &self.old, 2);
         let mut retire = link(&self.new, &self.old, 2);
         change(&mut succeed, &mut retire);
-        self.new.push_ops([Op::Succeed(succeed)]).await;
-        self.old.push_ops([Op::Retire(retire)]).await;
+        wait(self.new.push_ops([Op::Succeed(succeed)]));
+        wait(self.old.push_ops([Op::Retire(retire)]));
     }
 
     /// Follows, and expects this error, or none.
@@ -615,11 +634,11 @@ impl Pair {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn both_logs_have_to_agree() {
+#[test]
+fn both_logs_have_to_agree() {
     let mismatch = Some("SuccessorMismatch");
-    let mut pair = Pair::new(3, &Pair::PAGES).await;
-    pair.link(|_, _| {}).await;
+    let mut pair = Pair::new(3, &Pair::PAGES);
+    pair.link(|_, _| {});
     pair.check(None);
 
     // What the new log says of the old one.
@@ -631,20 +650,20 @@ async fn both_logs_have_to_agree() {
         |old| old.through_hash[1] ^= 1,
     ];
     for change in changes {
-        let mut pair = Pair::new(3, &Pair::PAGES).await;
-        pair.link(|old, _| change(old)).await;
+        let mut pair = Pair::new(3, &Pair::PAGES);
+        pair.link(|old, _| change(old));
         pair.check(mismatch);
     }
 
     // It says nothing.
-    let mut pair = Pair::new(3, &Pair::PAGES).await;
+    let mut pair = Pair::new(3, &Pair::PAGES);
     let retire = link(&pair.new, &pair.old, 2);
-    pair.old.push_ops([Op::Retire(retire)]).await;
+    wait(pair.old.push_ops([Op::Retire(retire)]));
     pair.check(mismatch);
 
     // The log with this id has another anchor, or does not exist.
-    let mut pair = Pair::new(3, &Pair::PAGES).await;
-    pair.link(|_, new| new.anchor[0] ^= 1).await;
+    let mut pair = Pair::new(3, &Pair::PAGES);
+    pair.link(|_, new| new.anchor[0] ^= 1);
     pair.check(Some("AnchorMismatch"));
 
     // Other content, which each log vouches for.
@@ -655,28 +674,28 @@ async fn both_logs_have_to_agree() {
         (2, &[(1, 1), (2, 2)]),
         (4, &[(1, 1), (2, 2)]),
     ] {
-        let mut pair = Pair::new(page_count, pages).await;
-        pair.link(|_, _| {}).await;
+        let mut pair = Pair::new(page_count, pages);
+        pair.link(|_, _| {});
         pair.check(mismatch);
     }
     // An empty page is the same as none.
-    let mut pair = Pair::new(3, &[(1, 1), (2, 2), (3, 0)]).await;
-    pair.link(|_, _| {}).await;
+    let mut pair = Pair::new(3, &[(1, 1), (2, 2), (3, 0)]);
+    pair.link(|_, _| {});
     pair.check(None);
 }
 
 /// Graft retires a log only where its successor continues it. Someone else might
 /// give up commits, or change the keys once more.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_successor_that_lacks_commits_is_not_followed() {
-    let mut pair = Pair::new(3, &Pair::PAGES).await;
-    pair.old.push_ops([Op::AddKey(record(ROLE_WRITER))]).await;
-    pair.link(|_, _| {}).await;
+#[test]
+fn a_successor_that_lacks_commits_is_not_followed() {
+    let mut pair = Pair::new(3, &Pair::PAGES);
+    wait(pair.old.push_ops([Op::AddKey(record(ROLE_WRITER))]));
+    pair.link(|_, _| {});
     pair.check(None);
 
-    let mut pair = Pair::new(3, &Pair::PAGES).await;
-    pair.old.push_pages(3, &[(3, 3)]).await;
-    pair.link(|_, _| {}).await;
+    let mut pair = Pair::new(3, &Pair::PAGES);
+    wait(pair.old.push_pages(3, &[(3, 3)]));
+    pair.link(|_, _| {});
     pair.check(Some("SuccessorOutdated"));
 }
 

@@ -77,4 +77,4 @@ An earlier version of the cleaner deleted the commits as well. Clients cannot te
 
 ## Browsers
 
-The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. For the same reason it does not say `SourceRetired`: there a page that a copy lacks is just missing. Open the new Log instead, see the [README of the package](https://github.com/orbitinghail/graft/tree/main/packages/graft-web).
+The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. For the same reason it does not say `SourceRetired`: there a page that a copy lacks is just missing. Open the new Log instead, see `packages/graft-web/README.md` in the repository.

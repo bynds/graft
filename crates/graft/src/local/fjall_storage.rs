@@ -51,6 +51,8 @@ mod follow;
 mod keys;
 pub(crate) mod log_trust;
 mod neutral;
+#[cfg(not(target_family = "wasm"))]
+mod notes;
 mod origin;
 mod pending_push;
 mod pending_trust;
@@ -172,13 +174,8 @@ struct Keyspaces {
     /// a log, and what they came to.
     trust_requests: TypedKeyspace<TrustRequestKey, TrustRequestRecord>,
 
-    /// For the commits in the local log of a fork, the commit of a remote log that each
-    /// was copied from. Copies that older versions made have no row.
-    #[cfg(not(target_family = "wasm"))]
-    copied_from: TypedKeyspace<LogRef, LogRef>,
-
-    /// Markers for one-time migrations that have completed, and for commits that are
-    /// known to have no leaf hashes.
+    /// Markers for one-time migrations that have completed, and what is noted about
+    /// single commits, see `notes`.
     meta: TypedKeyspace<ByteString, ()>,
 }
 
@@ -219,8 +216,6 @@ impl Keyspaces {
             pending_push: TypedKeyspace::open(db, "pending_push", keyspace_options)?,
             pending_trust: TypedKeyspace::open(db, "pending_trust", keyspace_options)?,
             trust_requests: TypedKeyspace::open(db, "trust_requests", keyspace_options)?,
-            #[cfg(not(target_family = "wasm"))]
-            copied_from: TypedKeyspace::open(db, "copied_from", keyspace_options)?,
             meta: TypedKeyspace::open(db, "meta", keyspace_options)?,
         })
     }
@@ -818,15 +813,13 @@ impl FjallStorage {
         not(target_family = "wasm")
     ))]
     pub(crate) fn forget_origins_for_test(&self, log: &LogId) {
-        let keys = self.db.snapshot().prefix(&self.ks.copied_from, log).keys();
-        for key in keys.collect::<Result<Vec<_>, _>>().unwrap() {
-            self.ks.copied_from.remove(key).unwrap();
-        }
-        let markers = self.db.snapshot().iter(&self.ks.meta).keys();
-        for key in markers.collect::<Result<Vec<_>, _>>().unwrap() {
-            if key.starts_with("no-leaf-hashes/") {
-                self.ks.meta.remove(key).unwrap();
-            }
+        let reader = self.read();
+        for key in reader
+            .notes_about(log)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        {
+            self.ks.meta.remove(key).unwrap();
         }
     }
 
@@ -925,7 +918,9 @@ impl FjallStorage {
             #[cfg(not(target_family = "wasm"))]
             if let Some(origin) = reader.origin(&commit.logref())? {
                 let copy = LogRef::new(volume.local.clone(), lsn);
-                batch.batch.insert_typed(&self.ks.copied_from, copy, origin);
+                batch
+                    .batch
+                    .insert_typed(&self.ks.meta, notes::copied_from(&copy, &origin), ());
             }
             commit.verify_binding(reader.required_from(
                 snapshot,

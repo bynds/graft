@@ -9,10 +9,7 @@
 
 use bytestring::ByteString;
 
-use super::{
-    FjallStorage, FjallStorageErr, ReadGuard, WriteBatch,
-    fjall_typed::{ReadableExt, WriteBatchExt},
-};
+use super::{FjallStorage, FjallStorageErr, ReadGuard, fjall_typed::ReadableExt, notes};
 use crate::{
     LogicalErr,
     core::{LogId, commit::Commit, logref::LogRef},
@@ -34,11 +31,6 @@ impl ReadGuard<'_> {
     }
 }
 
-/// Marks a commit that has no leaf hashes on the remote either.
-fn no_hashes_marker(commit: &LogRef) -> ByteString {
-    format!("no-leaf-hashes/{}/{}", commit.log.serialize(), commit.lsn).into()
-}
-
 /// What is known here of the leaf hashes of a stored commit.
 pub(crate) enum KnownHashes {
     /// This commit has them. It is the same one, or the one that it was copied from.
@@ -54,10 +46,8 @@ impl FjallStorage {
     /// Finds out what is known of the hashes of a commit that is stored without any.
     pub(crate) fn known_hashes(&self, commit: &LogRef) -> Result<KnownHashes> {
         let reader = self.read();
-        if reader
-            .snapshot
-            .contains_key(&reader.ks().meta, &no_hashes_marker(commit))?
-        {
+        let marker = notes::no_hashes(commit);
+        if reader.snapshot.contains_key(&reader.ks().meta, &marker)? {
             return Ok(KnownHashes::None);
         }
         let Some(stored) = reader.snapshot.get(&reader.ks().log, commit)? else {
@@ -70,10 +60,7 @@ impl FjallStorage {
         for origin in &origins {
             if reader.commit_header(origin)?.has_leaf_hashes() {
                 if reader.origin(commit)?.is_none() {
-                    let (copy, origin) = (commit.clone(), origin.clone());
-                    self.note(commit, |batch| {
-                        batch.batch.insert_typed(&self.ks.copied_from, copy, origin);
-                    })?;
+                    self.note(commit, notes::copied_from(commit, origin))?;
                 }
                 return Ok(KnownHashes::Of(origin.clone()));
             }
@@ -83,22 +70,16 @@ impl FjallStorage {
 
     /// Remembers that the remote has no hashes for `commit`.
     pub(crate) fn note_no_hashes(&self, commit: &LogRef) -> Result<()> {
-        self.note(commit, |batch| {
-            batch
-                .batch
-                .insert_typed(&self.ks.meta, no_hashes_marker(commit), ());
-        })
+        self.note(commit, notes::no_hashes(commit))
     }
 
-    fn note(&self, commit: &LogRef, write: impl FnOnce(&mut WriteBatch<'_>)) -> Result<()> {
+    fn note(&self, commit: &LogRef, note: ByteString) -> Result<()> {
         let writer = self.read_write();
         // The row may be gone, and another one may come.
         if !writer.read.snapshot.contains_key(&self.ks.log, commit)? {
             return Ok(());
         }
-        let mut batch = self.batch();
-        write(&mut batch);
-        batch.commit()
+        self.ks.meta.insert(note, ())
     }
 
     /// Waits until no other frame of any commit is looking for hashes.
