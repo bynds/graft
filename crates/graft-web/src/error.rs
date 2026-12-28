@@ -32,8 +32,6 @@ pub enum Code {
     Diverged,
     /// The log of the volume has ended and continues in another one.
     Retired,
-    /// The log of the volume was deleted, and it is not known what continues it.
-    Gone,
     /// `SQLite` refused the statement, or it failed. `sqlite` tells why.
     Sql,
     /// The statement took longer than it was allowed to.
@@ -123,7 +121,6 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::SlotBlocked { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::LogRetired { .. } => Code::Retired,
-        LogicalErr::LogGone { .. } => Code::Gone,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
         | LogicalErr::InvalidHeadMark { .. }

@@ -93,7 +93,6 @@ impl BlockedSlot {
     }
 }
 
-#[inline(never)] // for the size of the module for browsers
 pub(crate) fn now_ms() -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

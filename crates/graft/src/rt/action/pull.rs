@@ -10,15 +10,10 @@ use crate::{
 /// Fetches the log of a volume and moves the volume to its newest commit. The
 /// caller holds the volume's sync lock.
 ///
-/// If the log is blocked, retired or gone, the volume still gets what there is of
+/// If the log is blocked or retired, the volume still gets what there is of
 /// it before that is returned as the error.
 pub(crate) async fn pull_volume(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) -> Result<()> {
-    match resolve_pending(ctx, vid, guard).await {
-        // To follow is refused then, which says why.
-        #[cfg(feature = "follow-successors")]
-        Err(GraftErr::Logical(LogicalErr::LogRetired { .. })) if follows(ctx) => {}
-        result => result?,
-    }
+    resolve_pending(ctx, vid, guard).await?;
     let log = ctx.storage.read().volume(vid)?.remote;
     let fetched = fetch_whole_log(ctx, log).await;
     settle_pull(ctx, vid, guard, fetched, true).await
@@ -34,13 +29,10 @@ pub(crate) async fn settle_pull(
     fetched: Result<()>,
     may_follow: bool,
 ) -> Result<()> {
-    use LogicalErr::{AnchorPending, HeadPending, LogGone, LogRetired, SlotBlocked};
+    use LogicalErr::{AnchorPending, HeadPending, LogRetired, SlotBlocked};
     if !matches!(
         fetched,
-        Ok(())
-            | Err(GraftErr::Logical(
-                SlotBlocked { .. } | LogRetired { .. } | LogGone { .. }
-            ))
+        Ok(()) | Err(GraftErr::Logical(SlotBlocked { .. } | LogRetired { .. }))
     ) {
         return fetched;
     }

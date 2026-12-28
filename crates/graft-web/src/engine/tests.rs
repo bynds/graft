@@ -816,22 +816,33 @@ fn a_retired_log_is_reported_with_its_successor() {
         json!({ "op": "read", "vid": vid, "pages": [1] }),
     );
 
-    // This client knows less than what it would take to verify what is left.
-    let dir = tempdir().unwrap();
-    let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
-    let mut late = self::engine();
-    let gone = Arc::new(RemoteConfig::Memory.build().unwrap());
-    let record = format!("cleaner/{}/record", old.log().serialize());
-    tokio
-        .block_on(gone.testonly_put_raw(&record, Bytes::from_static(b"some record")))
-        .unwrap();
-    late.runtime = Some(Runtime::new(gone, storage, None, true).unwrap());
-    let locator = format!("{}#{}", old.log(), format_anchor(&old.anchor()));
-    ok(
-        &mut late,
-        json!({ "op": "pin-locator", "locator": locator }),
-    );
-    let vid = ok(&mut late, open(&old))["vid"].clone();
-    let pull = json!({ "op": "pull", "vid": vid });
-    assert_eq!(code(&mut late, pull), "gone");
+    // A client that comes later, when the pages of the old log were deleted. One that
+    // has not seen the end of the log finds out when it reads a page.
+    for pulls in [true, false] {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        let copy = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let mut late = self::engine();
+        late.runtime = Some(Runtime::new(copy.clone(), storage, None, true).unwrap());
+        let vid = ok(&mut late, open(&old))["vid"].clone();
+        let pull = json!({ "op": "pull", "vid": vid });
+        let mut commits = old.content.commits.iter();
+        let mut put = |count| {
+            for commit in commits.by_ref().take(count) {
+                tokio
+                    .block_on(copy.testonly_replace_commit(commit))
+                    .unwrap();
+            }
+        };
+        put(2);
+        ok(&mut late, pull.clone());
+        put(1);
+        if pulls {
+            assert_eq!(code(&mut late, pull), "retired");
+        }
+        let read = json!({ "op": "read", "vid": vid, "pages": [1] });
+        assert_eq!(code(&mut late, read), "retired");
+        let status = json!({ "op": "volume-status", "vid": vid });
+        assert_eq!(ok(&mut late, status)["successor"], successor);
+    }
 }

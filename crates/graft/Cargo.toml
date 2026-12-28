@@ -111,15 +111,14 @@ default = ["crypto-aws-lc", "trust-changes", "follow-successors"]
 # without it: a browser may hold a key that writes, not one that changes keys.
 trust-changes = []
 # `Runtime::log_follow` and `RuntimeBuilder::follow_successors`, which move a volume
-# from a retired log to its successor, and the check of the record that is left of a
-# log that was deleted. Without it a pull still reports that a log was retired, and
-# with which successor, but any deleted log is just gone. The module for browsers is
-# built without it as well, as it has a limit on its size.
+# from a retired log to its successor. Without it a pull still reports that a log was
+# retired, and with which successor. The module for browsers is built without it as
+# well, as it has a limit on its size.
 follow-successors = []
 # The cryptography of commit signatures (src/trust/alg.rs). One backend must be
 # enabled. This one is the only one so far.
 crypto-aws-lc = ["dep:aws-lc-rs"]
-# `graft::cleaner`, which deletes logs that have ended from a remote. It is the only
+# `graft::cleaner`, which deletes the pages of logs that have ended. It is the only
 # code here that can list or delete remote objects. Only graft-tool enables it,
 # and it does not exist on wasm.
 cleaner = ["dep:http"]

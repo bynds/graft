@@ -98,8 +98,7 @@ impl Runtime {
     ///
     /// The next push or pull of the other clients of the old log fails with
     /// [`LogicalErr::LogRetired`], which names the new one. They move to it with
-    /// [`Self::log_follow`], or by themselves if
-    /// [`RuntimeBuilder::follow_successors`](super::RuntimeBuilder::follow_successors)
+    /// `Runtime::log_follow`, or by themselves if `RuntimeBuilder::follow_successors`
     /// is set.
     ///
     /// `successor` must have been fetched, and the key of this client must have
@@ -115,7 +114,7 @@ impl Runtime {
     ///   the volume if they are not needed.
     pub fn log_retire(&self, successor: &LogId) -> Result<()> {
         let (old, link) = self.predecessor(successor)?;
-        let recorded = self.log_trust(&old)?.retired;
+        let recorded = self.log_trust(&old)?.state.and_then(|state| state.retired);
         if let Some(recorded) = recorded {
             return Ok(check_same_succession(&old, &recorded, &link)?);
         }

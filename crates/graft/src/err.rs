@@ -301,14 +301,6 @@ pub enum LogicalErr {
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
-    /// The remote does not have the commits any more that this client knows, and
-    /// has a deletion record in their place that this client cannot verify.
-    #[error(
-        "Log {log} is not in the object store any more, and no successor of it is known that this \
-         client could trust. Get a new locator from someone who uses the database"
-    )]
-    LogGone { log: LogId },
-
     #[cfg(feature = "follow-successors")]
     #[error("Log {log} is not retired. There is no other log to follow")]
     LogNotRetired { log: LogId },

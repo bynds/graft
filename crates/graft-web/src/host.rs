@@ -19,8 +19,7 @@ mod imports {
         /// Returns the HTTP status, or 0 if there was no response. The body,
         /// or a reason, is then kept for `take`, and its length is written to
         /// `length`. The `content-length` header, or -1, is written to
-        /// `content_length`, and `last-modified` to the number after it, in
-        /// milliseconds since 1970, or -1.
+        /// `content_length`.
         pub fn http(
             head: *const u8,
             head_length: usize,
@@ -51,10 +50,6 @@ fn take_reason(length: u32) -> String {
     String::from_utf8_lossy(&take(length)).into_owned()
 }
 
-fn number(value: f64) -> Option<u64> {
-    (value >= 0.0).then_some(value as u64)
-}
-
 #[derive(Debug)]
 pub struct WorkerHost;
 
@@ -75,9 +70,9 @@ impl S3Host for WorkerHost {
         })
         .to_string();
         let mut length = 0;
-        let mut numbers = [-1.0; 2];
+        let mut content_length = -1.0;
         // SAFETY: the pointers and lengths describe live allocations, and the
-        // host only writes to the outputs.
+        // host only writes to the two outputs.
         let status = unsafe {
             imports::http(
                 head.as_ptr(),
@@ -85,7 +80,7 @@ impl S3Host for WorkerHost {
                 request.body.as_ptr(),
                 request.body.len(),
                 &raw mut length,
-                numbers.as_mut_ptr(),
+                &raw mut content_length,
             )
         };
         if status == 0 {
@@ -93,8 +88,7 @@ impl S3Host for WorkerHost {
         }
         Ok(HttpResponse {
             status: u16::try_from(status).map_err(|_| "invalid HTTP status".to_owned())?,
-            content_length: number(numbers[0]),
-            last_modified: number(numbers[1]),
+            content_length: (content_length >= 0.0).then_some(content_length as u64),
             body: Bytes::from(take(length)),
         })
     }

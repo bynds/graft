@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::atomic::AtomicBool,
+    time::UNIX_EPOCH,
 };
 
 use parking_lot::Mutex;
@@ -64,7 +65,6 @@ fn answer(status: u16, body: impl Into<Bytes>) -> HttpResponse {
         status,
         content_length: Some(body.len() as u64),
         body,
-        last_modified: None,
     }
 }
 
@@ -161,7 +161,6 @@ impl FakeS3 {
                     status: 200,
                     content_length: Some(object.len() as u64),
                     body: Bytes::new(),
-                    last_modified: None,
                 }),
             "GET" => {
                 assert_eq!(header("cache-control"), Some("no-cache"));
@@ -240,7 +239,6 @@ fn remote(store: &Arc<FakeS3>) -> Arc<Remote> {
     Arc::new(Remote {
         store: operator(store).0,
         fs_root: None,
-        s3: None,
         creates_checked: Arc::default(),
         commit_size_limit: crate::remote::MAX_COMMIT_BYTES,
         #[cfg(feature = "testutil")]

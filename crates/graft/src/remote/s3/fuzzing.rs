@@ -104,12 +104,7 @@ impl Answer {
                     1 => Some(body.len() as u64),
                     _ => Some(input.number()),
                 };
-                Self::Response(HttpResponse {
-                    status,
-                    content_length,
-                    last_modified: None,
-                    body,
-                })
+                Self::Response(HttpResponse { status, content_length, body })
             }
         }
     }
@@ -132,7 +127,6 @@ impl Store {
             (_, None) => (404, Bytes::new()),
             ("HEAD", Some(object)) => {
                 return HttpResponse {
-                    last_modified: None,
                     status: 200,
                     content_length: Some(object.len() as u64),
                     body: Bytes::new(),
@@ -154,7 +148,6 @@ impl Store {
             }
         };
         HttpResponse {
-            last_modified: None,
             status,
             content_length: Some(body.len() as u64),
             body,

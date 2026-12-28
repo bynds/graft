@@ -19,10 +19,10 @@ use crate::{
     },
     remote::{CommitObject, Remote, RemoteErr},
     rt::{
-        action::{Action, Result, deleted::check_not_deleted},
+        action::{Action, Result},
         ctx::RtCtx,
     },
-    trust::{blocked::{BlockedSlot, now_ms}, head::HeadFinding, mode::LogMode},
+    trust::{blocked::BlockedSlot, head::HeadFinding, mode::LogMode},
 };
 
 /// The most commits one fetch chunk holds before it is verified and stored,
@@ -48,8 +48,8 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 /// returns `Ok` once the remote has no further commit up to `max_lsn`. A chunk
 /// also ends with the genesis of a signed log.
 ///
-/// Once the log is known to be signed, the valid commits before an invalid one
-/// are stored too, and the fetch fails with [`LogicalErr::SlotBlocked`]. Later
+/// Once the log is known to be signed, the valid commits before one that cannot be
+/// read are stored too, and so are those before an invalid one. Then the fetch fails with [`LogicalErr::SlotBlocked`]. Later
 /// fetches read the object at that LSN again until it is gone or another one.
 ///
 /// If a head of the log is pinned and the fetch is to go that far, the log does
@@ -59,8 +59,7 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 ///
 /// A log that was retired has an end. Once its last commit is stored, every
 /// fetch without a `max_lsn` fails with [`LogicalErr::LogRetired`], and needs no
-/// request. Before anything that was fetched is used, the fetch makes sure that the
-/// log was not deleted, see [`check_not_deleted`].
+/// request. Whatever someone puts after that commit makes no difference.
 ///
 /// If the anchor of the log is pinned but its genesis has not been verified,
 /// the unsigned commits before the genesis are kept in memory and stored with
@@ -145,20 +144,17 @@ impl Action for FetchLog {
 impl FetchLog {
     /// Runs the fetch, and tells what it did.
     pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
-        self.check_before(ctx)?;
-        let fetched = self.fetch_commits(ctx).await?;
-        if self.max_lsn.is_none() {
-            ctx.storage.read().check_not_retired(&self.log)?;
-        }
-        Ok(fetched)
+        ctx.storage.read().check_fetch(&self.log)?;
+        self.check_not_retired(ctx)?;
+        let fetched = self.fetch_commits(ctx).await;
+        self.check_not_retired(ctx)?;
+        fetched
     }
 
-    /// Whether there may be something to fetch.
-    fn check_before(&self, ctx: &RtCtx) -> Result<()> {
-        let reader = ctx.storage.read();
-        reader.check_fetch(&self.log)?;
+    /// Fails if the end of the log is stored, and is not before `max_lsn`.
+    fn check_not_retired(&self, ctx: &RtCtx) -> Result<()> {
         if self.max_lsn.is_none() {
-            reader.check_not_retired(&self.log)?;
+            ctx.storage.read().check_not_retired(&self.log)?;
         }
         Ok(())
     }
@@ -202,7 +198,6 @@ impl FetchLog {
                 .map_or(end, |last| last.min(end));
             tracing::debug!(log = ?self.log, start = %start, end = %range_end, "fetching log chunk");
 
-            let began = now_ms();
             let mut chunk = Chunk::default();
             let fetched = self
                 .fetch_chunk(
@@ -219,12 +214,6 @@ impl FetchLog {
                     &mut carried,
                 )
                 .await;
-            // Before any of it is used, also what it was refused for.
-            let last = chunk.commits.last().map(|commit| commit.lsn);
-            if mode.anchor().is_some() && start <= range_end {
-                let is_end = matches!(fetched, Ok(false)) && last != Some(range_end);
-                check_not_deleted(ctx, &self.log, is_end.then_some(began)).await?;
-            }
             let (stopped_early, rejection) = match (fetched, chunk.bad_object) {
                 (Ok(stopped_early), _) => (stopped_early, None),
                 // The commits before it are good if they verify.
@@ -245,6 +234,7 @@ impl FetchLog {
                     return Err(err);
                 }
             };
+            let last = chunk.commits.last().map(|commit| commit.lsn);
             if let Some(blocked) = &blocked
                 && rejection.is_none()
                 && last.is_none()
@@ -274,6 +264,8 @@ impl FetchLog {
                 }
             };
             if let Some(rejection) = outcome.rejected {
+                // Nothing follows the last commit, so nothing is in its way.
+                storage.read().check_not_retired(&self.log)?;
                 let digest = chunk.digests.get(&rejection.lsn).copied();
                 let err = storage.record_blocked(&self.log, rejection, digest)?;
                 self.note_conflict(ctx, &err)?;
@@ -358,8 +350,8 @@ impl FetchLog {
 
     /// Fetches the commits from `start` to at most `range_end` into `chunk`,
     /// with every older checkpoint they refer to. Returns whether the chunk
-    /// was closed by a limit or after a genesis rather than by the end of the
-    /// range or the log.
+    /// was closed by a limit, after a genesis or before an object that cannot be
+    /// read rather than by the end of the range or the log.
     /// On error, `chunk` holds what was fetched before it.
     ///
     /// While the genesis is looked for, the commits before the first signed one
@@ -407,6 +399,15 @@ impl FetchLog {
                     let object = match objects.try_next().await {
                         Ok(Some(object)) => object,
                         Ok(None) => break,
+                        // The commits before it may be the last ones of the
+                        // log. The next chunk begins with this one.
+                        Err(err)
+                            if state.is_signed
+                                && !chunk.commits.is_empty()
+                                && !err.is_invalid_data() =>
+                        {
+                            return Ok(true);
+                        }
                         Err(err) => return Err(chunk.failed_at(expected, err)),
                     };
                     let (size, digest) = (object.len() as u64, object.digest());

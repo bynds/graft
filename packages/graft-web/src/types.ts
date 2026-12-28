@@ -27,12 +27,6 @@ export type GraftErrorCode =
    * `successor` in its status names the log that has what others write now.
    */
   | "retired"
-  /**
-   * The log of the volume was deleted some time after it had ended, and this
-   * client was away for too long to know where it continues. What it has can be
-   * read. Ask whoever provides the log for the new one.
-   */
-  | "gone"
   /** SQLite refused a statement, or it failed. `sqliteCode` tells why. */
   | "sql"
   /** A statement took longer than its timeout. */

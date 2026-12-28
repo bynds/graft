@@ -93,12 +93,6 @@ impl Setup {
         }
         files
     }
-
-    fn has(&self, part: &str) -> bool {
-        self.files()
-            .iter()
-            .any(|path| path.to_str().unwrap().contains(part))
-    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -115,29 +109,35 @@ fn clean_deletes_only_when_told_to() {
     let output = setup.clean(&["--delete"]);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains(&format!("{old}: left alone: it was retired too recently")));
-    assert!(stdout(&output).contains("0 deleted, 2 left alone, 0 failed"));
+    assert!(stdout(&output).contains("0 cleaned, 2 left alone, 0 failed"));
     assert_eq!(setup.files(), before);
 
     let output = setup.clean(&["--grace-days", "0"]);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains("dry run"));
-    assert!(stdout(&output).contains(&format!("{old}: would be deleted: 3 commits and 1 seg")));
+    assert!(stdout(&output).contains(&format!(
+        "{old}: would be cleaned: 1 segments to be deleted, 3 com"
+    )));
     assert_eq!(setup.files(), before);
 
     let output = setup.clean(&["--grace-days", "0", "--delete"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(stdout(&output).contains(&format!("{old}: deleted: 3 commits and 1 segments")));
+    assert!(stdout(&output).contains(&format!(
+        "{old}: cleaned: 1 segments deleted, 3 commits stay"
+    )));
     assert!(stdout(&output).contains(&format!("{new}: left alone: in use")));
-    assert!(!setup.has(&format!("logs/{old}/")));
-    assert!(setup.has(&format!("cleaner/{old}/record")));
-    assert!(setup.has(&format!("cleaner/{old}/done")));
-    // One segment and one record more than half of what there was.
-    assert_eq!(setup.files().len(), before.len() - 4 + 2);
+    let segment = setup.old.content.commits[1].segment_id().unwrap();
+    let mut expected = before;
+    assert!(expected.remove(&setup.path("remote/segments").join(segment.serialize())));
+    expected.insert(setup.path("remote/cleaner").join(&old).join("cleaned"));
+    assert_eq!(setup.files(), expected);
 
-    // The empty directory of the log is not worth a word.
+    // It is not worth more than a number after that.
     let output = setup.clean(&["--grace-days", "0", "--delete"]);
     assert!(output.status.success(), "{output:?}");
     assert!(!stdout(&output).contains(&old));
+    assert!(stdout(&output).contains("0 cleaned, 1 left alone, 0 failed, 1 cleaned before"));
+    assert_eq!(setup.files(), expected);
 }
 
 #[test]
@@ -145,16 +145,6 @@ fn clean_fails_if_something_is_wrong() {
     let setup = Setup::new();
     let before = setup.files();
     let args = ["--grace-days", "0", "--delete"];
-
-    let live = setup.new.log().serialize();
-    let record = setup.path("remote/cleaner").join(live);
-    std::fs::create_dir_all(&record).unwrap();
-    std::fs::write(record.join("record"), "junk").unwrap();
-    let output = setup.clean(&args);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Nothing was deleted"), "{stderr}");
-    std::fs::remove_dir_all(setup.path("remote/cleaner")).unwrap();
 
     for keys in ["", "# none", "gk1:abc", "gs1:secret"] {
         std::fs::write(setup.path("keys"), keys).unwrap();
@@ -293,14 +283,16 @@ fn clean_after_a_host_moved_to_a_new_log() {
     let out = stdout(&output);
     // A genesis, three commits with a segment each, and the retirement.
     assert!(
-        out.contains(&format!("{old_log}: deleted: 5 commits and 3 segments")),
+        out.contains(&format!(
+            "{old_log}: cleaned: 3 segments deleted, 5 commits stay"
+        )),
         "{out}"
     );
     assert!(
         out.contains(&format!("{new_log}: left alone: in use")),
         "{out}"
     );
-    assert_eq!(count(&format!("logs/{old_log}/")), 0);
+    assert_eq!(count(&format!("logs/{old_log}/")), 5);
     assert_eq!(count(&format!("logs/{new_log}/")), 3);
     assert_eq!(count("segments/"), 1);
 
@@ -322,8 +314,8 @@ fn clean_after_a_host_moved_to_a_new_log() {
     assert_eq!(files(), before);
 }
 
-/// The other clients of a log that its host moved: one that reads it in time, one
-/// that comes back after the log was deleted, and one that comes too late for that.
+/// The other clients of a log that its host moved: one that reads it in time, and
+/// some that come back after it was cleaned, from ever longer ago.
 #[test]
 fn readers_get_to_the_new_log_before_and_after_the_cleaner_ran() {
     use graft::{
@@ -381,7 +373,9 @@ fn readers_get_to_the_new_log_before_and_after_the_cleaner_ran() {
     // It has the log from before the last change of its keys.
     let (outdated, outdated_vid) = open(&ticket());
     outdated.volume_pull(outdated_vid.clone()).unwrap();
-    let before = content(&outdated, &outdated_vid);
+    content(&outdated, &outdated_vid);
+    // One that has not even asked.
+    let (new_one, new_one_vid) = open(&ticket());
     let writer = new_key().public_key().with_roles(ROLE_WRITER);
     let add = graft::trust::payload::Op::AddKey(writer);
     host.trust_commit(&old.remote, vec![add], None).unwrap();
@@ -416,25 +410,23 @@ fn readers_get_to_the_new_log_before_and_after_the_cleaner_ran() {
     let output = command.args(["--grace-days", "0", "--delete"]).output();
     let output = output.unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(stdout(&output).contains("1 deleted"), "{output:?}");
+    assert!(stdout(&output).contains("1 cleaned"), "{output:?}");
 
-    // The commits that these two lack are gone. They were just told that there are
-    // none, which holds for a minute.
-    late.forget_deletion_checks_for_test();
-    assert_retired(late.volume_pull(late_vid.clone()));
-    late.log_follow(&late_vid).unwrap();
-    assert_eq!(content(&late, &late_vid), expected);
-    outdated.forget_deletion_checks_for_test();
-    let gone = outdated.volume_pull(outdated_vid.clone());
-    assert!(
-        matches!(&gone, Err(GraftErr::Logical(LogicalErr::LogGone { log })) if *log == old.remote),
-        "{gone:?}"
-    );
-    assert_eq!(content(&outdated, &outdated_vid), before);
+    for (client, vid) in [
+        (late, late_vid),
+        (outdated, outdated_vid),
+        (new_one, new_one_vid),
+    ] {
+        for _ in 0..2 {
+            assert_retired(client.volume_pull(vid.clone()));
+        }
+        client.log_follow(&vid).unwrap();
+        assert_eq!(content(&client, &vid), expected);
+    }
 }
 
-/// A client that was away while its log was retired and deleted has changes to
-/// push. The remote would take them: nothing is left there that is in the way.
+/// A client that was away while its log was retired and cleaned has changes to
+/// push. The commit has no place there, and the changes are not lost.
 #[test]
 fn a_late_writer_is_not_told_that_its_push_worked() {
     use graft::{
@@ -447,8 +439,7 @@ fn a_late_writer_is_not_told_that_its_push_worked() {
         volume_writer::VolumeWrite,
     };
 
-    // Whether the keys were changed while the client was away, so that it cannot
-    // verify what the cleaner has left.
+    // Whether the keys were changed while the client was away.
     for keys_changed in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("remote");
@@ -503,33 +494,29 @@ fn a_late_writer_is_not_told_that_its_push_worked() {
         command.arg("clean").arg("--fs-root").arg(&root);
         command.arg("--trusted-keys").arg(&keys);
         let output = command.args(["--grace-days", "0", "--delete"]).output();
-        assert!(stdout(&output.unwrap()).contains("1 deleted"));
+        assert!(stdout(&output.unwrap()).contains("1 cleaned"));
         let commits = root.join(format!("logs/{}/commits", old.remote.serialize()));
         let left = || std::fs::read_dir(&commits).map_or(0, Iterator::count);
-        assert_eq!(left(), 0);
+        let before = left();
+        assert_eq!(before, if keys_changed { 4 } else { 3 });
 
         let client = open("client");
         for _ in 0..2 {
             let pushed = client.volume_push(vid.clone());
-            match &pushed {
-                Err(GraftErr::Logical(LogicalErr::LogRetired { successor, .. })) => {
-                    assert!(!keys_changed);
-                    assert_eq!(*successor, new.remote);
-                }
-                Err(GraftErr::Logical(LogicalErr::LogGone { .. })) => assert!(keys_changed),
-                _ => panic!("{pushed:?}, and {} commits in a deleted log", left()),
-            }
-            assert_eq!(left(), 0);
+            assert!(
+                matches!(
+                    &pushed,
+                    Err(GraftErr::Logical(LogicalErr::LogRetired { successor, .. }))
+                        if *successor == new.remote
+                ),
+                "{pushed:?}"
+            );
+            assert_eq!(left(), before);
             assert_eq!(content(&client, &vid), expected);
         }
-        if keys_changed {
-            let copy = client.volume_salvage(&vid).unwrap();
-            assert_eq!(content(&client, &copy.vid), expected);
-        } else {
-            client.log_follow(&vid).unwrap();
-            client.volume_push(vid).unwrap();
-            host.volume_pull(new.vid.clone()).unwrap();
-            assert_eq!(content(&host, &new.vid), expected);
-        }
+        client.log_follow(&vid).unwrap();
+        client.volume_push(vid).unwrap();
+        host.volume_pull(new.vid.clone()).unwrap();
+        assert_eq!(content(&host, &new.vid), expected);
     }
 }

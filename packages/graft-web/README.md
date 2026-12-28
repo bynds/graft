@@ -73,9 +73,9 @@ Things to know:
   const moved = await graft.openDatabase("notes-2", { log: successor.log });
   ```
 
-  This downloads the pages again. After some time the host may delete the old log.
-  A client that was away for that long gets `gone`, and has to be told the new log
-  by the application.
+  This downloads the pages again. However long a client was away, it learns this.
+  But after some time the host may delete the pages of the old log. Then a read of
+  one that is not in the store fails with `retired`, too.
 - One client at a time has a store open. A second one gets `locked`.
 
 ## Files

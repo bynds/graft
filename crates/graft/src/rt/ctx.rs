@@ -8,10 +8,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     local::fjall_storage::FjallStorage,
     remote::Remote,
-    rt::{
-        action::DeletionChecks,
-        notify::{SyncHint, SyncNotifier},
-    },
+    rt::notify::{SyncHint, SyncNotifier},
     trust::{head_source::HeadSource, signer::CommitSigner, signing::SigningConfig},
 };
 
@@ -47,7 +44,6 @@ pub struct RtCtx {
     pub follow_successors: AtomicBool,
     #[cfg(feature = "follow-successors")]
     pub failed_follows: crate::rt::action::FailedFollows,
-    pub deletion_checks: DeletionChecks,
     pub signer: Option<Arc<dyn CommitSigner>>,
     pub notifier: Option<Arc<dyn SyncNotifier>>,
     pub head_source: Option<Arc<dyn HeadSource>>,
@@ -69,7 +65,6 @@ impl RtCtx {
             follow_successors: AtomicBool::new(false),
             #[cfg(feature = "follow-successors")]
             failed_follows: Default::default(),
-            deletion_checks: DeletionChecks::default(),
             signer: None,
             notifier: None,
             head_source: None,

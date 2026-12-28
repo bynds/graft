@@ -4,23 +4,53 @@ use crate::core::commit::SegmentRangeRef;
 use crate::local::fjall_storage::PageHashes;
 
 use crate::{
-    LogicalErr,
+    GraftErr, LogicalErr,
+    core::LogId,
     remote::{RemoteErr, segment::segment_frame_iter},
     rt::{
-        action::{Action, Result},
+        action::{Action, Result, fetch_whole_log},
         ctx::RtCtx,
     },
 };
+
+/// Explains why pages of `log` could not be fetched, if the reason is that their
+/// segment is not there.
+///
+/// Once a log was retired, the cleaner deletes its segments, and what they had is
+/// in its successor. So that is the error if the log turns out to have ended. A
+/// client that was away does not know that yet. The commits are all still there and
+/// say so. If the log has not ended, `err` stays: a store must not lose a segment.
+async fn explain_missing(ctx: &RtCtx, log: &LogId, err: GraftErr) -> GraftErr {
+    if !matches!(&err, GraftErr::Remote(remote) if remote.is_not_found()) {
+        return err;
+    }
+    match fetch_whole_log(ctx, log.clone()).await {
+        Err(retired @ GraftErr::Logical(LogicalErr::LogRetired { .. })) => retired,
+        _ => err,
+    }
+}
 
 /// Fetches one or more Segment frames and loads the pages into Storage.
 #[derive(Debug)]
 pub struct FetchSegment {
     pub range: SegmentRangeRef,
     pub leaf_hashes: PageHashes,
+    /// The log whose commit names the segment.
+    pub log: LogId,
 }
 
 impl Action for FetchSegment {
     async fn run(self, ctx: &RtCtx) -> Result<()> {
+        let log = self.log.clone();
+        match self.fetch(ctx).await {
+            Err(err) => Err(explain_missing(ctx, &log, err).await),
+            Ok(()) => Ok(()),
+        }
+    }
+}
+
+impl FetchSegment {
+    async fn fetch(self, ctx: &RtCtx) -> Result<()> {
         let storage = &ctx.storage;
         let bytes = ctx
             .remote
@@ -87,6 +117,7 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
+            log: LogId::random(),
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;
@@ -116,6 +147,7 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
+            log: LogId::random(),
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;

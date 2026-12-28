@@ -8,12 +8,7 @@ use crate::{
         lsn::LSN, page::Page, pageset::PageSet,
     },
     snapshot::Snapshot,
-    trust::{
-        deletion::{KnownHead, RecordBody, Unverified},
-        mode::LogMode,
-        payload::Succession,
-        state::Predecessor,
-    },
+    trust::{payload::Succession, state::Predecessor},
     volume::{SyncPoint, Volume},
 };
 
@@ -64,22 +59,20 @@ impl ReadGuard<'_> {
         Ok(base_lsn)
     }
 
-    /// Checks that the successor begins with the pages that `log` ends with, as
-    /// far as that is known here. Needs no pages, only their hashes.
+    /// Checks that the successor begins with the pages that `log` ends with. Needs
+    /// no pages, only their hashes, which old unsigned commits may not have.
     fn check_same_content(&self, log: &LogId, link: &Succession, base_lsn: LSN) -> Result<()> {
         let old = LogRef::new(log.clone(), link.through_lsn);
         let new = LogRef::new(link.log.clone(), base_lsn);
-        // A client that comes late may not have the end of the log.
-        let Some(old_count) = self.page_count(&old.log, old.lsn)? else {
-            return Ok(());
-        };
         let mismatch = || LogicalErr::SuccessorMismatch {
             log: log.clone(),
             successor: link.log.clone(),
         };
-        if self.page_count(&new.log, new.lsn)? != Some(old_count) {
+        let old_count = self.page_count(&old.log, old.lsn)?;
+        if self.page_count(&new.log, new.lsn)? != old_count {
             return Err(mismatch().into());
         }
+        let old_count = old_count.ok_or_else(mismatch)?;
         let snapshot = |end: LogRef| Snapshot::new(end.log, LSN::FIRST..=end.lsn, old_count);
         let (old, new) = (snapshot(old), snapshot(new));
         for page in old_count.iter() {
@@ -237,80 +230,5 @@ impl ReadWriteGuard<'_> {
         batch.write_volume(moved.clone());
         batch.commit()?;
         self.read.with_log_boundary(moved)
-    }
-
-    /// Notes that `log` was deleted. If `record`, the content of its deletion
-    /// record, can be verified with what is known of the log, returns its successor,
-    /// which is remembered. Otherwise the id of the record is.
-    pub(crate) fn note_deleted(
-        self,
-        log: &LogId,
-        record: Option<&RecordBody>,
-        id: [u8; 32],
-    ) -> Result<Option<Succession>> {
-        let successor = match record {
-            Some(record) => self.verify_deleted(log, record)?,
-            None => None,
-        };
-        let mut batch = self.read.storage.batch();
-        self.update_log_integrity(&mut batch, log, |record| {
-            record.gone_record = successor.is_none().then_some(id);
-            record.retired_by_record = successor.clone();
-        })?;
-        batch.commit()?;
-        Ok(successor)
-    }
-
-    /// Takes back [`Self::note_deleted`], if it had no successor.
-    pub(crate) fn clear_gone(self, log: &LogId) -> Result<()> {
-        let mut batch = self.read.storage.batch();
-        self.update_log_integrity(&mut batch, log, |record| record.gone_record = None)?;
-        batch.commit()
-    }
-
-    fn verify_deleted(&self, log: &LogId, record: &RecordBody) -> Result<Option<Succession>> {
-        let reader = &self.read;
-        let integrity = reader.stored_integrity(log)?.unwrap_or_default();
-        let known = match integrity.mode {
-            LogMode::Unpinned => return Ok(None),
-            LogMode::Expecting { anchor } => record.verify_genesis(log, anchor),
-            LogMode::Signed { .. } => {
-                let previous = reader.latest_predecessor(log)?;
-                Ok(KnownHead {
-                    trust: reader.trust_head_at(log, previous.as_ref())?,
-                    page_count: previous.map(|commit| commit.page_count).unwrap_or_default(),
-                })
-            }
-        };
-        let hash_at = |lsn| match reader.commit_hash_at(log, lsn) {
-            Err(FjallStorageErr::LogicalErr(err)) => Err(err),
-            // Without the hash the record is not verified.
-            Err(_) => Ok(None),
-            Ok(hash) => Ok(hash),
-        };
-        let known_lsn = known.as_ref().ok().map(|known| known.trust.lsn);
-        let verified = known.and_then(|known| {
-            record.verify_retirement(log, known, integrity.pin.as_ref(), hash_at)
-        });
-        let successor = match verified {
-            Ok(successor) => successor,
-            Err(err) => {
-                tracing::warn!(%log, %err, "cannot verify the deletion record of a log");
-                return Ok(None);
-            }
-        };
-        // The record shows this only for the commits that are not stored.
-        if let Some(known) = known_lsn
-            && integrity.mode.is_signed()
-            && !reader.has_applied(log, Some(successor.through_lsn), known)?
-        {
-            let err = Unverified::from(LogicalErr::SuccessorMismatch {
-                log: log.clone(),
-                successor: successor.log,
-            });
-            tracing::warn!(%log, %err, "the successor of a deleted log lacks commits of it");
-            return Ok(None);
-        }
-        Ok(Some(successor))
     }
 }

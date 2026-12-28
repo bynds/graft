@@ -12,13 +12,8 @@ use crate::{
         FencedCommit, FjallStorage, Planned, TrustPlan, fetched::FetchedCommits,
     },
     remote::RemoteErr,
-    rt::{
-        action::{check_created, fetch_whole_log},
-        blocking::run_blocking,
-        ctx::RtCtx,
-    },
+    rt::{action::fetch_whole_log, blocking::run_blocking, ctx::RtCtx},
     trust::{
-        blocked::now_ms,
         mode::LogMode,
         payload::{DecodedPayload, Op, TrustPayload},
         request::{RequestId, TrustOutcome},
@@ -210,17 +205,12 @@ impl TrustRequest {
     /// pending, whichever request it belongs to.
     async fn settle(&self, ctx: &RtCtx, guard: &TrustGuard) -> Result<Sent> {
         let storage = &ctx.storage;
-        let began = now_ms();
         let seen = if self.is_unfetchable(storage)? {
             self.look_without_fetching(ctx).await?
         } else {
             self.fetch(ctx).await?;
             None
         };
-        // Nothing that follows may write to a log that is gone.
-        if !storage.read().ends_here(&self.log)? {
-            check_created(ctx, &self.log, began).await?;
-        }
         // The fetch settles it if it finds it.
         let Some(pending) = storage.read().pending_trust(&self.log)? else {
             return Ok(Sent::Settled);
@@ -255,13 +245,8 @@ impl TrustRequest {
             Err(GraftErr::Logical(LogicalErr::GenesisNotFound { log, .. })) => {
                 Err(LogicalErr::AnchorPending { log }.into())
             }
-            // The plan says whether that is in the way. If the log was deleted,
-            // nothing may be written to it.
-            Err(GraftErr::Logical(LogicalErr::LogRetired { log, .. }))
-                if ctx.storage.read().ends_here(&log)? =>
-            {
-                Ok(())
-            }
+            // The plan says whether that is in the way.
+            Err(GraftErr::Logical(LogicalErr::LogRetired { .. })) => Ok(()),
             result => result,
         }
     }
@@ -364,7 +349,6 @@ impl TrustRequest {
             { "log": self.log }
         );
 
-        let began = now_ms();
         let sent = ctx.remote.put_commit_holding(fenced, guard.clone()).await;
 
         #[cfg(feature = "precept")]
@@ -376,7 +360,6 @@ impl TrustRequest {
 
         match sent {
             Ok(()) => {
-                check_created(ctx, &self.log, began).await?;
                 self.store(ctx, fenced.commit().clone())?;
                 Ok(Sent::Settled)
             }

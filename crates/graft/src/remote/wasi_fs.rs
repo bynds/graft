@@ -747,7 +747,6 @@ mod tests {
         let remote = Remote {
             store: fx.operator(),
             fs_root: None,
-            s3: None,
             creates_checked: Arc::default(),
             commit_size_limit: limit,
             #[cfg(feature = "testutil")]

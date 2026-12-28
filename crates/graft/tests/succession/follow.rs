@@ -101,8 +101,6 @@ fn a_reader_of_a_retired_log_is_told_each_time() {
     let locator = new.runtime.log_locator(new.log()).unwrap();
     assert!(locator.anchor.is_some());
     assert_eq!(successor, Some(locator));
-    let trust = reader.runtime.log_trust(old.log()).unwrap();
-    assert_eq!(trust.retired.unwrap().log, *new.log());
 
     // Whatever others write now is not there, and it does not say otherwise. No
     // request is made for that.

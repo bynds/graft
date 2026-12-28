@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 
 use super::{
     FsRemote, RemoteConfig, RemoteErr, RemotePath, http_client, native_context, native_s3,
-    read_at_most, resolve_fs_root,
+    resolve_fs_root,
 };
 use crate::{
     core::{LogId, SegmentId, lsn::LSN},
@@ -295,11 +295,6 @@ impl CleanerStore {
                 })
             }
         }
-    }
-
-    /// Reads an object. Returns `None` if it is larger than `limit`.
-    pub async fn read(&self, key: &str, limit: u64) -> Result<Option<Bytes>> {
-        read_at_most(&self.store, key, limit).await
     }
 
     /// Creates an object, durably. Fails with `ConditionNotMatch` if it exists.

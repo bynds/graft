@@ -13,11 +13,9 @@ action!(fetch_segment, FetchSegment);
 action!(fetch_log, FetchLog);
 action!(hydrate_snapshot, HydrateSnapshot);
 action!(remote_commit, RemoteCommit);
-mod deleted;
 #[cfg(feature = "follow-successors")]
 mod follow;
 mod pull;
-pub(crate) use deleted::{DeletionChecks, check_created, check_writable};
 #[cfg(feature = "follow-successors")]
 pub use follow::Followed;
 #[cfg(feature = "follow-successors")]

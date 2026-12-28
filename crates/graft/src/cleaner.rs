@@ -1,26 +1,30 @@
-//! The cleaner: deletes logs from a remote that have ended.
+//! The cleaner: deletes the pages of logs that have ended from a remote.
 //!
 //! A log ends when the holder of a root key retires it, which names the log
-//! that continues it. After that its commits and segments only take up space.
+//! that continues it. After that its pages only take up space.
 //! Clients cannot delete anything, and should not have the credentials to. The
 //! cleaner does, and is run separately. Nothing depends on it: if it never
 //! runs, only space is lost.
 //!
+//! What it deletes are the segments, which hold the pages. The commits all stay, for
+//! ever: a client that was away reads them to the end, in their order, and learns
+//! there which keys were revoked meanwhile and which log to go to. If one was
+//! deleted, anyone who may create objects could put another in its place.
+//!
 //! It deletes for good, on a remote that others can write to. So it takes
-//! nothing for granted that it finds there: a log is deleted only if everything
-//! in [`rules`] holds, and is otherwise left alone, with the reason in the
-//! report. Before the first object goes, a [`record`] says what will, so that a
-//! deletion that is interrupted can be finished.
+//! nothing for granted that it finds there: a segment is deleted only if everything
+//! in [`rules`] holds for its log, and the log is otherwise left alone, with the
+//! reason in the report. As the commits stay, all of that can be checked again if a
+//! deletion was interrupted, and the next run goes on with it.
 //!
 //! Only native, and only with the `cleaner` feature.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::Duration,
 };
 
-use bytes::Bytes;
 use itertools::Itertools;
 
 use crate::{
@@ -28,18 +32,25 @@ use crate::{
     core::{LogId, SegmentId},
     remote::{
         Remote, RemoteConfig, RemoteErr,
-        cleaner_store::{CleanerStore, LOGS, log_dir},
+        cleaner_store::{CleanerStore, LOGS, log_dir, segment_key},
     },
     trust::key::KeyId,
 };
 
 pub mod keys;
-mod record;
 mod rules;
 
 use keys::TrustedKeys;
-use record::{MAX_RECORD_BYTES, RECORDS, Record, RecordErr, done_key, record_key};
 pub use rules::Kept;
+
+/// The directory that has a directory for each log that was cleaned. Only the cleaner
+/// reads it, and only to save time.
+const RECORDS: &str = "cleaner/";
+
+/// Marks a log whose segments were deleted, so that it is not looked at again.
+fn marker_key(log: &LogId) -> String {
+    format!("{RECORDS}{}/cleaned", log.serialize())
+}
 
 /// How long a log stays after it was retired, unless configured otherwise.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -89,25 +100,6 @@ pub enum CleanErr {
 
     #[error(transparent)]
     Graft(#[from] GraftErr),
-
-    #[error(
-        "the deletion record of log {log} cannot be used: {source}. Nothing was deleted. Find out \
-         who wrote it: only the cleaner should be able to write below `{RECORDS}`"
-    )]
-    Record { log: LogId, source: RecordErr },
-
-    #[error(
-        "`{key}` is not something that the cleaner writes. Nothing was deleted. Find out who \
-         wrote it: only the cleaner should be able to write below `{RECORDS}`"
-    )]
-    UnexpectedRecord { key: String },
-
-    #[error("log {log}: the deletion record that was written reads back differently")]
-    RecordChanged { log: LogId },
-
-    /// A bug, or the scratch store changed what it was given.
-    #[error("log {log}: the deletion record does not come to what was verified")]
-    RecordIncomplete { log: LogId },
 }
 
 impl From<opendal::Error> for CleanErr {
@@ -123,7 +115,7 @@ pub enum Outcome {
     Kept(Kept),
     /// It could not be found out whether it may be deleted. It was left alone.
     Failed(CleanErr),
-    /// All its objects were deleted, or would be.
+    /// Its segments were deleted, or would be.
     Deleted(Deletion),
 }
 
@@ -132,27 +124,10 @@ pub struct Deletion {
     pub successor: LogId,
     /// The key that retired the log.
     pub signer: KeyId,
-    pub commits: u64,
+    /// How many segments the log has.
     pub segments: usize,
-    /// An earlier run began with it.
-    pub resumed: bool,
-    /// How many objects of the log are left that the record does not name. Someone
-    /// wrote them after the log was verified. They stay, as nobody has looked at
-    /// what is in them. Always zero in a dry run.
-    pub appeared: usize,
-}
-
-impl Deletion {
-    fn new(record: &Record, resumed: bool) -> Self {
-        Self {
-            successor: record.successor.log.clone(),
-            signer: record.signer,
-            commits: record.retired_at.to_u64(),
-            segments: record.segments().len(),
-            resumed,
-            appeared: 0,
-        }
-    }
+    /// How many commits stay.
+    pub commits: u64,
 }
 
 #[derive(Debug)]
@@ -170,7 +145,11 @@ pub struct Summary {
     pub kept: usize,
     /// The logs about which nothing could be found out.
     pub failed: usize,
+    /// The logs that an earlier run is done with. They are not reported.
+    pub cleaned: usize,
 }
+
+type CleanResult = Result<(), CleanErr>;
 
 /// The logs that name a segment, according to objects that were not verified:
 /// the first one, and another one if there is any. More are of no interest.
@@ -179,10 +158,10 @@ type SharedIndex = HashMap<SegmentId, (LogId, Option<LogId>)>;
 /// What the directory of the records shows.
 #[derive(Debug, Default)]
 struct Records {
-    /// The deletions that were started but not finished.
-    unfinished: BTreeMap<LogId, Record>,
-    /// The logs whose deletion was finished.
-    done: BTreeSet<LogId>,
+    /// The logs that an earlier run is done with.
+    cleaned: BTreeSet<LogId>,
+    /// The logs that an old version has worked on. That one deleted commits as well.
+    old: BTreeSet<LogId>,
 }
 
 pub struct Cleaner {
@@ -198,8 +177,10 @@ struct Run<'a> {
     cleaner: &'a Cleaner,
     on_log: &'a mut dyn FnMut(LogReport),
     summary: Summary,
-    /// The logs this run deleted or, if it is a dry run, would delete.
-    gone: BTreeSet<LogId>,
+    records: Records,
+    /// The logs that have not to be waited for: those that this run has cleaned or,
+    /// if it is a dry run, would clean, and those that never can be.
+    settled: BTreeSet<LogId>,
     /// Made when it is first needed.
     shared: Option<SharedIndex>,
 }
@@ -231,21 +212,18 @@ impl Cleaner {
     /// if the configuration says so. Calls `on_log` for each log as soon as its
     /// outcome is known.
     ///
-    /// An error means that the run stopped there. That is so when a record of an
-    /// earlier run cannot be used, before anything is deleted, and when writing
-    /// or deleting an object fails. The next run finishes a deletion that was
-    /// cut off.
+    /// An error means that the run stopped there. That is so when listing, writing
+    /// or deleting an object fails. The next run goes on with a log that was cut off.
     pub fn run(&self, on_log: &mut dyn FnMut(LogReport)) -> Result<Summary, CleanErr> {
-        // All of them, before the first deletion.
-        let records = self.read_records()?;
         let mut run = Run {
             cleaner: self,
             on_log,
             summary: Summary::default(),
-            gone: BTreeSet::new(),
+            records: Records::default(),
+            settled: BTreeSet::new(),
             shared: None,
         };
-        run.finish_deletions(&records)?;
+        run.read_records()?;
         // Ids begin with the time, so this is from old to new, and the log that
         // another one continues normally comes before it.
         let names = self.wait(self.store.list_names(LOGS))?;
@@ -260,10 +238,11 @@ impl Cleaner {
             run.report(name, Outcome::Kept(Kept::NotALog));
         }
         for log in &logs {
-            if records.unfinished.contains_key(log) {
-                continue;
+            if run.records.cleaned.contains(log) {
+                run.summary.cleaned += 1;
+            } else if !run.records.old.contains(log) {
+                run.clean(log, &logs)?;
             }
-            run.clean(log, records.done.contains(log), &logs)?;
         }
         Ok(run.summary)
     }
@@ -272,72 +251,21 @@ impl Cleaner {
         self.tokio.block_on(future)
     }
 
-    /// Reads the records of earlier runs. Fails if there is anything that the
-    /// cleaner cannot have written.
-    fn read_records(&self) -> Result<Records, CleanErr> {
-        let mut records = Records::default();
-        let mut started = BTreeSet::new();
-        for key in self.wait(self.store.list_keys(RECORDS))? {
-            // Some tools create an object to show an empty directory.
-            if key == RECORDS {
-                continue;
-            }
-            let (log, kind) = key
-                .strip_prefix(RECORDS)
-                .and_then(|rest| rest.split_once('/'))
-                .and_then(|(name, kind)| Some((parse_log(name)?, kind)))
-                .unzip();
-            match (log, kind) {
-                (Some(log), Some("record")) => started.insert(log),
-                (Some(log), Some("done")) => records.done.insert(log),
-                _ => return Err(CleanErr::UnexpectedRecord { key }),
-            };
+    /// Deletes the segments, one after the other, and notes that this was done. It
+    /// makes no difference if some are gone already.
+    fn carry_out(&self, log: &LogId, deletion: &Deletion, segments: &[SegmentId]) -> CleanResult {
+        for segment in segments {
+            self.wait(self.store.delete(&segment_key(segment)))?;
         }
-        for log in started {
-            if !records.done.contains(&log) {
-                let record = self.read_record(&log)?;
-                records.unfinished.insert(log, record);
-            }
+        let note = format!(
+            "{} segments were deleted and {} commits kept.\nretired with key {}\ncontinued in {}\n",
+            deletion.segments, deletion.commits, deletion.signer, deletion.successor,
+        );
+        match self.wait(self.store.create(&marker_key(log), note.into())) {
+            // Another run did the same.
+            Err(err) if err.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(()),
+            result => Ok(result?),
         }
-        Ok(records)
-    }
-
-    fn read_record(&self, log: &LogId) -> Result<Record, CleanErr> {
-        let invalid = |source| CleanErr::Record { log: log.clone(), source };
-        self.wait(self.store.read(&record_key(log), MAX_RECORD_BYTES))?
-            .ok_or(RecordErr::Malformed("it is too large"))
-            .and_then(|content| Record::decode(&content, log, &self.config.trusted))
-            .map_err(invalid)
-    }
-
-    /// Writes the record of a deletion and makes sure that it can be read.
-    fn write_record(&self, log: &LogId, content: &Bytes) -> Result<(), CleanErr> {
-        let key = record_key(log);
-        self.wait(self.store.create(&key, content.clone()))?;
-        let stored = self.wait(self.store.read(&key, MAX_RECORD_BYTES))?;
-        if stored.as_ref() != Some(content) {
-            return Err(CleanErr::RecordChanged { log: log.clone() });
-        }
-        Ok(())
-    }
-
-    /// Deletes what the record says, one object after the other, and nothing
-    /// else. Does not look at what is there before. Returns how many objects of the
-    /// log there are afterwards.
-    fn carry_out(&self, record: &Record) -> Result<usize, CleanErr> {
-        for key in record.keys() {
-            self.wait(self.store.delete(&key))?;
-        }
-        let appeared = self
-            .wait(self.store.list_keys(&log_dir(&record.log)))?
-            .len();
-        let done = Bytes::from_static(b"every object that the record names was deleted\n");
-        match self.wait(self.store.create(&done_key(&record.log), done)) {
-            // Another run finished the same deletion.
-            Err(err) if err.kind() == opendal::ErrorKind::ConditionNotMatch => {}
-            result => result?,
-        }
-        Ok(appeared)
     }
 
     /// Whether the remote has any object of the log, except segments.
@@ -360,38 +288,50 @@ impl Run<'_> {
         self.summary.deleted >= self.cleaner.config.max_logs
     }
 
-    /// Finishes what earlier runs began.
-    fn finish_deletions(&mut self, records: &Records) -> Result<(), CleanErr> {
-        for (log, record) in &records.unfinished {
-            let outcome = if self.limit_reached() {
-                Outcome::Kept(Kept::Limit)
-            } else {
-                let mut deletion = Deletion::new(record, true);
-                if self.cleaner.config.delete {
-                    deletion.appeared = self.cleaner.carry_out(record)?;
-                }
-                self.gone.insert(log.clone());
-                Outcome::Deleted(deletion)
-            };
-            self.report(log.serialize(), outcome);
+    /// Reads what earlier runs have left. What is not from any of them is reported and
+    /// makes no difference: nothing is deleted because of anything that is there.
+    fn read_records(&mut self) -> Result<(), CleanErr> {
+        let cleaner = self.cleaner;
+        for key in cleaner.wait(cleaner.store.list_keys(RECORDS))? {
+            // Some tools create an object to show an empty directory.
+            if key == RECORDS {
+                continue;
+            }
+            let (log, kind) = key
+                .strip_prefix(RECORDS)
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(name, kind)| Some((parse_log(name)?, kind)))
+                .unzip();
+            match (log, kind) {
+                (Some(log), Some("cleaned")) => _ = self.records.cleaned.insert(log),
+                (Some(log), Some("record" | "done")) => _ = self.records.old.insert(log),
+                _ => self.report(key.clone(), Outcome::Kept(Kept::UnexpectedObject { key })),
+            }
+        }
+        for log in self.records.old.clone() {
+            self.report(log.serialize(), Outcome::Kept(Kept::OldVersion));
         }
         Ok(())
     }
 
-    /// Deletes `log` if that is allowed. Fails only if a deletion does.
-    fn clean(&mut self, log: &LogId, is_done: bool, logs: &[LogId]) -> Result<(), CleanErr> {
-        let outcome = match self.examine(log, is_done, logs) {
+    /// Deletes the segments of `log` if that is allowed. Fails only if a deletion
+    /// does.
+    fn clean(&mut self, log: &LogId, logs: &[LogId]) -> CleanResult {
+        let outcome = match self.examine(log, logs) {
             Err(err) => Outcome::Failed(err),
             // There is only an empty directory.
             Ok(None) => return Ok(()),
-            Ok(Some(Err(kept))) => Outcome::Kept(kept),
-            Ok(Some(Ok((record, content)))) => {
-                let mut deletion = Deletion::new(&record, false);
-                if self.cleaner.config.delete {
-                    self.cleaner.write_record(log, &content)?;
-                    deletion.appeared = self.cleaner.carry_out(&record)?;
+            Ok(Some(Err(kept))) => {
+                if matches!(kept, Kept::NoPageHashes { .. }) {
+                    self.settled.insert(log.clone());
                 }
-                self.gone.insert(log.clone());
+                Outcome::Kept(kept)
+            }
+            Ok(Some(Ok((deletion, segments)))) => {
+                if self.cleaner.config.delete {
+                    self.cleaner.carry_out(log, &deletion, &segments)?;
+                }
+                self.settled.insert(log.clone());
                 Outcome::Deleted(deletion)
             }
         };

@@ -1,4 +1,4 @@
-//! `graft-tool clean`: deletes logs from a remote that were retired.
+//! `graft-tool clean`: deletes the pages of logs that were retired from a remote.
 
 use std::{
     fs::File,
@@ -35,15 +35,15 @@ pub struct CleanArgs {
     fs_root: Option<String>,
 
     /// A file with the public keys (gk1:...), one per line, that a log must
-    /// have been retired with to be deleted
+    /// have been retired with to be cleaned
     #[arg(long)]
     trusted_keys: PathBuf,
 
-    /// How many days a log stays after it was retired
+    /// How many days a log stays as it is after it was retired
     #[arg(long, default_value_t = 7)]
     grace_days: u32,
 
-    /// How many logs to delete at most
+    /// How many logs to clean at most
     #[arg(long, default_value_t = DEFAULT_MAX_LOGS)]
     limit: usize,
 
@@ -100,14 +100,14 @@ pub fn run(args: CleanArgs) -> Result<ExitCode, String> {
         .run(&mut |report| print(&report, args.delete))
         .map_err(|err| format!("the run was stopped: {err}"))?;
 
-    let deleted = if args.delete {
-        "deleted"
+    let cleaned = if args.delete {
+        "cleaned"
     } else {
-        "to be deleted"
+        "to be cleaned"
     };
     println!(
-        "{} {deleted}, {} left alone, {} failed",
-        summary.deleted, summary.kept, summary.failed
+        "{} {cleaned}, {} left alone, {} failed, {} cleaned before",
+        summary.deleted, summary.kept, summary.failed, summary.cleaned
     );
     Ok(if summary.failed == 0 {
         ExitCode::SUCCESS
@@ -134,27 +134,19 @@ fn print(report: &LogReport, delete: bool) {
         Outcome::Kept(reason) => println!("{name}: left alone: {}", printable(reason)),
         Outcome::Failed(err) => eprintln!("{name}: ERROR, left alone: {}", printable(err)),
         Outcome::Deleted(deletion) => {
-            let what = match (delete, deletion.resumed) {
-                (true, false) => "deleted",
-                (true, true) => "deleted, which an earlier run began",
-                (false, false) => "would be deleted",
-                (false, true) => "would be deleted, which an earlier run began",
+            let (what, segments) = if delete {
+                ("cleaned", "deleted")
+            } else {
+                ("would be cleaned", "to be deleted")
             };
             println!(
-                "{name}: {what}: {} commits and {} segments; it was retired with key {} and \
-                 continues in {}",
-                deletion.commits,
+                "{name}: {what}: {} segments {segments}, {} commits stay; it was retired with key {} \
+                 and continues in {}",
                 deletion.segments,
+                deletion.commits,
                 deletion.signer.fingerprint(),
                 deletion.successor
             );
-            if deletion.appeared > 0 {
-                println!(
-                    "{name}: WARNING: {} objects were written to it meanwhile, and are still there. \
-                     Find out who wrote them: a client may have changes that are not in {}",
-                    deletion.appeared, deletion.successor
-                );
-            }
         }
     }
 }

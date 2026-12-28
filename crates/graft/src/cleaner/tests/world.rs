@@ -56,13 +56,9 @@ pub enum Dates {
 pub struct Object {
     pub content: Bytes,
     pub modified: SystemTime,
-    /// If it is not that of an object that was uploaded at once.
-    pub etag: Option<String>,
 }
 
-/// Changes the objects behind the back of whoever sent a request.
-pub type Interference = Box<dyn FnMut(&mut BTreeMap<String, Object>) + Send>;
-
+#[derive(Debug)]
 pub struct BucketState {
     pub objects: BTreeMap<String, Object>,
     pub now: SystemTime,
@@ -74,26 +70,21 @@ pub struct BucketState {
     /// After this many more changes nothing is answered any more.
     pub changes_left: Option<usize>,
     pub refuses: Option<&'static str>,
-    /// Whatever has this in its key may not be read.
-    pub unreadable: Option<&'static str>,
-    /// Runs once, before the first write to a key that has this in it.
-    pub before_put: Option<(&'static str, Interference)>,
-    /// The same before the first read of this key.
-    pub before_get: Option<(String, Interference)>,
+    /// Reads of a key that has this in it are answered with this status and code.
+    pub broken: Option<(&'static str, u16, &'static str)>,
     /// The keys that were asked for, in order.
     pub reads: Vec<String>,
-    /// The keys of those that were asked for with GET.
-    pub downloaded: Vec<String>,
-}
-
-impl std::fmt::Debug for BucketState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("BucketState")
-    }
 }
 
 #[derive(Debug, Clone)]
-pub struct Bucket(pub Arc<Mutex<BucketState>>);
+pub struct Bucket(pub Arc<Mutex<BucketState>>, User);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum User {
+    /// Needs no right to delete, and does not look below `cleaner/`.
+    Client,
+    Cleaner,
+}
 
 fn error(status: u16, code: &str) -> (u16, Bytes) {
     let body = format!("<Error><Code>{code}</Code><Message>no</Message></Error>");
@@ -194,10 +185,8 @@ impl BucketState {
             return (204, Bytes::new());
         }
         let modified = self.now;
-        self.objects.insert(
-            key.to_owned(),
-            Object { content: body, modified, etag: None },
-        );
+        self.objects
+            .insert(key.to_owned(), Object { content: body, modified });
         (200, Bytes::new())
     }
 
@@ -206,22 +195,9 @@ impl BucketState {
         let path = percent_decode(parts.uri.path());
         let path = path.strip_prefix(&format!("/{BUCKET}")).unwrap();
         let key = path.strip_prefix('/').unwrap_or_default();
-        if parts.method == Method::PUT
-            && let Some((_, mut change)) = self.before_put.take_if(|(part, _)| key.contains(*part))
-        {
-            change(&mut self.objects);
-        }
-        if parts.method == Method::GET
-            && let Some((_, mut change)) = self.before_get.take_if(|(wanted, _)| wanted == key)
-        {
-            change(&mut self.objects);
-        }
         let object = self.objects.get(key).cloned();
         if parts.method == Method::GET || parts.method == Method::HEAD {
             self.reads.push(key.to_owned());
-        }
-        if parts.method == Method::GET {
-            self.downloaded.push(key.to_owned());
         }
         let mut response = http::Response::builder();
         let method = &parts.method;
@@ -235,15 +211,13 @@ impl BucketState {
         } else if method == Method::PUT || method == Method::DELETE {
             let create = parts.headers.contains_key(http::header::IF_NONE_MATCH);
             self.change(method, key, body.to_bytes(), create)
-        } else if self.unreadable.is_some_and(|part| key.contains(part)) {
-            error(403, "AccessDenied")
+        } else if let Some((_, status, code)) = self.broken.filter(|(part, ..)| key.contains(part))
+        {
+            error(status, code)
         } else if let Some(object) = object {
             if self.dates != Dates::NoLastModified {
                 response = response.header("last-modified", http_date(object.modified));
             }
-            let hash = blake3::hash(&object.content).to_hex();
-            let etag = object.etag.unwrap_or_else(|| format!("\"{hash}\""));
-            response = response.header("etag", etag);
             length = Some(object.content.len() as u64);
             if method == Method::HEAD {
                 (200, Bytes::new())
@@ -293,6 +267,11 @@ impl HttpTransport for Bucket {
         &self,
         request: http::Request<Buffer>,
     ) -> opendal::Result<http::Response<HttpBody>> {
+        if self.1 == User::Client {
+            let path = request.uri().path();
+            assert_ne!(request.method(), Method::DELETE, "a client deletes {path}");
+            assert!(!path.contains("cleaner"), "a client looks at {path}");
+        }
         Ok(self.0.lock().answer(request))
     }
 }
@@ -377,22 +356,22 @@ pub fn public(key: &SoftwareKey) -> PublicKeyRecord {
 
 impl World {
     pub fn new() -> Self {
-        let bucket = Bucket(Arc::new(Mutex::new(BucketState {
-            objects: BTreeMap::new(),
-            // Far from the local clock, which must not matter.
-            now: UNIX_EPOCH + 12_000 * DAY,
-            page_size: 3,
-            listing: Listing::default(),
-            dates: Dates::default(),
-            changes: Vec::new(),
-            changes_left: None,
-            refuses: None,
-            unreadable: None,
-            before_put: None,
-            before_get: None,
-            reads: Vec::new(),
-            downloaded: Vec::new(),
-        })));
+        let bucket = Bucket(
+            Arc::new(Mutex::new(BucketState {
+                objects: BTreeMap::new(),
+                // Far from the local clock, which must not matter.
+                now: UNIX_EPOCH + 12_000 * DAY,
+                page_size: 3,
+                listing: Listing::default(),
+                dates: Dates::default(),
+                changes: Vec::new(),
+                changes_left: None,
+                refuses: None,
+                broken: None,
+                reads: Vec::new(),
+            })),
+            User::Client,
+        );
         let trusted = TrustedKeys::new([public(&key(1))]).unwrap();
         Self {
             remote: Arc::new(s3_with_transport(bucket.clone())),
@@ -406,7 +385,7 @@ impl World {
     }
 
     pub fn cleaner(&self, config: CleanerConfig) -> Cleaner {
-        let store = CleanerStore::for_test(self.bucket.clone(), BUCKET);
+        let store = CleanerStore::for_test(Bucket(self.bucket.0.clone(), User::Cleaner), BUCKET);
         Cleaner::with_store(store, self.remote.clone(), config).unwrap()
     }
 
@@ -443,7 +422,6 @@ impl World {
         let object = Object {
             content: content.into(),
             modified: state.now,
-            etag: None,
         };
         state.objects.insert(key.to_owned(), object);
     }

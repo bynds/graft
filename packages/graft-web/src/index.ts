@@ -182,8 +182,8 @@ export class Graft {
    * that another client pushed, that one is pulled.
    *
    * A database that is in the store already is opened also when the pull
-   * fails with `network`, `denied`, `diverged`, `retired` or `gone`, with a
-   * line for `log`: it works without the remote, and what is in it can only be
+   * fails with `network`, `denied`, `diverged` or `retired`, with a line for
+   * `log`: it works without the remote, and what is in it can only be
    * looked at when it is open. `pull()` of the database reports the failure.
    */
   async openDatabase(name: string, options: { log?: string } = {}): Promise<Database> {
@@ -194,7 +194,7 @@ export class Graft {
       } catch (error) {
         const later =
           error instanceof GraftError &&
-          ["network", "denied", "diverged", "retired", "gone"].includes(error.code);
+          ["network", "denied", "diverged", "retired"].includes(error.code);
         if (!later || (await this.status(volume.vid)).pageCount === 0) throw error;
         this.#options.log?.(`"${name}" was opened without a pull: ${error.message}`);
       }

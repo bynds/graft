@@ -6,7 +6,6 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
 };
 
 use crate::{
@@ -87,67 +86,12 @@ pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
 pub(crate) const MAX_COMMIT_FRAMES: usize =
     MAX_COMMIT_PAGES.div_ceil(segment::FRAME_MAX_PAGES.to_u32() as usize);
 
-/// The directory that has a directory for each log whose deletion was started.
-pub(crate) const DELETION_RECORDS: &str = "cleaner/";
-
-/// The largest record of a deletion that a client reads. It has about 350 bytes for
-/// each commit of the log, so this is enough for some 190000 of them.
-#[cfg(feature = "follow-successors")]
-const MAX_DELETION_RECORD_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Where the cleaner leaves the record of the deletion of `log`.
-pub(crate) fn deletion_record_key(log: &LogId) -> String {
-    format!("{DELETION_RECORDS}{}/record", log.serialize())
-}
-
-/// What the store says of an object.
-#[derive(Debug, Default)]
-pub(crate) struct ObjectMark {
-    /// When the store got it.
-    modified: Option<SystemTime>,
-    /// Whether it was uploaded in parts.
-    in_parts: bool,
-    /// Differs if the object was written again.
-    #[cfg(feature = "follow-successors")]
-    pub id: [u8; 32],
-}
-
-impl ObjectMark {
-    /// S3 shows in the `ETag` whether an object was uploaded in parts.
-    fn new(modified: Option<SystemTime>, etag: Option<&str>) -> Self {
-        Self {
-            modified,
-            in_parts: etag.is_some_and(|etag| etag.contains('-')),
-            #[cfg(feature = "follow-successors")]
-            id: blake3::hash(format!("{modified:?} {etag:?}").as_bytes()).into(),
-        }
-    }
-
-    /// Whether the store has had this object since before it had `other`. So it was
-    /// not put in the place of one that was deleted after `other` was written.
-    ///
-    /// The time of an object that was uploaded in parts is when that began, which
-    /// may be long before it was there. Graft never does that with a commit.
-    ///
-    /// Also true if the store does not tell the times. The cleaner deletes nothing
-    /// from such a store.
-    pub(crate) fn is_older_than(&self, other: &Self) -> bool {
-        match (self.modified, other.modified) {
-            (Some(this), Some(other)) => this < other && !self.in_parts,
-            _ => true,
-        }
-    }
-}
-
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
     Commit(&'a LogId, LSN),
 
     /// Segments are stored at `/segments/{sid}`
     Segment(&'a SegmentId),
-
-    /// What the cleaner leaves of a log is at `/cleaner/{logid}/record`
-    DeletionRecord(&'a LogId),
 }
 
 impl RemotePath<'_> {
@@ -159,7 +103,6 @@ impl RemotePath<'_> {
                 &CBE64::from(lsn).to_string(),
             ),
             Self::Segment(sid) => format!("segments/{}", &sid.serialize()),
-            Self::DeletionRecord(log) => deletion_record_key(log),
         }
     }
 }
@@ -688,8 +631,6 @@ pub struct Remote {
     store: Operator,
     /// Set for a filesystem remote, whose commits Graft publishes itself.
     fs_root: Option<Arc<FsRemote>>,
-    /// Set for a remote that uses Graft's own S3 client.
-    s3: Option<s3::S3Service>,
     /// Set once the store was seen to refuse a create-only write of an object
     /// that exists. Clones share it.
     creates_checked: Arc<OnceCell<()>>,
@@ -751,7 +692,6 @@ impl Remote {
         Ok(Self {
             store,
             fs_root,
-            s3: None,
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
@@ -767,11 +707,9 @@ impl Remote {
         host: Arc<dyn s3::S3Host>,
         credentials: Arc<dyn s3::credentials::CredentialProvider>,
     ) -> Result<Self> {
-        let s3 = s3::S3Service::new(config, host, credentials)?;
         Ok(Self {
-            store: s3.clone().operator(),
+            store: s3::S3Service::new(config, host, credentials)?.operator(),
             fs_root: None,
-            s3: Some(s3),
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
@@ -850,59 +788,6 @@ impl Remote {
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err.into()),
         }
-    }
-
-    /// What the store says of the first commit of a log, or of whatever has its
-    /// name. `None` if there is nothing.
-    pub(crate) async fn first_commit_mark(&self, log: &LogId) -> Result<Option<ObjectMark>> {
-        self.mark(RemotePath::Commit(log, LSN::FIRST)).await
-    }
-
-    /// The same for what the cleaner leaves of a log.
-    pub(crate) async fn deletion_record_mark(&self, log: &LogId) -> Result<Option<ObjectMark>> {
-        self.mark(RemotePath::DeletionRecord(log)).await
-    }
-
-    async fn mark(&self, path: RemotePath<'_>) -> Result<Option<ObjectMark>> {
-        let path = path.build();
-        // This tells a missing object from other reasons for a 404, which the
-        // answer to a request without a body cannot.
-        if !self.has_object(&path).await? {
-            return Ok(None);
-        }
-        // Not through the operator, which adds much to the size of a module.
-        if let Some(fs) = &self.fs_root {
-            let modified = std::fs::metadata(fs.root.join(&path)).and_then(|file| file.modified());
-            return Ok(Some(ObjectMark::new(modified.ok(), None)));
-        }
-        if let Some(s3) = &self.s3 {
-            return Ok(Some(ObjectMark::new(s3.modified(&path)?, None)));
-        }
-        #[cfg(target_family = "wasm")]
-        return Ok(Some(ObjectMark::default()));
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let metadata = self.store.stat(&path).await?;
-            let modified = metadata.last_modified().map(SystemTime::from);
-            Ok(Some(ObjectMark::new(modified, metadata.etag())))
-        }
-    }
-
-    /// Reads the start of an object. Clients need no right to do anything else.
-    async fn has_object(&self, path: &str) -> Result<bool> {
-        match read_at_most(&self.store, path, 0).await {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Reads the record of the deletion of a log, which must be there. Returns
-    /// `None` if it is too large.
-    #[cfg(feature = "follow-successors")]
-    pub(crate) async fn get_deletion_record(&self, log: &LogId) -> Result<Option<Bytes>> {
-        let path = RemotePath::DeletionRecord(log).build();
-        Ok(read_at_most(&self.store, &path, MAX_DELETION_RECORD_BYTES).await?)
     }
 
     /// Makes sure that the store refuses to create an object that exists.
@@ -1360,22 +1245,11 @@ pub(crate) mod tests {
         Remote {
             store,
             fs_root: None,
-            s3: None,
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
             commit_check: None,
         }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn no_such_key() -> http::Response<HttpBody> {
-        let body = Buffer::from("<Error><Code>NoSuchKey</Code></Error>");
-        let size = body.len() as u64;
-        http::Response::builder()
-            .status(404)
-            .body(HttpBody::new(stream::iter([Ok(body)]), Some(size)))
-            .unwrap()
     }
 
     #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
@@ -1394,10 +1268,6 @@ pub(crate) mod tests {
                 &self,
                 req: http::Request<Buffer>,
             ) -> opendal::Result<http::Response<HttpBody>> {
-                if req.method() == http::Method::GET {
-                    // The push looks for the end of the log.
-                    return Ok(no_such_key());
-                }
                 assert_eq!(req.method(), http::Method::PUT);
                 if !req.uri().path().contains("/segments/") {
                     assert!(req.uri().path().contains("/commits/"));
@@ -1459,10 +1329,6 @@ pub(crate) mod tests {
                 &self,
                 req: http::Request<Buffer>,
             ) -> opendal::Result<http::Response<HttpBody>> {
-                if req.method() == http::Method::GET {
-                    // The push looks for the end of the log.
-                    return Ok(no_such_key());
-                }
                 assert_eq!(req.method(), http::Method::PUT);
                 if req.uri().path().contains("/commits/") {
                     let result = self.storage.volume_delete(&self.vid);
@@ -2825,7 +2691,6 @@ pub(crate) mod tests {
         let remote = Remote {
             store: Operator::new(service).unwrap().with_context(context),
             fs_root: None,
-            s3: None,
             creates_checked: Arc::new(OnceCell::new_with(Some(()))),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]

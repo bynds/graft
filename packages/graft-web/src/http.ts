@@ -29,8 +29,6 @@ export interface HttpResponse {
   status: number;
   /** The `content-length` header, if there is a valid one. */
   contentLength: number | null;
-  /** The `last-modified` header in milliseconds since 1970, if there is a valid one. */
-  lastModified?: number | null;
   body: Uint8Array;
 }
 
@@ -65,7 +63,6 @@ export function xhr(timeout: number): Http {
     return {
       status: request.status,
       contentLength: length !== null && /^\d{1,15}$/.test(length) ? Number(length) : null,
-      lastModified: Date.parse(request.getResponseHeader("last-modified") ?? "") || null,
       body: new Uint8Array((request.response as ArrayBuffer | null) ?? new ArrayBuffer(0)),
     };
   };

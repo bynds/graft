@@ -370,10 +370,7 @@ impl Commit {
 }
 
 /// Hashes which segment a commit has, and its frames.
-pub(crate) fn digest_segment(
-    sid: &crate::core::SegmentId,
-    frames: &[super::SegmentFrameIdx],
-) -> [u8; 32] {
+fn digest_segment(sid: &crate::core::SegmentId, frames: &[super::SegmentFrameIdx]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key(CTX_SEGIDX);
     hasher.update(sid.as_bytes());
     hasher.update(&count(frames.len()));
@@ -382,50 +379,6 @@ pub(crate) fn digest_segment(
         hasher.update(&frame.last_pageidx.to_u32().to_be_bytes());
     }
     hasher.finalize().into()
-}
-
-#[cfg(any(
-    feature = "follow-successors",
-    all(feature = "cleaner", not(target_family = "wasm"))
-))]
-/// Some of what the preimage of a commit hash says about the commit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreimageFacts {
-    /// The 16 bytes of the log's id.
-    pub log: [u8; 16],
-    /// Zero for no valid LSN.
-    pub lsn: u64,
-    pub page_count: PageCount,
-    /// The hash of the commit before it, or zeros.
-    pub parent: [u8; 32],
-    /// See [`digest_segment`]. Zeros if the commit has no segment.
-    #[cfg_attr(not(feature = "cleaner"), allow(dead_code))]
-    pub segment: [u8; 32],
-    /// Whether it is a trust commit, which changes no pages.
-    pub is_trust: bool,
-}
-
-/// Reads back what [`Commit::v2_preimage`] has written.
-#[cfg(any(
-    feature = "follow-successors",
-    all(feature = "cleaner", not(target_family = "wasm"))
-))]
-pub(crate) fn read_v2_preimage(preimage: &[u8; V2_PREIMAGE_LEN]) -> PreimageFacts {
-    fn field<const N: usize>(preimage: &[u8; V2_PREIMAGE_LEN], at: usize) -> [u8; N] {
-        std::array::from_fn(|index| preimage[at + index])
-    }
-    // log, LSN, two page counts, leaf root, page map
-    const PARENT: usize = 16 + 8 + 4 + 4 + 32 + 32;
-    PreimageFacts {
-        log: field(preimage, 0),
-        // stored as its complement, like in the path of a commit
-        lsn: !u64::from_be_bytes(field(preimage, 16)),
-        page_count: PageCount::new(u32::from_be_bytes(field(preimage, 24))),
-        parent: field(preimage, PARENT),
-        segment: field(preimage, PARENT + 32),
-        // after the digests of the segment and the checkpoints, and the flags
-        is_trust: field(preimage, PARENT + 32 + 32 + 32 + 1) != [0; 32],
-    }
 }
 
 /// An entry count as it is hashed. Every list in a commit is far shorter than

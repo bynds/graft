@@ -54,7 +54,7 @@ export const sidebar = [
     collapsed: true,
     items: [
       { label: "Following a retired Log", slug: "docs/operations/retired-logs" },
-      { label: "Deleting old Logs", slug: "docs/operations/cleaner" },
+      { label: "Cleaning up old Logs", slug: "docs/operations/cleaner" },
     ],
   },
   {

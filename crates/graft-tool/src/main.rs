@@ -20,8 +20,8 @@ enum Tool {
     #[cfg(feature = "signer-software")]
     #[command(subcommand)]
     Key(key::KeyCommand),
-    /// Delete logs from a remote that were retired, and whose content has moved
-    /// to another log
+    /// Delete the pages of logs that were retired, and whose content has moved
+    /// to another log. Their commits stay
     #[cfg(feature = "cleaner")]
     Clean(clean::CleanArgs),
 }

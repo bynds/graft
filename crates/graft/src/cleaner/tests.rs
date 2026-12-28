@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use bytes::Bytes;
+use bilrost::Message;
 use http::Method;
 use test_log::test;
 
 use super::{
     CleanErr, CleanerConfig, Deletion, Kept, Outcome, Summary,
     keys::{TrustedKeys, TrustedKeysErr},
-    record::{Record, RecordErr, done_key, record_key},
+    marker_key,
 };
 use crate::{
     core::{LogId, commit::Commit, lsn::LSN},
@@ -56,24 +56,26 @@ fn cleaner_changes(world: &World) -> Vec<String> {
         .collect()
 }
 
-/// All that the cleaner does to delete a log, in order.
+/// All that the cleaner does to clean a log, in order.
 fn expected_changes(db: &Db) -> Vec<String> {
-    let deleted = db.segment_keys().into_iter().chain(db.commit_keys());
-    std::iter::once(format!("PUT {}", record_key(db.id())))
-        .chain(deleted.map(|key| format!("DELETE {key}")))
-        .chain([format!("PUT {}", done_key(db.id()))])
+    let segments = db.segment_keys().into_iter();
+    segments
+        .map(|key| format!("DELETE {key}"))
+        .chain([format!("PUT {}", marker_key(db.id()))])
         .collect()
 }
 
-/// Nothing of the log is left, and the records are there.
+/// The segments of the log are gone, all its commits are there, and it is marked.
 #[track_caller]
-fn assert_gone(world: &World, db: &Db) {
+fn assert_cleaned(world: &World, db: &Db) {
     let objects = world.objects();
-    for key in db.segment_keys().into_iter().chain(db.commit_keys()) {
+    for key in db.segment_keys() {
         assert!(!objects.contains_key(&key), "{key} is still there");
     }
-    assert!(objects.contains_key(&record_key(db.id())));
-    assert!(objects.contains_key(&done_key(db.id())));
+    for (key, commit) in db.commit_keys().iter().zip(&db.log.content.commits) {
+        assert!(objects.get(key) == Some(&commit.encode_to_bytes()), "{key}");
+    }
+    assert!(objects.contains_key(&marker_key(db.id())));
 }
 
 #[test]
@@ -86,10 +88,8 @@ fn cleaner_deletes_in_order() {
         assert_eq!(*deletion, Deletion {
             successor: new.id().clone(),
             signer: public(&key(1)).key_id().unwrap(),
-            commits: 4,
             segments: 2,
-            resumed: false,
-            appeared: 0,
+            commits: 4,
         });
     });
     assert_matches!(
@@ -101,15 +101,21 @@ fn cleaner_deletes_in_order() {
         Outcome::Kept(Kept::NotRetired)
     );
     assert_eq!(cleaner_changes(&world), expected_changes(&old));
-    assert!(cleaner_changes(&world)[6].ends_with(&old.key_at(4)));
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
     world.assert_intact(&live);
 
     // There is nothing left to say about it, or to do.
-    let outcomes = world.run();
+    let (outcomes, summary) = world.run_with(world.config.clone());
     assert_eq!(outcomes.len(), 2);
-    assert_eq!(cleaner_changes(&world).len(), expected_changes(&old).len());
+    let expected = Summary {
+        deleted: 0,
+        kept: 2,
+        failed: 0,
+        cleaned: 1,
+    };
+    assert_eq!(summary.unwrap(), expected);
+    assert_eq!(cleaner_changes(&world), expected_changes(&old));
 }
 
 #[test]
@@ -133,43 +139,83 @@ fn cleaner_deletes_and_resumes() {
             assert!(world.objects() == before);
         }
 
-        // The successor was not touched. If it goes missing now, that does not
-        // stop the deletion, which can only be finished.
+        // The log can still be checked to its end, and the next run does all of it
+        // again.
         world.assert_intact(&new);
         let dry = CleanerConfig { delete: false, ..world.config.clone() };
         let halfway = world.objects();
         let (outcomes, _) = world.run_with(dry);
         assert!(world.objects() == halfway);
-        let resumed = step > 0;
         for outcomes in [outcomes, world.run()] {
             assert_matches!(&outcomes[&old.id().serialize()], Outcome::Deleted(deletion) => {
-                assert_eq!(deletion.resumed, resumed, "step {step}");
                 assert_eq!((deletion.commits, deletion.segments), (4, 2));
             });
         }
-        assert_gone(&world, &old);
+        assert_cleaned(&world, &old);
         world.assert_intact(&new);
         // The same end as without the crash.
-        assert_eq!(world.objects().len(), before.len() - 6 + 2);
+        assert_eq!(world.objects().len(), before.len() - 2 + 1);
     }
 }
 
-/// Crashes over and over. Each run starts at the top of the record, so it has to
-/// get a little further than the one before.
+/// The successor of a log that an earlier run has cleaned can go as well, later.
+#[test]
+fn chains_are_cleaned_over_several_runs() {
+    let world = World::new();
+    let mut logs = vec![world.db(1)];
+    for _ in 0..3 {
+        let next = world.rotate(logs.last_mut().unwrap());
+        logs.push(next);
+        world.wait(8 * DAY);
+        let (_, summary) = world.run_with(world.config.clone());
+        let expected = Summary {
+            deleted: 1,
+            kept: 1,
+            failed: 0,
+            cleaned: logs.len() - 2,
+        };
+        assert_eq!(summary.unwrap(), expected);
+        let (newest, cleaned) = logs.split_last().unwrap();
+        for old in cleaned {
+            assert_cleaned(&world, old);
+        }
+        world.assert_intact(newest);
+    }
+}
+
+/// If something goes wrong with the successor meanwhile, what is left stays.
+#[test]
+fn an_interrupted_deletion_is_checked_again() {
+    let world = World::new();
+    let (old, new) = world.removable();
+    world.bucket.0.lock().changes_left = Some(1);
+    world.run_with(world.config.clone()).1.unwrap_err();
+    world.bucket.0.lock().changes_left = None;
+    let segment = new.segment_keys()[0].clone();
+    let data = world.objects()[&segment].clone();
+    world.remove(&segment);
+    assert_matches!(kept(&world, &old), Kept::SuccessorData { .. });
+    world.put(&segment, data);
+    world.run();
+    assert_cleaned(&world, &old);
+}
+
+/// Crashes over and over. Each run starts with the first segment, so it has to get a
+/// little further than the one before.
 #[test]
 fn cleaner_resumes_many_times() {
     let world = World::new();
     let (old, new) = world.removable();
     let mut runs = 0;
-    while !world.objects().contains_key(&done_key(old.id())) {
-        world.bucket.0.lock().changes_left = Some(2 + runs);
+    while !world.objects().contains_key(&marker_key(old.id())) {
+        world.bucket.0.lock().changes_left = Some(1 + runs);
         let _ = world.run_with(world.config.clone());
         runs += 1;
         assert!(runs < 10);
     }
-    assert!(runs > 3);
+    assert!(runs > 1);
     world.bucket.0.lock().changes_left = None;
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }
 
@@ -185,16 +231,32 @@ fn cleaner_dry_run() {
     let (outcomes, summary) = world.run_with(config);
     assert!(world.objects() == before);
     assert_eq!(cleaner_changes(&world), Vec::<String>::new());
-    assert_eq!(summary.unwrap(), Summary { deleted: 2, kept: 1, failed: 0 });
+    assert_eq!(
+        summary.unwrap(),
+        Summary {
+            deleted: 2,
+            kept: 1,
+            failed: 0,
+            cleaned: 0
+        }
+    );
     assert_matches!(outcomes[&old.id().serialize()], Outcome::Deleted(_));
     assert_matches!(outcomes[&new.id().serialize()], Outcome::Deleted(_));
     world.assert_intact(&newest);
 
     let summary = world.run_with(world.config.clone()).1;
-    assert_eq!(summary.unwrap(), Summary { deleted: 2, kept: 1, failed: 0 });
+    assert_eq!(
+        summary.unwrap(),
+        Summary {
+            deleted: 2,
+            kept: 1,
+            failed: 0,
+            cleaned: 0
+        }
+    );
     old.pages.clear();
-    assert_gone(&world, &old);
-    assert_gone(&world, &new);
+    assert_cleaned(&world, &old);
+    assert_cleaned(&world, &new);
     world.assert_intact(&newest);
 }
 
@@ -215,14 +277,14 @@ fn the_limit_counts_every_deletion() {
     let world = World::new();
     let dbs: Vec<_> = (0..3).map(|_| world.removable()).collect();
     let config = CleanerConfig { max_logs: 1, ..world.config.clone() };
-    // The first run is cut off, and the second only finishes what it began.
-    world.bucket.0.lock().changes_left = Some(3);
+    // The first run is cut off, and the second does no more than finish that.
+    world.bucket.0.lock().changes_left = Some(2);
     assert!(world.run_with(config.clone()).1.is_err());
     world.bucket.0.lock().changes_left = None;
     for deleted in 1..=3 {
         let (outcomes, summary) = world.run_with(config.clone());
         assert_eq!(summary.unwrap().deleted, 1);
-        let gone = |(old, _): &&(Db, Db)| world.objects().contains_key(&done_key(old.id()));
+        let gone = |(old, _): &&(Db, Db)| world.objects().contains_key(&marker_key(old.id()));
         assert_eq!(dbs.iter().filter(gone).count(), deleted);
         let limited = outcomes
             .values()
@@ -295,7 +357,7 @@ fn cleaner_rules() {
     world.remove(&old.next_key());
 
     assert_matches!(world.run()[&old.id().serialize()], Outcome::Deleted(_));
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }
 
@@ -500,7 +562,8 @@ fn grace_period_is_measured_by_the_store() {
     world.assert_intact(&new);
 }
 
-/// The log before has to go first, or it could never be verified again.
+/// The log before has to go first: that is only allowed while the second one has its
+/// data.
 #[test]
 fn chains_are_deleted_from_the_start() {
     let world = World::new();
@@ -523,8 +586,8 @@ fn chains_are_deleted_from_the_start() {
     let (outcomes, _) = world.run_with(config);
     assert_matches!(outcomes[&first.id().serialize()], Outcome::Deleted(_));
     assert_matches!(outcomes[&second.id().serialize()], Outcome::Deleted(_));
-    assert_gone(&world, &first);
-    assert_gone(&world, &second);
+    assert_cleaned(&world, &first);
+    assert_cleaned(&world, &second);
     world.assert_intact(&third);
 }
 
@@ -542,28 +605,69 @@ fn upgraded_db(world: &World) -> Db {
     db
 }
 
-/// Its old commits are in the record as they are.
 #[test]
 fn logs_with_unsigned_commits_are_deleted() {
     let world = World::new();
     let mut old = upgraded_db(&world);
     let new = world.rotate(&mut old);
     world.wait(8 * DAY);
-    world.bucket.0.lock().changes_left = Some(4);
+    world.bucket.0.lock().changes_left = Some(2);
     assert!(world.run_with(world.config.clone()).1.is_err());
     world.bucket.0.lock().changes_left = None;
     world.run();
     assert_eq!(old.segment_keys().len(), 3);
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
+}
+
+/// Pages without a hash are pages that a client cannot check. The segments stay, and
+/// that is no reason for the logs after this one to wait.
+#[test]
+fn a_log_with_pages_without_hashes_stays() {
+    let world = World::new();
+    let mut old = legacy_db(&world);
+    let new_old = world.rotate(&mut old);
+    let mut second = new_old;
+    let third = world.rotate(&mut second);
+    world.wait(8 * DAY);
+    let outcomes = world.run();
+    assert_matches!(
+        &outcomes[&old.id().serialize()],
+        Outcome::Kept(Kept::NoPageHashes { lsn }) if *lsn == LSN::FIRST
+    );
+    let objects = world.objects();
+    assert!(
+        old.segment_keys()
+            .iter()
+            .all(|key| objects.contains_key(key))
+    );
+    assert_cleaned(&world, &second);
+    world.assert_intact(&third);
+}
+
+/// A log whose first commit is from before there were hashes. All its pages were
+/// written again since it is a signed one.
+fn legacy_db(world: &World) -> Db {
+    let mut log = crate::trust::fixtures::RemoteLog::new(world.remote.clone(), LogId::random());
+    world.tokio.block_on(log.push_pages(2, &[(1, 1), (2, 2)]));
+    let mut legacy = log.content.commits[0].clone();
+    legacy.leaf_hashes = Default::default();
+    legacy.leaf_hashes_required = false;
+    log.content = crate::trust::fixtures::TestLog::new(log.log().clone());
+    world.tokio.block_on(log.publish(&legacy));
+    log.content.append(legacy);
+    world.tokio.block_on(log.push_genesis());
+    let mut db = Db { log, pages: Default::default() };
+    world.write(&mut db, 2, &[(1, 1), (2, 3)]);
+    db
 }
 
 #[test]
 fn a_store_that_refuses_stops_the_run() {
-    // No record can be written.
+    // Nothing can be deleted, for example because of an object lock.
     let world = World::new();
     let (old, new) = world.removable();
-    world.bucket.0.lock().refuses = Some("cleaner/");
+    world.bucket.0.lock().refuses = Some("segments/");
     let before = world.objects();
     assert_matches!(
         world.run_with(world.config.clone()).1,
@@ -571,16 +675,13 @@ fn a_store_that_refuses_stops_the_run() {
     );
     assert!(world.objects() == before);
 
-    // Nothing can be deleted, for example because of an object lock.
-    world.bucket.0.lock().refuses = Some("segments/");
+    // Nothing can be written.
+    world.bucket.0.lock().refuses = Some("cleaner/");
     assert!(world.run_with(world.config.clone()).1.is_err());
-    let mut expected = before;
-    let record = world.objects()[&record_key(old.id())].clone();
-    expected.insert(record_key(old.id()), record);
-    assert!(world.objects() == expected);
+    assert_eq!(world.objects().len(), before.len() - 2);
     world.bucket.0.lock().refuses = None;
     world.run();
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }
 
@@ -599,46 +700,4 @@ fn trusted_key_files() {
     let err = TrustedKeys::parse("gs1:abc").unwrap_err();
     assert_matches!(err, TrustedKeysErr::SecretKey { line: 1 });
     assert!(!err.to_string().contains("abc"));
-}
-
-/// Someone writes to a log while it is being deleted. That is reported at once and
-/// by later runs, and not deleted. It cannot be told from the genuine commit if it
-/// has the name of one that is still to go.
-#[test]
-fn objects_that_appear_during_a_deletion_are_reported() {
-    for resumed in [false, true] {
-        let world = World::new();
-        let (old, _) = world.removable();
-        if resumed {
-            world.bucket.0.lock().changes_left = Some(4);
-            world.run_with(world.config.clone()).1.unwrap_err();
-            world.bucket.0.lock().changes_left = None;
-        }
-        let late = old.next_key();
-        let (key, now) = (late.clone(), world.bucket.0.lock().now);
-        let write = move |objects: &mut std::collections::BTreeMap<String, world::Object>| {
-            let content = Bytes::from_static(b"late");
-            objects.insert(
-                key.clone(),
-                world::Object { content, modified: now, etag: None },
-            );
-        };
-        if resumed {
-            write(&mut world.bucket.0.lock().objects);
-        } else {
-            // After the log was verified.
-            world.bucket.0.lock().before_put = Some(("/record", Box::new(write)));
-        }
-        let outcomes = world.run();
-        assert_matches!(&outcomes[&old.id().serialize()], Outcome::Deleted(deletion) => {
-            assert_eq!((deletion.resumed, deletion.appeared), (resumed, 1));
-        });
-        assert!(world.objects().contains_key(&late));
-        let outcomes = world.run();
-        assert_matches!(
-            outcomes[&old.id().serialize()],
-            Outcome::Kept(Kept::DeletedBefore { objects: 1 })
-        );
-        assert!(world.objects().contains_key(&late));
-    }
 }

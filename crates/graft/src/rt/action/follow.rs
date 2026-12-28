@@ -137,13 +137,7 @@ pub(crate) async fn follow_successor(
     vid: &VolumeId,
     guard: &SyncGuard,
 ) -> Result<Followed> {
-    match resolve_pending(ctx, vid, guard).await {
-        // Whether the push arrived cannot be found out any more.
-        Err(GraftErr::Logical(LogicalErr::LogRetired { log, .. })) => {
-            return Err(LogicalErr::CannotCarryChanges { vid: vid.clone(), log }.into());
-        }
-        result => result?,
-    }
+    resolve_pending(ctx, vid, guard).await?;
     let log = ctx.storage.read().volume(vid)?.remote;
     let link = find_successor(ctx, &log).await?;
     check_no_circle(ctx, &log)?;

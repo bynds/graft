@@ -27,8 +27,7 @@ use crate::{
     remote::Remote,
     rt::{
         action::{
-            Action, DeletionChecks, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit,
-            SyncGuard, pull_volume,
+            Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit, SyncGuard, pull_volume,
         },
         ctx::{RtCtx, RuntimeConfig},
         notify::{HINT_CAPACITY, SyncHint, SyncNotifier},
@@ -369,7 +368,6 @@ impl RuntimeBuilder {
             follow_successors: AtomicBool::new(self.follow_successors),
             #[cfg(feature = "follow-successors")]
             failed_follows: Default::default(),
-            deletion_checks: DeletionChecks::default(),
             signer: self.signer,
             notifier: self.notifier,
             head_source: self.head_source,
@@ -621,13 +619,6 @@ impl Runtime {
             .store(follow, Ordering::Relaxed);
     }
 
-    /// Test-only: makes the next fetch look whether its log was deleted, however
-    /// recently that was done.
-    #[cfg(feature = "testutil")]
-    pub fn forget_deletion_checks_for_test(&self) {
-        self.inner.ctx.deletion_checks.clear();
-    }
-
     fn require_leaf_hashes(&self) -> bool {
         self.inner.ctx.config.require_leaf_hashes
     }
@@ -688,7 +679,8 @@ impl Runtime {
         let range = idx
             .frame_for_pageidx(pageidx)
             .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
-        self.run_action(FetchSegment { range, leaf_hashes: hashes.clone() })?;
+        let log = commit.log.clone();
+        self.run_action(FetchSegment { range, leaf_hashes: hashes.clone(), log })?;
         let reader = self.storage().read();
         let page = reader
             .read_page(idx.sid.clone(), pageidx)?
@@ -817,11 +809,6 @@ impl Runtime {
     /// to the log that continues it: [`Self::log_successor`] names that one, and
     /// [`Self::log_follow`] moves the volume to it. With
     /// [`RuntimeBuilder::follow_successors`] the pull does so itself.
-    ///
-    /// That is also the error if the log was deleted since, and this client can
-    /// verify the record that is left of it. If it cannot, because the keys of the
-    /// log were changed after its last pull, the error is [`LogicalErr::LogGone`].
-    /// Whether a log was deleted is looked up at most once in a minute.
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
@@ -868,8 +855,6 @@ impl Runtime {
     ///   one,
     /// - [`LogicalErr::SuccessorOutdated`] if it lacks commits of this one,
     /// - [`LogicalErr::SuccessionCircle`] if the logs lead back to this one,
-    /// - [`LogicalErr::LogGone`] if either log was deleted and cannot be verified
-    ///   any more,
     /// - the error of a fetch if the new log cannot be fetched. That is
     ///   [`LogicalErr::GenesisNotFound`] if it does not exist.
     #[cfg(feature = "follow-successors")]

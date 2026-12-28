@@ -741,14 +741,5 @@ fn is_legacy_landing(pending: &PendingCommit, landed: &Commit) -> bool {
         && !landed.leaf_hashes_required
 }
 
-#[cfg(all(test, feature = "cleaner", feature = "follow-successors"))]
-impl super::FjallStorage {
-    /// Test-only: the commit of the volume's pending push, as it is sent.
-    pub(crate) fn recorded_push_for_test(&self, vid: &VolumeId) -> Bytes {
-        let recorded = self.read().snapshot.get(&self.ks.pending_push, vid);
-        recorded.unwrap().expect("a push is pending")
-    }
-}
-
 #[cfg(test)]
 mod tests;

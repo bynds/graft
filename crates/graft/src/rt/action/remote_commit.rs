@@ -27,13 +27,12 @@ use crate::{
     },
     remote::{RemoteErr, S3_SINGLE_PUT_LIMIT, segment::SegmentBuilder},
     rt::{
-        action::{Action, FetchLog, check_created, check_writable},
+        action::{Action, FetchLog},
         blocking::run_blocking,
         ctx::RtCtx,
     },
     snapshot::Snapshot,
     trust::{
-        blocked::now_ms,
         key::PublicKeyRecord,
         signer::{CommitSigner, seal, sign_sealed},
         signing::SigningMode,
@@ -227,7 +226,6 @@ impl RemoteCommit {
             };
             ensure_writable(ctx, &self.vid, &log).await?;
             check_serve_for_push(ctx, &self.vid)?;
-            check_writable(ctx, &log).await?;
             // A commit that changes no pages is no reason not to push.
             ctx.storage.read_write().advance_neutral(&self.vid)?;
 
@@ -302,7 +300,6 @@ async fn send_commit(
     push: &PreparedPush,
     sync_guard: &SyncGuard,
 ) -> Result<(), GraftErr> {
-    let began = now_ms();
     let result = ctx
         .remote
         .put_commit_holding(&push.commit, sync_guard.clone())
@@ -317,8 +314,6 @@ async fn send_commit(
 
     result?;
     let commit = push.commit.commit().clone();
-    // If this fails, the record stays: it is not known then where the commit is.
-    check_created(ctx, &commit.log, began).await?;
     tracing::debug!(
         log = %commit.log,
         lsn = %commit.lsn,
@@ -368,12 +363,10 @@ pub(crate) async fn resolve_pending(
         }
         let log = storage.read().volume(vid)?.remote;
         storage.read().check_finish_push(&log)?;
-        let began = now_ms();
-        match fetch_whole_log(ctx, log.clone()).await {
-            // The commit may have been written to a log that is gone.
-            Ok(()) => check_created(ctx, &log, began).await?,
-            Err(err) if has_passed_pending(ctx, vid, &err)? => {}
-            Err(err) => return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await),
+        if let Err(err) = fetch_whole_log(ctx, log).await
+            && !has_passed_pending(ctx, vid, &err)?
+        {
+            return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
         let settled = storage.read_write().settle_pending_push(vid)?;
         let Settled::Resend(push) = settled else {

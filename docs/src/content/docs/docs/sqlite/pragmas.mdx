@@ -336,8 +336,6 @@ pragma graft_pull;
 
 If the remote Log is retired, this fails with `SQLITE_AUTH`, each time, after it has merged what there is. The message names the Log that continues it. The database can still be read, but does not get the changes that others make. See [`pragma graft_follow`](#pragma-graft_follow).
 
-If the Log was deleted since, that is still so if this client can verify what is left of it. Otherwise the message says that the Log is not in the object store any more, and the database needs a new locator.
-
 ### `pragma graft_push`
 
 Pushes local changes to the remote Log. Similar to `git push`.

@@ -97,8 +97,7 @@ impl Cause {
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
                 | LogicalErr::HeadPending { .. }
-                | LogicalErr::UnsignedPushPending { .. }
-                | LogicalErr::LogGone { .. }),
+                | LogicalErr::UnsignedPushPending { .. }),
             ) => Some(Self::Logical(discriminant(err))),
             GraftErr::Logical(LogicalErr::LogRetired { .. }) => Some(Self::Ended),
             // After one of these, it is not tried again for a while, and the error
@@ -174,7 +173,7 @@ enum Subtask {
 /// every other one. Volumes are handled independently of each other.
 ///
 /// A log that is retired is a failure of each of its volumes, not of the log, and
-/// costs no request. The same goes for one that is gone, once that was found out.
+/// costs no request.
 ///
 /// Fails only if the local store cannot be read.
 pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
@@ -189,14 +188,6 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
         let reader = storage.read();
         let mut volumes = reader.iter_volumes().map_err(GraftErr::from);
         while let Some(volume) = volumes.try_next()? {
-            // Nothing will come of asking again. A pull of the application does.
-            #[cfg(feature = "follow-successors")]
-            if reader.gone_record(&volume.remote)?.is_some() {
-                let (vid, log) = (volume.vid, volume.remote);
-                let err = LogicalErr::LogGone { log }.into();
-                failures.push(SyncFailure::Volume { vid, err });
-                continue;
-            }
             let latest_local = reader.latest_lsn(&volume.local)?;
             let latest_remote = reader.latest_lsn(&volume.remote)?;
             let local_changes = volume.local_changes(latest_local).is_some();

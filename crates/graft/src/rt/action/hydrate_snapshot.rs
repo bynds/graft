@@ -65,7 +65,11 @@ impl Action for HydrateSnapshot {
                 .collect_vec();
             for range in frames {
                 missing.cut(&range.pageset);
-                fetches.push(FetchSegment { range, leaf_hashes: hashes.clone() });
+                fetches.push(FetchSegment {
+                    range,
+                    leaf_hashes: hashes.clone(),
+                    log: commit.log.clone(),
+                });
             }
             if let Some(pageidx) = missing.first() {
                 return Err(LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx }.into());

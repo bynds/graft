@@ -3,30 +3,6 @@
 use test_log::test;
 
 use super::{world::Listing, *};
-use crate::cleaner::Cleaner;
-
-/// The content of a record that the cleaner itself makes for `db`.
-fn genuine_record(world: &World, db: &Db) -> Bytes {
-    let before = world.objects();
-    world.bucket.0.lock().changes_left = Some(1);
-    assert!(world.run_with(world.config.clone()).1.is_err());
-    let mut state = world.bucket.0.lock();
-    state.changes_left = None;
-    let record = state.objects.remove(&record_key(db.id())).unwrap();
-    drop(state);
-    assert!(world.objects() == before);
-    record.content
-}
-
-/// Runs the cleaner, which must stop before it changes anything.
-#[track_caller]
-fn stopped(world: &World) -> CleanErr {
-    let before = world.objects();
-    let (outcomes, result) = world.run_with(world.config.clone());
-    assert!(world.objects() == before, "an object changed");
-    assert!(outcomes.is_empty());
-    result.unwrap_err()
-}
 
 /// All of this is there while the cleaner may delete what it finds.
 #[test]
@@ -66,7 +42,7 @@ fn cleaner_attacks() {
             outcomes[&live.id().serialize()],
             Outcome::Kept(Kept::Unverified { .. })
         );
-        assert_gone(&world, &old);
+        assert_cleaned(&world, &old);
     }
 
     // Once the forged object is out of the way, the log goes on.
@@ -105,6 +81,7 @@ fn a_replaced_log_is_not_deleted() {
 fn unexpected_objects_keep_a_log() {
     let world = World::new();
     let (old, new) = world.removable();
+    let evil = world.db(3);
     let dir = format!("logs/{}/", old.id().serialize());
     let lsn4 = old.key_at(4);
     let hex = lsn4.rsplit('/').next().unwrap();
@@ -140,16 +117,17 @@ fn unexpected_objects_keep_a_log() {
             .tokio
             .block_on(old.log.publish(&sign(commit, &key(3))));
         assert_matches!(kept(&world, &old), Kept::NotRetired);
-        // Even one that says that the log is retired.
-        let mut commit = retirement_at(&old, &new);
+        // One that says that the log is retired is not looked at any further. What
+        // counts is what the log itself says.
+        let mut commit = retirement_at(&old, &evil);
         commit.lsn = LSN::new(lsn);
         world
             .tokio
             .block_on(old.log.publish(&sign(commit, &key(3))));
-        assert_matches!(
-            kept(&world, &old),
-            Kept::ObjectsDiffer { .. } | Kept::Unverified { .. }
-        );
+        let config = CleanerConfig { delete: false, ..world.config.clone() };
+        assert_matches!(&world.run_with(config).0[&old.id().serialize()], Outcome::Deleted(deletion) => {
+            assert_eq!((&deletion.successor, deletion.commits), (new.id(), 4));
+        });
         world.remove(&path);
     }
     // Directories that are not those of a log, and objects beside them.
@@ -167,7 +145,7 @@ fn unexpected_objects_keep_a_log() {
         .values()
         .filter(|outcome| matches!(outcome, Outcome::Kept(Kept::NotALog)));
     assert_eq!(others.count(), 4);
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }
 
@@ -188,7 +166,7 @@ fn listings_that_are_not_complete() {
     assert!(world.objects() == before);
     assert_matches!(
         outcomes[&old.id().serialize()],
-        Outcome::Kept(Kept::ObjectsDiffer { missing: 1, unexpected: 0 })
+        Outcome::Kept(Kept::ListingIncomplete { missing: 1 })
     );
     world.bucket.0.lock().listing = Listing::LosesPlace;
     // `logs/` itself cannot be listed.
@@ -205,7 +183,7 @@ fn listings_that_are_not_complete() {
         assert_matches!(outcomes[&old.id().serialize()], Outcome::Deleted(_));
     }
     world.run();
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }
 
@@ -261,238 +239,136 @@ fn a_retired_successor_still_counts() {
     world.remove(&newest.segment_keys()[0]);
     world.wait(8 * DAY);
     let outcomes = world.run();
-    assert_gone(&world, &old);
+    assert_cleaned(&world, &old);
     assert_matches!(
         outcomes[&new.id().serialize()],
         Outcome::Kept(Kept::SuccessorData { .. })
     );
     world.assert_intact(&new);
+
+    // The same for the one that has itself lost something.
+    let world = World::new();
+    let mut old = world.db(1);
+    let mut new = world.rotate(&mut old);
+    world.rotate(&mut new);
+    world.remove(&new.segment_keys()[0]);
+    world.wait(8 * DAY);
+    assert_matches!(
+        kept(&world, &old),
+        Kept::SuccessorData { reason, .. } if reason == "a segment is missing"
+    );
 }
 
+/// Nothing below `cleaner/` can have anything deleted, or stop a run.
 #[test]
-fn forged_records_delete_nothing() {
+fn what_is_below_cleaner_deletes_nothing() {
     let world = World::new();
     let (old, _) = world.removable();
     let live = world.db(1);
-    let genuine = genuine_record(&world, &old);
-    let trusted = &world.config.trusted;
-    let record = Record::decode(&genuine, old.id(), trusted).unwrap();
-    assert_eq!(record.keys().count(), 6);
-
-    // Of another log.
-    world.put(&record_key(live.id()), genuine.clone());
-    assert_matches!(
-        stopped(&world),
-        CleanErr::Record { log, source: RecordErr::Unproven(_) } if log == *live.id()
-    );
-    world.remove(&record_key(live.id()));
-
-    // Damaged in any place.
-    let mut errors = std::collections::HashSet::new();
-    for at in (0..genuine.len()).step_by(97).chain(0..44) {
-        let mut bytes = genuine.to_vec();
-        bytes[at] ^= 1;
-        let err = Record::decode(&bytes.into(), old.id(), trusted).unwrap_err();
-        errors.insert(std::mem::discriminant(&err));
-        Record::decode(&genuine.slice(..at), old.id(), trusted).unwrap_err();
-    }
-    assert_eq!(errors.len(), 3);
-    for junk in [
-        Bytes::new(),
-        genuine.slice(..genuine.len() - 1),
-        "junk".into(),
-    ] {
-        world.put(&record_key(old.id()), junk);
-        assert_matches!(stopped(&world), CleanErr::Record { .. });
-    }
-    // Retired with a key that is not trusted any more.
-    let others = TrustedKeys::new([public(&key(2))]).unwrap();
-    assert_eq!(
-        Record::decode(&genuine, old.id(), &others),
-        Err(RecordErr::Untrusted)
-    );
-    world.remove(&record_key(old.id()));
-
-    // Anything else in that directory.
-    let dir = format!("cleaner/{}", live.id().serialize());
+    let id = live.id().serialize();
     for name in [
         "cleaner/x",
         "cleaner/x/record",
-        &dir,
-        &format!("{dir}/records"),
+        &format!("cleaner/{id}"),
+        &format!("cleaner/{id}/records"),
+        "cleaner/%n",
     ] {
         world.put(name, "junk");
-        assert_matches!(stopped(&world), CleanErr::UnexpectedRecord { .. });
+        let config = CleanerConfig { delete: false, ..world.config.clone() };
+        let (outcomes, summary) = world.run_with(config);
+        assert_matches!(
+            &outcomes[name],
+            Outcome::Kept(Kept::UnexpectedObject { key }) if key == name
+        );
+        assert_eq!(summary.unwrap().deleted, 1);
         world.remove(name);
     }
     // The marker of an empty directory does no harm.
     world.put("cleaner/", "");
-    world.run();
-    assert_gone(&world, &old);
-    world.assert_intact(&live);
-}
-
-/// Records with a right checksum, made by someone who knows the format and has
-/// every object, but no trusted key.
-#[test]
-fn records_must_prove_every_segment() {
-    use crate::cleaner::record::RecordBuilder;
-    let world = World::new();
-    let (old, _) = world.removable();
-    let live = world.db(1);
-    let trusted = &world.config.trusted;
-    let commits = &old.log.content.commits;
-    let make = |commits: &[Commit]| {
-        let mut builder = RecordBuilder::default();
-        let (last, rest) = commits.split_last().unwrap();
-        for commit in rest {
-            assert!(builder.push(commit).unwrap());
-        }
-        builder.finish(last)
-    };
-    let check = |commits: &[Commit]| Record::decode(&make(commits), old.id(), trusted);
-    let record = check(commits).unwrap();
-    assert_eq!(
-        record.keys().collect::<Vec<_>>(),
-        [old.segment_keys(), old.commit_keys()].concat()
-    );
-
-    // A commit that names the segment of a live log, with its hash made right,
-    // and signed again with a key of the attacker.
-    let mut changed = commits.clone();
-    changed[2].segment_idx = live.head().segment_idx.clone();
-    changed[2].leaf_hashes = live.head().leaf_hashes.clone();
-    changed[2].page_count = live.head().page_count;
-    changed[2] = sign(changed[2].clone(), &key(3));
-    assert_matches!(check(&changed), Err(RecordErr::Unproven(_)));
-    // The chain is made right as well, but then the last signature is not.
-    changed[3].parent = changed[2].commit_hash.clone();
-    changed[3] = crate::trust::fixtures::rehash(changed[3].clone());
-    assert_matches!(check(&changed), Err(RecordErr::Unproven(_)));
-    changed[3] = sign(changed[3].clone(), &key(3));
-    assert_eq!(check(&changed), Err(RecordErr::Untrusted));
-
-    // A commit is left out, twice there, or comes from another log.
-    assert_matches!(check(&[&commits[..1], &commits[2..]].concat()), Err(_));
-    assert_matches!(check(&[&commits[..2], &commits[1..]].concat()), Err(_));
-    assert_matches!(check(&commits[1..]), Err(_));
-    let mut foreign = commits.clone();
-    foreign[1] = live.log.content.commits[1].clone();
-    assert_matches!(check(&foreign), Err(_));
-    // The last commit does not retire the log.
-    assert_matches!(check(&commits[..3]), Err(RecordErr::Unproven(_)));
-}
-
-/// The same, by someone who changes a genuine record and not the commits.
-#[test]
-fn changed_records_are_refused() {
-    use crate::{
-        cleaner::record::tamper,
-        trust::deletion::{Link, RecordBody},
-    };
-    use bilrost::Message;
-    let world = World::new();
-    let mut old = upgraded_db(&world);
-    world.write(&mut old, 3, &[(1, 5)]);
-    let new = world.rotate(&mut old);
-    world.wait(8 * DAY);
-    let live = world.db(1);
-    let genuine = genuine_record(&world, &old);
-    let trusted = &world.config.trusted;
-    assert_eq!(tamper(&genuine, |_| {}), genuine);
-    Record::decode(&genuine, old.id(), trusted).unwrap();
-
-    let victim = live.head().segment_id().unwrap().copy_to_bytes();
-    // A valid commit for LSN 4 after the genuine one before it, with the
-    // segment of the live log. Only the next commit shows that it is false.
-    let mut inserted = old.log.content.commits[3].clone();
-    inserted.segment_idx = live.head().segment_idx.clone();
-    inserted.leaf_hashes = live.head().leaf_hashes.clone();
-    inserted.page_count = live.head().page_count;
-    let inserted = Link::new(&sign(inserted, &key(3))).unwrap();
-    let mut unsigned = old.log.content.commits[1].clone();
-    unsigned.segment_idx = live.head().segment_idx.clone();
-    unsigned.leaf_hashes = live.head().leaf_hashes.clone();
-    unsigned.page_count = live.head().page_count;
-    let unsigned = crate::trust::fixtures::unsigned(unsigned).encode_to_bytes();
-
-    type Change<'a> = (&'a str, &'a dyn Fn(&mut RecordBody));
-    let changes: [Change<'_>; 13] = [
-        ("segment", &|body| body.links[0].segment = victim.clone()),
-        ("frames", &|body| {
-            body.links[0].frames = [&body.links[0].frames[..], &[1; 12]].concat().into();
-        }),
-        ("no segment", &|body| {
-            body.links[0].segment.clear();
-            body.links[0].frames.clear();
-        }),
-        ("no frames", &|body| body.links[0].frames.clear()),
-        ("commit", &|body| body.links[0] = inserted.clone()),
-        ("last commit", &|body| body.links[1] = inserted.clone()),
-        ("order", &|body| body.links.swap(0, 1)),
-        ("fewer", &|body| drop(body.links.pop())),
-        ("short", &|body| drop(body.links[1].preimage.split_off(290))),
-        ("unsigned commit", &|body| body.prior[1] = unsigned.clone()),
-        ("fewer unsigned", &|body| drop(body.prior.pop())),
-        ("genesis", &|body| {
-            body.genesis = live.log.content.commits[0].encode_to_bytes();
-        }),
-        ("retirement", &|body| {
-            body.retirement = old.log.content.commits[4].encode_to_bytes();
-        }),
-    ];
-    for (name, change) in changes {
-        let content = tamper(&genuine, change);
-        let result = Record::decode(&content, old.id(), trusted);
-        assert_matches!(
-            result,
-            Err(RecordErr::Unproven(_) | RecordErr::Malformed(_)),
-            "{name}"
-        );
-        world.put(&record_key(old.id()), content);
-        assert_matches!(stopped(&world), CleanErr::Record { .. }, "{name}");
+    // Someone marks a log that is in use, or one that is still to be cleaned.
+    let (other, _) = world.removable();
+    for db in [&live, &other] {
+        world.put(&marker_key(db.id()), "");
     }
-    world.remove(&record_key(old.id()));
-    world.run();
-    assert_gone(&world, &old);
-    world.assert_intact(&new);
+    let (outcomes, summary) = world.run_with(world.config.clone());
+    assert_eq!(summary.unwrap().cleaned, 2);
+    assert!(!outcomes.contains_key(&other.id().serialize()));
+    assert_cleaned(&world, &old);
+    world.assert_intact(&live);
+    // That costs the space, and no more.
+    let objects = world.objects();
+    assert!(
+        other
+            .segment_keys()
+            .iter()
+            .all(|key| objects.contains_key(key))
+    );
+}
+
+/// A mark of someone else does not take a log out of the search for shared segments.
+#[test]
+fn a_marked_log_keeps_its_segments() {
+    let world = World::new();
+    let live = world.db(2);
+    let mut old = world.db(1);
+    name_segment_of(&world, &mut old, &live, 3);
+    world.rotate(&mut old);
+    world.wait(8 * DAY);
+    world.put(&marker_key(live.id()), "");
+    assert_matches!(
+        kept(&world, &old),
+        Kept::SharedSegment { log, .. } if log == *live.id()
+    );
     world.assert_intact(&live);
 }
 
-/// Someone marks a deletion as finished. It is then not finished, and that is
-/// reported. Nothing else happens.
+/// The version before this one deleted the commits as well.
 #[test]
-fn forged_markers_only_keep_objects() {
-    let world = World::new();
-    let (old, new) = world.removable();
-    world.put(&done_key(old.id()), "");
-    assert_matches!(kept(&world, &old), Kept::DeletedBefore { objects: 4 });
-    world.remove(&done_key(old.id()));
-    world.run();
-    assert_gone(&world, &old);
-
-    // The objects of a deleted log come back.
-    world.put(&old.key_at(4), "junk");
-    assert_matches!(kept(&world, &old), Kept::DeletedBefore { objects: 1 });
-    world.assert_intact(&new);
+fn logs_of_the_old_version_are_left_alone() {
+    for names in [&["record"][..], &["done"], &["record", "done"]] {
+        let world = World::new();
+        let (mut old, mut new) = world.removable();
+        for name in names {
+            world.put(&format!("cleaner/{}/{name}", old.id().serialize()), "junk");
+        }
+        assert_matches!(kept(&world, &old), Kept::OldVersion);
+        // Also when little of it is there any more, or nothing.
+        for key in old.segment_keys().iter().chain(&old.commit_keys()[..3]) {
+            world.remove(key);
+        }
+        if names.len() > 1 {
+            world.remove(&old.commit_keys()[3]);
+        }
+        assert_matches!(kept(&world, &old), Kept::OldVersion);
+        // The next one does not wait for it.
+        old.pages.clear();
+        let newest = world.rotate(&mut new);
+        world.wait(8 * DAY);
+        world.run();
+        assert_cleaned(&world, &new);
+        world.assert_intact(&newest);
+    }
 }
 
-/// Two cleaners at the same time. The second one finds the record of the first.
+/// Two cleaners at the same time, of which one does what the other has done.
 #[test]
-fn only_one_run_starts_a_deletion() {
+fn two_runs_can_clean_the_same_log() {
     let world = World::new();
     let (old, new) = world.removable();
-    let cleaner: Cleaner = world.cleaner(world.config.clone());
-    let content = genuine_record(&world, &old);
-    cleaner.write_record(old.id(), &content).unwrap();
-    assert_matches!(
-        cleaner.write_record(old.id(), &content),
-        Err(CleanErr::Remote(err)) if err.precondition_failed()
-    );
-    // Both finish it, one after the other.
-    let record = Record::decode(&content, old.id(), &world.config.trusted).unwrap();
-    cleaner.carry_out(&record).unwrap();
-    cleaner.carry_out(&record).unwrap();
-    assert_gone(&world, &old);
+    let deletion = Deletion {
+        successor: new.id().clone(),
+        signer: public(&key(1)).key_id().unwrap(),
+        segments: 2,
+        commits: 4,
+    };
+    let commits = old.log.content.commits.iter();
+    let segments: Vec<_> = commits
+        .filter_map(|commit| commit.segment_id().cloned())
+        .collect();
+    let cleaner = world.cleaner(world.config.clone());
+    for _ in 0..2 {
+        cleaner.carry_out(old.id(), &deletion, &segments).unwrap();
+    }
+    assert_cleaned(&world, &old);
     world.assert_intact(&new);
 }

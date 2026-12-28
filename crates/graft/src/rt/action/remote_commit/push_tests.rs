@@ -229,17 +229,10 @@ fn a_push_that_loses_its_lsn_has_diverged() {
         let result = caller(&client.runtime, &client.vid);
         check(&store, &client, result, name);
     }
-    // The other one is faster, after the client has looked for the end of the log.
-    let (store, client, other) = clients();
-    change_before_prepare(&client, 1, move |_| other.push().unwrap());
-    let result = client.push();
-    check(&store, &client, result, "refused at once");
-    // It was faster before that, so nothing is sent.
     let (store, client, other) = clients();
     other.push().unwrap();
-    assert!(is_diverged(&client.push()));
-    assert_eq!((store.commits_sent().len(), store.segments_sent()), (1, 1));
-    assert_eq!(client.read(1), Page::test_filled(1));
+    let result = client.push();
+    check(&store, &client, result, "refused at once");
 }
 
 /// The store refuses the commit but holds nothing at its LSN. The push does not
@@ -808,8 +801,8 @@ fn a_push_plans_again_when_the_store_changed() {
     // The integrity record of the log was written, as often as is tolerated.
     let (store, c) = client();
     let (storage, log) = (c.storage.clone(), c.log.clone());
-    change_before_prepare(&c, MAX_REPLANS, move |call| {
-        storage.set_write_fence_for_test(&log, WriteMode::Unpinned, 10 + call as u64);
+    change_before_prepare(&c, MAX_REPLANS, move |generation| {
+        storage.set_write_fence_for_test(&log, WriteMode::Unpinned, generation as u64);
     });
     c.push().unwrap();
     assert_eq!(
@@ -822,8 +815,8 @@ fn a_push_plans_again_when_the_store_changed() {
     let (store, c) = client();
     let cached = c.storage.cached_pages_for_test();
     let (storage, log) = (c.storage.clone(), c.log.clone());
-    change_before_prepare(&c, MAX_REPLANS + 1, move |call| {
-        storage.set_write_fence_for_test(&log, WriteMode::Unpinned, 10 + call as u64);
+    change_before_prepare(&c, MAX_REPLANS + 1, move |generation| {
+        storage.set_write_fence_for_test(&log, WriteMode::Unpinned, generation as u64);
     });
     let result = c.push();
     assert!(

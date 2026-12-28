@@ -137,7 +137,6 @@ impl ErrCtx {
                 // The configuration or the state of the log forbids it.
                 LogicalErr::SignerNotAuthorised { .. }
                 | LogicalErr::LogRetired { .. }
-                | LogicalErr::LogGone { .. }
                 | LogicalErr::AnchorRequired { .. }
                 | LogicalErr::AnchorPending { .. }
                 | LogicalErr::HeadPending { .. }

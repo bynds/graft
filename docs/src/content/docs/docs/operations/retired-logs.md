@@ -15,7 +15,7 @@ The database can still be read, and has the content with which the new Log begin
 
 - `pragma graft_status` and `pragma graft_info` say that the remote Log is retired, and name the successor. In Rust, `VolumeStatus::successor` does.
 - `pragma graft_successor` prints the locator of the new Log, with its anchor. In Rust, `Runtime::log_successor` returns it. Whoever trusts the old Log can trust this: one of its `root` keys has signed it.
-- Autosync reports the error once for each Volume and goes on with the others. If the Log is gone, it reports that for the Log.
+- Autosync reports the error once for each Volume and goes on with the others.
 
 ## Getting to the new Log
 
@@ -25,13 +25,11 @@ pragma graft_follow;
 
 or `Runtime::log_follow`. This moves the Volume of the connection to the new Log. The Volume keeps its id and its tag, and the other connections to it see the new Log from their next transaction on.
 
-Both Logs have to agree about where the one ends and the other begins, and about the content there. The content is compared by the hashes of the pages, as far as the client has the commits of the old Log. Pages from old unsigned commits have none, and are not compared. If the Logs do not agree, or if the new Log cannot be reached, the Volume stays where it is.
+Both Logs have to agree about where the one ends and the other begins, and about the content there. The content is compared by the hashes of the pages. Pages from old unsigned commits have none, and are not compared. If the Logs do not agree, or if the new Log cannot be reached, the Volume stays where it is.
 
 **Pages:** Pages that are cached are not downloaded again. The commits of the new Log are. For a database with 1000 pages, all of them cached, that was about 49 kB: mostly 36 bytes for each page, to know its hash. Pages that are not cached are fetched when they are read. Until the old Log is removed from the local store, the cached pages take their space twice.
 
 **Changes that were not pushed** can never be pushed to the old Log. They come along if they were made on top of its last state. The next push writes them to the new Log, unless someone else has pushed to that in the meantime: then the two have diverged, as on any Log. The pull that moved the Volume does not say so. The next pull or push does, with `VolumeDiverged`. If someone else had pushed before the Log was retired, and the client did not know, they do not fit, and following fails with `CannotCarryChanges` (`SQLITE_CONSTRAINT`). Nothing is lost then: `pragma graft_salvage` copies the database with its changes into a Volume of its own.
-
-This is also so if a push was interrupted and the Log is deleted before the client could find out what became of it.
 
 **Keys:** The new Log has taken over the keys that were not revoked. So a client that could write to the old Log can write to the new one, and any other gets the same error as before.
 
@@ -49,60 +47,28 @@ If the object store shows the client nothing of the new Log, because its credent
 - The old Log stays in the local store: its commits, its pages, its anchor and keys, and the heads that were pinned. Snapshots that were made before are read from it and held to those pins, and other Volumes may still be on it. The new Log does not need any of this. Once nothing uses the old Log, an application gets the space back with `Runtime::log_forget` for the Log that `log_follow` returned, and then `Runtime::reclaim`. There is no pragma for this.
 - A head that was pinned for the old Log says nothing about the new one. The commits of the new Log that were fetched while following are stored, so an older state of it is not accepted later. If the client got a newer head from elsewhere, pin that.
 
-## After the old Log was deleted
+## After the old Log was cleaned
 
-[`graft-tool clean`](/docs/operations/cleaner/) deletes a retired Log after a grace period.
+[`graft-tool clean`](/docs/operations/cleaner/) deletes the pages of a retired Log after a grace period. It keeps the commits, for ever. So **a client can be away for as long as it likes.** When it comes back, it reads the rest of the commits in their order, learns which keys were added and revoked in the meantime, gets to the last commit, and fails with `LogRetired` like any other. Then it can follow. The new Log has the pages.
 
-:::caution
-**The grace period must be longer than the longest time for which a client may be away.** A client that pulls within it always gets to the new Log. One that comes later may not.
-:::
+What it cannot do any more is to read a page of the old Log that it has not cached. That fails with `LogRetired` as well, also if the client did not know yet that the Log has ended. If the application needs the old state itself, for example in a snapshot or a fork, call `Runtime::snapshot_hydrate` before the grace period is over. The history of the old Log cannot be read from the object store after that. A fork or a salvaged copy has a Log of its own, which has not ended, so for a page that it shares with the old Log and that is not cached, the error is that of a missing object.
 
-A client that comes later finds no further commits, as if it were up to date. Worse, the places of the deleted commits are free. Whoever may create objects in the bucket can put something there, for example a commit signed with a key that was revoked after the client had last looked. So before a client uses anything that it has fetched, it looks for the record that the cleaner has left, `cleaner/<LogId>/record`. It does so at most once a minute for each signed Log, and more often only while it fetches many commits.
+A late client that has something to push cannot do harm either. The place of its commit is taken, as it was before the Log was cleaned. The push fails with `LogRetired`, or with `VolumeDiverged` if others had pushed before the end, and the changes stay in the database.
 
-If there is a record, the client asks the store when it got the record and when it got the first commit of the Log. The cleaner writes the record before it deletes anything, and deletes the first commit first. So the Log is there if its first commit is older than the record. Otherwise it was deleted, even if someone has put commits back. Then the client takes nothing more from the Log than it already has.
+### What others can do
 
-For this the store has to report `Last-Modified`, as it must for the cleaner. An object that was uploaded in parts does not count as old, because S3 then reports when the upload was begun.
+Someone who may create objects in the bucket, but has no key that is valid, can change nothing about this. That includes someone with a key that was revoked:
 
-What happens then depends on what the client knew:
+- Each commit of the Log is still there, and a client creates and reads them by their number. So there is no place for a forged one, and nobody gets past the commit that revoked a key.
+- Whatever is put after the last commit is ignored.
+- The place of a deleted Segment is free. But the commits have the hash of each page, and a client refuses pages that do not match. The cleaner does not touch a Log that has pages without a hash.
 
-- **It has the current keys of the Log.** The record ends with the signed commit that retired the Log. The client checks that it follows from the last commit that it knows, commit by commit, that a `root` key has signed it that it knows, and that the keys have not changed in between. Then the pull fails with `LogRetired`, as if the client had come in time, and it can follow. The check is made with the keys that the client had before. Nothing in the record is taken on trust.
+Clients never look below `cleaner/`, where the cleaner makes its notes.
 
-  The client cannot get the last commits of the old Log any more, and cannot compare the content of the two. It knows the hash of the commit from which the new Log continues, as the signed commit has it, and requires the new Log to name the same. Pages that did not change are still found in the cache. Changes that were not pushed can only come along if the client had the last state of the old Log.
+### Logs that an older cleaner deleted
 
-  This also works for a client that has nothing but a locator with an anchor, if the Log still had the keys that it was created with and did not itself continue another Log. The commit that says so counts as a change of the keys.
-
-- **The keys have changed since its last pull,** or the record cannot be verified for another reason. One of more than 64 MiB, which is that of a Log with some 190 000 commits, is not read. The pull fails with `LogGone`. The client could only guess what the change was. Maybe the key was revoked with which the record is signed. So it says that the Log is gone, and names no successor, even if the record does. The client remembers this, and does not download the same record again. Autosync does not ask for the Log any more, but a pull does. What is cached can still be read. **Give the client a new locator**, and let it `pragma graft_clone` that.
-
-- **There is no record.** A commit that is missing is then a fault of the store, and the client treats it as it always did. The same goes for a Log that never existed.
-
-### Writing
-
-A retired Log takes no more commits, as long as it is there: its last commit has the place of the next one. Once the cleaner has deleted that, the store would take a commit again, and nobody would ever read it. So a client does not push before it has seen the end of the Log in the last minute, and has looked for the record. If a pull or another push did that, a push makes no further request; otherwise it makes two. The push fails with `LogRetired` or `LogGone`, as a pull does, and uploads nothing. The changes stay in the database: follow the Log, or use `pragma graft_salvage` to get them out. Changes of the keys are checked in the same way. This also applies to unsigned Logs, as someone may have made the Log a signed one since.
-
-If an upload takes so long that this was more than a minute ago when the store has taken the commit, the client looks for the record again before it reports success. The record was written before anything was deleted, so nothing is missed. If the Log is gone, the push fails, and only `graft_salvage` gets the changes out, because the commit was sent. That leaves a gap: **with a grace period of less than a minute**, a Log can be retired and deleted after a client has seen its end, and a push of that client within the same minute is lost. The same is true if the clock of the client is set back in between.
-
-### Who can write below `cleaner/`
-
-Only the cleaner should be able to. What others can do depends on what else they have:
-
-| They can | Result |
-| --- | --- |
-| create objects, but not below `cleaner/`, with or without a key that was revoked | Nothing. Whatever they put into a deleted Log is newer than the record |
-| write below `cleaner/` | Nothing to a Log that is in use, as its first commit is older than any record they write. For a Log that was deleted, they can replace the record. Clients that come after that get `LogGone` instead of the successor |
-| write below `cleaner/`, and have a `root` key that was revoked | The same, and they can lead clients that have not heard of the revocation to a Log of theirs, once the Log was deleted. Not before |
-| write below `cleaner/`, and create objects elsewhere | They can put the commits back and then write the record again, so that a deleted Log looks as if it were in use. Clients that come late are told that they are up to date, and what they push is lost. With a revoked key as well, they can add commits |
-
-Before the cleaner has begun, none of this is possible: the places of the commits are taken, and a client reads them in their order. So it learns of a revocation before it gets to anything that was signed later.
-
-Some gaps remain:
-
-- **A client that may not read below `cleaner/`** gets `403`. It logs a warning, and goes on as if there were no record. If its Log was deleted, it is told that it is up to date, it can lose what it pushes, and nothing protects it from the holder of a revoked key. So let every client read there.
-- **Browsers** cannot see whether an object was uploaded in parts. Someone who began such an upload of the first commit before the Log was deleted, and completes it afterwards, can make the Log look as if it were in use.
-- **Copying a bucket** changes the times. If there is a forged record of a Log that is in use, clients may then take the Log for deleted. Remove the record.
-- A store whose clocks differ by more than the time between the deletion and the forgery can be wrong about which object is older.
-
-A client that uses an unsigned Log is not told that it is gone. Only signed Logs can be retired. But if a Log was made a signed one after the last pull of the client, and then retired and deleted, the client is told that there is nothing new.
+An earlier version of the cleaner deleted the commits as well. Clients cannot tell such a Log from one that the store has lost: one that has pulled before is told that there is nothing new, and one that has not is told that the Log does not exist. The places of the commits are free there. So what a late client pushes may be taken and never read, and someone who may create objects can put commits there, unsigned ones for a client that does not know that the Log is signed. Give these clients the locator of the new Log.
 
 ## Browsers
 
-The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. Open the new Log instead, see the [README of the package](https://github.com/orbitinghail/graft/tree/main/packages/graft-web). It cannot verify deletion records either, so there every Log that was deleted is `gone`.
+The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. Open the new Log instead, see the [README of the package](https://github.com/orbitinghail/graft/tree/main/packages/graft-web).

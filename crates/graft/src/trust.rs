@@ -17,7 +17,6 @@
 //!   not taken for the current one.
 //! - [`signer`]: the interface to whatever holds the key of this client.
 //! - [`signing`]: the settings of a client that signs.
-//! - `deletion`: the record that is left of a log that was deleted.
 //! - [`request`]: identifies a request to change the keys of a log.
 //! - `key_file`, with the feature `signer-software`: the secret key file of
 //!   the software signer.
@@ -30,11 +29,6 @@
 
 pub mod alg;
 pub mod blocked;
-#[cfg(any(
-    feature = "follow-successors",
-    all(feature = "cleaner", not(target_family = "wasm"))
-))]
-pub(crate) mod deletion;
 pub mod genesis;
 pub mod head;
 pub mod head_source;
