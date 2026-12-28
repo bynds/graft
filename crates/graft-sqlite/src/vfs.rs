@@ -104,6 +104,7 @@ impl ErrCtx {
     fn map_graft_err(err: &GraftErr) -> SqliteErr {
         match err {
             GraftErr::Storage(FjallStorageErr::SyncErr(_)) => vars::SQLITE_IOERR_FSYNC,
+            GraftErr::Storage(FjallStorageErr::ReadOnly) => vars::SQLITE_FULL,
             GraftErr::Storage(_) => SQLITE_IOERR,
             GraftErr::Remote(err) if err.is_invalid_data() => vars::SQLITE_IOERR_DATA,
             GraftErr::Remote(_) => SQLITE_IOERR,

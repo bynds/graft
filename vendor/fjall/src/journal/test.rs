@@ -486,3 +486,54 @@ fn journal_truncation_repeating_item_marker() -> crate::Result<()> {
 
     Ok(())
 }
+
+/// A power loss can end the last write at any byte. What follows is the zeroes
+/// that the journal was preallocated with.
+#[test]
+#[expect(clippy::unwrap_used, clippy::redundant_clone)]
+fn journal_truncation_torn_at_every_byte() -> crate::Result<()> {
+    let dir1 = tempdir()?;
+    let db = crate::Database::builder(&dir1).open()?;
+    let keyspace = db.keyspace("default", Default::default)?;
+
+    let dir2 = tempdir()?;
+    let path = dir2.path().join("0.jnl");
+
+    let whole = [BatchItem::new(
+        keyspace.clone(),
+        *b"abc",
+        *b"def",
+        ValueType::Value,
+    )];
+    // Both bytes of its length are not zero, so that it can be torn.
+    let torn = [
+        BatchItem::new(keyspace.clone(), *b"xyz", [7; 1_000], ValueType::Value),
+        BatchItem::new(keyspace.clone(), *b"yxc", *b"ghj", ValueType::Value),
+    ];
+
+    let (start, end) = {
+        let journal = Journal::create_new(&path)?;
+        let mut writer = journal.get_writer()?;
+        writer.write_batch(whole.iter(), whole.len(), 0)?;
+        let start = writer.pos()? as usize;
+        writer.write_batch(torn.iter(), torn.len(), 1)?;
+        (start, writer.pos()? as usize)
+    };
+    let bytes = std::fs::read(&path)?;
+
+    for len in start..=end {
+        let path = dir2.path().join("torn.jnl");
+        std::fs::write(&path, &bytes[..len])?;
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(end as u64 + 10_000)?;
+        drop(file);
+
+        let batches = JournalBatchReader::new(JournalReader::new(&path)?)
+            .collect::<crate::Result<Vec<_>>>()?;
+        assert_eq!(whole.to_vec(), batches.first().unwrap().items);
+        // The other one is there as a whole or not at all.
+        assert_eq!(1 + usize::from(len == end), batches.len(), "{len}");
+    }
+
+    Ok(())
+}

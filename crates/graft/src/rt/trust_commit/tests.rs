@@ -290,6 +290,21 @@ fn a_genesis_of_this_client_that_is_fetched_is_its_own() {
     assert_eq!(store.commits_sent().len(), 1);
 }
 
+/// The answer to a request says who is trusted. A power loss must not take the
+/// store back to before it, so what became of the commit is synced like the
+/// record that was made before it was sent.
+#[test]
+fn a_trust_commit_is_synced_before_it_is_reported() {
+    let store = Store::new();
+    let client = Client::new(&store, &LogId::random(), 1);
+    let synced = || client.storage.synced_batches_for_test();
+    client.runtime.trust_init(&client.log, None).unwrap();
+    assert_eq!(synced(), 2);
+    let ops = vec![Op::AddKey(key(2))];
+    client.runtime.trust_commit(&client.log, ops, None).unwrap();
+    assert_eq!(synced(), 4);
+}
+
 /// Each way in which the request to create a commit can fail, and a restart
 /// after it. The commit ends up in the log once, and the request is known to
 /// have written it, even if the next call is for something else.

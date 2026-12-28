@@ -314,7 +314,8 @@ impl BaseTransaction {
     ///
     /// Will return `Err` if an IO error occurs.
     pub(super) fn commit(self) -> crate::Result<()> {
-        // skip all the logic if no keys were written to
+        // Skip all the logic if no keys were written to. A transaction may only have read, so
+        // this is no error if the database cannot be written to, and syncs nothing.
         if self.memtables.is_empty() {
             return Ok(());
         }

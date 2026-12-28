@@ -15,17 +15,9 @@ pub struct RecoveryResult {
     pub(crate) was_active_created: bool,
 }
 
-pub fn recover_journals<P: AsRef<Path>>(
-    path: P,
-    compression: CompressionType,
-    compression_threshold: usize,
-) -> crate::Result<RecoveryResult> {
-    let path = path.as_ref();
-
-    let mut max_journal_id: JournalId = 0;
+/// Lists the journals in a folder, from oldest to newest.
+pub fn list_journals(path: &Path) -> crate::Result<Vec<(JournalId, PathBuf)>> {
     let mut journal_fragments = Vec::<(JournalId, PathBuf)>::new();
-
-    log::trace!("Got journal fragments: {journal_fragments:#?}");
 
     for dirent in std::fs::read_dir(path)? {
         let dirent = dirent?;
@@ -60,8 +52,6 @@ pub fn recover_journals<P: AsRef<Path>>(
             crate::Error::JournalRecovery(crate::JournalRecoveryError::InvalidFileName)
         })?;
 
-        max_journal_id = max_journal_id.max(journal_id);
-
         journal_fragments.push((journal_id, path));
     }
 
@@ -69,6 +59,18 @@ pub fn recover_journals<P: AsRef<Path>>(
     journal_fragments.sort_by_key(|(a, _)| *a);
 
     log::trace!("Recovered {journal_fragments:#?}");
+
+    Ok(journal_fragments)
+}
+
+pub fn recover_journals<P: AsRef<Path>>(
+    path: P,
+    compression: CompressionType,
+    compression_threshold: usize,
+) -> crate::Result<RecoveryResult> {
+    let path = path.as_ref();
+
+    let mut journal_fragments = list_journals(path)?;
 
     Ok(match journal_fragments.pop() {
         Some((_, active)) => RecoveryResult {
@@ -79,7 +81,7 @@ pub fn recover_journals<P: AsRef<Path>>(
         },
         None => RecoveryResult {
             active: {
-                let id: JournalId = max_journal_id + 1;
+                let id: JournalId = 1;
 
                 Journal::create_new(path.join(format!("{id}.jnl")))?
                     .with_compression(compression, compression_threshold)

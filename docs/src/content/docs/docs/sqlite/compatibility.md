@@ -59,7 +59,9 @@ What a local commit guarantees, before it is pushed:
 
 This relies on the operating system and the disk to keep what they report as synced. A pushed commit is also in the remote. In the browser client, every request that changes the database is flushed before it is acknowledged, so the default there guarantees what `sync_local_commits` does here.
 
-**When a sync fails**, `COMMIT` or the pragma fails with `SQLITE_IOERR_FSYNC`. Do not try again. The system may already have dropped the data, and would report success the next time. So Graft refuses every further write with `SQLITE_IOERR` until the process is restarted. Reads still work, but may show earlier commits that are not on disk. After the restart the database has what got to disk. The transaction whose `COMMIT` failed may be there or not: check before you repeat it.
+**When a sync fails**, `COMMIT` or the pragma fails with `SQLITE_IOERR_FSYNC`. Do not try again. The system may already have dropped the data, and would report success the next time. So Graft refuses every further write with `SQLITE_IOERR` until the process is restarted. Reads still work, but may show earlier commits that are not on disk. If only the process is restarted, the database has what the system still had in memory or on disk. Opening it writes the newest of that to a new file and syncs it, or fails if the disk still does not work. So what you see after that is on disk. If the machine is restarted or loses power first, the database has what got to disk, and earlier transactions that were not synced can be missing. In both cases the transaction whose `COMMIT` failed may be there or not: check before you repeat it.
+
+**When the disk is full** as a database is opened, it can be read, except for pages that have to be fetched from the remote, and every change fails with `SQLITE_FULL`. Free some space and restart the process. If a write had failed before that, some of what you can read may only be in the memory of the system, and be gone after a loss of power.
 
 ## Multi-process
 

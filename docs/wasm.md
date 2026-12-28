@@ -142,8 +142,12 @@ CORS was the reason. Their console does.
   `pragma graft_sync_local_commits` work, and add nothing but time. If a flush
   fails, the request fails, and the store is opened again from what is on disk.
 - **Quota**: when the browser refuses to store more, requests fail with `quota`.
-  What is stored can still be read, for which the store keeps 8 MiB in reserve. A
-  small change can still be pushed. Open databases are closed.
+  What is stored can still be read. Open databases are closed, and can be opened
+  again to read them. The store keeps 8 MiB in reserve, so that a small change can
+  still be pushed. That is not enough if more than about that was written lately
+  (up to 64 MiB): every push and write, and a read of pages that have to be fetched,
+  then fails with `quota`. The client tries again with each such request, so they
+  work as soon as there is space, without opening the store again.
 - **Chromium counts at least 1 MiB for each open file** that was written to, so a
   small store takes about 50 MB of its quota while it is open.
 - **Browsers delete data** of origins that are not used, unless the page has
@@ -155,7 +159,9 @@ CORS was the reason. Their console does.
 - **Requests** to the bucket block the worker: a request that gets no answer is
   tried four times, each for `requestTimeout` and a second more for every 128 KiB
   of data, and local queries wait meanwhile.
-- `Graft.delete(name)` deletes a store.
+- `Graft.delete(name)` deletes a store. That is also the only way out if its journal
+  is damaged and it cannot be opened (`FjallStorage::open_salvaging` is not
+  available here). What was not pushed is lost then.
 
 ### SQLite
 
@@ -267,6 +273,13 @@ browser package takes care of all of it):
 - **Latency is uneven.** The write that fills a memtable (8 MiB on wasm) runs the
   flush and compactions before it returns.
 - **Space.** Journals are kept until everything in them is flushed, up to 128 MiB.
+  Each sync adds 85 bytes to them. If the end of a journal is dropped after a power
+  loss, up to 256 KiB of it are kept in a file until the journal is deleted
+  (`Runtime::dropped_tails`). A store that was not closed, as when a tab is, copies its
+  newest journal when it is opened, which takes as much space again for that moment. If
+  the quota does not allow it, the store can only be read (`Runtime::is_read_only`),
+  and writes fail with `quota` until it is opened again with enough space. The browser
+  package does that by itself.
 
 ## Building
 

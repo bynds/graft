@@ -123,18 +123,23 @@ impl ReadWriteGuard<'_> {
     /// Every trust commit of this client passes here when it becomes part of
     /// the stored log, once, whether its request was answered or a fetch found
     /// it. A genesis makes this client the creator of the log.
+    ///
+    /// Returns whether it was one of them. The batch must be synced then: the
+    /// caller of the request is told that it was carried out, and the store may
+    /// not go back to trusting keys that it had been told to distrust, or to
+    /// taking the log for an unsigned one, after a power loss.
     pub(super) fn stage_landed_trust(
         &self,
         batch: &mut WriteBatch<'_>,
         log: &LogId,
         run: &[Commit],
         mode: &mut LogMode,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(pending) = self.read.pending_trust(log)? else {
-            return Ok(());
+            return Ok(false);
         };
         if !run.iter().any(|commit| pending.is(commit)) {
-            return Ok(());
+            return Ok(false);
         }
         if let LogMode::Signed { source, genesis_lsn, .. } = mode
             && *genesis_lsn == pending.lsn
@@ -152,7 +157,7 @@ impl ReadWriteGuard<'_> {
         batch
             .batch
             .remove_typed(&self.ks().pending_trust, log.clone());
-        Ok(())
+        Ok(true)
     }
 
     /// Remembers what became of a request, and forgets the oldest one if there

@@ -8,6 +8,9 @@ pub const MAGIC_BYTES: &[u8] = &[b'F', b'J', b'L', 3];
 
 pub const KEYSPACES_FOLDER: &str = "keyspaces";
 
+/// The folder of the blob files of a keyspace
+pub const BLOBS_FOLDER: &str = "blobs";
+
 pub const LOCK_FILE: &str = "lock";
 pub const VERSION_MARKER: &str = "version";
 

@@ -2,6 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
+use crate::journal::error::RecoveryMode;
 use crate::path::absolute_path;
 use lsm_tree::{Cache, CompressionType, DescriptorTable};
 use std::{
@@ -30,6 +31,12 @@ pub struct Config {
     /// Max size of all journals in bytes
     pub(crate) max_journaling_size_in_bytes: u64, // TODO: should be configurable during runtime: AtomicU64
 
+    /// Whether recovery changes no file, and nothing can be written afterwards
+    pub(crate) is_read_only: bool,
+
+    /// A journal that is longer is sealed by the next flush
+    pub(crate) journal_rotation_size: u64,
+
     /// Max size of all active memtables
     ///
     /// This can be used to cap the memory usage if there are
@@ -49,8 +56,8 @@ pub struct Config {
 
     pub(crate) journal_compression_threshold: usize,
 
-    // pub(crate) journal_recovery_mode: RecoveryMode,
-    //
+    pub(crate) journal_recovery_mode: RecoveryMode,
+
     pub(crate) compaction_filter_factory_assigner: Option<CompactionFilterAssigner>,
 }
 
@@ -89,9 +96,11 @@ impl Config {
             descriptor_table: Some(Arc::new(DescriptorTable::new(get_open_file_limit()))),
             max_write_buffer_size_in_bytes: None,
             max_journaling_size_in_bytes: /* 512 MiB */ 512 * 1_024 * 1_024,
+            is_read_only: false,
+            journal_rotation_size: 64_000_000,
             worker_threads,
             inline_maintenance,
-            // journal_recovery_mode: RecoveryMode::default(),
+            journal_recovery_mode: RecoveryMode::default(),
             manual_journal_persist: false,
 
             #[cfg(not(feature = "lz4"))]

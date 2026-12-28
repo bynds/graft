@@ -1,0 +1,2674 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 05:17:02 -0800
+Subject: [PATCH] Decide by what is proven whether a journal is damaged
+
+
+diff --git a/src/db.rs b/src/db.rs
+index f836091d3a689b599b23b5875bf2b81c115652ce..eebf0be00ea50c465bb55d576cb46952e0228721 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -10,9 +10,10 @@ use crate::{
+     flush::manager::FlushManager,
+     journal::{
+         error::RecoveryMode,
++        kept::{self, DroppedTail},
+         manager::JournalManager,
+         recovery::list_journals,
+-        tail::{self, DroppedTail},
++        salvage, tail,
+         writer::PersistMode,
+         Journal,
+     },
+@@ -375,9 +376,11 @@ impl Database {
+     }
+ 
+     /// Returns what was dropped from the end of the journals when this database was
+-    /// opened, because nothing says that it was synced.
++    /// opened, because nothing says that it was synced, and what was dropped earlier
++    /// and is still kept.
+     ///
+-    /// Empty after a clean close, and mostly also after a crash of the process.
++    /// After a clean close, and mostly also after a crash of the process, nothing is
++    /// dropped.
+     #[must_use]
+     pub fn dropped_tails(&self) -> &[DroppedTail] {
+         self.dropped_tails.get().map_or(&[], Vec::as_slice)
+@@ -608,8 +611,11 @@ impl Database {
+         // IMPORTANT: Everything below changes files, so a damaged journal has to be
+         // found before.
+         let mut dropped_tails = match config.journal_recovery_mode {
+-            RecoveryMode::Salvage => tail::salvage(&list_journals(&config.path)?)?,
+-            RecoveryMode::TolerateCorruptTail => vec![],
++            RecoveryMode::Salvage => salvage::salvage(&config.path)?,
++            RecoveryMode::TolerateCorruptTail => {
++                salvage::check_finished(&config.path)?;
++                vec![]
++            }
+         };
+         let checked_journals = tail::check(&list_journals(&config.path)?)?;
+ 
+@@ -803,24 +809,33 @@ impl Database {
+                 // All journals were replayed. What was read of them is synced, by whoever
+                 // wrote it or above.
+                 for journal in &checked_journals {
+-                    dropped_tails.extend(journal.truncate()?);
++                    dropped_tails.extend(journal.keep_dropped()?);
++                    journal.truncate()?;
+                 }
+-                db.dropped_tails.set(dropped_tails).ok();
+ 
+                 if let Some(active) = checked_journals.last() {
+-                    db.supervisor
+-                        .journal
+-                        .get_writer()?
+-                        .resume(active.secret, active.ends_with_marker)?;
++                    db.supervisor.journal.get_writer()?.resume(
++                        active.secret,
++                        active.seqnos,
++                        active.ends_with_marker,
++                    )?;
+                 }
+                 if let Some(oldest) = checked_journals.first() {
+-                    tail::remove_kept_before(&oldest.path)
++                    kept::remove_before(&oldest.path)
+                         .inspect_err(|e| {
+                             log::warn!("Failed to remove what was kept of old journals: {e:?}");
+                         })
+                         .ok();
+                 }
+ 
++                // What is still there from before
++                for earlier in kept::list(&db.config.path)? {
++                    if !dropped_tails.iter().any(|new| new.kept == earlier.kept) {
++                        dropped_tails.push(earlier);
++                    }
++                }
++                db.dropped_tails.set(dropped_tails).ok();
++
+                 for keyspace in keyspaces.values() {
+                     let size = keyspace.tree.active_memtable().size();
+ 
+diff --git a/src/journal/batch_reader.rs b/src/journal/batch_reader.rs
+index 7338c7bf88d24178eda2d31da478c8f7176708dc..dd5725e5ef066db8c85b367e635f5a36ae54fbf9 100644
+--- a/src/journal/batch_reader.rs
++++ b/src/journal/batch_reader.rs
+@@ -3,7 +3,7 @@
+ // (found in the LICENSE-* files in the repository)
+ 
+ use super::{
+-    marker::{self, Secret},
++    marker::{self, Secret, SeqnoHash},
+     reader::JournalReader,
+ };
+ use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
+@@ -41,9 +41,15 @@ pub struct JournalBatchReader {
+ 
+     /// What the sync markers of this journal have in common, once there was one.
+     secret: Option<Secret>,
+-    /// The end of the last marker.
+-    marked_to: Option<u64>,
++    /// The end of the last marker, and what it says of the seqnos.
++    marked_to: Option<(u64, SeqnoHash)>,
++    /// What the marker at the very start says, which every journal has that was
++    /// created by a version with markers.
++    first_seqnos: Option<SeqnoHash>,
++    seqnos: SeqnoHash,
++
+     is_done: bool,
++    invalid_to: Option<u64>,
+     error: Option<JournalRecoveryError>,
+ }
+ 
+@@ -60,7 +66,10 @@ impl JournalBatchReader {
+             batch_counter: 0,
+             secret: None,
+             marked_to: None,
++            first_seqnos: None,
++            seqnos: SeqnoHash::default(),
+             is_done: false,
++            invalid_to: None,
+             error: None,
+         }
+     }
+@@ -78,7 +87,25 @@ impl JournalBatchReader {
+ 
+     /// Whether a sync marker is the last thing in the journal.
+     pub fn ends_with_marker(&self) -> bool {
+-        self.marked_to == Some(self.last_valid_pos)
++        self.marked_to
++            .is_some_and(|(position, _)| position == self.last_valid_pos)
++    }
++
++    /// The hash of the seqnos of all older journals, if this one was created by a
++    /// version with sync markers.
++    pub fn first_seqnos(&self) -> Option<SeqnoHash> {
++        self.first_seqnos
++    }
++
++    /// The hash of the seqnos up to the last valid batch.
++    pub fn seqnos(&self) -> SeqnoHash {
++        self.seqnos
++    }
++
++    /// The end of the bytes that cannot follow the last valid batch, whatever comes
++    /// after them. `None` if the journal just ends, within a batch or not.
++    pub fn invalid_to(&self) -> Option<u64> {
++        self.invalid_to
+     }
+ 
+     /// What is wrong with the batch at which the reader stopped, if it has a start
+@@ -87,24 +114,33 @@ impl JournalBatchReader {
+         self.error
+     }
+ 
++    /// Stops at an entry that does not belong where it is.
+     fn stop(&mut self, error: Option<JournalRecoveryError>) {
+         self.is_done = true;
++        self.invalid_to = Some(self.reader.last_valid_pos);
+         self.error = error;
+     }
++
++    /// Stops at a marker that contradicts the seqnos of the batches between it and
++    /// the marker before it. Nothing says which one is wrong.
++    fn stop_at_seqnos(&mut self) {
++        self.stop(Some(JournalRecoveryError::DamagedAfterSync));
++        (self.last_valid_pos, self.seqnos) = self.marked_to.unwrap_or_default();
++    }
+ }
+ 
+ impl JournalBatchReader {
+-    /// Whether the batch that was just read is a sync marker, which starts at
+-    /// `start`. The first one tells the secret.
+-    fn is_marker(&mut self, start: u64) -> bool {
++    /// What the batch that was just read says of the seqnos, if it is a sync marker,
++    /// which starts at `start`. The first one tells the secret.
++    fn marker(&mut self, start: u64) -> Option<SeqnoHash> {
+         let [item] = self.items.as_slice() else {
+-            return false;
+-        };
+-        let Some((position, secret)) = marker::from_item(item.keyspace_id, &item.key, &item.value)
+-        else {
+-            return false;
++            return None;
+         };
+-        position == start && *self.secret.get_or_insert(secret) == secret
++        let marker = marker::from_item(item.keyspace_id, &item.key, &item.value)?;
++        if marker.position != start || *self.secret.get_or_insert(marker.secret) != marker.secret {
++            return None;
++        }
++        Some(marker.seqnos)
+     }
+ }
+ 
+@@ -119,7 +155,8 @@ impl Iterator for JournalBatchReader {
+ 
+         loop {
+             let Some(item) = self.reader.next() else {
+-                self.stop(None);
++                self.is_done = true;
++                self.invalid_to = self.reader.invalid_to;
+                 return None;
+             };
+             let item = fail_iter!(item);
+@@ -174,11 +211,21 @@ impl Iterator for JournalBatchReader {
+ 
+                     self.last_valid_pos = journal_file_pos;
+ 
+-                    if self.is_marker(start) {
++                    if let Some(seqnos) = self.marker(start) {
+                         self.items.clear();
+-                        self.marked_to = Some(journal_file_pos);
++                        if start == 0 {
++                            self.first_seqnos = Some(seqnos);
++                            self.seqnos = seqnos;
++                        }
++                        if seqnos != self.seqnos {
++                            log::error!("Invalid batch: a seqno is not as it was synced");
++                            self.stop_at_seqnos();
++                            return None;
++                        }
++                        self.marked_to = Some((journal_file_pos, seqnos));
+                         continue;
+                     }
++                    self.seqnos.add(self.batch_seqno);
+ 
+                     let items = std::mem::take(&mut self.items);
+                     let cleared_keyspaces = std::mem::take(&mut self.cleared_keyspaces);
+diff --git a/src/journal/damage_test.rs b/src/journal/damage_test.rs
+index 00e0e7f607ed8dc74b7584decb4dc83053d6ddbc..59be04fb105b9dbd80ba5aa2e92c15480da6c23b 100644
+--- a/src/journal/damage_test.rs
++++ b/src/journal/damage_test.rs
+@@ -6,9 +6,10 @@
+ 
+ use super::{
+     batch_reader::JournalBatchReader,
+-    marker::{self, Secret, MARKER_LEN},
++    kept::{DroppedTail, DroppedTailKind},
++    marker::{self, Marker, Secret, SeqnoHash, MARKER_LEN},
+     reader::JournalReader,
+-    tail::{self, DroppedTailKind},
++    tail,
+     writer::Writer,
+     *,
+ };
+@@ -83,11 +84,12 @@ impl Journals {
+ 
+     /// Checks and truncates all journals as a recovery does, and returns the
+     /// seqnos that they have then.
+-    fn recover(&self) -> crate::Result<(Vec<u64>, Vec<tail::DroppedTail>)> {
++    fn recover(&self) -> crate::Result<(Vec<u64>, Vec<DroppedTail>)> {
+         let paths = recovery::list_journals(self.folder.path())?;
+         let mut dropped = vec![];
+         for journal in tail::check(&paths)? {
+-            dropped.extend(journal.truncate()?);
++            dropped.extend(journal.keep_dropped()?);
++            journal.truncate()?;
+         }
+         let mut seqnos = vec![];
+         for (_, path) in paths {
+@@ -275,8 +277,9 @@ fn power_loss_during_recovery() -> crate::Result<()> {
+         assert_eq!(kept as u64, path.metadata()?.len());
+     }
+ 
++    let checked = tail::check(&[(0, path.clone())])?.remove(0);
+     let mut writer = Writer::from_file(&path)?;
+-    writer.resume(secret_of(&path)?, false)?;
++    writer.resume(checked.secret, checked.seqnos, false)?;
+     let marker = used(&path)?.split_off(kept);
+     assert_eq!(MARKER_LEN, marker.len());
+     for len in 0..=marker.len() {
+@@ -337,10 +340,9 @@ fn lost_blocks() -> crate::Result<()> {
+     Ok(())
+ }
+ 
+-/// A bit that flips is reported wherever it is, also in the last batch when the
+-/// marker after it did not reach the disk, and in what a version without markers
+-/// wrote. The exceptions are the last few bytes of the last batch, and the seqno
+-/// of a batch, which nothing checks.
++/// A bit that flips before a sync marker is an error wherever it is. Without that
++/// marker it is one if the batch still has an end, except in a seqno. Otherwise it
++/// looks like a batch that was not written to the end.
+ #[test]
+ fn flipped_bits() -> crate::Result<()> {
+     let journals = Journals::new()?;
+@@ -359,43 +361,47 @@ fn flipped_bits() -> crate::Result<()> {
+     let whole = used(&path)?;
+     let unmarked = &whole[..end - MARKER_LEN];
+ 
+-    let batches = [0, first, second - MARKER_LEN, second];
+-    let is_seqno = |at: usize| {
+-        batches
++    for at in 0..end - MARKER_LEN {
++        // The seqno of a marker means nothing.
++        if [0, second - MARKER_LEN]
+             .iter()
+             .any(|start| (start + 5..start + 13).contains(&at))
+-    };
+-    let positions: Vec<usize> = (0..200)
+-        .chain(second - 200..second + 200)
+-        .chain((second + 200..end - 200).step_by(97))
+-        .chain(end - 200..end - MARKER_LEN)
+-        .filter(|&at| !is_seqno(at))
+-        .collect();
+-
+-    for (name, bytes) in [("whole", &whole[..]), ("without the last marker", unmarked)] {
+-        for &at in &positions {
+-            let mut bytes = bytes.to_vec();
+-            bytes[at] ^= 1;
+-            fs::write(&path, &bytes)?;
+-            let result = journals.recover();
+-            // Without its end the last batch looks like one that was not written
+-            // to the end.
+-            let last = end - MARKER_LEN;
+-            if name != "whole" && [last - 13, last - 4, last - 3, last - 2, last - 1].contains(&at)
+-            {
+-                let (seqnos, dropped) = result?;
+-                assert_eq!((vec![0], 1), (seqnos, dropped.len()), "{at}");
++        {
++            continue;
++        }
++        let mut bytes = whole.clone();
++        bytes[at] ^= 1;
++        fs::write(&path, &bytes)?;
++        assert_error(journals.recover(), JournalRecoveryError::DamagedAfterSync);
++        assert_eq!(bytes, fs::read(&path)?, "nothing was changed");
++    }
++
++    let last = unmarked.len();
++    let (start, item, value) = (second + 1, second + 13, second + 13 + 21 + 8);
++    for at in second..last {
++        let mut bytes = unmarked.to_vec();
++        bytes[at] ^= 1;
++        fs::write(&path, &bytes)?;
++        let result = journals.recover();
++
++        let is_seqno = (start + 4..start + 12).contains(&at);
++        // A longer key or a longer value goes on after the last byte, and a start or
++        // an item that is something else takes other bytes for its own.
++        let is_length = (item + 11..value).contains(&at);
++        let is_end = [last - 13, last - 4, last - 3, last - 2, last - 1].contains(&at);
++        match result {
++            Err(Error::JournalRecovery(_)) => assert_eq!(bytes, fs::read(&path)?),
++            Ok((seqnos, dropped)) if is_seqno => assert_eq!((2, 0), (seqnos.len(), dropped.len())),
++            Ok((seqnos, dropped)) => {
++                assert!(is_length || is_end, "{}", at - second);
++                assert_eq!((vec![0], 1), (seqnos, dropped.len()));
+                 let kept = dropped[0].kept.as_ref().expect("kept");
+                 assert_eq!(bytes[second..], fs::read(kept)?);
+-                continue;
+             }
+-            assert!(
+-                matches!(result, Err(Error::JournalRecovery(_))),
+-                "{name}: {at}: {result:?}",
+-            );
+-            assert_eq!(bytes, fs::read(&path)?, "nothing was changed");
++            Err(e) => return Err(e),
+         }
+     }
++    assert!(first < second);
+ 
+     Ok(())
+ }
+@@ -491,7 +497,11 @@ fn forged_marker() -> crate::Result<()> {
+             secret_of(&path)?.expect("a secret")
+         };
+         let mut value = Random(3).bytes(BLOCK);
+-        let marker = marker::encode(secret, position)?;
++        let marker = marker::encode(Marker {
++            position,
++            secret,
++            seqnos: SeqnoHash::default(),
++        })?;
+         value[2_000..2_000 + MARKER_LEN].copy_from_slice(&marker);
+         journals.write(&mut writer, 2, value)?;
+         writer.persist(PersistMode::Buffer)?;
+@@ -662,11 +672,11 @@ fn damage_in_two_journals() -> crate::Result<()> {
+     )?;
+     assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
+ 
+-    // Nothing is in it.
++    // It says so if it is empty as well, and if it was not even written.
+     fs::write(path(1), &fs::read(path(1))?[..MARKER_LEN])?;
+-    let (db, keyspace) = open(folder.path())?;
+-    assert_eq!(1, db.dropped_tails().len());
+-    assert!(keyspace.iter().count() < 10);
++    assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++    fs::write(path(1), [0; 1_000])?;
++    assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
+     Ok(())
+ }
+ 
+@@ -681,7 +691,7 @@ fn dropped_tail_is_kept_and_reported() -> crate::Result<()> {
+             .collect::<std::io::Result<Vec<_>>>()?;
+         Ok(names
+             .into_iter()
+-            .filter(|name| name.ends_with(".dropped"))
++            .filter(|name| name.ends_with(".torn") || name.ends_with(".unfinished"))
+             .collect())
+     };
+     let append = |bytes: &[u8]| -> crate::Result<u64> {
+@@ -708,12 +718,21 @@ fn dropped_tail_is_kept_and_reported() -> crate::Result<()> {
+         assert_eq!(bytes.len() as u64, dropped.len);
+         assert_eq!(DroppedTailKind::Torn, dropped.kind);
+         assert_eq!(path.canonicalize()?, dropped.journal.canonicalize()?);
+-        assert_eq!(vec![format!("0.{position}.dropped")], kept()?);
++        assert_eq!(vec![format!("0.{position}.torn")], kept()?);
+         assert_eq!(bytes, fs::read(dropped.kept.as_ref().expect("kept"))?);
+         assert_eq!(3, keyspace.iter().count());
+     }
+-    assert!(open(folder.path())?.0.dropped_tails().is_empty());
+-    assert_eq!(1, kept()?.len());
++    // It is still listed, as long as it is there.
++    {
++        let (db, _) = open(folder.path())?;
++        let [dropped] = db.dropped_tails() else {
++            panic!("{:?}", db.dropped_tails());
++        };
++        assert!(dropped.is_earlier);
++        assert_eq!(DroppedTailKind::Torn, dropped.kind);
++        assert_eq!(b"\x01more garbage".len() as u64, dropped.len);
++        assert_eq!(1, kept()?.len());
++    }
+ 
+     {
+         let (db, keyspace) = open(folder.path())?;
+@@ -730,10 +749,11 @@ fn dropped_tail_is_kept_and_reported() -> crate::Result<()> {
+     assert!(kept()?.is_empty());
+ 
+     // Left behind by a version that does not know of these files
+-    fs::write(folder.path().join("0.7.dropped"), "x")?;
+-    fs::write(folder.path().join("1.7.dropped"), "x")?;
++    fs::write(folder.path().join("0.7.torn"), "x")?;
++    fs::write(folder.path().join("0.unfinished"), "x")?;
++    fs::write(folder.path().join("1.7.torn"), "x")?;
+     open(folder.path())?;
+-    assert_eq!(vec!["1.7.dropped"], kept()?);
++    assert_eq!(vec!["1.7.torn"], kept()?);
+     Ok(())
+ }
+ 
+@@ -798,7 +818,8 @@ fn salvage() -> crate::Result<()> {
+             } else {
+                 open(folder.path())?.0
+             };
+-            assert!(db.dropped_tails().is_empty());
++            assert_eq!(3 - damaged as usize, db.dropped_tails().len());
++            assert!(db.dropped_tails().iter().all(|dropped| dropped.is_earlier));
+             let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
+             assert_eq!(keys.len() + 1, keyspace.iter().count());
+         }
+@@ -847,6 +868,703 @@ fn nothing_is_dropped_without_a_loss() -> crate::Result<()> {
+     Ok(())
+ }
+ 
++/// What a journal has after some batches, and what is known of them.
++struct Written {
++    bytes: Vec<u8>,
++    /// Where writes to the file ended since the last sync.
++    ends: Vec<usize>,
++    synced_to: usize,
++    synced: usize,
++    count: usize,
++    /// Where the seqnos of the batches are.
++    seqnos: Vec<std::ops::Range<usize>>,
++}
++
++impl Written {
++    /// Each block is as it was at some moment since the last sync.
++    fn after_power_loss(&self, random: &mut Random, block: usize) -> Vec<u8> {
++        let mut bytes = self.bytes.clone();
++        for (index, bytes) in bytes.chunks_mut(block).enumerate() {
++            let end = self.ends[random.below(self.ends.len())];
++            let kept = end.saturating_sub(index * block).min(bytes.len());
++            bytes[kept..].fill(0);
++        }
++        bytes.resize(bytes.len() + 5_000, 0);
++        bytes
++    }
++
++    /// The journal up to the last sync, with or without the marker that says so.
++    fn synced(&self, has_marker: bool) -> Vec<u8> {
++        let len = self.synced_to + if has_marker { MARKER_LEN } else { 0 };
++        self.bytes[..len].to_vec()
++    }
++}
++
++/// Writes batches of one to four items to a new journal, whose values may have
++/// zeroes and things that look like the end of a batch.
++fn write_randomly(
++    journals: &Journals,
++    random: &mut Random,
++    flushes_each: bool,
++) -> crate::Result<Written> {
++    let path = journals.path(0);
++    for dirent in fs::read_dir(journals.folder.path())? {
++        fs::remove_file(dirent?.path())?;
++    }
++    let mut writer = Writer::create_new(&path)?;
++    let file_end = |writer: &mut Writer| -> crate::Result<usize> { Ok(writer.written()? as usize) };
++
++    let mut written = Written {
++        bytes: vec![],
++        ends: vec![MARKER_LEN],
++        synced_to: MARKER_LEN,
++        synced: 0,
++        count: 3 + random.below(12),
++        seqnos: vec![],
++    };
++    for seqno in 0..written.count {
++        let start = writer.pos()? as usize;
++        // `pos` flushes nothing, but counts what is in the buffer.
++        written.seqnos.push(start + 5..start + 13);
++
++        let count = 1 + random.below(4);
++        let items: Vec<_> = (0..count)
++            .map(|index| {
++                let len = [3, 100, 600, 3_000, 4_090][random.below(5)];
++                let mut value = random.bytes(len);
++                if len > 200 && random.below(3) == 0 {
++                    value[50..100].fill(0);
++                }
++                if len > 200 && random.below(3) == 0 {
++                    value[len - 13..].copy_from_slice(b"\x0312345678FJL\x03");
++                }
++                let key = [seqno as u8, index as u8];
++                BatchItem::new(journals.keyspace.clone(), key, value, ValueType::Value)
++            })
++            .collect();
++        writer.write_batch(items.iter(), count, seqno as u64)?;
++        written.ends.push(file_end(&mut writer)?);
++
++        let choice = random.below(5);
++        if flushes_each || choice < 2 {
++            writer.persist(PersistMode::Buffer)?;
++            written.ends.push(file_end(&mut writer)?);
++        }
++        if choice == 0 {
++            written.synced_to = file_end(&mut writer)?;
++            written.synced = seqno + 1;
++            written.ends = vec![written.synced_to];
++            writer.persist(PersistMode::SyncAll)?;
++            written.ends.push(file_end(&mut writer)?);
++        }
++    }
++    let end = file_end(&mut writer)?;
++    written.bytes = used_to(&path, end as u64)?;
++    Ok(written)
++}
++
++/// How often to repeat what is random.
++fn rounds(default: usize) -> usize {
++    std::env::var("FJALL_TEST_ROUNDS").map_or(default, |rounds| rounds.parse().expect("a number"))
++}
++
++/// A power loss alone never keeps a journal from being opened, never costs a batch
++/// that was synced, and always leaves a prefix.
++#[test]
++fn power_loss_is_never_damage() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let mut drops = 0;
++    for (block, flushes_each) in [
++        (SECTOR, true),
++        (SECTOR, false),
++        (BLOCK, true),
++        (BLOCK, false),
++    ] {
++        let mut random = Random(0x9e37_79b9);
++        for _ in 0..rounds(100) {
++            let written = write_randomly(&journals, &mut random, flushes_each)?;
++            for _ in 0..10 {
++                let bytes = written.after_power_loss(&mut random, block);
++                fs::write(journals.path(0), bytes)?;
++                let (seqnos, dropped) = journals.recover()?;
++                assert!(seqnos.len() >= written.synced);
++                assert!(seqnos.len() <= written.count);
++                assert_eq!((0..seqnos.len() as u64).collect::<Vec<_>>(), seqnos);
++                drops += dropped.len();
++            }
++        }
++    }
++    assert!(drops > rounds(100) * 10, "{drops}");
++    Ok(())
++}
++
++/// A power loss after another, or in the middle of the recovery from it.
++#[test]
++fn repeated_power_loss() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let path = journals.path(0);
++    let mut random = Random(4_242);
++    for _ in 0..rounds(60) {
++        let first = write_randomly(&journals, &mut random, true)?;
++        fs::write(&path, first.after_power_loss(&mut random, SECTOR))?;
++        let mut synced = first.synced;
++
++        for _ in 0..4 {
++            let before = fs::read(&path)?;
++            let checked = tail::check(&[(0, path.clone())])?.remove(0);
++            checked.keep_dropped()?;
++            checked.truncate()?;
++            if random.below(3) == 0 {
++                // The file was not truncated yet.
++                fs::write(&path, before)?;
++                continue;
++            }
++
++            let (seqnos, _) = journals.recover()?;
++            assert!(seqnos.len() >= synced);
++            assert_eq!((0..seqnos.len() as u64).collect::<Vec<_>>(), seqnos);
++
++            let mut writer = Writer::from_file(&path)?;
++            writer.persist(PersistMode::SyncAll)?;
++            let mut count = seqnos.len();
++            synced = count;
++            let mut ends = vec![checked.valid_to as usize];
++            writer.resume(checked.secret, checked.seqnos, checked.ends_with_marker)?;
++            ends.push(writer.written()? as usize);
++            for _ in 0..random.below(6) {
++                let len = [3, 300, 2_000][random.below(3)];
++                journals.write(&mut writer, count as u64, random.bytes(len))?;
++                writer.persist(PersistMode::Buffer)?;
++                count += 1;
++                ends.push(writer.written()? as usize);
++                if random.below(3) == 0 {
++                    ends = vec![writer.written()? as usize];
++                    writer.persist(PersistMode::SyncAll)?;
++                    ends.push(writer.written()? as usize);
++                    synced = count;
++                }
++            }
++            drop(writer);
++
++            let written = Written {
++                bytes: fs::read(&path)?,
++                ends,
++                synced_to: 0,
++                synced,
++                count,
++                seqnos: vec![],
++            };
++            fs::write(&path, written.after_power_loss(&mut random, SECTOR))?;
++        }
++    }
++    Ok(())
++}
++
++/// Anything that happens to what was synced is an error if the marker behind it is
++/// there. If not, the loss of a batch is at least reported, except where nothing is
++/// left to see: the bad sector took everything from the start of the batch on.
++#[test]
++fn damage_is_never_silent() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let mut random = Random(99);
++    let mut invisible = 0;
++
++    for _ in 0..rounds(200) {
++        let written = write_randomly(&journals, &mut random, true)?;
++        if written.synced == 0 {
++            continue;
++        }
++        for has_marker in [true, false] {
++            for _ in 0..10 {
++                let mut bytes = written.synced(has_marker);
++                let at = random.below(written.synced_to);
++                let sector = at / SECTOR * SECTOR;
++                let damaged = match random.below(3) {
++                    0 => {
++                        bytes[at] ^= 1 << random.below(8);
++                        at..at + 1
++                    }
++                    is_lost => {
++                        let end = (sector + SECTOR).min(bytes.len());
++                        let garbage = random.bytes(end - sector);
++                        bytes[sector..end].copy_from_slice(&garbage);
++                        if is_lost == 1 {
++                            bytes[sector..end].fill(0);
++                        }
++                        sector..end
++                    }
++                };
++                fs::write(journals.path(0), &bytes)?;
++                let has_marker = has_marker && damaged.end <= written.synced_to;
++
++                match journals.recover() {
++                    Err(Error::JournalRecovery(_)) => {}
++                    Err(e) => return Err(e),
++                    Ok((seqnos, _)) if seqnos.len() >= written.synced => {
++                        // Seqnos of a batch without a marker, and of a marker
++                        assert!(!has_marker || damaged.len() == 1);
++                        assert!(
++                            !has_marker || !written.seqnos.iter().any(|seqno| seqno.contains(&at)),
++                            "the seqno at {at}"
++                        );
++                    }
++                    Ok((_, dropped)) => {
++                        assert!(!has_marker, "damage at {at}");
++                        if dropped.is_empty() {
++                            assert!(bytes[sector..].iter().all(|&byte| byte == 0));
++                            invisible += 1;
++                        }
++                    }
++                }
++            }
++        }
++    }
++    assert!(invisible > 0);
++    Ok(())
++}
++
++/// A batch is torn after bytes of a value that look like the end of a batch.
++#[test]
++fn value_that_looks_like_the_end_of_a_batch() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let path = journals.path(0);
++    let start = {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        journals.write(&mut writer, 0, vec![1; 10])?;
++        writer.persist(PersistMode::SyncAll)?;
++        let start = writer.pos()? as usize;
++        let mut value = vec![0; 600];
++        value[..13].copy_from_slice(b"\x0312345678FJL\x03");
++        journals.write(&mut writer, 1, value)?;
++        writer.persist(PersistMode::Buffer)?;
++        start
++    };
++    let bytes = used(&path)?;
++    let bytes = &bytes[..bytes.len() - MARKER_LEN];
++    for len in start + 1..bytes.len() {
++        let mut bytes = bytes[..len].to_vec();
++        bytes.resize(len + 1_000, 0);
++        fs::write(&path, &bytes)?;
++        let (seqnos, dropped) = journals.recover()?;
++        assert_eq!(vec![0], seqnos, "{len}");
++        // The first bytes are the same as those of a marker.
++        assert_eq!(usize::from(len > start + 5), dropped.len());
++        assert!(dropped
++            .iter()
++            .all(|dropped| dropped.kind == DroppedTailKind::Torn));
++    }
++    Ok(())
++}
++
++/// The end of a block did not reach the disk, however short that is, and the next
++/// block did. If the same bytes are missing a little earlier, that is damage.
++#[test]
++fn short_hole_at_the_end_of_a_block() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let path = journals.path(0);
++    {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        for seqno in 0..3 {
++            journals.write(&mut writer, seqno, Random(seqno + 1).bytes(4_000))?;
++        }
++    }
++    let bytes = used(&path)?;
++    let bytes = &bytes[..bytes.len() - MARKER_LEN];
++    for hole in 1..MISSING_WRITE_LEN {
++        for end in [3 * SECTOR, BLOCK] {
++            let mut lost = bytes.to_vec();
++            lost[end - hole..end].fill(0);
++            fs::write(&path, &lost)?;
++            let (seqnos, dropped) = journals.recover()?;
++            assert!(seqnos.is_empty());
++            assert_eq!(DroppedTailKind::Damaged, dropped[0].kind);
++
++            let mut damaged = bytes.to_vec();
++            damaged[end - hole - 1..end - 1].fill(0);
++            fs::write(&path, &damaged)?;
++            assert_error(journals.recover(), JournalRecoveryError::ChecksumMismatch);
++        }
++    }
++
++    // Longer ones can be a write that was lost, wherever they are.
++    for (len, is_lost) in [(MISSING_WRITE_LEN - 1, false), (MISSING_WRITE_LEN, true)] {
++        let mut lost = bytes.to_vec();
++        lost[1_100..1_100 + len].fill(0);
++        fs::write(&path, &lost)?;
++        assert_eq!(is_lost, journals.recover().is_ok());
++    }
++    Ok(())
++}
++
++/// So many zeroes are taken for a missing write.
++const MISSING_WRITE_LEN: usize = 32;
++
++/// A value whose last byte in a sector is zero hides damage to its own batch, if the
++/// marker is gone, but not damage to another one.
++#[test]
++fn zero_at_the_end_of_a_sector() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let path = journals.path(0);
++    let starts = {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        let mut starts = vec![];
++        for seqno in 0..3 {
++            starts.push(writer.pos()? as usize);
++            let mut value = Random(seqno + 1).bytes(3_000);
++            if seqno == 1 {
++                let value_at = starts[1] + 13 + 21 + 8;
++                value[8 * SECTOR - 1 - value_at] = 0;
++            }
++            journals.write(&mut writer, seqno, value)?;
++        }
++        starts
++    };
++    let bytes = used(&path)?;
++    let bytes = &bytes[..bytes.len() - MARKER_LEN];
++    assert_eq!(0, bytes[8 * SECTOR - 1]);
++    for (seqno, start) in starts.into_iter().enumerate() {
++        let mut bytes = bytes.to_vec();
++        bytes[start + 1_600] ^= 1;
++        fs::write(&path, &bytes)?;
++        if seqno == 1 {
++            let (seqnos, dropped) = journals.recover()?;
++            assert_eq!(vec![0], seqnos);
++            assert_eq!(DroppedTailKind::Damaged, dropped[0].kind);
++        } else {
++            assert_error(journals.recover(), JournalRecoveryError::ChecksumMismatch);
++        }
++    }
++    Ok(())
++}
++
++/// The end of a sealed journal is lost, and the next one has nothing.
++#[test]
++fn sealed_journal_without_its_end() -> crate::Result<()> {
++    let folder = tempdir()?;
++    let path = folder.path().join("0.jnl");
++    let mut starts = vec![];
++    {
++        let (db, keyspace) = open(folder.path())?;
++        for key in 0..20 {
++            starts.push(db.supervisor.journal.get_writer()?.pos()? as usize);
++            fill(&keyspace, key..key + 1)?;
++            if key == 7 {
++                db.persist(PersistMode::SyncAll)?;
++            }
++        }
++        db.supervisor.journal.get_writer()?.rotate()?;
++    }
++    let bytes = used(&path)?;
++    let last_sector = (bytes.len() - 1) / SECTOR * SECTOR;
++    for len in [last_sector, bytes.len() - 5_000, bytes.len() - 1] {
++        let mut bytes = bytes[..len].to_vec();
++        bytes.resize(len + 1_000, 0);
++        fs::write(&path, &bytes)?;
++        assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++    }
++    // Between two batches, behind an earlier marker, and nothing at all
++    for len in starts.iter().copied().chain([0, bytes.len() - MARKER_LEN]) {
++        fs::write(&path, &bytes[..len])?;
++        assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++    }
++    fs::write(&path, &bytes)?;
++    assert_eq!(20, open(folder.path())?.1.iter().count());
++    Ok(())
++}
++
++/// A version without markers sealed a journal and created the next one, which this
++/// version then opened while it was empty.
++#[test]
++fn sealed_by_a_version_without_markers() -> crate::Result<()> {
++    let folder = tempdir()?;
++    let path = |id| folder.path().join(format!("{id}.jnl"));
++    {
++        let (db, keyspace) = open(folder.path())?;
++        fill(&keyspace, 0..5)?;
++        db.supervisor.journal.get_writer()?.rotate()?;
++    }
++    let sealed = used(&path(0))?;
++    fs::write(path(0), &sealed[..sealed.len() - MARKER_LEN])?;
++    fs::write(path(1), [0; 10_000])?;
++    for keys in 5..8 {
++        let (db, keyspace) = open(folder.path())?;
++        assert_eq!(usize::from(keys), keyspace.iter().count());
++        fill(&keyspace, keys..keys + 1)?;
++        assert!(db.dropped_tails().is_empty());
++    }
++    Ok(())
++}
++
++/// One of three journals is gone. For the first and the last that is not noticed, as
++/// journals are deleted and created there.
++#[test]
++fn missing_journal() -> crate::Result<()> {
++    let folder = tempdir()?;
++    let path = |id: u8| folder.path().join(format!("{id}.jnl"));
++    {
++        let (db, keyspace) = open(folder.path())?;
++        for id in 0..3 {
++            fill(&keyspace, id * 10..id * 10 + 10)?;
++            if id < 2 {
++                db.supervisor.journal.get_writer()?.rotate()?;
++            }
++        }
++    }
++    fs::remove_file(path(1))?;
++    assert_refused(folder.path(), JournalRecoveryError::MissingJournal)?;
++
++    let db = open_salvaging(folder.path())?;
++    assert_eq!(10, keys_of(&db)?.len());
++    let [dropped] = db.dropped_tails() else {
++        panic!("{:?}", db.dropped_tails());
++    };
++    assert_eq!(
++        (path(2).canonicalize().ok(), 0),
++        (None, dropped.position),
++        "it was set aside"
++    );
++    Ok(())
++}
++
++/// A seqno that is not what it was hides a write, or is given to the whole database.
++#[test]
++fn damaged_seqno() -> crate::Result<()> {
++    for (byte, bit) in [(0, 1), (1, 1), (6, 0x80), (7, 0x80)] {
++        let folder = tempdir()?;
++        let path = folder.path().join("0.jnl");
++        let mut starts = vec![];
++        {
++            let (db, keyspace) = open(folder.path())?;
++            for value in 0..6u8 {
++                starts.push(db.supervisor.journal.get_writer()?.pos()? as usize);
++                keyspace.insert("k", [value])?;
++                if value == 1 {
++                    db.persist(PersistMode::SyncAll)?;
++                }
++            }
++        }
++        let mut bytes = used(&path)?;
++        bytes[starts[3] + 5 + byte] ^= bit;
++        fs::write(&path, &bytes)?;
++        assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++
++        // Which one it is cannot be told, so all since the marker before are given up.
++        let db = open_salvaging(folder.path())?;
++        assert_eq!(starts[2] as u64, db.dropped_tails()[0].position);
++        let keyspace = db.keyspace("default", KeyspaceCreateOptions::default)?;
++        assert_eq!(Some(&[1][..]), keyspace.get("k")?.as_deref());
++    }
++    Ok(())
++}
++
++fn open_salvaging(folder: &Path) -> crate::Result<Database> {
++    Database::builder(folder)
++        .worker_threads_unchecked(0)
++        .journal_recovery_mode(error::RecoveryMode::Salvage)
++        .open()
++}
++
++fn keys_of(db: &Database) -> crate::Result<Vec<u8>> {
++    db.keyspace("default", KeyspaceCreateOptions::default)?
++        .iter()
++        .map(|item| Ok(item.key()?[0]))
++        .collect()
++}
++
++/// Three journals, of which the first has lost a sector near its end. Only the later
++/// ones say that this was synced.
++fn three_journals_with_a_lost_sector() -> crate::Result<TempDir> {
++    let folder = tempdir()?;
++    {
++        let (db, keyspace) = open(folder.path())?;
++        for id in 0..3 {
++            fill(&keyspace, id * 10..id * 10 + 10)?;
++            if id < 2 {
++                db.supervisor.journal.get_writer()?.rotate()?;
++            }
++        }
++    }
++    let path = folder.path().join("0.jnl");
++    let mut bytes = used(&path)?;
++    let sector = bytes.len() / SECTOR * SECTOR - SECTOR;
++    bytes[sector..].fill(0);
++    fs::write(&path, bytes)?;
++    Ok(folder)
++}
++
++/// Copying what is given up fails: nothing is changed.
++#[test]
++fn salvage_that_fails() -> crate::Result<()> {
++    let folder = three_journals_with_a_lost_sector()?;
++    assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++
++    let obstacle = folder.path().join("0.unfinished");
++    fs::create_dir(&obstacle)?;
++    let before = files(folder.path())?;
++    assert!(open_salvaging(folder.path()).is_err());
++    assert!(before == files(folder.path())?);
++    assert_refused(folder.path(), JournalRecoveryError::DamagedAfterSync)?;
++
++    fs::remove_dir(&obstacle)?;
++    let keys = keys_of(&open_salvaging(folder.path())?)?;
++    assert_eq!((0..9).collect::<Vec<u8>>(), keys);
++    Ok(())
++}
++
++/// A salvage is interrupted after each of its steps. Until it is repeated, the
++/// database cannot be opened, and then it has the same as without an interruption.
++#[test]
++fn interrupted_salvage() -> crate::Result<()> {
++    for renamed in 0..=2 {
++        for is_truncated in [false, true] {
++            let folder = three_journals_with_a_lost_sector()?;
++            let path = |name: &str| folder.path().join(name);
++            let checked = tail::check(&[(0, path("0.jnl"))])?.remove(0);
++
++            fs::copy(
++                path("0.jnl"),
++                path(&format!("0.{}.salvaged", checked.valid_to)),
++            )?;
++            fs::write(path("salvage.unfinished"), "")?;
++            for id in 1..=renamed {
++                fs::rename(
++                    path(&format!("{id}.jnl")),
++                    path(&format!("{id}.0.salvaged")),
++                )?;
++            }
++            if is_truncated && renamed == 2 {
++                checked.truncate()?;
++            }
++            assert_refused(folder.path(), JournalRecoveryError::SalvageInterrupted)?;
++
++            {
++                let db = open_salvaging(folder.path())?;
++                assert_eq!((0..9).collect::<Vec<u8>>(), keys_of(&db)?);
++                for id in 0..3 {
++                    let journal = path(&format!("{id}.jnl"));
++                    assert!(db.dropped_tails().iter().any(|dropped| {
++                        dropped.kind == DroppedTailKind::Salvaged
++                            && dropped.journal.file_name() == journal.file_name()
++                    }));
++                }
++            }
++            assert_eq!(9, keys_of(&open(folder.path())?.0)?.len());
++        }
++    }
++    Ok(())
++}
++
++/// What was salvaged may have been durable. Nothing deletes or replaces it.
++#[test]
++fn salvaged_files_stay() -> crate::Result<()> {
++    let folder = three_journals_with_a_lost_sector()?;
++    drop(open_salvaging(folder.path())?);
++    let salvaged = || -> crate::Result<BTreeMap<PathBuf, Vec<u8>>> {
++        let mut files = files(folder.path())?;
++        files.retain(|path, _| path.extension().is_some_and(|ext| ext == "salvaged"));
++        Ok(files)
++    };
++    let first = salvaged()?;
++    assert_eq!(3, first.len());
++
++    // Torn writes in journals with the same numbers, and their deletion
++    for id in 0..3 {
++        let path = folder.path().join(format!("{id}.jnl"));
++        let mut bytes = used(&path)?;
++        bytes.extend(b"\x01torn");
++        fs::write(&path, bytes)?;
++        let (db, keyspace) = open(folder.path())?;
++        assert_eq!(
++            1,
++            db.dropped_tails()
++                .iter()
++                .filter(|new| !new.is_earlier)
++                .count()
++        );
++        db.supervisor.journal.get_writer()?.rotate()?;
++        fill(&keyspace, 30..31)?;
++    }
++    {
++        let db = Database::builder(&folder).open()?;
++        while db.journal_count() > 1 {
++            std::thread::sleep(std::time::Duration::from_millis(1));
++        }
++        assert_eq!(
++            3,
++            db.dropped_tails()
++                .iter()
++                .filter(|old| old.is_earlier && old.kind == DroppedTailKind::Salvaged)
++                .count()
++        );
++    }
++    assert!(first == salvaged()?);
++
++    // Another salvage from the same position on
++    let path = folder.path().join("3.jnl");
++    fs::write(folder.path().join("3.0.salvaged"), "x")?;
++    let mut bytes = used(&path)?;
++    bytes[20] ^= 1;
++    fs::write(&path, bytes)?;
++    drop(open_salvaging(folder.path())?);
++    let all = salvaged()?;
++    assert_eq!(5, all.len());
++    assert!(first.iter().all(|(path, bytes)| all[path] == *bytes));
++    assert_eq!(b"x", &all[&folder.path().join("3.0.salvaged")][..]);
++    Ok(())
++}
++
++/// The process ends after a journal was truncated, before anyone saw the report.
++#[test]
++fn crash_before_the_report() -> crate::Result<()> {
++    let folder = tempdir()?;
++    let path = folder.path().join("0.jnl");
++    fill(&open(folder.path())?.1, 0..5)?;
++    let mut bytes = used(&path)?;
++    bytes.extend(b"\x01torn");
++    fs::write(&path, bytes)?;
++
++    let checked = tail::check(&[(0, path)])?.remove(0);
++    checked.keep_dropped()?;
++    checked.truncate()?;
++
++    let (db, _) = open(folder.path())?;
++    let [dropped] = db.dropped_tails() else {
++        panic!("{:?}", db.dropped_tails());
++    };
++    assert_eq!((5, true), (dropped.len, dropped.is_earlier));
++    Ok(())
++}
++
++/// Nothing that a power loss leaves needs space to be opened.
++#[test]
++fn dropped_tail_that_cannot_be_kept() -> crate::Result<()> {
++    let journals = Journals::new()?;
++    let path = journals.path(0);
++    {
++        let journal = Journal::create_new(&path)?;
++        let mut writer = journal.get_writer()?;
++        for seqno in 0..3 {
++            journals.write(&mut writer, seqno, Random(seqno + 1).bytes(4_000))?;
++        }
++    }
++    let mut bytes = used(&path)?;
++    bytes.truncate(bytes.len() - MARKER_LEN);
++    bytes[10 * SECTOR..11 * SECTOR].fill(0);
++    fs::write(&path, &bytes)?;
++    fs::create_dir(journals.folder.path().join("0.unfinished"))?;
++
++    let checked = tail::check(&[(0, path)])?.remove(0);
++    let dropped = checked.keep_dropped()?.expect("something is dropped");
++    assert_eq!(
++        (DroppedTailKind::Damaged, None),
++        (dropped.kind, dropped.kept)
++    );
++    Ok(())
++}
++
+ #[cfg(target_os = "linux")]
+ mod failing_disk {
+     use super::*;
+@@ -909,7 +1627,7 @@ mod failing_disk {
+             let _ = fs::remove_file(journals.path(0));
+             fs::write(journals.path(0), [])?;
+             let mut writer = Writer::from_file(journals.path(0))?;
+-            writer.resume(None, false)?;
++            writer.resume(None, SeqnoHash::default(), false)?;
+             journals.write(&mut writer, 0, vec![7; 100])?;
+             let end = writer.pos()?;
+ 
+@@ -933,7 +1651,7 @@ mod failing_disk {
+         let mut writer = {
+             fs::write(journals.path(0), [])?;
+             let mut writer = Writer::from_file(journals.path(0))?;
+-            writer.resume(None, false)?;
++            writer.resume(None, SeqnoHash::default(), false)?;
+             writer
+         };
+         journals.write(&mut writer, 0, vec![7; 100])?;
+@@ -943,7 +1661,7 @@ mod failing_disk {
+         writer.persist(PersistMode::SyncAll)?;
+         drop(writer);
+         assert_eq!((vec![0, 1], vec![]), journals.recover()?);
+-        damage(&journals.path(0), MARKER_LEN + 50)?;
++        damage(&journals.path(0), 50)?;
+         assert_error(journals.recover(), JournalRecoveryError::DamagedAfterSync);
+         Ok(())
+     }
+diff --git a/src/journal/error.rs b/src/journal/error.rs
+index dc7ef8eb187c1603339184dd1fd6db5b74954383..68235cca052e7fd9bb2a03c713995411451d787e 100644
+--- a/src/journal/error.rs
++++ b/src/journal/error.rs
+@@ -22,8 +22,8 @@ pub enum RecoveryMode {
+     ///
+     /// What the journals have up to the damage is recovered, and everything after
+     /// it is given up, including later journals and including what was durable. It
+-    /// is set aside in files next to the journals, and listed by
+-    /// [`Database::dropped_tails`](crate::Database::dropped_tails).
++    /// is set aside in files next to the journals, which are never deleted, and listed
++    /// by [`Database::dropped_tails`](crate::Database::dropped_tails).
+     ///
+     /// What was flushed to tables before stays, also what is newer than the
+     /// damage. So a keyspace can have a write and another lack an older one, even
+@@ -57,10 +57,19 @@ pub enum RecoveryError {
+     /// not what a power loss leaves behind, and what is lost was durable
+     DamagedAfterSync,
+ 
+-    /// The end of a journal is damaged, and nothing of it is missing, so this is
+-    /// not what a power loss leaves behind. It may have been durable
++    /// The end of a journal has something that nobody wrote there, and nothing before
++    /// it is missing, so this is not what a power loss leaves behind. It may have been
++    /// durable
+     Damaged,
+ 
++    /// There is no journal between two others, so what it had is lost
++    MissingJournal,
++
++    /// Opening the database with
++    /// [`JournalRecoveryMode::Salvage`](crate::JournalRecoveryMode::Salvage) failed
++    /// half-way, or was interrupted, and has to be repeated
++    SalvageInterrupted,
++
+     /// An unparseable journal file name was encountered
+     InvalidFileName,
+ }
+diff --git a/src/journal/kept.rs b/src/journal/kept.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffaa4ca247ce5e59fc7634b6b5c82b2adfeeedb8
+--- /dev/null
++++ b/src/journal/kept.rs
+@@ -0,0 +1,240 @@
++// Copyright (c) 2024-present, fjall-rs
++// This source code is licensed under both the Apache 2.0 and MIT License
++// (found in the LICENSE-* files in the repository)
++
++//! What recovery dropped from journals, kept in files next to them.
++//!
++//! The name of such a file is that of the journal, the position from which on it was
++//! dropped, and why: `<journal>.<position>.<kind>`.
++
++use super::recovery::JournalId;
++use crate::file::fsync_directory;
++use std::{
++    fs::File,
++    io::{Read, Seek, SeekFrom, Write},
++    path::{Path, PathBuf},
++};
++
++/// How much of a dropped tail is kept. A browser counts it against the quota.
++#[cfg(not(target_os = "wasi"))]
++const MAX_KEPT_BYTES: u64 = 16 * 1_024 * 1_024;
++#[cfg(target_os = "wasi")]
++const MAX_KEPT_BYTES: u64 = 256 * 1_024;
++
++/// The extension of a file that is still being written.
++const UNFINISHED: &str = "unfinished";
++
++/// Why the end of a journal was dropped when a database was opened.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[non_exhaustive]
++pub enum DroppedTailKind {
++    /// It was the beginning of a batch, and nothing after that. That is what the
++    /// last write is after the process or the system stopped in the middle of it.
++    Torn,
++
++    /// Something in it was missing or damaged, and more followed. That is what a
++    /// power loss leaves of several writes that were not synced, as a file system
++    /// writes them in any order. But it can also be damage to the last batches
++    /// that were synced: see [`DroppedTail`].
++    Damaged,
++
++    /// A journal was damaged, and the database was opened with
++    /// [`JournalRecoveryMode::Salvage`](crate::JournalRecoveryMode::Salvage). This
++    /// may have been durable.
++    Salvaged,
++}
++
++impl DroppedTailKind {
++    const ALL: [Self; 3] = [Self::Torn, Self::Damaged, Self::Salvaged];
++
++    fn extension(self) -> &'static str {
++        match self {
++            Self::Torn => "torn",
++            Self::Damaged => "damaged",
++            Self::Salvaged => "salvaged",
++        }
++    }
++}
++
++/// The end of a journal that was dropped when a database was opened, as nothing
++/// says that it was synced.
++///
++/// It is no proof of the opposite. A sync is noted in the journal after it is done,
++/// and that note is itself only synced with what follows. If a power loss took it,
++/// and what was synced last lacks a part, that cannot be told from a write that was
++/// never synced.
++#[derive(Clone, Debug, Eq, PartialEq)]
++#[non_exhaustive]
++pub struct DroppedTail {
++    /// The file of the journal, whose name is its number. It may be gone by now, or
++    /// be a new one with the same number.
++    pub journal: PathBuf,
++
++    /// Where it began in the journal.
++    pub position: u64,
++
++    /// How long it was, up to the last byte that is not zero. If it was dropped
++    /// earlier, how much of it was kept.
++    pub len: u64,
++
++    /// What it looked like.
++    pub kind: DroppedTailKind,
++
++    /// Whether it was dropped when the database was opened before, and is listed as
++    /// the file with it is still there.
++    pub is_earlier: bool,
++
++    /// A file with the dropped bytes, or as many of them as are kept.
++    ///
++    /// It is deleted together with the journal, or when more is dropped from that.
++    /// If the kind is [`DroppedTailKind::Salvaged`], it stays until somebody deletes
++    /// it.
++    ///
++    /// `None` if it could not be written.
++    pub kept: Option<PathBuf>,
++}
++
++/// The journal, the position and the kind in the name of a finished file.
++fn parse(path: &Path) -> Option<(JournalId, u64, DroppedTailKind)> {
++    let mut parts = path.file_name()?.to_str()?.split('.');
++    let id = parts.next()?.parse().ok()?;
++    let position = parts.next()?.parse().ok()?;
++    let extension = parts.next_back()?;
++    let kind = DroppedTailKind::ALL
++        .into_iter()
++        .find(|kind| kind.extension() == extension)?;
++    Some((id, position, kind))
++}
++
++/// Where to keep all of what is dropped of a journal from `position` on. No file
++/// has that name.
++pub fn salvaged_path(journal: &Path, position: u64) -> std::io::Result<PathBuf> {
++    let extension = DroppedTailKind::Salvaged.extension();
++    let mut path = journal.with_extension(format!("{position}.{extension}"));
++    let mut others = 0;
++    while path.try_exists()? {
++        others += 1;
++        path = journal.with_extension(format!("{position}.{others}.{extension}"));
++    }
++    Ok(path)
++}
++
++/// Copies `len` bytes of a journal from `position` on, and syncs the copy. Of what is
++/// not salvaged, that may be less, and replaces what was kept of the journal before.
++pub fn keep(
++    journal: &Path,
++    position: u64,
++    len: u64,
++    kind: DroppedTailKind,
++) -> crate::Result<PathBuf> {
++    let is_salvaged = kind == DroppedTailKind::Salvaged;
++    let (path, max_len) = if is_salvaged {
++        // Someone asked for this, and may look for what is in it.
++        (salvaged_path(journal, position)?, len)
++    } else {
++        let extension = kind.extension();
++        (
++            journal.with_extension(format!("{position}.{extension}")),
++            len.min(MAX_KEPT_BYTES),
++        )
++    };
++
++    let mut source = File::open(journal)?;
++    source.seek(SeekFrom::Start(position))?;
++
++    let unfinished = journal.with_extension(UNFINISHED);
++    let copy = || -> std::io::Result<()> {
++        let mut file = File::create(&unfinished)?;
++        // In a loop, as `std::io::copy` lets the system copy, and that may
++        // share the blocks of the damaged file.
++        let mut rest = source.take(max_len);
++        let mut buf = vec![0; 64 * 1_024];
++        loop {
++            match rest.read(&mut buf)? {
++                0 => break,
++                len => file.write_all(&buf[..len])?,
++            }
++        }
++        file.sync_all()?;
++        std::fs::rename(&unfinished, &path)
++    };
++    if let Err(e) = copy() {
++        let _ = std::fs::remove_file(&unfinished);
++        return Err(e.into());
++    }
++
++    // IMPORTANT: fsync folder on Unix
++    fsync_directory(path.parent().expect("should have parent"))?;
++
++    if !is_salvaged {
++        remove_except(journal, Some(&path))?;
++    }
++
++    Ok(path)
++}
++
++/// Lists what is in a folder.
++pub fn list(folder: &Path) -> std::io::Result<Vec<DroppedTail>> {
++    let mut tails = vec![];
++    for dirent in std::fs::read_dir(folder)? {
++        let dirent = dirent?;
++        let path = dirent.path();
++        if let Some((id, position, kind)) = parse(&path) {
++            tails.push(DroppedTail {
++                journal: folder.join(format!("{id}.jnl")),
++                position,
++                len: dirent.metadata()?.len(),
++                kind,
++                is_earlier: true,
++                kept: Some(path),
++            });
++        }
++    }
++    tails.sort_by(|a, b| (&a.kept).cmp(&b.kept));
++    Ok(tails)
++}
++
++fn id_of(journal: &Path) -> Option<JournalId> {
++    journal.file_stem()?.to_str()?.parse().ok()
++}
++
++/// Removes files, but none with what was salvaged.
++fn remove_if(folder: &Path, unwanted: impl Fn(JournalId, &Path) -> bool) -> std::io::Result<()> {
++    for dirent in std::fs::read_dir(folder)? {
++        let path = dirent?.path();
++        let id = match parse(&path) {
++            Some((_, _, DroppedTailKind::Salvaged)) => None,
++            Some((id, ..)) => Some(id),
++            None if path.extension().is_some_and(|ext| ext == UNFINISHED) => id_of(&path),
++            None => None,
++        };
++        if id.is_some_and(|id| unwanted(id, &path)) {
++            log::debug!("Removing {}", path.display());
++            std::fs::remove_file(path)?;
++        }
++    }
++    Ok(())
++}
++
++fn remove_except(journal: &Path, wanted: Option<&Path>) -> std::io::Result<()> {
++    match (id_of(journal), journal.parent()) {
++        (Some(id), Some(folder)) => {
++            remove_if(folder, |other, path| other == id && Some(path) != wanted)
++        }
++        _ => Ok(()),
++    }
++}
++
++/// Removes what was kept of the dropped end of a journal, unless it was salvaged.
++pub fn remove(journal: &Path) -> std::io::Result<()> {
++    remove_except(journal, None)
++}
++
++/// The same for all journals that are older than all there are. A version that does
++/// not know of those files can have deleted the journals.
++pub fn remove_before(oldest: &Path) -> std::io::Result<()> {
++    match (id_of(oldest), oldest.parent()) {
++        (Some(id), Some(folder)) => remove_if(folder, |other, _| other < id),
++        _ => Ok(()),
++    }
++}
+diff --git a/src/journal/manager.rs b/src/journal/manager.rs
+index da5efbf1b4321cf5400984b4ff447dcaa465def5..ad7e03165fbddd8cf53265cbde9a57399f406f4d 100644
+--- a/src/journal/manager.rs
++++ b/src/journal/manager.rs
+@@ -2,7 +2,7 @@
+ // This source code is licensed under both the Apache 2.0 and MIT License
+ // (found in the LICENSE-* files in the repository)
+ 
+-use super::{tail, writer::Writer};
++use super::{kept, writer::Writer};
+ use crate::{file::fsync_directory, Keyspace};
+ use lsm_tree::{AbstractTree, SeqNo};
+ use std::{path::PathBuf, sync::MutexGuard};
+@@ -173,7 +173,7 @@ impl JournalManager {
+                 fsync_directory(folder)?;
+             }
+ 
+-            if let Err(e) = tail::remove_kept(&item.path) {
++            if let Err(e) = kept::remove(&item.path) {
+                 // The next recovery removes it.
+                 log::warn!("Failed to remove what was kept of a journal: {e:?}");
+             }
+diff --git a/src/journal/marker.rs b/src/journal/marker.rs
+index f5833a39133cdbb7a1de38afdf58c3450efaa989..e7ba485b2f3b84c7ea7f174a11f94acb642a3f6f 100644
+--- a/src/journal/marker.rs
++++ b/src/journal/marker.rs
+@@ -12,7 +12,8 @@
+ //! It is a batch with one item. The item is for the meta keyspace, which nothing
+ //! else writes to through the journal, and which no version finds under its id when
+ //! it replays a journal. So versions without markers read it and skip it. Its value
+-//! is the position of the marker in the file, and a secret.
++//! is the position of the marker in the file, a secret, and a [`SeqnoHash`]. Nothing
++//! else in a journal covers the seqnos.
+ //!
+ //! The secret is random, and the same for all markers of a journal. Recovery
+ //! searches damaged data for markers, and that can hold values which somebody
+@@ -22,12 +23,13 @@
+ 
+ use super::entry::Entry;
+ use crate::keyspace::InternalKeyspaceId;
+-use lsm_tree::{CompressionType, ValueType};
++use lsm_tree::{CompressionType, SeqNo, ValueType};
+ use std::hash::{BuildHasher, Hasher};
+ 
+ const META_KEYSPACE: InternalKeyspaceId = 0;
+ const KEY: &[u8] = b"synced";
+ const SECRET_LEN: usize = 16;
++const HASH_LEN: usize = 8;
+ 
+ const START_LEN: usize = 1 + 4 + 8;
+ const ITEM_HEADER_LEN: usize = 1 + 1 + 1 + 8 + 2 + 4 + 4;
+@@ -35,7 +37,7 @@ const END_LEN: usize = 1 + 8 + 4;
+ 
+ /// Where the position is in a marker. What is before it never changes.
+ const VALUE_AT: usize = START_LEN + ITEM_HEADER_LEN + KEY.len();
+-const VALUE_LEN: usize = 8 + SECRET_LEN;
++const VALUE_LEN: usize = 8 + SECRET_LEN + HASH_LEN;
+ 
+ /// The length of a marker.
+ pub const MARKER_LEN: usize = VALUE_AT + VALUE_LEN + END_LEN;
+@@ -58,11 +60,44 @@ impl Secret {
+     }
+ }
+ 
+-/// The marker with this secret at this position.
+-pub fn encode(secret: Secret, position: u64) -> crate::Result<Vec<u8>> {
++/// A hash of the seqnos of the batches of a journal, in their order. Markers do not
++/// count.
++///
++/// It goes on from one journal to the next, and includes the length of each. The first
++/// marker of a journal has it as it was at the end of the journal before. So it tells
++/// whether that one is complete.
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
++pub struct SeqnoHash(u64);
++
++impl SeqnoHash {
++    pub fn add(&mut self, seqno: SeqNo) {
++        self.0 = xxhash_rust::xxh3::xxh3_64_with_seed(&seqno.to_le_bytes(), self.0);
++    }
++
++    /// What the journal after one that ends at `position` starts with.
++    #[must_use]
++    pub fn sealed(mut self, position: u64) -> Self {
++        self.add(position);
++        self
++    }
++}
++
++/// What a marker says.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct Marker {
++    /// Where it is in the journal.
++    pub position: u64,
++    pub secret: Secret,
++    /// Of the batches before it, in this journal and older ones.
++    pub seqnos: SeqnoHash,
++}
++
++/// The bytes of a marker.
++pub fn encode(marker: Marker) -> crate::Result<Vec<u8>> {
+     let mut value = Vec::with_capacity(VALUE_LEN);
+-    value.extend_from_slice(&position.to_le_bytes());
+-    value.extend_from_slice(&secret.0);
++    value.extend_from_slice(&marker.position.to_le_bytes());
++    value.extend_from_slice(&marker.secret.0);
++    value.extend_from_slice(&marker.seqnos.0.to_le_bytes());
+ 
+     let mut item = Vec::with_capacity(MARKER_LEN);
+     Entry::Item {
+@@ -90,20 +125,18 @@ pub fn encode(secret: Secret, position: u64) -> crate::Result<Vec<u8>> {
+     Ok(marker)
+ }
+ 
+-/// The position and the secret in the item of a marker, if it is one.
+-pub fn from_item(
+-    keyspace_id: InternalKeyspaceId,
+-    key: &[u8],
+-    value: &[u8],
+-) -> Option<(u64, Secret)> {
++/// What the item of a marker says, if it is one.
++pub fn from_item(keyspace_id: InternalKeyspaceId, key: &[u8], value: &[u8]) -> Option<Marker> {
+     if keyspace_id != META_KEYSPACE || key != KEY || value.len() != VALUE_LEN {
+         return None;
+     }
+-    let (position, secret) = value.split_at(8);
+-    Some((
+-        u64::from_le_bytes(position.try_into().ok()?),
+-        Secret(secret.try_into().ok()?),
+-    ))
++    let (position, rest) = value.split_at(8);
++    let (secret, seqnos) = rest.split_at(SECRET_LEN);
++    Some(Marker {
++        position: u64::from_le_bytes(position.try_into().ok()?),
++        secret: Secret(secret.try_into().ok()?),
++        seqnos: SeqnoHash(u64::from_le_bytes(seqnos.try_into().ok()?)),
++    })
+ }
+ 
+ /// Finds markers in bytes that may be anything.
+@@ -116,7 +149,11 @@ pub struct Finder {
+ impl Finder {
+     /// Without a `secret`, any marker is found that is complete.
+     pub fn new(secret: Option<Secret>) -> crate::Result<Self> {
+-        let mut prefix = encode(Secret([0; SECRET_LEN]), 0)?;
++        let mut prefix = encode(Marker {
++            position: 0,
++            secret: Secret([0; SECRET_LEN]),
++            seqnos: SeqnoHash::default(),
++        })?;
+         prefix.truncate(VALUE_AT);
+         Ok(Self { prefix, secret })
+     }
+@@ -127,14 +164,14 @@ impl Finder {
+             if window[0] != self.prefix[0] || !window.starts_with(&self.prefix) {
+                 continue;
+             }
+-            let Some((claimed, secret)) =
++            let Some(marker) =
+                 from_item(META_KEYSPACE, KEY, &window[VALUE_AT..VALUE_AT + VALUE_LEN])
+             else {
+                 continue;
+             };
+-            if claimed == position + at as u64
+-                && self.secret.is_none_or(|expected| expected == secret)
+-                && window == encode(secret, claimed)?
++            if marker.position == position + at as u64
++                && self.secret.is_none_or(|expected| expected == marker.secret)
++                && window == encode(marker)?
+             {
+                 return Ok(true);
+             }
+@@ -145,12 +182,21 @@ impl Finder {
+ 
+ /// Whether `bytes`, the last ones at `position` in a journal, can be what is there
+ /// of a marker that was not written to the end. The secret is not known if that was
+-/// the first marker of the journal.
+-pub fn is_torn(bytes: &[u8], secret: Option<Secret>, position: u64) -> crate::Result<bool> {
+-    if bytes.len() > MARKER_LEN || (secret.is_none() && position > 0) {
++/// the first marker of the journal, wherever that is.
++pub fn is_torn(
++    bytes: &[u8],
++    secret: Option<Secret>,
++    seqnos: SeqnoHash,
++    position: u64,
++) -> crate::Result<bool> {
++    if bytes.len() > MARKER_LEN {
+         return Ok(false);
+     }
+-    let marker = encode(secret.unwrap_or(Secret([0; SECRET_LEN])), position)?;
++    let marker = encode(Marker {
++        position,
++        secret: secret.unwrap_or(Secret([0; SECRET_LEN])),
++        seqnos,
++    })?;
+     let unknown = VALUE_AT + 8..MARKER_LEN - 4;
+     Ok(bytes.iter().enumerate().all(|(at, &byte)| {
+         byte == 0 || byte == marker[at] || (secret.is_none() && unknown.contains(&at))
+diff --git a/src/journal/mod.rs b/src/journal/mod.rs
+index 03ae2c1f08538831c7e659176edfb7b5301ff5dc..79125eb79e3d44d8f77df37704eac7c59a1b9fb8 100644
+--- a/src/journal/mod.rs
++++ b/src/journal/mod.rs
+@@ -5,10 +5,12 @@
+ pub mod batch_reader;
+ pub mod entry;
+ pub mod error;
++pub mod kept;
+ pub mod manager;
+ pub mod marker;
+ pub mod reader;
+ pub mod recovery;
++pub mod salvage;
+ pub mod tail;
+ pub mod writer;
+ 
+diff --git a/src/journal/reader.rs b/src/journal/reader.rs
+index 9135c97bcdebd522c4179f07e962c9424785fd24..f2ce60a475e6469384a90c639f8ab11c21d3eb0b 100644
+--- a/src/journal/reader.rs
++++ b/src/journal/reader.rs
+@@ -19,6 +19,10 @@ pub struct JournalReader {
+     pub(crate) path: PathBuf,
+     pub(crate) reader: BufReader<File>,
+     pub(crate) last_valid_pos: u64,
++
++    /// The end of the bytes that were found to be no entry. `None` if there are not
++    /// enough of them to tell.
++    pub(crate) invalid_to: Option<u64>,
+ }
+ 
+ impl JournalReader {
+@@ -29,6 +33,7 @@ impl JournalReader {
+             path: path.as_ref().into(),
+             reader: BufReader::new(file),
+             last_valid_pos: 0,
++            invalid_to: None,
+         })
+     }
+ }
+@@ -42,15 +47,22 @@ impl Iterator for JournalReader {
+                 self.last_valid_pos = fail_iter!(self.reader.stream_position());
+                 Some(Ok(item))
+             }
+-            Err(crate::Error::Io(e)) => match e.kind() {
+-                // `InvalidData` is an item that contradicts itself, as
+-                // one whose header was not written whole does.
+-                std::io::ErrorKind::UnexpectedEof
+-                | std::io::ErrorKind::InvalidData
+-                | std::io::ErrorKind::Other => None,
+-                _ => Some(Err(crate::Error::Io(e))),
+-            },
+-            Err(_) => None,
++            Err(crate::Error::Io(e) | crate::Error::Storage(lsm_tree::Error::Io(e))) => {
++                match e.kind() {
++                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => None,
++                    // An item that contradicts itself, as one whose header was not
++                    // written whole does
++                    std::io::ErrorKind::InvalidData => {
++                        self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
++                        None
++                    }
++                    _ => Some(Err(crate::Error::Io(e))),
++                }
++            }
++            Err(_) => {
++                self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
++                None
++            }
+         }
+     }
+ }
+diff --git a/src/journal/salvage.rs b/src/journal/salvage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dc9a74c6945bffbc7eb50844ccba35e6e8e3131
+--- /dev/null
++++ b/src/journal/salvage.rs
+@@ -0,0 +1,96 @@
++// Copyright (c) 2024-present, fjall-rs
++// This source code is licensed under both the Apache 2.0 and MIT License
++// (found in the LICENSE-* files in the repository)
++
++//! Gives up what is in the journals from the first damage on.
++//!
++//! This takes several steps, and between them the journals can look as if nothing
++//! that was synced is missing. So a file says that they are not done, and only another
++//! salvage opens the database while it is there.
++
++use super::{
++    kept::{self, DroppedTail, DroppedTailKind},
++    recovery::list_journals,
++    tail,
++};
++use crate::{file::fsync_directory, JournalRecoveryError};
++use std::{fs::File, path::Path};
++
++const UNFINISHED: &str = "salvage.unfinished";
++
++/// Fails if a salvage was interrupted.
++pub fn check_finished(folder: &Path) -> crate::Result<()> {
++    if folder.join(UNFINISHED).try_exists()? {
++        log::error!("An earlier salvage of the journals was interrupted, and has to be repeated");
++        return Err(crate::Error::JournalRecovery(
++            JournalRecoveryError::SalvageInterrupted,
++        ));
++    }
++    Ok(())
++}
++
++/// Sets aside what is in the journals from the first damage on, so that they pass
++/// [`tail::check`].
++///
++/// If this fails or is interrupted, either nothing was changed, or
++/// [`check_finished`] fails until it is repeated.
++pub fn salvage(folder: &Path) -> crate::Result<Vec<DroppedTail>> {
++    let journals = list_journals(folder)?;
++    let unfinished = folder.join(UNFINISHED);
++    let is_repeated = unfinished.try_exists()?;
++
++    let (mut checked, damage) = tail::check_until_damage(&journals)?;
++    let (damaged, next) = match damage {
++        Some(damage) => {
++            log::warn!(
++                "Journal {} is damaged at {}, and everything after that is given up: {}",
++                damage.path.display(),
++                damage.position,
++                damage.error,
++            );
++            (damage.journal, damage.next)
++        }
++        None if is_repeated => {
++            // The later journals, which proved the damage, are set aside already.
++            let mut last = checked.pop();
++            if let Some(journal) = &mut last {
++                journal.give_up_tail();
++            }
++            (last, journals.len())
++        }
++        None => return Ok(vec![]),
++    };
++
++    // All that can run out of space comes before anything is changed.
++    let mut dropped = vec![];
++    if let Some(journal) = &damaged {
++        dropped.extend(journal.keep_dropped()?);
++    }
++    File::create(&unfinished)?.sync_all()?;
++    fsync_directory(folder)?;
++
++    for (_, path) in &journals[next..] {
++        let len = tail::written_len(path)?;
++        let kept = kept::salvaged_path(path, 0)?;
++        std::fs::rename(path, &kept)?;
++        dropped.push(DroppedTail {
++            journal: path.clone(),
++            position: 0,
++            len,
++            kind: DroppedTailKind::Salvaged,
++            is_earlier: false,
++            kept: Some(kept),
++        });
++    }
++    // Before the damage is gone, which is what sets the later journals aside if this is
++    // repeated.
++    fsync_directory(folder)?;
++    if let Some(journal) = &damaged {
++        journal.truncate()?;
++    }
++
++    std::fs::remove_file(&unfinished)?;
++    fsync_directory(folder)?;
++
++    Ok(dropped)
++}
+diff --git a/src/journal/tail.rs b/src/journal/tail.rs
+index 657884b1e1483efd714a6291d1a055caf0fe8ff5..a20e3835168daed5f469cb54cee5bfebcebaff0d 100644
+--- a/src/journal/tail.rs
++++ b/src/journal/tail.rs
+@@ -11,18 +11,15 @@
+ 
+ use super::{
+     batch_reader::JournalBatchReader,
+-    entry::Entry,
+-    marker::{self, Finder, Secret, MARKER_LEN},
++    kept::{self, DroppedTail, DroppedTailKind},
++    marker::{self, Finder, Secret, SeqnoHash, MARKER_LEN},
+     reader::JournalReader,
+     recovery::JournalId,
+ };
+-use crate::{
+-    file::{fsync_directory, MAGIC_BYTES},
+-    JournalRecoveryError,
+-};
++use crate::JournalRecoveryError;
+ use std::{
+     fs::{File, OpenOptions},
+-    io::{Read, Seek, SeekFrom, Write},
++    io::{Read, Seek, SeekFrom},
+     path::{Path, PathBuf},
+ };
+ 
+@@ -34,63 +31,6 @@ const SECTOR: u64 = 512;
+ /// a single write.
+ const MISSING_WRITE: usize = 32;
+ 
+-/// How much of a dropped tail is kept. A browser counts it against the quota.
+-#[cfg(not(target_os = "wasi"))]
+-const MAX_KEPT_BYTES: u64 = 16 * 1_024 * 1_024;
+-#[cfg(target_os = "wasi")]
+-const MAX_KEPT_BYTES: u64 = 256 * 1_024;
+-
+-const KEPT_EXTENSION: &str = "dropped";
+-
+-/// Why the end of a journal was dropped when a database was opened.
+-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+-#[non_exhaustive]
+-pub enum DroppedTailKind {
+-    /// It was the beginning of a batch, and nothing after that. That is what the
+-    /// last write is after the process or the system stopped in the middle of it.
+-    Torn,
+-
+-    /// Something in it was missing or damaged, and more followed. That is what a
+-    /// power loss leaves of several writes that were not synced, as a file system
+-    /// writes them in any order. But it can also be damage to the last batches
+-    /// that were synced: see [`DroppedTail`].
+-    Damaged,
+-
+-    /// A journal was damaged, and the database was opened with
+-    /// [`JournalRecoveryMode::Salvage`](crate::JournalRecoveryMode::Salvage). This
+-    /// may have been durable.
+-    Salvaged,
+-}
+-
+-/// The end of a journal that was dropped when a database was opened, as nothing
+-/// says that it was synced.
+-///
+-/// It is no proof of the opposite. A sync is noted in the journal after it is done,
+-/// and that note is itself only synced with what follows. If a power loss took it,
+-/// and what was synced last lacks a part, that cannot be told from a write that was
+-/// never synced.
+-#[derive(Clone, Debug, Eq, PartialEq)]
+-#[non_exhaustive]
+-pub struct DroppedTail {
+-    /// The file of the journal, whose name is its number.
+-    pub journal: PathBuf,
+-
+-    /// Where it began in the journal.
+-    pub position: u64,
+-
+-    /// How long it was, up to the last byte that is not zero.
+-    pub len: u64,
+-
+-    /// What it looked like.
+-    pub kind: DroppedTailKind,
+-
+-    /// A file with the dropped bytes, or as many of them as are kept. It is
+-    /// deleted together with the journal, or when more is dropped from that.
+-    ///
+-    /// `None` if it could not be written.
+-    pub kept: Option<PathBuf>,
+-}
+-
+ /// What a journal has after its last valid batch.
+ #[derive(Debug, Eq, PartialEq)]
+ enum Tail {
+@@ -112,7 +52,10 @@ pub struct CheckedJournal {
+     /// The end of the last valid batch.
+     pub valid_to: u64,
+     pub secret: Option<Secret>,
++    /// Up to the last valid batch.
++    pub seqnos: SeqnoHash,
+     pub ends_with_marker: bool,
++    first_seqnos: Option<SeqnoHash>,
+     dropped: Option<(u64, DroppedTailKind)>,
+ }
+ 
+@@ -120,6 +63,9 @@ pub struct CheckedJournal {
+ struct End {
+     position: u64,
+     secret: Option<Secret>,
++    seqnos: SeqnoHash,
++    /// The end of the bytes that cannot be there, if the reader found any.
++    invalid_to: Option<u64>,
+     /// What is wrong with a batch that has a start and an end.
+     error: Option<JournalRecoveryError>,
+ }
+@@ -129,67 +75,90 @@ struct End {
+ struct Scan {
+     /// Up to the last one that is not zero.
+     len: u64,
+-    /// Whether something was never written, though something after it was.
+-    has_gap: bool,
+     has_marker: bool,
+ }
+ 
+ impl Scan {
+-    fn read(path: &Path, end: &End) -> crate::Result<Self> {
++    fn read(path: &Path, position: u64, secret: Option<Secret>) -> crate::Result<Self> {
+         // The end of a chunk is kept, as a marker can lie across two.
+-        const CHUNK: u64 = 64 * 1_024;
++        const CHUNK: usize = 64 * 1_024;
+         const KEEP: usize = MARKER_LEN - 1;
+ 
+         let mut file = File::open(path)?;
+-        file.seek(SeekFrom::Start(end.position))?;
++        file.seek(SeekFrom::Start(position))?;
+ 
+-        let finder = Finder::new(end.secret)?;
++        let finder = Finder::new(secret)?;
+         // Comparing with these is fast. A new journal is 64 MiB of them, and no
+         // marker ends in them.
+-        let zeroes = vec![0; CHUNK as usize];
++        let zeroes = vec![0; CHUNK];
+ 
+         let mut scan = Self::default();
+-        let mut is_after_gap = false;
+-        let mut zeroes_before = 0;
+-        let mut position = end.position;
+-        let mut buf: Vec<u8> = Vec::with_capacity(CHUNK as usize + KEEP);
++        let mut len = 0;
++        let mut buf: Vec<u8> = Vec::with_capacity(CHUNK + KEEP);
+         loop {
+-            // Later chunks start with a sector.
+-            let take = CHUNK - position % SECTOR;
+             let kept = buf.len();
+-            if Read::by_ref(&mut file).take(take).read_to_end(&mut buf)? == 0 {
++            let read = Read::by_ref(&mut file)
++                .take(CHUNK as u64)
++                .read_to_end(&mut buf)?;
++            if read == 0 {
+                 return Ok(scan);
+             }
+             let new = &buf[kept..];
+-            if new == &zeroes[..new.len()] {
+-                is_after_gap = true;
+-            } else {
+-                let first = ((SECTOR - position % SECTOR) as usize).min(new.len());
+-                let (first, rest) = new.split_at(first);
+-                let mut at = position;
+-                for sector in [first].into_iter().chain(rest.chunks(SECTOR as usize)) {
+-                    for &byte in sector {
+-                        at += 1;
+-                        if byte == 0 {
+-                            zeroes_before += 1;
+-                            is_after_gap |= zeroes_before >= MISSING_WRITE;
+-                        } else {
+-                            zeroes_before = 0;
+-                            scan.has_gap |= is_after_gap;
+-                            scan.len = at - end.position;
+-                        }
+-                    }
+-                    // A sector that is missing can have ended just before the data.
+-                    is_after_gap |= zeroes_before >= sector.len();
++            if new != &zeroes[..read] {
++                if let Some(last) = new.iter().rposition(|&byte| byte != 0) {
++                    scan.len = len + last as u64 + 1;
+                 }
+-                scan.has_marker |= finder.is_in(&buf, position - kept as u64)?;
++                scan.has_marker |= finder.is_in(&buf, position + len - kept as u64)?;
+             }
+-            position += (buf.len() - kept) as u64;
++            len += read as u64;
+             buf.drain(..buf.len().saturating_sub(KEEP));
+         }
+     }
+ }
+ 
++/// Whether the bytes of a journal between two positions are certainly those that were
++/// written there. The ones before `from` are.
++///
++/// A journal is only ever written where the file has zeroes. So each sector has what
++/// was written to it up to some point, and zeroes from there on. If its last byte is
++/// not zero, that point is its end. If a byte within it is not zero, everything before
++/// that is as it was written.
++///
++/// This says no if a byte that was written as zero happens to be the last one of a
++/// sector. It also does if so many are in a row as [`MISSING_WRITE`].
++fn is_complete(path: &Path, from: u64, to: u64) -> crate::Result<bool> {
++    let mut file = std::io::BufReader::new(File::open(path)?);
++    file.seek(SeekFrom::Start(from))?;
++
++    let mut at = from;
++    let mut zeroes = 0;
++    let mut sector = Vec::with_capacity(SECTOR as usize);
++    while at < to {
++        sector.clear();
++        let len = SECTOR - at % SECTOR;
++        Read::by_ref(&mut file).take(len).read_to_end(&mut sector)?;
++
++        // The byte that vouches for those before it
++        let first = if at + len < to { len - 1 } else { to - 1 - at };
++        let Some(found) = sector
++            .iter()
++            .skip(first as usize)
++            .position(|&byte| byte != 0)
++        else {
++            return Ok(false);
++        };
++
++        for &byte in &sector[..=first as usize + found] {
++            zeroes = if byte == 0 { zeroes + 1 } else { 0 };
++            if zeroes == MISSING_WRITE {
++                return Ok(false);
++            }
++        }
++        at += len;
++    }
++    Ok(true)
++}
++
+ impl End {
+     /// Decides what the bytes after the last valid batch are.
+     ///
+@@ -200,156 +169,148 @@ impl End {
+     /// be a prefix of what was written.
+     ///
+     /// They can be damaged as well, and then to drop them would hide the loss of
+-    /// what was durable. They are if
++    /// what was durable. That is an error if it is proven:
+     ///
+-    /// - a sync marker follows, as everything before that was synced, or
+-    /// - nothing is missing: the last batch has its end, and nothing before that
+-    ///   was never written. A journal is only ever written where the file has
+-    ///   zeroes, so a part that did not reach the disk still has those. A value
+-    ///   can have zeroes as well, and then this does not find the damage.
++    /// - A sync marker follows, as everything before that was synced.
++    /// - The bytes up to some point cannot be the beginning of anything that was
++    ///   written there, and all of them did reach the disk ([`is_complete`]).
+     fn inspect(&self, path: &Path) -> crate::Result<Tail> {
+-        let scan = Scan::read(path, self)?;
++        let scan = Scan::read(path, self.position, self.secret)?;
+         if scan.len == 0 {
+             return Ok(Tail::Empty);
+         }
+-        if scan.has_marker {
++        if scan.has_marker || self.error == Some(JournalRecoveryError::DamagedAfterSync) {
+             return Ok(Tail::Fatal {
+                 len: scan.len,
+                 error: JournalRecoveryError::DamagedAfterSync,
+             });
+         }
+ 
+-        let mut file = File::open(path)?;
+         if scan.len <= MARKER_LEN as u64 {
+             let mut bytes = vec![0; scan.len as usize];
++            let mut file = File::open(path)?;
+             file.seek(SeekFrom::Start(self.position))?;
+             file.read_exact(&mut bytes)?;
+-            if marker::is_torn(&bytes, self.secret, self.position)? {
++            if marker::is_torn(&bytes, self.secret, self.seqnos, self.position)? {
+                 return Ok(Tail::Empty);
+             }
+         }
+ 
+-        if !scan.has_gap && Self::is_batch_end(&mut file, self.position + scan.len)? {
+-            return Ok(Tail::Fatal {
+-                len: scan.len,
+-                error: self.error.unwrap_or(JournalRecoveryError::Damaged),
+-            });
+-        }
++        // Beyond the last byte that is not zero, nothing was found to be wrong.
++        let kind = match self.invalid_to {
++            Some(to) if to <= self.position + scan.len => {
++                if is_complete(path, self.position, to)? {
++                    return Ok(Tail::Fatal {
++                        len: scan.len,
++                        error: self.error.unwrap_or(JournalRecoveryError::Damaged),
++                    });
++                }
++                DroppedTailKind::Damaged
++            }
++            _ => DroppedTailKind::Torn,
++        };
+ 
+         Ok(Tail::Dropped {
+             len: scan.len,
+-            kind: if scan.has_gap || self.error.is_some() {
+-                DroppedTailKind::Damaged
+-            } else {
+-                DroppedTailKind::Torn
+-            },
++            kind,
+         })
+     }
+-
+-    /// Whether the entry that ends at `position` is the end of a batch.
+-    fn is_batch_end(file: &mut File, position: u64) -> crate::Result<bool> {
+-        let mut end = Vec::new();
+-        Entry::End(0).encode_into(&mut end)?;
+-
+-        let Some(start) = position.checked_sub(end.len() as u64) else {
+-            return Ok(false);
+-        };
+-        let mut bytes = vec![0; end.len()];
+-        file.seek(SeekFrom::Start(start))?;
+-        file.read_exact(&mut bytes)?;
+-        Ok(bytes[0] == end[0] && bytes.ends_with(MAGIC_BYTES))
+-    }
+ }
+ 
+ /// Reads all journals, which are ordered from oldest to newest, and changes
+ /// nothing.
+ ///
+-/// Fails if one is damaged. Also if anything has to be dropped from one that is
+-/// followed by another with data, as a journal is synced before the next one is
+-/// started.
++/// Fails if one is damaged or missing.
+ pub fn check(journals: &[(JournalId, PathBuf)]) -> crate::Result<Vec<CheckedJournal>> {
+-    let (checked, damaged) = check_until_damage(journals)?;
++    let (checked, damage) = check_until_damage(journals)?;
+ 
+-    if let Some((journal, error)) = damaged {
++    if let Some(damage) = damage {
+         log::error!(
+-            "Journal {} is damaged at {}: {error}",
+-            journal.path.display(),
+-            journal.valid_to,
++            "Journal {} is damaged at {}: {}",
++            damage.path.display(),
++            damage.position,
++            damage.error,
+         );
+-        return Err(crate::Error::JournalRecovery(error));
++        return Err(crate::Error::JournalRecovery(damage.error));
+     }
+ 
+     Ok(checked)
+ }
+ 
+-type Damaged = (CheckedJournal, JournalRecoveryError);
++/// The first damage in a list of journals.
++pub struct Damage {
++    pub path: PathBuf,
++    pub position: u64,
++    pub error: JournalRecoveryError,
++    /// The journal that has it, of which everything is dropped from there on. `None`
++    /// if one is missing.
++    pub journal: Option<CheckedJournal>,
++    /// The index of the first journal after it.
++    pub next: usize,
++}
++
++impl Damage {
++    fn within(journal: CheckedJournal, error: JournalRecoveryError, next: usize) -> Self {
++        Self {
++            path: journal.path.clone(),
++            position: journal.valid_to,
++            error,
++            journal: Some(journal),
++            next,
++        }
++    }
++}
+ 
+-/// The journals before the first damaged one, and that one, of which everything
+-/// is dropped from the damage on.
+-fn check_until_damage(
++/// Reads the journals up to the first damage.
++///
++/// That there is a next journal proves that one was synced to its end, as every
++/// version does that before it starts the next. So nothing can be dropped from it. If
++/// the next one starts with a sync marker, that says where this one has to end.
++pub fn check_until_damage(
+     journals: &[(JournalId, PathBuf)],
+-) -> crate::Result<(Vec<CheckedJournal>, Option<Damaged>)> {
+-    let mut checked = Vec::with_capacity(journals.len());
++) -> crate::Result<(Vec<CheckedJournal>, Option<Damage>)> {
++    let mut checked: Vec<CheckedJournal> = Vec::with_capacity(journals.len());
++
++    for (idx, (id, path)) in journals.iter().enumerate() {
++        // Journals are deleted from the oldest on.
++        if idx > 0 && journals[idx - 1].0 + 1 != *id {
++            let damage = Damage {
++                path: path.clone(),
++                position: 0,
++                error: JournalRecoveryError::MissingJournal,
++                journal: None,
++                next: idx,
++            };
++            return Ok((checked, Some(damage)));
++        }
+ 
+-    for (idx, (_, path)) in journals.iter().enumerate() {
+         let (mut journal, tail) = check_one(path)?;
++
++        if let Some(expected) = journal.first_seqnos {
++            let is_incomplete =
++                |sealed: &mut CheckedJournal| sealed.seqnos.sealed(sealed.valid_to) != expected;
++            if let Some(sealed) = checked.pop_if(is_incomplete) {
++                let damage = Damage::within(sealed, JournalRecoveryError::DamagedAfterSync, idx);
++                return Ok((checked, Some(damage)));
++            }
++        }
++
++        let is_sealed = idx + 1 < journals.len();
+         let (len, error) = match tail {
+-            Tail::Empty => (0, None),
+-            Tail::Fatal { len, error } => (len, Some(error)),
+-            Tail::Dropped { len, .. } => {
+-                let mut is_followed = false;
+-                for (_, later) in &journals[idx + 1..] {
+-                    is_followed |= has_data(later)?;
+-                }
+-                let error = is_followed.then_some(JournalRecoveryError::DamagedAfterSync);
+-                (len, error)
++            Tail::Fatal { len, error } => (len, error),
++            Tail::Dropped { len, .. } if is_sealed => (len, JournalRecoveryError::DamagedAfterSync),
++            _ => {
++                checked.push(journal);
++                continue;
+             }
+         };
+-        if let Some(error) = error {
+-            journal.dropped = Some((len, DroppedTailKind::Salvaged));
+-            return Ok((checked, Some((journal, error))));
+-        }
+-        checked.push(journal);
++        journal.dropped = Some((len, DroppedTailKind::Salvaged));
++        return Ok((checked, Some(Damage::within(journal, error, idx + 1))));
+     }
+ 
+     Ok((checked, None))
+ }
+ 
+-/// Sets aside what is in the journals from the first damage on, so that they pass
+-/// [`check`].
+-pub fn salvage(journals: &[(JournalId, PathBuf)]) -> crate::Result<Vec<DroppedTail>> {
+-    let (checked, damaged) = check_until_damage(journals)?;
+-    let Some((journal, error)) = damaged else {
+-        return Ok(vec![]);
+-    };
+-    log::warn!(
+-        "Journal {} is damaged at {}, and everything after that is given up: {error}",
+-        journal.path.display(),
+-        journal.valid_to,
+-    );
+-
+-    // From the newest on, so that there is never one missing between two others.
+-    let mut dropped = vec![];
+-    for (_, path) in journals[checked.len() + 1..].iter().rev() {
+-        let len = written_len(path)?;
+-        remove_kept(path)?;
+-        let kept = kept_path(path, 0);
+-        std::fs::rename(path, &kept)?;
+-        fsync_directory(path.parent().expect("should have parent"))?;
+-        dropped.push(DroppedTail {
+-            journal: path.clone(),
+-            position: 0,
+-            len,
+-            kind: DroppedTailKind::Salvaged,
+-            kept: Some(kept),
+-        });
+-    }
+-    dropped.extend(journal.truncate()?);
+-    dropped.reverse();
+-
+-    Ok(dropped)
+-}
+-
+ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+     let mut reader = JournalBatchReader::new(JournalReader::new(path)?);
+     for batch in reader.by_ref() {
+@@ -359,6 +320,8 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+     let end = End {
+         position: reader.valid_to(),
+         secret: reader.secret(),
++        seqnos: reader.seqnos(),
++        invalid_to: reader.invalid_to(),
+         error: reader.error(),
+     };
+     let tail = end.inspect(path)?;
+@@ -367,7 +330,9 @@ fn check_one(path: &Path) -> crate::Result<(CheckedJournal, Tail)> {
+         path: path.into(),
+         valid_to: end.position,
+         secret: end.secret,
++        seqnos: end.seqnos,
+         ends_with_marker: reader.ends_with_marker(),
++        first_seqnos: reader.first_seqnos(),
+         dropped: match &tail {
+             Tail::Dropped { len, kind } => Some((*len, *kind)),
+             _ => None,
+@@ -383,13 +348,8 @@ fn has_data(path: &Path) -> crate::Result<bool> {
+ }
+ 
+ /// The length of a journal without the zeroes at its end.
+-fn written_len(path: &Path) -> crate::Result<u64> {
+-    let end = End {
+-        position: 0,
+-        secret: None,
+-        error: None,
+-    };
+-    Ok(Scan::read(path, &end)?.len)
++pub fn written_len(path: &Path) -> crate::Result<u64> {
++    Ok(Scan::read(path, 0, None)?.len)
+ }
+ 
+ /// Whether the `len` bytes that a journal has are no more than its first marker,
+@@ -400,7 +360,7 @@ fn is_unused(path: &Path, len: u64) -> crate::Result<bool> {
+     }
+     let mut bytes = Vec::new();
+     File::open(path)?.take(len).read_to_end(&mut bytes)?;
+-    marker::is_torn(&bytes, None, 0)
++    marker::is_torn(&bytes, None, SeqnoHash::default(), 0)
+ }
+ 
+ /// Removes the journal that an interrupted creation of a database left behind,
+@@ -419,11 +379,15 @@ pub fn remove_unused_journal(path: &Path) -> crate::Result<()> {
+ }
+ 
+ impl CheckedJournal {
+-    /// Makes the journal end with its last valid batch. What is dropped is kept
+-    /// in a file next to it.
+-    pub fn truncate(&self) -> crate::Result<Option<DroppedTail>> {
+-        let dropped = self.keep_dropped()?;
++    /// Has everything after the last valid batch given up, also what may be durable.
++    pub fn give_up_tail(&mut self) {
++        if let Some((_, kind)) = &mut self.dropped {
++            *kind = DroppedTailKind::Salvaged;
++        }
++    }
+ 
++    /// Makes the journal end with its last valid batch, and what is dropped was kept.
++    pub fn truncate(&self) -> crate::Result<()> {
+         if self.path.metadata()?.len() > self.valid_to {
+             log::trace!("Truncating journal to {}", self.valid_to);
+ 
+@@ -432,24 +396,24 @@ impl CheckedJournal {
+             file.set_len(self.valid_to)?;
+             file.sync_all()?;
+         }
+-
+-        Ok(dropped)
++        Ok(())
+     }
+ 
+-    fn keep_dropped(&self) -> crate::Result<Option<DroppedTail>> {
++    /// Keeps what is dropped in a file next to the journal.
++    pub fn keep_dropped(&self) -> crate::Result<Option<DroppedTail>> {
+         let Some((len, kind)) = self.dropped else {
+             return Ok(None);
+         };
+ 
+-        let kept = match self.copy_dropped(len, kind) {
++        let kept = match kept::keep(&self.path, self.valid_to, len, kind) {
+             Ok(path) => Some(path),
+-            // There is nothing in a torn write that anyone was promised, so this
+-            // must not keep a database from being opened, on a full disk.
+-            Err(e) if kind == DroppedTailKind::Torn => {
++            Err(e) if kind == DroppedTailKind::Salvaged => return Err(e),
++            // This is what a power loss leaves, so it must not keep a database from
++            // being opened, on a full disk.
++            Err(e) => {
+                 log::error!("Failed to keep the dropped end of a journal: {e:?}");
+                 None
+             }
+-            Err(e) => return Err(e),
+         };
+ 
+         log::warn!(
+@@ -464,89 +428,8 @@ impl CheckedJournal {
+             position: self.valid_to,
+             len,
+             kind,
++            is_earlier: false,
+             kept,
+         }))
+     }
+-
+-    fn copy_dropped(&self, len: u64, kind: DroppedTailKind) -> crate::Result<PathBuf> {
+-        remove_kept(&self.path)?;
+-
+-        let path = kept_path(&self.path, self.valid_to);
+-        let max_len = match kind {
+-            // Someone asked for this, and may look for what is in it.
+-            DroppedTailKind::Salvaged => len,
+-            _ => len.min(MAX_KEPT_BYTES),
+-        };
+-
+-        let mut journal = File::open(&self.path)?;
+-        journal.seek(SeekFrom::Start(self.valid_to))?;
+-
+-        let copy = || -> std::io::Result<()> {
+-            let mut file = File::create(&path)?;
+-            // In a loop, as `std::io::copy` lets the system copy, and that may
+-            // share the blocks of the damaged file.
+-            let mut rest = journal.take(max_len);
+-            let mut buf = vec![0; 64 * 1_024];
+-            loop {
+-                match rest.read(&mut buf)? {
+-                    0 => break,
+-                    len => file.write_all(&buf[..len])?,
+-                }
+-            }
+-            file.sync_all()
+-        };
+-        if let Err(e) = copy() {
+-            let _ = std::fs::remove_file(&path);
+-            return Err(e.into());
+-        }
+-
+-        // IMPORTANT: fsync folder on Unix
+-        fsync_directory(path.parent().expect("should have parent"))?;
+-
+-        Ok(path)
+-    }
+-}
+-
+-/// Where to keep what is dropped of a journal from `position` on.
+-fn kept_path(journal: &Path, position: u64) -> PathBuf {
+-    journal.with_extension(format!("{position}.{KEPT_EXTENSION}"))
+-}
+-
+-/// The journal that a file with dropped bytes belongs to.
+-fn kept_for(path: &Path) -> Option<JournalId> {
+-    let name = path.file_name()?.to_str()?;
+-    let (id, rest) = name.split_once('.')?;
+-    let position = rest.strip_suffix(KEPT_EXTENSION)?.strip_suffix('.')?;
+-    position.parse::<u64>().ok()?;
+-    id.parse().ok()
+-}
+-
+-fn remove_kept_if(folder: &Path, unwanted: impl Fn(JournalId) -> bool) -> std::io::Result<()> {
+-    for dirent in std::fs::read_dir(folder)? {
+-        let path = dirent?.path();
+-        if kept_for(&path).is_some_and(&unwanted) {
+-            log::debug!("Removing {}", path.display());
+-            std::fs::remove_file(path)?;
+-        }
+-    }
+-    Ok(())
+-}
+-
+-/// Removes what was kept of the dropped end of a journal.
+-pub fn remove_kept(journal: &Path) -> std::io::Result<()> {
+-    let id = journal.file_stem().and_then(|id| id.to_str()?.parse().ok());
+-    match (id, journal.parent()) {
+-        (Some(id), Some(folder)) => remove_kept_if(folder, |other| other == id),
+-        _ => Ok(()),
+-    }
+-}
+-
+-/// Removes what was kept for journals that are older than all there are. A version
+-/// that does not know of those files can have deleted the journals.
+-pub fn remove_kept_before(oldest: &Path) -> std::io::Result<()> {
+-    let id: Option<JournalId> = oldest.file_stem().and_then(|id| id.to_str()?.parse().ok());
+-    match (id, oldest.parent()) {
+-        (Some(id), Some(folder)) => remove_kept_if(folder, |other| other < id),
+-        _ => Ok(()),
+-    }
+ }
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index 9fa9deb76ffece1e24da73b9fc765f75c25abd92..a4fd6c88a8c44e1782e971dc47c6a72d84e24bcd 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -4,7 +4,7 @@
+ 
+ use super::{
+     entry::{serialize_marker_item, Entry},
+-    marker::{self, Secret},
++    marker::{self, Marker, Secret, SeqnoHash},
+ };
+ use crate::{
+     batch::item::Item as BatchItem, file::fsync_directory, journal::recovery::JournalId,
+@@ -39,6 +39,9 @@ pub struct Writer {
+     /// recovered journal is resumed.
+     secret: Option<Secret>,
+ 
++    /// Of the batches in this journal and older ones
++    seqnos: SeqnoHash,
++
+     /// Whether anything was written since the last sync marker.
+     is_unmarked: bool,
+ 
+@@ -83,6 +86,12 @@ impl Writer {
+         self.file.stream_position().map_err(Into::into)
+     }
+ 
++    /// How much of the journal the file has, without what is still buffered.
++    #[cfg(test)]
++    pub fn written(&mut self) -> crate::Result<u64> {
++        self.file.get_ref().stream_position().map_err(Into::into)
++    }
++
+     pub fn len(&self) -> crate::Result<u64> {
+         Ok(self.file.get_ref().metadata()?.len())
+     }
+@@ -142,7 +151,8 @@ impl Writer {
+         // added to this one.
+         self.is_torn = true;
+ 
+-        let mut next = Self::create_new(new_path.clone())?;
++        let seqnos = self.seqnos.sealed(self.pos()?);
++        let mut next = Self::create(new_path.clone(), seqnos)?;
+         next.set_compression(self.compression, self.compression_threshold);
+ 
+         // IMPORTANT: fsync folder on Unix
+@@ -161,14 +171,17 @@ impl Writer {
+     ///
+     /// If that fails, there is no file afterwards.
+     pub fn create_new<P: Into<PathBuf>>(path: P) -> crate::Result<Self> {
+-        let path = path.into();
++        Self::create(path.into(), SeqnoHash::default())
++    }
+ 
++    /// The same for a journal that follows others, whose seqnos are given.
++    fn create(path: PathBuf, seqnos: SeqnoHash) -> crate::Result<Self> {
+         let file = File::create_new(&path).inspect_err(|e| {
+             log::error!("Failed to create journal file at {}: {e:?}", path.display());
+         })?;
+ 
+         let secret = Secret::random();
+-        Self::initialize(&file, secret).inspect_err(|e| {
++        Self::initialize(&file, secret, seqnos).inspect_err(|e| {
+             log::error!(
+                 "Failed to initialize journal file at {}: {e:?}",
+                 path.display()
+@@ -182,6 +195,7 @@ impl Writer {
+             buf: Vec::new(),
+             is_buffer_dirty: false,
+             secret: Some(secret),
++            seqnos,
+             is_unmarked: false,
+             is_marker_unsynced: false,
+             is_torn: false,
+@@ -190,10 +204,14 @@ impl Writer {
+         })
+     }
+ 
+-    fn initialize(mut file: &File, secret: Secret) -> crate::Result<()> {
++    fn initialize(mut file: &File, secret: Secret, seqnos: SeqnoHash) -> crate::Result<()> {
+         file.set_len(PRE_ALLOCATED_BYTES)?;
+         // Tells the secret of the journal
+-        file.write_all(&marker::encode(secret, 0)?)?;
++        file.write_all(&marker::encode(Marker {
++            position: 0,
++            secret,
++            seqnos,
++        })?)?;
+         file.sync_all()?;
+         Ok(())
+     }
+@@ -218,6 +236,7 @@ impl Writer {
+             buf: Vec::new(),
+             is_buffer_dirty: false,
+             secret: None,
++            seqnos: SeqnoHash::default(),
+             is_unmarked: false,
+             is_marker_unsynced: false,
+             is_torn: false,
+@@ -325,7 +344,13 @@ impl Writer {
+             .file
+             .stream_position()
+             .map_err(Into::into)
+-            .and_then(|position| marker::encode(secret, position));
++            .and_then(|position| {
++                marker::encode(Marker {
++                    position,
++                    secret,
++                    seqnos: self.seqnos,
++                })
++            });
+         let marker = match marked {
+             Ok(marker) => marker,
+             Err(e) => {
+@@ -359,11 +384,15 @@ impl Writer {
+     pub(crate) fn resume(
+         &mut self,
+         secret: Option<Secret>,
++        seqnos: SeqnoHash,
+         ends_with_marker: bool,
+     ) -> std::io::Result<()> {
+-        self.file.seek(std::io::SeekFrom::End(0))?;
++        let len = self.file.seek(std::io::SeekFrom::End(0))?;
+         self.secret = Some(secret.unwrap_or_else(Secret::random));
+-        self.is_unmarked = !ends_with_marker;
++        self.seqnos = seqnos;
++        // IMPORTANT: An empty journal gets no marker. One at the start says where the
++        // journal before it ends, and that is not known here.
++        self.is_unmarked = !ends_with_marker && len > 0;
+         self.mark_synced();
+         Ok(())
+     }
+@@ -372,6 +401,7 @@ impl Writer {
+     fn write_start(&mut self, item_count: u32, seqno: SeqNo) -> Result<usize, crate::Error> {
+         debug_assert!(self.buf.is_empty());
+ 
++        self.seqnos.add(seqno);
+         Entry::Start { item_count, seqno }.encode_into(&mut self.buf)?;
+ 
+         self.file.write_all(&self.buf)?;
+diff --git a/src/lib.rs b/src/lib.rs
+index ef9bfa9590462d558101f6f49f805a15f7ddd92a..d36590cb2ed1789ded4ace17312b20c0c3d5e2f7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -153,7 +153,7 @@ pub use {
+     iter::Iter,
+     journal::{
+         error::{RecoveryError as JournalRecoveryError, RecoveryMode as JournalRecoveryMode},
+-        tail::{DroppedTail, DroppedTailKind},
++        kept::{DroppedTail, DroppedTailKind},
+         writer::PersistMode,
+     },
+     keyspace::{options::CreateOptions as KeyspaceCreateOptions, Keyspace},

@@ -4,7 +4,8 @@
 
 use crate::{
     iter_guard::IterGuardImpl, table::Table, version::Version, vlog::BlobFile, AnyTree, BlobTree,
-    Config, Guard, InternalValue, KvPair, Memtable, SeqNo, TableId, Tree, UserKey, UserValue,
+    Config, Guard, InternalValue, KvPair, Memtable, MemtableId, SeqNo, TableId, Tree, UserKey,
+    UserValue,
 };
 use std::{
     ops::RangeBounds,
@@ -73,31 +74,50 @@ pub trait AbstractTree {
     /// Will return `Err` if an IO error occurs.
     fn flush(
         &self,
+        lock: &MutexGuard<'_, ()>,
+        seqno_threshold: SeqNo,
+    ) -> crate::Result<Option<u64>> {
+        self.flush_before(lock, seqno_threshold, MemtableId::MAX)
+    }
+
+    /// Like [`AbstractTree::flush`], but only flushes memtables with a lower ID.
+    ///
+    /// Whoever has a write-ahead log needs this: a memtable that was sealed after the
+    /// log was synced must not become durable before what the log has from before it.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if an IO error occurs.
+    #[doc(hidden)]
+    fn flush_before(
+        &self,
         _lock: &MutexGuard<'_, ()>,
         seqno_threshold: SeqNo,
+        memtable_id: MemtableId,
     ) -> crate::Result<Option<u64>> {
         use crate::{compaction::stream::CompactionStream, merge::Merger};
 
         let version_history = self.get_version_history_lock();
         let latest = version_history.latest_version();
 
-        if latest.sealed_memtables.len() == 0 {
+        let sealed_memtables = latest
+            .sealed_memtables
+            .iter()
+            .filter(|mt| mt.id < memtable_id)
+            .collect::<Vec<_>>();
+
+        if sealed_memtables.is_empty() {
             return Ok(None);
         }
 
-        let sealed_ids = latest
-            .sealed_memtables
-            .iter()
-            .map(|mt| mt.id)
-            .collect::<Vec<_>>();
+        let sealed_ids = sealed_memtables.iter().map(|mt| mt.id).collect::<Vec<_>>();
 
         log::debug!("Flushing sealed memtables {sealed_ids:?} to table(s)");
 
-        let flushed_size = latest.sealed_memtables.iter().map(|mt| mt.size()).sum();
+        let flushed_size = sealed_memtables.iter().map(|mt| mt.size()).sum();
 
         let merger = Merger::new(
-            latest
-                .sealed_memtables
+            sealed_memtables
                 .iter()
                 .map(|mt| mt.iter().map(Ok))
                 .collect::<Vec<_>>(),

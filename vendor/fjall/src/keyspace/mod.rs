@@ -11,8 +11,7 @@ mod write_delay;
 mod test;
 
 use crate::{
-    file::{KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
-    flush::Task as FlushTask,
+    file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
     poison::PoisonSignal,
@@ -26,7 +25,7 @@ use options::CreateOptions;
 use std::{
     ops::RangeBounds,
     path::Path,
-    sync::{atomic::AtomicBool, Arc, MutexGuard},
+    sync::{atomic::AtomicBool, Arc, MutexGuard, Weak},
     time::Duration,
 };
 use write_delay::perform_write_stall;
@@ -175,6 +174,24 @@ impl std::ops::Deref for Keyspace {
     }
 }
 
+/// A keyspace that this does not keep open.
+///
+/// For whatever a keyspace itself leads to, such as the lists of what there is to flush and
+/// to compact. Otherwise what is in those when the database is dropped, or is put there
+/// later, would keep the keyspace, and with it the journal and the lock, for good.
+#[derive(Clone)]
+pub struct WeakKeyspace {
+    pub(crate) id: InternalKeyspaceId,
+    inner: Weak<KeyspaceInner>,
+}
+
+impl WeakKeyspace {
+    /// `None` if nobody has a handle any more.
+    pub(crate) fn upgrade(&self) -> Option<Keyspace> {
+        self.inner.upgrade().map(Keyspace)
+    }
+}
+
 impl PartialEq for Keyspace {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
@@ -190,6 +207,20 @@ impl std::hash::Hash for Keyspace {
 }
 
 impl Keyspace {
+    pub(crate) fn downgrade(&self) -> WeakKeyspace {
+        WeakKeyspace {
+            id: self.id,
+            inner: Arc::downgrade(&self.0),
+        }
+    }
+
+    /// Whether there is nobody to flush and to compact: a worker has failed, or the database
+    /// was dropped. Who waits for that would wait forever.
+    fn has_no_workers(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.is_poisoned.is_poisoned() || self.supervisor.is_closing.load(Acquire)
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn id(&self) -> InternalKeyspaceId {
@@ -304,6 +335,22 @@ impl Keyspace {
         Ingestion::new(self)
     }
 
+    /// Clears the keyspace as the journal says, unless its tables have something newer. The
+    /// clear was done then, and what came after it can be of an ingestion, which no journal
+    /// has.
+    pub(crate) fn replay_clear(&self, seqno: SeqNo) -> crate::Result<()> {
+        if self.tree.get_highest_persisted_seqno() > Some(seqno) {
+            return Ok(());
+        }
+        if self.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
+        self.tree.clear().inspect_err(|e| {
+            log::error!("Keyspace clear failed during recovery: {e}");
+        })?;
+        Ok(())
+    }
+
     pub(crate) fn from_database(
         keyspace_id: InternalKeyspaceId,
         db: &Database,
@@ -318,7 +365,10 @@ impl Keyspace {
             config,
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+            inline_rx: db
+                .config
+                .inline_maintenance
+                .then(|| db.worker_pool.rx.clone()),
             is_deleted: AtomicBool::default(),
             is_poisoned: db.is_poisoned.clone(),
             lock_file: db.lock_file.clone(),
@@ -354,10 +404,20 @@ impl Keyspace {
         let base_config = apply_to_base_config(base_config, &config);
         let tree = base_config.open()?;
 
+        // IMPORTANT: fsync folder on Unix
+        //
+        // The keyspace gets its name and options in the meta keyspace next. If
+        // those were durable and the folder was not, the id would be given to
+        // another keyspace later, which would get what is left of the options.
+        fsync_directory(&db.config.path.join(KEYSPACES_FOLDER))?;
+
         Ok(Self(Arc::new(KeyspaceInner {
             supervisor: db.supervisor.clone(),
             worker_messager: db.worker_pool.sender.clone(),
-            inline_rx: db.config.inline_maintenance.then(|| db.worker_pool.rx.clone()),
+            inline_rx: db
+                .config
+                .inline_maintenance
+                .then(|| db.worker_pool.rx.clone()),
             id: keyspace_id,
             name,
             config,
@@ -723,9 +783,10 @@ impl Keyspace {
                 return Ok(());
             }
 
-            self.supervisor.flush_manager.wait_for_empty();
-
-            while self.tree.sealed_memtable_count() > 0 {
+            while self.supervisor.flush_manager.len() > 0 || self.tree.sealed_memtable_count() > 0 {
+                if self.has_no_workers() {
+                    return Err(crate::Error::Poisoned);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
 
@@ -781,11 +842,10 @@ impl Keyspace {
 
         drop(journal_writer);
 
-        self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
-            keyspace: self.clone(),
-        }));
+        self.supervisor.flush_manager.enqueue(self);
 
-        self.worker_messager.send(WorkerMessage::Flush).ok();
+        // Without waiting: this may be a worker. See `worker_pool::handle_message`.
+        self.worker_messager.try_send(WorkerMessage::Flush).ok();
 
         {
             // NOTE: If the difference between watermark is too large, and
@@ -825,7 +885,9 @@ impl Keyspace {
     }
 
     fn check_write_halt(&self) {
-        while self.tree.l0_run_count() >= 30 {
+        while self.tree.l0_run_count() >= 30 && !self.has_no_workers() {
+            // Nobody else may write, so nothing else asks for one.
+            self.request_compaction(1);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -847,7 +909,7 @@ impl Keyspace {
             throttled = true;
         }
 
-        while self.tree.sealed_memtable_count() >= 4 {
+        while self.tree.sealed_memtable_count() >= 4 && !self.has_no_workers() {
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
@@ -859,6 +921,14 @@ impl Keyspace {
         throttled
     }
 
+    /// Has this keyspace compacted by up to so many workers, until nothing is left to do.
+    pub(crate) fn request_compaction(&self, workers: usize) {
+        self.supervisor.compactions.request(self, workers);
+        for _ in 0..workers {
+            self.worker_messager.try_send(WorkerMessage::Compact).ok();
+        }
+    }
+
     pub(crate) fn request_rotation(&self) {
         let lock = self.tree.get_version_history_lock();
         let latest_version = lock.latest_version();
@@ -866,7 +936,7 @@ impl Keyspace {
 
         self.worker_messager
             .try_send(WorkerMessage::RotateMemtable(
-                self.clone(),
+                self.downgrade(),
                 active_memtable.id(),
             ))
             .ok();
@@ -918,6 +988,9 @@ impl Keyspace {
     /// Will return `Err` if an IO error occurs.
     #[doc(hidden)]
     pub fn major_compact(&self) -> crate::Result<()> {
+        if self.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
         self.tree.major_compact(
             64_000_000,
             self.supervisor.snapshot_tracker.get_seqno_safe_to_gc(),

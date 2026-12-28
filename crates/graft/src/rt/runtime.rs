@@ -53,7 +53,7 @@ use crate::{
     volume_writer::VolumeWriter,
 };
 
-pub use crate::local::fjall_storage::ReclaimStats;
+pub use crate::local::fjall_storage::{DroppedTail, DroppedTailKind, ReclaimStats};
 use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
 pub use crate::rt::task::autosync::SyncFailure;
@@ -534,13 +534,30 @@ impl Runtime {
     /// If this fails, those writes may be lost although they can still be read.
     /// The store then refuses every write, and this fails each time, until the
     /// store is opened again: after a failed fsync the system may have dropped
-    /// the data, and a second one would succeed without it. What is there after
-    /// that is what got to disk.
+    /// the data, and a second one would succeed without it. Opening the store
+    /// writes what may be missing on disk to a new file and syncs it, or fails. So
+    /// what is there after that is on disk, unless [`Runtime::is_read_only`]. If the machine restarts before, only what got to
+    /// disk is left.
+    ///
+    /// Dropping the last runtime syncs the store as well, but cannot report that this
+    /// failed. Call this before if you have to know.
     ///
     /// Whether the data is on the medium then is up to the system and the disk.
     /// On wasm it is up to what the host does for `fd_sync`.
     pub fn sync_local(&self) -> Result<()> {
         Ok(self.storage().sync_local()?)
+    }
+
+    /// Whether the store can only be read, as there was no space left when it was
+    /// opened. See [`FjallStorage::is_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self.storage().is_read_only()
+    }
+
+    /// What the store dropped when it was opened, now or earlier, see
+    /// [`FjallStorage::dropped_tails`]. What is new is also logged as a warning.
+    pub fn dropped_tails(&self) -> &[DroppedTail] {
+        self.storage().dropped_tails()
     }
 
     /// Whether local commits are synced, see

@@ -4,7 +4,7 @@
 
 use super::entry::Entry;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufReader, Seek},
     path::{Path, PathBuf},
 };
@@ -12,41 +12,29 @@ use std::{
 /// Reads and emits through the entries in a journal file, but doesn't
 /// check the validity of batches
 ///
-/// Will truncate the file to the last valid position to prevent corrupt
-/// bytes at the end of the file, which would jeopardize future writes into the file.
+/// Ends at the first bytes that are no entry. What to make of those is decided in
+/// [`tail`](super::tail).
 #[expect(clippy::module_name_repetitions)]
 pub struct JournalReader {
     pub(crate) path: PathBuf,
     pub(crate) reader: BufReader<File>,
     pub(crate) last_valid_pos: u64,
+
+    /// The end of the bytes that were found to be no entry. `None` if there are not
+    /// enough of them to tell.
+    pub(crate) invalid_to: Option<u64>,
 }
 
 impl JournalReader {
     pub fn new<P: AsRef<Path>>(path: P) -> crate::Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let file = File::open(&path)?;
 
         Ok(Self {
             path: path.as_ref().into(),
             reader: BufReader::new(file),
             last_valid_pos: 0,
+            invalid_to: None,
         })
-    }
-
-    fn truncate_file(&mut self, pos: u64) -> crate::Result<()> {
-        log::debug!("truncating journal to {pos}");
-        self.reader.get_mut().set_len(pos)?;
-        self.reader.get_mut().sync_all()?;
-        Ok(())
-    }
-
-    fn maybe_truncate_file_to_last_valid_pos(&mut self) -> crate::Result<()> {
-        let stream_pos = self.reader.stream_position()?;
-
-        if stream_pos > self.last_valid_pos {
-            self.truncate_file(self.last_valid_pos)?;
-        }
-
-        Ok(())
     }
 }
 
@@ -59,19 +47,21 @@ impl Iterator for JournalReader {
                 self.last_valid_pos = fail_iter!(self.reader.stream_position());
                 Some(Ok(item))
             }
-            Err(e) => {
-                if let crate::Error::Io(e) = e {
-                    match e.kind() {
-                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => {
-                            fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
-                            None
-                        }
-                        _ => Some(Err(crate::Error::Io(e))),
+            Err(crate::Error::Io(e) | crate::Error::Storage(lsm_tree::Error::Io(e))) => {
+                match e.kind() {
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Other => None,
+                    // An item that contradicts itself, as one whose header was not
+                    // written whole does
+                    std::io::ErrorKind::InvalidData => {
+                        self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
+                        None
                     }
-                } else {
-                    fail_iter!(self.maybe_truncate_file_to_last_valid_pos());
-                    None
+                    _ => Some(Err(crate::Error::Io(e))),
                 }
+            }
+            Err(_) => {
+                self.invalid_to = Some(fail_iter!(self.reader.stream_position()));
+                None
             }
         }
     }

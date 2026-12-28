@@ -142,8 +142,10 @@ impl BlobTree {
         let index = crate::Tree::open(config)?;
 
         let blobs_folder = index.config.path.join(BLOBS_FOLDER);
-        std::fs::create_dir_all(&blobs_folder)?;
-        fsync_directory(&blobs_folder)?;
+        if !index.config.is_read_only {
+            std::fs::create_dir_all(&blobs_folder)?;
+            fsync_directory(&blobs_folder)?;
+        }
 
         let blob_file_id_to_continue_with = index
             .current_version()

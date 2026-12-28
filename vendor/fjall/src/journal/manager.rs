@@ -2,8 +2,8 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::writer::Writer;
-use crate::Keyspace;
+use super::{kept, writer::Writer};
+use crate::{file::fsync_directory, Keyspace};
 use lsm_tree::{AbstractTree, SeqNo};
 use std::{path::PathBuf, sync::MutexGuard};
 
@@ -44,6 +44,9 @@ impl std::fmt::Debug for Item {
 pub struct JournalManager {
     items: Vec<Item>,
     disk_space_in_bytes: u64,
+
+    /// Whether the database was dropped. An item keeps its keyspaces open, and those this.
+    is_closed: bool,
 }
 
 impl Drop for JournalManager {
@@ -63,14 +66,21 @@ impl JournalManager {
         Self {
             items: Vec::with_capacity(10),
             disk_space_in_bytes: 0,
+            is_closed: false,
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Forgets all journals for good. They stay on the disk, for the next one who opens the
+    /// database.
+    pub(crate) fn close(&mut self) {
+        self.is_closed = true;
         self.items.clear();
     }
 
     pub(crate) fn enqueue(&mut self, item: Item) {
+        if self.is_closed {
+            return;
+        }
         self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_add(item.size_in_bytes);
         self.items.push(item);
     }
@@ -154,12 +164,29 @@ impl JournalManager {
             // IMPORTANT: On recovery, the journals need to be flushed from oldest to newest.
             log::trace!("Removing fully flushed journal at {}", item.path.display());
 
-            std::fs::remove_file(&item.path).inspect_err(|e| {
-                log::error!(
-                    "Failed to clean up stale journal file at {}: {e:?}",
-                    item.path.display(),
-                );
-            })?;
+            match std::fs::remove_file(&item.path) {
+                // An earlier call removed it, and then could not sync the folder.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                removed => removed.inspect_err(|e| {
+                    log::error!(
+                        "Failed to clean up stale journal file at {}: {e:?}",
+                        item.path.display(),
+                    );
+                })?,
+            }
+
+            // IMPORTANT: fsync folder on Unix
+            //
+            // Journals have to go from oldest to newest. If one came back whose
+            // successor is gone, it could bring back what that one removed.
+            if let Some(folder) = item.path.parent() {
+                fsync_directory(folder)?;
+            }
+
+            if let Err(e) = kept::remove(&item.path) {
+                // The next recovery removes it.
+                log::warn!("Failed to remove what was kept of a journal: {e:?}");
+            }
 
             self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_sub(item.size_in_bytes);
             self.items.remove(0);

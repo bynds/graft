@@ -5,13 +5,14 @@
 use lsm_tree::SequenceNumberCounter;
 
 use crate::{
+    compaction::manager::CompactionManager,
     db::Keyspaces,
     flush::manager::FlushManager,
     journal::{manager::JournalManager, Journal},
     snapshot_tracker::SnapshotTracker,
     write_buffer_manager::WriteBufferManager,
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, RwLock};
 
 pub struct SupervisorInner {
     pub db_config: crate::Config,
@@ -22,6 +23,7 @@ pub struct SupervisorInner {
 
     pub(crate) write_buffer_size: WriteBufferManager,
     pub(crate) flush_manager: FlushManager,
+    pub(crate) compactions: CompactionManager,
 
     pub seqno: SequenceNumberCounter,
 
@@ -33,6 +35,9 @@ pub struct SupervisorInner {
     pub(crate) journal_manager: Arc<RwLock<JournalManager>>,
 
     pub(crate) backpressure_lock: Mutex<()>,
+
+    /// Set when the database is dropped, whose workers end then. Keyspaces can outlive it.
+    pub(crate) is_closing: AtomicBool,
 }
 
 #[derive(Clone)]

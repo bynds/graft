@@ -368,8 +368,9 @@ impl Engine {
         let storage = FjallStorage::open(Path::new(path))?;
         let runtime = Runtime::new(Arc::new(remote), Arc::new(storage), None, strict)
             .map_err(|err| WebError::new(Code::Failed, err.to_string()))?;
+        let answer = json!({ "readOnly": runtime.is_read_only() });
         self.runtime = Some(runtime);
-        Ok(Answer::default())
+        Ok(answer.into())
     }
 }
 

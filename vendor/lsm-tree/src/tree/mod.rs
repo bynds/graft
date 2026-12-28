@@ -827,6 +827,9 @@ impl Tree {
 
         let tree = if config.path.join(CURRENT_VERSION_FILE).try_exists()? {
             Self::recover(config)
+        } else if config.is_read_only {
+            log::error!("There is no tree in {}", config.path.display());
+            return Err(crate::Error::Unrecoverable);
         } else {
             Self::create_new(config)
         }?;
@@ -1073,7 +1076,7 @@ impl Tree {
 
         let table_base_folder = tree_path.join(TABLES_FOLDER);
 
-        if !table_base_folder.try_exists()? {
+        if !config.is_read_only && !table_base_folder.try_exists()? {
             std::fs::create_dir_all(&table_base_folder)?;
             fsync_directory(&table_base_folder)?;
         }
@@ -1152,6 +1155,10 @@ impl Tree {
         )?;
 
         let version = Version::from_recovery(recovery, &tables, &blob_files)?;
+
+        if config.is_read_only {
+            return Ok(version);
+        }
 
         // NOTE: Cleanup old versions
         // But only after we definitely recovered the latest version

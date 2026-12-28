@@ -223,6 +223,9 @@ pub struct Config {
     /// by ~90% typically
     pub(crate) expect_point_read_hits: bool,
 
+    /// Whether opening an existing tree changes no file
+    pub(crate) is_read_only: bool,
+
     /// Filter construction policy
     pub filter_policy: FilterPolicy,
 
@@ -292,6 +295,8 @@ impl Default for Config {
             compaction_filter_factory: None,
 
             expect_point_read_hits: false,
+
+            is_read_only: false,
 
             kv_separation_opts: None,
         }
@@ -464,6 +469,16 @@ impl Config {
     #[must_use]
     pub fn with_compaction_filter_factory(mut self, factory: Option<Arc<dyn Factory>>) -> Self {
         self.compaction_filter_factory = factory;
+        self
+    }
+
+    /// Leaves every file as it is when the tree is opened: what is left over is not
+    /// deleted, and nothing is created. The tree must exist. Whoever sets this must not
+    /// write to it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_only(mut self, b: bool) -> Self {
+        self.is_read_only = b;
         self
     }
 

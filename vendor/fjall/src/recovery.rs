@@ -54,6 +54,9 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
         highest_keyspace_id = highest_keyspace_id.max(keyspace_id);
 
         let Some(keyspace_name) = meta_keyspace.resolve_id(keyspace_id)? else {
+            if db.config.is_read_only {
+                continue;
+            }
             log::debug!("Deleting unreferenced keyspace id={keyspace_id}");
             std::fs::remove_dir_all(keyspace_path)?;
             continue;
@@ -66,6 +69,9 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
             .join(LSM_CURRENT_VERSION_MARKER)
             .try_exists()?
         {
+            if db.config.is_read_only {
+                continue;
+            }
             log::debug!("Deleting uninitialized keyspace {keyspace_name:?}");
             std::fs::remove_dir_all(keyspace_path)?;
             continue;
@@ -90,6 +96,7 @@ pub fn recover_keyspaces(db: &Database, meta_keyspace: &MetaKeyspace) -> crate::
             db.supervisor.seqno.clone(),
             db.supervisor.snapshot_tracker.get_ref(),
         )
+        .read_only(db.config.is_read_only)
         .use_descriptor_table(db.config.descriptor_table.clone())
         .use_cache(db.config.cache.clone());
 
@@ -224,9 +231,7 @@ pub fn recover_sealed_memtables(
                         lsn: batch.seqno,
                     });
 
-                handle.tree.clear().inspect_err(|e| {
-                    log::error!("Keyspace clear failed during recovery: {e}");
-                })?;
+                handle.replay_clear(batch.seqno)?;
 
                 persisted_seqnos.remove(keyspace_id);
             }

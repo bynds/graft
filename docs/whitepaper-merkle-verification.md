@@ -1361,9 +1361,11 @@ The following limitations of the current implementation are known and open.
   commit is published runs only on Unix. That path has not been built or
   tested on Windows.
 
-- **Untested failure cases.** No test simulates power loss. Dropping the
-  runtime while a push publishes on the filesystem remote is tested;
-  dropping it at other points of a push, or on the S3 remote, is not.
+- **Untested failure cases.** Power loss is simulated from the system calls
+  of the store, on Linux (`crates/graft-power-loss`), and not tested on real
+  file systems or drives. Dropping the runtime while a push publishes on the
+  filesystem remote is tested; dropping it at other points of a push, or on
+  the S3 remote, is not.
 
 - **Proofs unused.** Proofs are not used by any fetch or read path
   (Section 7.1).

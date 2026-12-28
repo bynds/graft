@@ -733,6 +733,11 @@ impl ReadWriteGuard<'_> {
         }
         let mut batch = self.read.storage.batch();
         self.stage_log_boundary(&mut batch, log, verified_from)?;
+        // This comes before the error that the caller has, which must not be hidden by one
+        // of a store that takes no writes, if there is nothing to write.
+        if batch.is_empty() {
+            return Ok(());
+        }
         batch.commit()
     }
 
@@ -756,7 +761,7 @@ impl ReadWriteGuard<'_> {
         run.truncate(end);
         let mut batch = self.read.storage.batch();
         // After the rejected commits are gone: none of those has landed.
-        self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;
+        let trust_landed = self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;
         if let (Some(landed), Some(commit)) = (&landed, run.last()) {
             self.stage_signed_push(&mut batch, landed, commit)?;
         }
@@ -787,7 +792,11 @@ impl ReadWriteGuard<'_> {
         if let Some(trust) = trust {
             batch.write_trust_head(log, trust);
         }
-        batch.commit()?;
+        if trust_landed {
+            batch.commit_synced()?;
+        } else {
+            batch.commit()?;
+        }
         Ok(StoreOutcome {
             stored,
             head,

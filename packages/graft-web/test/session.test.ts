@@ -442,6 +442,98 @@ test("a full quota is reported, and the store works again when there is space", 
   assert.deepEqual(await client.read(vid, [1]), [222]);
 });
 
+test("a store that has no space to recover can be read, and written to once there is", async () => {
+  const reserve = 8 * 1024 * 1024;
+  const s3 = new FakeS3();
+  let client = await Client.open({ s3, reserve });
+  const { vid } = await client.volume({ tag: "main" });
+  const pages = Array.from({ length: 256 }, (_, index) => index + 1);
+  let last = 0;
+  // Until the journal, which is copied when the store is opened, does not fit
+  // into the reserve.
+  const fill = () => {
+    const payload = noise(256);
+    payload.fill(++last, 0, PAGE_SIZE);
+    return client.session.request({ op: "write", vid, pages }, payload);
+  };
+  while (last < 24) await fill();
+  client.source.quota = client.source.used() + 3_000_000;
+  await assert.rejects(async () => {
+    while (last < 200) await fill();
+  }, { code: "quota" });
+  last -= 1;
+
+  for (const isNewWorker of [false, true]) {
+    if (isNewWorker) {
+      client.source.kill();
+      client = await Client.open({ s3, source: client.source, reserve });
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      assert.deepEqual(await client.read(vid, [1]), [last]);
+      assert.equal((await client.volume({ tag: "main" })).vid, vid);
+      await rejects("quota", client.write(vid, [1], 250), /refuses to store more/);
+      await rejects("quota", client.do("push", vid));
+    }
+    const failures = (await client.session.request({ op: "sync" })).value as SyncFailure[];
+    // Of the pull and of the push
+    assert.deepEqual(failures.map(({ code }) => code), ["quota", "quota"]);
+  }
+
+  // The first request that needs the space finds it, whichever it is.
+  const needs: Record<string, (client: Client) => Promise<unknown>> = {
+    write: (client) => client.write(vid, [2], 250),
+    push: (client) => client.do("push", vid),
+    sync: async (client) => {
+      assert.deepEqual((await client.session.request({ op: "sync" })).value, []);
+    },
+  };
+  for (const [name, request] of Object.entries(needs)) {
+    const source = client.source.copy();
+    source.kill();
+    source.quota = client.source.quota;
+    const other = await Client.open({ s3: new FakeS3(), source, reserve });
+    assert.deepEqual(await other.read(vid, [1]), [last], name);
+    source.quota = Number.POSITIVE_INFINITY;
+    await request(other);
+    assert.deepEqual(await other.read(vid, [1]), [last], name);
+    await other.write(vid, [1], 251);
+    assert.deepEqual(await other.read(vid, [1]), [251], name);
+  }
+});
+
+test("a database that has no space can be read, and written to once there is", async () => {
+  const client = await Client.open({ reserve: 8 * 1024 * 1024 });
+  const open = (db: number) =>
+    client.session.request({ op: "database-open", db, name: "main" });
+  await open(1);
+  await sql(client, 1, "CREATE TABLE t(a, b)");
+  const insert = "INSERT INTO t VALUES (?, randomblob(1000000))";
+  let written = 0;
+  for (; written < 24; written++) await sql(client, 1, insert, [written]);
+  client.source.quota = client.source.used() + 3_000_000;
+  await assert.rejects(async () => {
+    for (; written < 200; written++) await sql(client, 1, insert, [written]);
+  }, { code: "quota" });
+
+  const count = "SELECT count(*), max(a) FROM t";
+  for (let db = 2; db < 5; db++) {
+    await rejects("closed", sql(client, db, count, []));
+    await open(db);
+    assert.deepEqual(await sql(client, db, count, []), [[written, written - 1]]);
+    assert.deepEqual(await sql(client, db, count, []), [[written, written - 1]]);
+    // As any other failure of the store, this closes the database.
+    await rejects("quota", sql(client, db, insert, [written]));
+  }
+  // Also with a database that was opened when there was no space.
+  await open(5);
+  client.source.quota = Number.POSITIVE_INFINITY;
+  await rejects("quota", sql(client, 5, insert, [written]));
+  await open(6);
+  await sql(client, 6, insert, [written]);
+  assert.deepEqual(await sql(client, 6, count, []), [[written + 1, written]]);
+  assert.deepEqual(await sql(client, 6, "PRAGMA integrity_check", []), [["ok"]]);
+});
+
 test("a failing disk is reported, and the store is opened again", async () => {
   const client = await Client.open();
   const { vid } = await client.volume();

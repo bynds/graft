@@ -51,6 +51,11 @@ export interface SessionOptions {
 export class Session {
   readonly #options: SessionOptions;
   #instance: Instance | null = null;
+  /**
+   * Whether the instance can only read, as there was no space for what Graft
+   * writes when it opens a store.
+   */
+  #readOnly = false;
   #credentials: PlainCredentials | null = null;
   /** Whether the module got `#credentials` already. */
   #handedOut = false;
@@ -109,7 +114,13 @@ export class Session {
       if (refreshed) this.#askedFor = this.#credentials;
     }
     this.#wanted = null;
+    const readOnly = this.#readOnly;
     let outcome = await this.#attempt(head, payload);
+    // There may be space again since the store was opened. The failure has closed
+    // it, and a connection with it.
+    if (readOnly && !this.#instance && outcome.failed && !NEEDS_CONNECTION.has(head.op)) {
+      outcome = await this.#attempt(head, payload);
+    }
     // Requests can be repeated. What a push has uploaded is found again, and a
     // write that got to the store before it failed is the same once more.
     //
@@ -162,8 +173,10 @@ export class Session {
       const instance = await this.#ready();
       if (useReserve) this.#fs.releaseReserve();
       const reply = this.#call(instance, head, payload);
-      const failed = head.op === "sync" && (reply.value as SyncFailure[]).length > 0;
-      return { reply, failed };
+      const failures = head.op === "sync" ? (reply.value as SyncFailure[]) : [];
+      // It does not throw, but the store has to be opened again all the same.
+      if (this.#readOnly && failures.some(({ code }) => code === "quota")) this.#discard();
+      return { reply, failed: failures.length > 0 };
     } catch (error) {
       if (error instanceof GraftError) return { error, failed: true };
       throw error;
@@ -192,12 +205,13 @@ export class Session {
     if (this.#instance) return this.#instance;
     try {
       await this.#start();
-      // The store opens also when the work that it does first found no space.
-      // It is of no use like that, and closed again.
-      if (!this.#instance) throw new GraftError("quota", "there is no space to open the store");
     } catch (error) {
-      // What is stored can be opened however little space there is.
-      if (!fs.outOfSpace || !fs.releaseReserve()) throw error;
+      if (!fs.outOfSpace) throw error;
+    }
+    // The store may also open without space for the work that it does first, and
+    // can only be read then, or not even that. The reserve is mostly enough.
+    if (fs.outOfSpace && fs.releaseReserve()) {
+      this.#discard();
       await this.#start();
     }
     // Opening may have used up the space, which closes the store again.
@@ -246,8 +260,10 @@ export class Session {
       // Graft leaves it to the system when local commits get to disk. Here a
       // commit that is acknowledged also survives a power loss.
       if (LOCAL_CHANGES.has(head.op)) fs.flushNames();
-      // It worked, but the store may not accept writes any more.
-      if (fs.outOfSpace || fs.outOfFiles) this.#discard();
+      this.#readOnly ||= head.op === "open" && (reply.value as { readOnly: boolean }).readOnly;
+      // It worked, but the store may not accept writes any more. One that never
+      // did is kept for reading.
+      if (fs.outOfFiles || (fs.outOfSpace && !this.#readOnly)) this.#discard();
       return reply;
     } catch (error) {
       const known = error instanceof GraftError;
@@ -257,13 +273,14 @@ export class Session {
       // The local store does not accept writes after a failed one, and
       // nothing is known after a trap. The next request starts over from what
       // is stored.
+      const outOfSpace = fs.outOfSpace || (this.#readOnly && code === "quota");
       const broken = fs.outOfSpace || fs.outOfFiles || head.op === "open";
       if (broken || code === "storage" || code === "quota") {
         this.#discard();
       }
       // Not a full disk or a passing failure: the files are closed for good.
       if (closedHandleErrors() !== closed) this.#suspect = true;
-      if (fs.outOfSpace) {
+      if (outOfSpace) {
         throw new GraftError("quota", "the browser refuses to store more for this origin");
       }
       if (known) throw error;
@@ -275,6 +292,7 @@ export class Session {
   #discard(): void {
     this.#instance?.discard();
     this.#instance = null;
+    this.#readOnly = false;
     this.#handedOut = false;
   }
 

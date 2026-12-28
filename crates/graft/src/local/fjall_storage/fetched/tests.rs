@@ -1381,3 +1381,30 @@ fn the_record_of_a_blocked_log_follows_its_head() {
 }
 
 mod head;
+
+/// What is wrong with a commit is said also by a store that takes no writes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_without_writes_says_what_is_wrong_with_a_commit() {
+    let dir = crate::testutil::tempdir().unwrap();
+    let storage = FjallStorage::open(dir.path()).unwrap();
+    let log = unsigned_log(3);
+    store(&storage, &log, 0..2).unwrap();
+    let before = storage.read().stored_integrity(&log.log).unwrap().unwrap();
+    assert!(
+        before.leaf_hash_min_lsn.is_some(),
+        "there is nothing to write"
+    );
+
+    crate::testutil::break_journal_sync(dir.path());
+    storage.sync_local().unwrap_err();
+    storage.batch().commit().unwrap_err();
+
+    let mut commits = log.commits[..2].to_vec();
+    commits[1].page_count = 9u32.into();
+    let err = logical(store_commits(&storage, &log.log, commits));
+    assert!(
+        matches!(err, LogicalErr::StoredCommitMismatch { .. }),
+        "{err:?}"
+    );
+}

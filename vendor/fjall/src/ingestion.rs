@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{worker_pool::WorkerMessage, Keyspace};
+use crate::Keyspace;
 use lsm_tree::{AnyIngestion, UserKey, UserValue};
 
 pub struct Ingestion<'a> {
@@ -12,6 +12,9 @@ pub struct Ingestion<'a> {
 
 impl<'a> Ingestion<'a> {
     pub fn new(keyspace: &'a Keyspace) -> crate::Result<Self> {
+        if keyspace.supervisor.db_config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
         let inner = keyspace.tree.ingestion()?;
         Ok(Self { keyspace, inner })
     }
@@ -49,15 +52,18 @@ impl<'a> Ingestion<'a> {
         // -----------------
         // |
         // insert seqno=1
-        let _journal_lock = self.keyspace.supervisor.journal.get_writer()?;
+        let mut journal_writer = self.keyspace.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: This flushes the memtable, and nothing may become durable before
+        // what the journal has from before it
+        journal_writer
+            .persist(crate::PersistMode::SyncAll)
+            .inspect_err(|_| self.keyspace.is_poisoned.poison())?;
 
         self.inner
             .finish()
             .inspect(|()| {
-                self.keyspace
-                    .worker_messager
-                    .try_send(WorkerMessage::Compact(self.keyspace.clone()))
-                    .ok();
+                self.keyspace.request_compaction(1);
 
                 self.keyspace.supervisor.snapshot_tracker.gc();
             })

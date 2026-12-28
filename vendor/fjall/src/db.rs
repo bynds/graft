@@ -5,11 +5,27 @@
 use crate::{
     batch::WriteBatch,
     builder::Openable,
+    compaction::manager::CompactionManager,
     db_config::Config,
-    file::{fsync_directory, KEYSPACES_FOLDER, LOCK_FILE, VERSION_MARKER},
+    file::{
+        fsync_directory, BLOBS_FOLDER, KEYSPACES_FOLDER, LOCK_FILE, LSM_CURRENT_VERSION_MARKER,
+        VERSION_MARKER,
+    },
     flush::manager::FlushManager,
-    journal::{manager::JournalManager, writer::PersistMode, Journal},
-    keyspace::{name::is_valid_keyspace_name, KeyspaceKey},
+    journal::{
+        batch_reader::JournalBatchReader,
+        closed,
+        error::RecoveryMode,
+        kept::{self, DroppedTail},
+        manager::JournalManager,
+        reader::JournalReader,
+        recovery::{list_journals, JournalId},
+        salvage,
+        tail::{self, CheckedJournal},
+        writer::PersistMode,
+        Journal,
+    },
+    keyspace::{apply_to_base_config, name::is_valid_keyspace_name, KeyspaceKey},
     locked_file::LockedFileGuard,
     meta_keyspace::MetaKeyspace,
     poison::{PoisonDart, PoisonSignal},
@@ -23,11 +39,14 @@ use crate::{
     write_buffer_manager::WriteBufferManager,
     HashMap, Keyspace, KeyspaceCreateOptions,
 };
-use lsm_tree::{AbstractTree, SequenceNumberCounter};
+use lsm_tree::{AbstractTree, SeqNo, SequenceNumberCounter};
 use std::{
     fs::remove_dir_all,
-    path::Path,
-    sync::{atomic::AtomicUsize, Arc, Mutex, RwLock},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Arc, Mutex, OnceLock, RwLock,
+    },
 };
 
 pub type Keyspaces = HashMap<KeyspaceKey, Keyspace>;
@@ -58,33 +77,9 @@ pub struct DatabaseInner {
     pub worker_pool: WorkerPool,
 
     pub(crate) lock_file: LockedFileGuard,
-}
 
-/// Removes the journal that an interrupted creation of a database left behind,
-/// if there is one. Without it, creating the database again would fail.
-///
-/// A database without a version marker was never opened, so its journal cannot
-/// hold anything. This checks that instead of relying on it, and leaves the
-/// journal alone if it does, in which case creating the database fails.
-fn remove_unused_journal(path: &Path) -> std::io::Result<()> {
-    use std::io::Read;
-
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-
-    // A journal may be preallocated: zeroes up to its size. Entries start
-    // with a non-zero tag.
-    let mut start = Vec::new();
-    file.take(4_096).read_to_end(&mut start)?;
-    if start.iter().any(|&byte| byte != 0) {
-        return Ok(());
-    }
-
-    log::warn!("Replacing the empty journal of a database whose creation was interrupted");
-    std::fs::remove_file(path)
+    /// What recovery dropped of the journals.
+    pub(crate) dropped_tails: OnceLock<Vec<DroppedTail>>,
 }
 
 impl Drop for DatabaseInner {
@@ -92,12 +87,17 @@ impl Drop for DatabaseInner {
         log::debug!("Dropping database");
 
         self.stop_signal.send();
+        self.supervisor
+            .is_closing
+            .store(true, std::sync::atomic::Ordering::Release);
 
         while self
             .active_thread_counter
-            .load(std::sync::atomic::Ordering::Relaxed)
+            .load(std::sync::atomic::Ordering::Acquire)
             > 0
         {
+            // Or a worker would go on until there is nothing to compact.
+            self.supervisor.compactions.clear();
             let _ = self.worker_pool.rx.drain().count();
             let _ = self.worker_pool.sender.try_send(WorkerMessage::Close);
             std::thread::sleep(std::time::Duration::from_micros(10));
@@ -108,6 +108,7 @@ impl Drop for DatabaseInner {
 
         // IMPORTANT: Break cyclic Arcs
         self.supervisor.flush_manager.clear();
+        self.supervisor.compactions.clear();
         self.supervisor
             .keyspaces
             .write()
@@ -117,7 +118,7 @@ impl Drop for DatabaseInner {
             .journal_manager
             .write()
             .expect("lock is poisoned")
-            .clear();
+            .close();
 
         if self.config.clean_path_on_drop {
             log::info!(
@@ -311,7 +312,7 @@ impl Database {
     /// Returns the disk space usage of the journal.
     #[doc(hidden)]
     pub fn journal_disk_space(&self) -> crate::Result<u64> {
-        Ok(self.supervisor.journal.get_writer()?.len()?
+        Ok(self.supervisor.journal.len()?
             + self
                 .supervisor
                 .journal_manager
@@ -374,11 +375,14 @@ impl Database {
     ///
     /// Returns error, if an IO error occurred.
     pub fn persist(&self, mode: PersistMode) -> crate::Result<()> {
+        let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+        // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
         if self.is_poisoned.is_poisoned() {
             return Err(crate::Error::Poisoned);
         }
 
-        self.supervisor.journal.persist(mode).inspect_err(|e| {
+        journal_writer.persist(mode).inspect_err(|e| {
             log::error!(
                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
             );
@@ -386,6 +390,17 @@ impl Database {
         })?;
 
         Ok(())
+    }
+
+    /// Returns what was dropped from the end of the journals when this database was
+    /// opened, because nothing says that it was synced, and what was dropped earlier
+    /// and is still kept.
+    ///
+    /// After a clean close, and mostly also after a crash of the process, nothing is
+    /// dropped.
+    #[must_use]
+    pub fn dropped_tails(&self) -> &[DroppedTail] {
+        self.dropped_tails.get().map_or(&[], Vec::as_slice)
     }
 
     #[doc(hidden)]
@@ -428,10 +443,50 @@ impl Database {
     #[doc(hidden)]
     pub fn create_or_recover(config: Config) -> crate::Result<Self> {
         if config.path.join(VERSION_MARKER).try_exists()? {
-            Self::recover(config)
+            Self::recover_or_read(config)
         } else {
             Self::create_new(config)
         }
+    }
+
+    /// Recovers a database. If there is not enough space for that, opens it so that it can
+    /// only be read, and nothing is written at all.
+    ///
+    /// Recovery can be interrupted anywhere and repeated, so what the first attempt did is
+    /// no concern of the second.
+    fn recover_or_read(mut config: Config) -> crate::Result<Self> {
+        let error = match Self::recover(config.clone()) {
+            Err(e) if e.is_out_of_space() => e,
+            result => return result,
+        };
+        log::error!(
+            "Opening {} so that it can only be read, as there is no space: {error:?}",
+            config.path.display(),
+        );
+        config.is_read_only = true;
+        Self::recover(config).map_err(|e| {
+            log::error!("It cannot be read either: {e:?}");
+            error
+        })
+    }
+
+    /// Whether the database can only be read, as there was no space left when it was
+    /// opened.
+    ///
+    /// Every write and every sync fails with [`Error::OpenedReadOnly`](crate::Error) then,
+    /// until space was freed and the database is opened again. It has what can be read of
+    /// its files. If an earlier write to those has failed, some of that may only be in the
+    /// memory of the system, and be gone after a power loss.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.config.is_read_only
+    }
+
+    fn check_writable(&self) -> crate::Result<()> {
+        if self.config.is_read_only {
+            return Err(crate::Error::OpenedReadOnly);
+        }
+        Ok(())
     }
 
     /// Destroys the keyspace, removing all data associated with it.
@@ -444,6 +499,7 @@ impl Database {
     /// Will return `Err` if an IO error occurs.
     #[expect(clippy::needless_pass_by_value)]
     pub fn delete_keyspace(&self, handle: Keyspace) -> crate::Result<()> {
+        self.check_writable()?;
         self.meta_keyspace.remove_keyspace(&handle.name)?;
 
         handle
@@ -496,6 +552,7 @@ impl Database {
             log::trace!("Opening existing keyspace {name:?}");
             keyspace.clone()
         } else {
+            self.check_writable()?;
             let keyspace_id = self.allocate_keyspace_id()?;
 
             let name: KeyspaceKey = name.into();
@@ -599,6 +656,85 @@ impl Database {
         Ok(())
     }
 
+    /// Syncs the folders whose entries recovery relies on.
+    ///
+    /// A process makes a new version of a keyspace visible first, under the name
+    /// `current`, and syncs that second. If it is killed in between, what can be read is
+    /// not what a power loss would leave. Recovery would delete the version before, and
+    /// the journals that have the same as the tables of the new one.
+    ///
+    /// Everything else has a name on the disk before something refers to it: a version is
+    /// synced and its folder too before `current` names it, and so are tables and blob
+    /// files before a version does. But older versions did not sync the folders of blob
+    /// files and keyspaces.
+    fn sync_names(path: &Path) -> crate::Result<()> {
+        let keyspaces = path.join(KEYSPACES_FOLDER);
+        for dirent in std::fs::read_dir(&keyspaces)? {
+            let folder = dirent?.path();
+            if folder.is_dir() {
+                let blobs = folder.join(BLOBS_FOLDER);
+                if blobs.try_exists()? {
+                    fsync_directory(&blobs)?;
+                }
+                fsync_directory(&folder)?;
+            }
+        }
+        fsync_directory(&keyspaces)?;
+        fsync_directory(path)?;
+        Ok(())
+    }
+
+    /// Whether the tables of a database have everything that is in some journals. If they
+    /// do, the journals were about to be deleted, or were deleted and came back.
+    fn has_all_of(config: &Config, journals: &[(JournalId, PathBuf)]) -> crate::Result<bool> {
+        let (seqno, visible_seqno) = <(SequenceNumberCounter, SequenceNumberCounter)>::default();
+        let folder = config.path.join(KEYSPACES_FOLDER);
+        let open = |id: u64| {
+            lsm_tree::Config::new(
+                folder.join(id.to_string()),
+                seqno.clone(),
+                visible_seqno.clone(),
+            )
+        };
+        let meta_keyspace = MetaKeyspace::new(
+            open(0).open()?,
+            Arc::default(),
+            seqno.clone(),
+            visible_seqno.clone(),
+        );
+
+        // `None` for a keyspace that is gone, whose items are not replayed
+        let mut persisted = HashMap::<u64, Option<Option<SeqNo>>>::default();
+
+        for (_, path) in journals {
+            for batch in JournalBatchReader::new(JournalReader::new(path)?) {
+                let batch = batch?;
+                let ids = batch.items.iter().map(|item| item.keyspace_id);
+                for id in ids.chain(batch.cleared_keyspaces) {
+                    if !persisted.contains_key(&id) {
+                        let is_there = meta_keyspace.resolve_id(id)?.is_some()
+                            && folder
+                                .join(id.to_string())
+                                .join(LSM_CURRENT_VERSION_MARKER)
+                                .try_exists()?;
+                        let highest = if is_there {
+                            let options = KeyspaceCreateOptions::from_kvs(id, &meta_keyspace)?;
+                            let tree = apply_to_base_config(open(id), &options).open()?;
+                            Some(tree.get_highest_persisted_seqno())
+                        } else {
+                            None
+                        };
+                        persisted.insert(id, highest);
+                    }
+                    if persisted[&id].is_some_and(|highest| highest < Some(batch.seqno)) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Recovers existing database from directory.
     #[expect(clippy::too_many_lines)]
     #[doc(hidden)]
@@ -610,8 +746,39 @@ impl Database {
 
         let lock_file = LockedFileGuard::try_acquire(&config.path.join(LOCK_FILE))?;
 
-        // TODO:
-        // let recovery_mode = config.journal_recovery_mode;
+        if !config.is_read_only {
+            Self::sync_names(&config.path)?;
+        }
+
+        // IMPORTANT: Everything below changes files, so a damaged journal has to be
+        // found before.
+        let mut dropped_tails = match config.journal_recovery_mode {
+            RecoveryMode::Salvage if !config.is_read_only => {
+                salvage::salvage(&config.path, |journals| Self::has_all_of(&config, journals))?
+            }
+            _ => {
+                salvage::check_finished(&config.path)?;
+                vec![]
+            }
+        };
+        let mut checked_journals = tail::check(&list_journals(&config.path)?)?;
+
+        // IMPORTANT: Before anything is replayed, let alone acknowledged. An earlier write
+        // may have failed without anyone left who knows.
+        if !config.is_read_only {
+            if let (Some(last), Some(note)) =
+                (checked_journals.last_mut(), closed::read(&config.path)?)
+            {
+                last.accept_note(&note);
+            }
+            closed::remove(&config.path)?;
+            for journal in &checked_journals {
+                dropped_tails.extend(journal.make_durable()?);
+            }
+        } else if checked_journals.is_empty() {
+            log::error!("There is no journal in {}", config.path.display());
+            return Err(crate::Error::Unrecoverable);
+        }
 
         // Reload active journal
         let journal_recovery = Journal::recover(
@@ -621,10 +788,13 @@ impl Database {
         )?;
         log::debug!("journal recovery result: {journal_recovery:#?}");
 
-        let active_journal = Arc::new(journal_recovery.active);
-        active_journal.get_writer()?.persist(PersistMode::SyncAll)?;
-
         let sealed_journals = journal_recovery.sealed;
+
+        let mut active_journal = journal_recovery.active.with_lock(lock_file.clone());
+        if config.is_read_only {
+            active_journal = active_journal.read_only();
+        }
+        let active_journal = Arc::new(active_journal);
 
         let journal_manager = JournalManager::new();
 
@@ -636,6 +806,7 @@ impl Database {
             seqno.clone(),
             visible_seqno.clone(),
         )
+        .read_only(config.is_read_only)
         .use_cache(config.cache.clone())
         .use_descriptor_table(config.descriptor_table.clone())
         .expect_point_read_hits(true)
@@ -667,11 +838,13 @@ impl Database {
             db_config: config.clone(),
             keyspaces,
             flush_manager: FlushManager::new(),
+            compactions: CompactionManager::default(),
             write_buffer_size: WriteBufferManager::default(),
             snapshot_tracker: SnapshotTracker::new(visible_seqno),
             journal: active_journal,
             journal_manager: Arc::new(RwLock::new(journal_manager)),
             backpressure_lock: Mutex::default(),
+            is_closing: AtomicBool::default(),
             seqno,
         });
 
@@ -690,6 +863,7 @@ impl Database {
             is_poisoned: PoisonSignal::default(),
             stats,
             lock_file,
+            dropped_tails: OnceLock::new(),
         };
 
         let db = Self(Arc::new(inner));
@@ -783,11 +957,44 @@ impl Database {
                             continue;
                         };
 
-                        keyspace.tree.clear().ok();
-
+                        keyspace.replay_clear(batch.seqno)?;
                         persisted_seqnos.remove(keyspace_id);
                     }
                 }
+
+                if db.config.is_read_only {
+                    let dropped = checked_journals.iter().filter_map(CheckedJournal::dropped);
+                    dropped_tails.extend(dropped);
+                }
+
+                let writable = checked_journals.as_slice();
+                let writable = if db.config.is_read_only {
+                    &[]
+                } else {
+                    writable
+                };
+                if let Some(active) = writable.last() {
+                    db.supervisor.journal.get_writer()?.resume(
+                        active.secret,
+                        active.seqnos,
+                        active.ends_with_marker,
+                    )?;
+                }
+                if let Some(oldest) = writable.first() {
+                    kept::remove_before(&oldest.path)
+                        .inspect_err(|e| {
+                            log::warn!("Failed to remove what was kept of old journals: {e:?}");
+                        })
+                        .ok();
+                }
+
+                // What is still there from before
+                for earlier in kept::list(&db.config.path)? {
+                    if !dropped_tails.iter().any(|new| new.kept == earlier.kept) {
+                        dropped_tails.push(earlier);
+                    }
+                }
+                db.dropped_tails.set(dropped_tails).ok();
 
                 for keyspace in keyspaces.values() {
                     let size = keyspace.tree.active_memtable().size();
@@ -835,6 +1042,10 @@ impl Database {
             .expect("lock is poisoned")
             .values()
         {
+            if db.config.is_read_only {
+                break;
+            }
+
             if keyspace.tree.sealed_memtable_count() > 0 {
                 log::debug!(
                     "Queuing keyspace {:?} to get flushed because sealed memtables > 0",
@@ -842,28 +1053,27 @@ impl Database {
                 );
 
                 // IMPORTANT: Add task to flush manager, so it can be flushed
-                db.supervisor
-                    .flush_manager
-                    .enqueue(Arc::new(crate::flush::Task {
-                        keyspace: keyspace.clone(),
-                    }));
+                db.supervisor.flush_manager.enqueue(keyspace);
 
-                keyspace.worker_messager.send(WorkerMessage::Flush).ok();
+                // There are no workers yet to make space in the queue.
+                keyspace.worker_messager.try_send(WorkerMessage::Flush).ok();
             } else if keyspace.tree.l0_run_count() > 0 {
                 log::debug!(
                     "Queuing keyspace {:?} to maybe get compacted because L0 runs > 0",
                     keyspace.name(),
                 );
 
-                keyspace
-                    .worker_messager
-                    .send(WorkerMessage::Compact(keyspace.clone()))
-                    .ok();
+                keyspace.request_compaction(1);
             }
         }
 
+        let worker_threads = if db.config.is_read_only {
+            0
+        } else {
+            db.config.worker_threads
+        };
         db.worker_pool.start(
-            db.config.worker_threads,
+            worker_threads,
             &db.supervisor,
             &db.stats,
             &PoisonDart::new(db.is_poisoned.clone()),
@@ -920,11 +1130,13 @@ impl Database {
         std::fs::create_dir_all(&keyspaces_folder_path)?;
 
         let active_journal_path = journal_folder_path.join("0.jnl");
-        remove_unused_journal(&active_journal_path)?;
-        let journal = Journal::create_new(&active_journal_path)?.with_compression(
-            config.journal_compression_type,
-            config.journal_compression_threshold,
-        );
+        tail::prepare_new(journal_folder_path, &keyspaces_folder_path)?;
+        let journal = Journal::create_new(&active_journal_path)?
+            .with_compression(
+                config.journal_compression_type,
+                config.journal_compression_threshold,
+            )
+            .with_lock(lock_file.clone());
         let journal = Arc::new(journal);
 
         // NOTE: Lastly, fsync version marker, which contains the version
@@ -982,11 +1194,13 @@ impl Database {
             db_config: config.clone(),
             keyspaces,
             flush_manager: FlushManager::new(),
+            compactions: CompactionManager::default(),
             write_buffer_size: WriteBufferManager::default(),
             snapshot_tracker: SnapshotTracker::new(visible_seqno),
             journal,
             journal_manager: Arc::new(RwLock::new(JournalManager::new())),
             backpressure_lock: Mutex::default(),
+            is_closing: AtomicBool::default(),
             seqno,
         });
 
@@ -1004,6 +1218,7 @@ impl Database {
             is_poisoned: PoisonSignal::default(),
             stats,
             lock_file,
+            dropped_tails: OnceLock::new(),
         };
 
         let db = Self(Arc::new(inner));

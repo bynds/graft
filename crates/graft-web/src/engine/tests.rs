@@ -71,7 +71,7 @@ fn a_volume_is_written_read_and_reopened() {
     let memory = json!({ "type": "memory" });
     assert_eq!(
         ok(&mut engine, open(dir.path(), memory.clone())),
-        Value::Null
+        json!({ "readOnly": false })
     );
     let volume = ok(&mut engine, json!({ "op": "volume-open", "tag": "main" }));
     let vid = volume["vid"].as_str().unwrap().to_owned();

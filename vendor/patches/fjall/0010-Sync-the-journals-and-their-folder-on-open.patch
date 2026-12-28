@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 03:45:46 -0800
+Subject: [PATCH] Sync the journals and their folder on open
+
+A process that is killed right after it started a new journal leaves it
+without its name being synced. The next one used it, and synced what it wrote
+there, but not the name. A power loss could then take the journal with
+everything in it. Only the newest journal was synced on open.
+
+diff --git a/src/db.rs b/src/db.rs
+index 8dfffbb898cf078beccddd9d79b735849165c34c..6a693b6ce61b4159b04d43946299bf698d6fa390 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -627,6 +627,16 @@ impl Database {
+ 
+         let sealed_journals = journal_recovery.sealed;
+ 
++        // A process that was killed can have left journals, or their names, that
++        // are not synced. What is written next relies on them.
++        for (_, path) in &sealed_journals {
++            std::fs::OpenOptions::new()
++                .append(true)
++                .open(path)?
++                .sync_all()?;
++        }
++        fsync_directory(&config.path)?;
++
+         let journal_manager = JournalManager::new();
+ 
+         let seqno = SequenceNumberCounter::default();

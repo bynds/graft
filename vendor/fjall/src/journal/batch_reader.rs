@@ -2,10 +2,13 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use super::reader::JournalReader;
+use super::{
+    marker::{self, Secret, SeqnoHash},
+    reader::JournalReader,
+};
 use crate::{journal::entry::Entry, keyspace::InternalKeyspaceId, JournalRecoveryError};
 use lsm_tree::{SeqNo, UserKey, UserValue, ValueType};
-use std::{fs::OpenOptions, hash::Hasher};
+use std::hash::Hasher;
 
 #[derive(Debug)]
 pub struct ReadBatchItem {
@@ -22,6 +25,13 @@ pub struct Batch {
     pub(crate) cleared_keyspaces: Vec<InternalKeyspaceId>,
 }
 
+/// No database gets here: a billion writes in each second would take two years. Seqnos
+/// must stay below 2^63, or the next write panics.
+const MAX_SEQNO: SeqNo = 1 << 56;
+
+/// Emits the valid batches of a journal, up to the first that is not valid.
+///
+/// Changes nothing. What to make of the rest is decided in [`tail`](super::tail).
 #[expect(clippy::module_name_repetitions)]
 pub struct JournalBatchReader {
     reader: JournalReader,
@@ -32,6 +42,19 @@ pub struct JournalBatchReader {
     batch_seqno: SeqNo,
     last_valid_pos: u64,
     checksum_builder: xxhash_rust::xxh3::Xxh3,
+
+    /// What the sync markers of this journal have in common, once there was one.
+    secret: Option<Secret>,
+    /// The end of the last marker, and what it says of the seqnos.
+    marked_to: Option<(u64, SeqnoHash)>,
+    /// What the marker at the very start says, which every journal has that was
+    /// created by a version with markers.
+    first_seqnos: Option<SeqnoHash>,
+    seqnos: SeqnoHash,
+
+    is_done: bool,
+    invalid_to: Option<u64>,
+    error: Option<JournalRecoveryError>,
 }
 
 impl JournalBatchReader {
@@ -45,31 +68,83 @@ impl JournalBatchReader {
             batch_seqno: 0,
             last_valid_pos: 0,
             batch_counter: 0,
+            secret: None,
+            marked_to: None,
+            first_seqnos: None,
+            seqnos: SeqnoHash::default(),
+            is_done: false,
+            invalid_to: None,
+            error: None,
         }
     }
 
-    // TODO: reallocate space
-    fn truncate_to(&self, last_valid_pos: u64) -> crate::Result<()> {
-        log::trace!("Truncating journal to {last_valid_pos}");
-
-        // TODO: on windows, reading file probably needs to be closed first...?
-
-        let file = OpenOptions::new().write(true).open(&self.reader.path)?;
-        file.set_len(last_valid_pos)?;
-        file.sync_all()?;
-
-        Ok(())
+    /// The end of the last valid batch.
+    pub fn valid_to(&self) -> u64 {
+        self.last_valid_pos
     }
 
-    fn on_close(&self) -> crate::Result<()> {
-        if self.is_in_batch {
-            log::debug!("Invalid batch: missing terminator, but last batch, so probably incomplete, discarding to keep atomicity");
+    /// The secret of the journal, if it has sync markers. Those of older versions
+    /// have none.
+    pub fn secret(&self) -> Option<Secret> {
+        self.secret
+    }
 
-            // Discard batch
-            self.truncate_to(self.last_valid_pos)?;
+    /// Whether a sync marker is the last thing in the journal.
+    pub fn ends_with_marker(&self) -> bool {
+        self.marked_to
+            .is_some_and(|(position, _)| position == self.last_valid_pos)
+    }
+
+    /// The hash of the seqnos of all older journals, if this one was created by a
+    /// version with sync markers.
+    pub fn first_seqnos(&self) -> Option<SeqnoHash> {
+        self.first_seqnos
+    }
+
+    /// The hash of the seqnos up to the last valid batch.
+    pub fn seqnos(&self) -> SeqnoHash {
+        self.seqnos
+    }
+
+    /// The end of the bytes that cannot follow the last valid batch, whatever comes
+    /// after them. `None` if the journal just ends, within a batch or not.
+    pub fn invalid_to(&self) -> Option<u64> {
+        self.invalid_to
+    }
+
+    /// What is wrong with the batch at which the reader stopped, if it has a start
+    /// and an end.
+    pub fn error(&self) -> Option<JournalRecoveryError> {
+        self.error
+    }
+
+    /// Stops at an entry that does not belong where it is.
+    fn stop(&mut self, error: Option<JournalRecoveryError>) {
+        self.is_done = true;
+        self.invalid_to = Some(self.reader.last_valid_pos);
+        self.error = error;
+    }
+
+    /// Stops at a marker that contradicts the seqnos of the batches between it and
+    /// the marker before it. Nothing says which one is wrong.
+    fn stop_at_seqnos(&mut self) {
+        self.stop(Some(JournalRecoveryError::DamagedAfterSync));
+        (self.last_valid_pos, self.seqnos) = self.marked_to.unwrap_or_default();
+    }
+}
+
+impl JournalBatchReader {
+    /// What the batch that was just read says of the seqnos, if it is a sync marker,
+    /// which starts at `start`. The first one tells the secret.
+    fn marker(&mut self, start: u64) -> Option<SeqnoHash> {
+        let [item] = self.items.as_slice() else {
+            return None;
+        };
+        let marker = marker::from_item(item.keyspace_id, &item.key, &item.value)?;
+        if marker.position != start || *self.secret.get_or_insert(marker.secret) != marker.secret {
+            return None;
         }
-
-        Ok(())
+        Some(marker.seqnos)
     }
 }
 
@@ -78,11 +153,14 @@ impl Iterator for JournalBatchReader {
 
     #[expect(clippy::too_many_lines)]
     fn next(&mut self) -> Option<Self::Item> {
-        use crate::Error::JournalRecovery;
+        if self.is_done {
+            return None;
+        }
 
         loop {
             let Some(item) = self.reader.next() else {
-                fail_iter!(self.on_close());
+                self.is_done = true;
+                self.invalid_to = self.reader.invalid_to;
                 return None;
             };
             let item = fail_iter!(item);
@@ -95,7 +173,7 @@ impl Iterator for JournalBatchReader {
                         log::debug!("Invalid batch: found batch start inside batch");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        self.stop(None);
 
                         return None;
                     }
@@ -107,16 +185,15 @@ impl Iterator for JournalBatchReader {
                 Entry::End(expected_checksum) => {
                     if self.batch_counter > 0 {
                         log::error!("Invalid batch: insufficient length");
-                        return Some(Err(JournalRecovery(
-                            JournalRecoveryError::InsufficientLength,
-                        )));
+                        self.stop(Some(JournalRecoveryError::InsufficientLength));
+                        return None;
                     }
 
                     if !self.is_in_batch {
                         log::error!("Invalid batch: found end marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        self.stop(None);
 
                         return None;
                     }
@@ -126,14 +203,40 @@ impl Iterator for JournalBatchReader {
 
                     if got_checksum != expected_checksum {
                         log::error!("Invalid batch: checksum check failed, expected: {expected_checksum}, got: {got_checksum}");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::ChecksumMismatch)));
+                        self.stop(Some(JournalRecoveryError::ChecksumMismatch));
+                        return None;
                     }
+
+                    let start = self.last_valid_pos;
 
                     // Reset all variables
                     self.is_in_batch = false;
                     self.batch_counter = 0;
 
+                    let marker = self.marker(start);
+                    if marker.is_none() && self.batch_seqno > MAX_SEQNO {
+                        log::error!("Invalid batch: impossible seqno {}", self.batch_seqno);
+                        self.stop(None);
+                        return None;
+                    }
+
                     self.last_valid_pos = journal_file_pos;
+
+                    if let Some(seqnos) = marker {
+                        self.items.clear();
+                        if start == 0 {
+                            self.first_seqnos = Some(seqnos);
+                            self.seqnos = seqnos;
+                        }
+                        if seqnos != self.seqnos {
+                            log::error!("Invalid batch: a seqno is not as it was synced");
+                            self.stop_at_seqnos();
+                            return None;
+                        }
+                        self.marked_to = Some((journal_file_pos, seqnos));
+                        continue;
+                    }
+                    self.seqnos.add(self.batch_seqno);
 
                     let items = std::mem::take(&mut self.items);
                     let cleared_keyspaces = std::mem::take(&mut self.cleared_keyspaces);
@@ -166,14 +269,15 @@ impl Iterator for JournalBatchReader {
                         log::debug!("Invalid batch: found end marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        self.stop(None);
 
                         return None;
                     }
 
                     if self.batch_counter == 0 {
                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
+                        self.stop(Some(JournalRecoveryError::TooManyItems));
+                        return None;
                     }
 
                     self.batch_counter -= 1;
@@ -196,14 +300,15 @@ impl Iterator for JournalBatchReader {
                         log::debug!("Invalid batch: found clear marker without start marker");
 
                         // Discard batch
-                        fail_iter!(self.truncate_to(self.last_valid_pos));
+                        self.stop(None);
 
                         return None;
                     }
 
                     if self.batch_counter == 0 {
                         log::error!("Invalid batch: Expected end marker (too many items in batch)");
-                        return Some(Err(JournalRecovery(JournalRecoveryError::TooManyItems)));
+                        self.stop(Some(JournalRecoveryError::TooManyItems));
+                        return None;
                     }
 
                     self.batch_counter -= 1;

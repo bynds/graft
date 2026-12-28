@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::{db_config::CompactionFilterAssigner, Config};
+use crate::{db_config::CompactionFilterAssigner, journal::error::RecoveryMode, Config};
 use lsm_tree::{Cache, CompressionType, DescriptorTable};
 use std::{marker::PhantomData, path::Path, sync::Arc};
 
@@ -54,6 +54,13 @@ impl<O: Openable> Builder<O> {
     #[must_use]
     pub fn journal_compression(mut self, comp: CompressionType) -> Self {
         self.inner.journal_compression_type = comp;
+        self
+    }
+
+    /// Sets what to do if the journals are damaged when the database is opened.
+    #[must_use]
+    pub fn journal_recovery_mode(mut self, mode: RecoveryMode) -> Self {
+        self.inner.journal_recovery_mode = mode;
         self
     }
 
@@ -133,6 +140,16 @@ impl<O: Openable> Builder<O> {
         assert!(bytes >= 64 * 1_024 * 1_024);
 
         self.inner.max_journaling_size_in_bytes = bytes;
+        self
+    }
+
+    /// Sets how long a journal becomes, and how long all of them do together. For tests,
+    /// which would have to write a lot otherwise.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn journal_sizes_unchecked(mut self, one: u64, all: u64) -> Self {
+        self.inner.journal_rotation_size = one;
+        self.inner.max_journaling_size_in_bytes = all;
         self
     }
 

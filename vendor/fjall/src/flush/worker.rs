@@ -6,11 +6,12 @@ use crate::{
     flush::Task, snapshot_tracker::SnapshotTracker, stats::Stats,
     write_buffer_manager::WriteBufferManager,
 };
-use lsm_tree::AbstractTree;
+use lsm_tree::{AbstractTree, MemtableId};
 
-/// Runs flush logic.
+/// Runs flush logic for the memtables with a lower ID than `before`.
 pub fn run(
     task: &Task,
+    before: MemtableId,
     write_buffer_manager: &WriteBufferManager,
     snapshot_tracker: &SnapshotTracker,
     _stats: &Stats,
@@ -24,7 +25,7 @@ pub fn run(
     match task
         .keyspace
         .tree
-        .flush(&flush_lock, gc_watermark)
+        .flush_before(&flush_lock, gc_watermark, before)
         .inspect_err(|e| {
             log::error!("Flush error: {e:?}");
         })? {

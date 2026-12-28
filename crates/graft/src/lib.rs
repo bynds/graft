@@ -44,3 +44,19 @@ pub use err::{GraftErr, LogicalErr};
 // re-export static_assertions for macros
 #[doc(hidden)]
 pub use static_assertions;
+
+/// Makes the names in a directory durable.
+///
+/// A directory may be one that this process can use but not open, such as the
+/// one that the data directories of all Android applications are in. That is no
+/// reason to fail: its names were made by somebody else.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::File::open(dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::debug!(dir = %dir.display(), "cannot open a directory to sync it");
+            Ok(())
+        }
+        opened => opened?.sync_all(),
+    }
+}

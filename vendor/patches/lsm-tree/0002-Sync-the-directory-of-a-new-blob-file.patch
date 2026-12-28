@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Sun, 27 Dec 2026 01:41:18 -0800
+Subject: [PATCH] Sync the directory of a new blob file
+
+A blob file was synced, but not the directory that names it, as is done for
+tables, version files and journals. POSIX lets a power loss take the name
+then. The version that refers to the file is durable, so the tree could not be
+opened any more, or, once the journal was deleted, the values were gone.
+
+diff --git a/src/vlog/blob_file/writer.rs b/src/vlog/blob_file/writer.rs
+index 4e436b401b20117150fed7cb950491f149aa9fc2..812b20c4c3bc952b0caa57c3ffec2766ea53e453 100644
+--- a/src/vlog/blob_file/writer.rs
++++ b/src/vlog/blob_file/writer.rs
+@@ -4,8 +4,8 @@
+ 
+ use super::meta::Metadata;
+ use crate::{
+-    checksum::ChecksummedWriter, time::unix_timestamp, vlog::BlobFileId, Checksum, CompressionType,
+-    KeyRange, SeqNo, TreeId, UserKey,
++    checksum::ChecksummedWriter, file::fsync_directory, time::unix_timestamp, vlog::BlobFileId,
++    Checksum, CompressionType, KeyRange, SeqNo, TreeId, UserKey,
+ };
+ use byteorder::{LittleEndian, WriteBytesExt};
+ use std::{
+@@ -251,6 +251,16 @@ impl Writer {
+         checksum.inner_mut().get_mut().sync_all()?;
+         let checksum = checksum.checksum();
+ 
++        // IMPORTANT: fsync folder on Unix
++        //
++        // As for tables: a version that names this file is persisted next, and
++        // the journal that still holds its values can be deleted after that.
++        #[expect(
++            clippy::expect_used,
++            reason = "if there's no parent folder, something has gone horribly wrong"
++        )]
++        fsync_directory(self.path.parent().expect("should have folder"))?;
++
+         Ok((metadata, checksum))
+     }
+ }

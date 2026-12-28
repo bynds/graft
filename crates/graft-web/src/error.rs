@@ -94,6 +94,7 @@ fn storage_code(err: &FjallStorageErr) -> Code {
     match err {
         FjallStorageErr::LogicalErr(err) => logical_code(err),
         FjallStorageErr::FjallErr(fjall::Error::Locked) => Code::Locked,
+        FjallStorageErr::ReadOnly => Code::Quota,
         FjallStorageErr::BatchPreconditionErr => Code::Busy,
         FjallStorageErr::DecodeErr(_) => Code::Integrity,
         err => match io_kind(err) {
