@@ -7,7 +7,7 @@ use futures::{TryStreamExt, stream};
 use super::{Action, Result, fetch_segment::read_pages};
 use crate::{
     LogicalErr,
-    core::{commit::SegmentRangeRef, pageset::PageSet},
+    core::{commit::SegmentRangeRef, logref::LogRef, pageset::PageSet},
     local::fjall_storage::PageHashes,
     rt::ctx::RtCtx,
     snapshot::Snapshot,
@@ -18,6 +18,8 @@ const CONCURRENCY: usize = 16;
 
 /// Downloads each page that one of the snapshots has, once, and compares it with the hash
 /// in its commit, which must be stored and verified. Every page must have one.
+///
+/// If this succeeds, a client that hydrates one of the snapshots succeeds as well.
 #[derive(Debug)]
 pub(crate) struct CheckRemotePages {
     pub snapshots: Vec<Snapshot>,
@@ -60,7 +62,10 @@ impl CheckRemotePages {
                     .collect();
                 for range in ranges {
                     needed.cut(&range.pageset);
-                    if known.insert((range.sid.clone(), range.bytes.start)) {
+                    // Of the same commit. Another one can say something else of the
+                    // same segment.
+                    let LogRef { log, lsn } = stored.header.logref();
+                    if known.insert((log, lsn, range.bytes.start)) {
                         frames.push((range, stored.page_hashes()));
                     }
                 }

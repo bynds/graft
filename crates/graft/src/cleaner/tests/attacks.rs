@@ -3,6 +3,12 @@
 use test_log::test;
 
 use super::{world::Listing, *};
+use crate::{
+    GraftErr, LogicalErr,
+    core::{PageCount, PageIdx, page::Page},
+    snapshot::Snapshot,
+    trust::fixtures::with_page_data,
+};
 
 /// All of this is there while the cleaner may delete what it finds.
 #[test]
@@ -172,6 +178,15 @@ fn listings_that_are_not_complete() {
     // `logs/` itself cannot be listed.
     let (outcomes, result) = world.run_with(world.config.clone());
     assert!(outcomes.is_empty() && result.is_err());
+    assert!(world.objects() == before);
+
+    // Then it may have left out others.
+    world.bucket.0.lock().listing = Listing::Repeats;
+    let (outcomes, _) = world.run_with(world.config.clone());
+    let Outcome::Failed(err) = &outcomes[&old.id().serialize()] else {
+        panic!("{outcomes:?}");
+    };
+    assert!(err.to_string().contains("listed an object twice"), "{err}");
     assert!(world.objects() == before);
 
     world.bucket.0.lock().listing = Listing::Honest;
@@ -462,4 +477,101 @@ fn the_successor_must_have_what_it_began_with_and_what_it_has() {
             }
         }
     }
+}
+
+/// Two commits of `db` that name one segment. The newer one is right about it. The older
+/// one says that it has pages 2 to 4, which are nowhere.
+fn name_a_segment_twice(world: &World, db: &mut Db) {
+    let page = |index: u32, fill| (PageIdx::must_new(index), Page::test_filled(fill));
+    let sid = crate::core::SegmentId::random();
+    let mut content = Vec::new();
+    for pages in [&[page(2, 7), page(3, 3), page(4, 4)][..], &[page(1, 1)]] {
+        let mut commit = db.log.content.next();
+        commit.page_count = PageCount::new(4);
+        let (mut commit, chunks) = with_page_data(commit, pages);
+        commit.segment_idx.as_mut().unwrap().sid = sid.clone();
+        let commit = sign(commit, &db.log.key);
+        world.append(db, commit);
+        content = chunks.concat();
+    }
+    // Large enough for either.
+    content.extend([0xab; 65536]);
+    world.put(&format!("segments/{}", sid.serialize()), content);
+}
+
+/// What one commit says of a segment does not show that another one is right about it.
+#[test]
+fn each_commit_of_the_successor_is_checked() {
+    for at_the_end in [false, true] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let new = if at_the_end {
+            let mut new = world.rotate(&mut old);
+            name_a_segment_twice(&world, &mut new);
+            new
+        } else {
+            let mut new = world.empty_db(1);
+            name_a_segment_twice(&world, &mut new);
+            world.ops(&mut new, Op::Succeed(old.at(old.head().lsn.to_u64())));
+            world.retire(&mut old, &new);
+            new
+        };
+        world.wait(8 * DAY);
+        assert_matches!(kept(&world, &old), Kept::SuccessorData { .. });
+        drop(new);
+    }
+}
+
+/// A segment of the successor is well formed, and has other pages.
+#[test]
+fn other_pages_in_a_good_segment_are_noticed() {
+    for state in [0, 1] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let mut new = world.rotate(&mut old);
+        world.write(&mut new, 4, &[(1, 21), (2, 22), (3, 23), (4, 24)]);
+        let mut decoy = world.empty_db(9);
+        world.write(&mut decoy, 4, &[(1, 31), (2, 32), (3, 33), (4, 34)]);
+        let content = world.objects()[&decoy.segment_keys()[0]].clone();
+        world.put(&new.segment_keys()[state], content);
+        world.wait(8 * DAY);
+        assert_matches!(kept(&world, &old), Kept::SuccessorData { .. });
+    }
+}
+
+/// No fetched commit of a signed log is like that. If one were, the check would say so.
+#[test]
+fn pages_that_cannot_be_checked_are_no_success() {
+    let world = World::new();
+    let client = world.client();
+    let log = LogId::random();
+    let snapshot =
+        |log: &LogId| Snapshot::new(log.clone(), LSN::FIRST..=LSN::FIRST, PageCount::new(1));
+    let commit = |log: &LogId| {
+        let commit = Commit::new(log.clone(), LSN::FIRST, PageCount::new(1));
+        let page = (PageIdx::FIRST, Page::test_filled(1));
+        crate::trust::fixtures::unsigned(with_page_data(commit, &[page]).0)
+    };
+    let store = |log: &LogId, commit| {
+        let writer = client.storage().read_write();
+        writer
+            .store_fetched_commits(log, vec![commit], None)
+            .unwrap();
+        client.check_remote_pages(vec![snapshot(log)])
+    };
+    // Without hashes.
+    let mut without = commit(&log);
+    without.leaf_hashes = Default::default();
+    assert_matches!(
+        store(&log, without),
+        Err(GraftErr::Logical(LogicalErr::MissingLeafHash { .. }))
+    );
+    // Without frames, so that nobody knows where the page is.
+    let log = LogId::random();
+    let mut without = commit(&log);
+    without.segment_idx.as_mut().unwrap().frames = Default::default();
+    assert_matches!(
+        store(&log, without),
+        Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))
+    );
 }

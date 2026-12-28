@@ -4,11 +4,12 @@ use super::{Action, HydrateSnapshot, Result, SyncGuard, fetch_whole_log, resolve
 #[cfg(feature = "follow-successors")]
 use super::{follow_in_pull, follows};
 use crate::{
-    GraftErr, LogicalErr,
-    core::{VolumeId, logref::LogRef},
-    local::fjall_storage::FjallStorageErr,
-    rt::ctx::RtCtx,
+    GraftErr, LogicalErr, core::VolumeId, local::fjall_storage::FjallStorageErr, rt::ctx::RtCtx,
 };
+
+/// How often pages are fetched again before a volume moves, if others were cached or
+/// something was written meanwhile.
+pub(super) const MAX_REPEATS: usize = 8;
 
 /// Fetches the log of a volume and moves the volume to its newest commit. The
 /// caller holds the volume's sync lock.
@@ -56,10 +57,12 @@ pub(crate) async fn settle_pull(
     };
     #[cfg(not(feature = "follow-successors"))]
     let followed = fetched;
-    if is_retired && !keep_pages(ctx, vid).await? {
-        return followed;
-    }
-    match ctx.storage.read_write().sync_remote_to_local(vid.clone()) {
+    let synced = if is_retired {
+        sync_to_end(ctx, vid).await?
+    } else {
+        ctx.storage.read_write().sync_remote_to_local(vid.clone())
+    };
+    match synced {
         Ok(()) => followed,
         // Below a pinned head nothing is pulled, and what the fetch says is why
         // the log does not get there.
@@ -72,44 +75,34 @@ pub(crate) async fn settle_pull(
     }
 }
 
-/// Makes sure that a volume that is moved to the end of its log, which was retired,
-/// can still read every page that it can read now. The segments of the log may have
-/// been deleted. If the newest version of a page is gone with them, the volume must
-/// keep the one that it has.
+/// Moves a volume to the end of its log, which was retired, if it can still read every
+/// page there that it can read now. The segments of the log may have been deleted. If the
+/// newest version of a page is gone with them, the volume must keep the one that it has.
 ///
-/// So this fetches the pages that would replace cached ones. Returns whether they are
-/// all here. Once it is known that they are gone, this makes no more requests.
-async fn keep_pages(ctx: &RtCtx, vid: &VolumeId) -> Result<bool> {
-    let hydrate = {
-        let reader = ctx.storage.read();
-        let volume = reader.volume(vid)?;
-        let head = reader.latest_lsn(&volume.remote)?;
-        let local_head = reader.latest_lsn(&volume.local)?;
-        // With local changes, a pull goes no further than commits that change no page.
-        let (Some(applied), Some(changes), None) = (
-            volume.remote_commit(),
-            volume.remote_changes(head),
-            volume.local_changes(local_head),
-        ) else {
-            return Ok(true);
-        };
-        if ctx.ends_gone.lock().contains(vid) {
-            return Ok(false);
-        }
-        let at = |lsn| LogRef::new(volume.remote.clone(), lsn);
-        reader.pages_to_keep(&at(applied), &at(*changes.end()))?
-    };
-    let Some((snapshot, pages)) = hydrate else {
-        return Ok(true);
-    };
-    let hydrate = HydrateSnapshot { snapshot, pages: Some(pages) };
-    match hydrate.run(ctx).await {
-        Ok(()) => Ok(true),
-        Err(err) => {
-            if matches!(err, GraftErr::Logical(LogicalErr::LogRetired { .. })) {
-                ctx.ends_gone.lock().push(vid.clone());
+/// So this fetches the pages that would replace cached ones, and again if more were cached
+/// meanwhile. If it cannot, the volume stays where it is, which is no error. Once it is
+/// known that they are gone, this makes no more requests.
+async fn sync_to_end(ctx: &RtCtx, vid: &VolumeId) -> Result<Synced> {
+    for _ in 0..=MAX_REPEATS {
+        let pages = ctx.storage.read().pages_to_pull(vid)?;
+        if let Some((snapshot, pages)) = pages {
+            if ctx.ends_gone.lock().contains(vid) {
+                break;
             }
-            Ok(false)
+            let hydrate = HydrateSnapshot { snapshot, pages: Some(pages) };
+            if let Err(err) = hydrate.run(ctx).await {
+                if matches!(err, GraftErr::Logical(LogicalErr::LogRetired { .. })) {
+                    ctx.ends_gone.lock().push(vid.clone());
+                }
+                break;
+            }
+        }
+        match ctx.storage.read_write().sync_to_end(vid) {
+            Ok(false) => {}
+            synced => return Ok(synced.map(|_| ())),
         }
     }
+    Ok(Ok(()))
 }
+
+type Synced = std::result::Result<(), FjallStorageErr>;

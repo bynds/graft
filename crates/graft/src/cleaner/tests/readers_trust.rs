@@ -334,3 +334,192 @@ fn the_commits_before_the_succession_are_verified() {
     client.runtime.log_follow(&client.vid).unwrap();
     client.assert_on(&new);
 }
+
+/// The log that is named is in use, and says nothing of the other one, however long it is
+/// read. That is not done each time.
+#[test]
+fn a_log_that_is_no_successor_is_read_once() {
+    for (length, expected) in [(300, 0), (5, 1)] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let mut other = world.empty_db(1);
+        for index in 1..length {
+            world.write(&mut other, 1, &[(1, index as u8)]);
+        }
+        let client = Reader::pulled(&world, &old);
+        retire_to(&world, &mut old, other.id(), other.log.anchor());
+        client.pull().unwrap_err();
+        let reads = |call: &dyn Fn() -> Result<(), GraftErr>| {
+            world.bucket.0.lock().reads.clear();
+            let result = call();
+            assert!(
+                matches!(
+                    result,
+                    Err(GraftErr::Logical(LogicalErr::SuccessorMismatch { .. }))
+                ),
+                "{result:?}"
+            );
+            world.bucket.0.lock().reads.len()
+        };
+        client.runtime.set_follow_successors(true);
+        let first = reads(&|| client.pull());
+        assert!(
+            (length.min(128)..140).contains(&first) || length == 5,
+            "{first}"
+        );
+        for _ in 0..3 {
+            assert_eq!(reads(&|| client.pull()), expected);
+        }
+        // Someone asks for it.
+        let again = || client.runtime.log_follow(&client.vid).map(|_| ());
+        assert_eq!(reads(&again), first);
+        let storage = client.runtime.storage();
+        assert_eq!(storage.read().latest_lsn(other.id()).unwrap(), None);
+    }
+}
+
+/// The log says what it continues later than the one that names it was read.
+#[test]
+fn a_successor_can_say_so_later() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let mut new = world.empty_db(1);
+    let client = Reader::pulled(&world, &old);
+    let through = old.head().lsn.to_u64();
+    let succeed = Op::Succeed(old.at(through));
+    retire_to(&world, &mut old, new.id(), new.log.anchor());
+    client.runtime.set_follow_successors(true);
+    for _ in 0..2 {
+        client.pull().unwrap_err();
+    }
+    world.write(&mut new, 4, &[(1, 1), (2, 7), (3, 3), (4, 4)]);
+    client.pull().unwrap_err();
+    world.ops(&mut new, succeed);
+    client.pull().unwrap();
+    client.assert_on(&new);
+}
+
+/// The commit is the last one that is read, or the one after that. Then the log has to be
+/// known for another reason.
+#[test]
+fn a_successor_says_so_in_time() {
+    for (before, in_time) in [(127, true), (128, false)] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let mut new = world.empty_db(1);
+        for index in 2..before {
+            world.write(&mut new, 4, &[(1, index as u8)]);
+        }
+        world.write(&mut new, 4, &[(1, 1), (2, 7), (3, 3), (4, 4)]);
+        assert_eq!(new.head().lsn, LSN::new(before));
+        world.ops(&mut new, Op::Succeed(old.at(old.head().lsn.to_u64())));
+        world.retire(&mut old, &new);
+        let client = Reader::new(&world, &old);
+        client.runtime.set_follow_successors(true);
+        let pulled = client.pull();
+        assert_eq!(pulled.is_ok(), in_time, "{pulled:?}");
+        if !in_time {
+            let successor = client.runtime.log_successor(old.id()).unwrap().unwrap();
+            client.runtime.pin_locator(&successor).unwrap();
+            client.pull().unwrap();
+        }
+        client.assert_on(&new);
+    }
+}
+
+/// Whoever ends a log takes the word of the new one for what the old one is, if nothing
+/// is known of that. If it does not hold, nothing of it stays.
+#[cfg(feature = "trust-changes")]
+#[test]
+fn a_failed_retirement_leaves_no_anchor_behind() {
+    // What the new log says wrongly: the anchor, or the commit.
+    for wrong_anchor in [true, false] {
+        for opened in [false, true] {
+            let world = World::new();
+            let victim = world.db(1);
+            let mut evil = world.empty_db(1);
+            world.write(&mut evil, 4, &[(1, 1)]);
+            let mut link = victim.at(victim.head().lsn.to_u64());
+            if wrong_anchor {
+                link.anchor = JUNK;
+            } else {
+                link.through_hash = evil.at(2).through_hash;
+            }
+            world.ops(&mut evil, Op::Succeed(link));
+            let client = Reader::new(&world, &evil);
+            client.pull().unwrap();
+            let runtime = &client.runtime;
+            let mine = opened.then(|| other_client(&client, victim.id()));
+            for _ in 0..2 {
+                runtime.log_retire(evil.id()).unwrap_err();
+                let trust = runtime.log_trust(victim.id()).unwrap();
+                assert_eq!(trust.pin, None);
+                assert!(
+                    matches!(
+                        trust.mode,
+                        LogMode::Unpinned | LogMode::Signed { source: AnchorSource::FirstUse, .. }
+                    ),
+                    "{trust:?}"
+                );
+            }
+            runtime
+                .pin_anchor(victim.id(), victim.log.anchor())
+                .unwrap();
+            let mine = mine.unwrap_or_else(|| other_client(&client, victim.id()));
+            mine.pull().unwrap();
+            mine.assert_on(&victim);
+
+            // What someone else has pinned stays.
+            let client = Reader::new(&world, &evil);
+            client.pull().unwrap();
+            let runtime = &client.runtime;
+            runtime
+                .pin_anchor(victim.id(), victim.log.anchor())
+                .unwrap();
+            runtime.log_retire(evil.id()).unwrap_err();
+            let mode = runtime.log_trust(victim.id()).unwrap().mode;
+            assert_eq!(mode.anchor(), Some(&victim.log.anchor()));
+            let state = runtime.log_trust(victim.id()).unwrap().state;
+            assert!(state.is_none_or(|state| state.retired.is_none()));
+            assert!(!world.objects().contains_key(&victim.next_key()));
+        }
+    }
+}
+
+/// The log that is named is a local one of this client, and someone has put one there that
+/// says all the right things.
+#[test]
+fn a_local_log_is_no_successor() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let client = Reader::pulled(&world, &old);
+    client.write(50);
+    let local = client.runtime.volume_get(&client.vid).unwrap().local;
+    let mut log = RemoteLog::new(world.remote.clone(), local.clone());
+    log.key = key(1);
+    world.tokio.block_on(log.push_genesis());
+    let mut new = Db { log, pages: Default::default() };
+    world.write(&mut new, 4, &[(1, 1), (2, 7), (3, 3), (4, 4)]);
+    world.ops(&mut new, Op::Succeed(old.at(old.head().lsn.to_u64())));
+    world.retire(&mut old, &new);
+    let before = client.content();
+    world.bucket.0.lock().reads.clear();
+    for way in [0, 1] {
+        let followed = follow(&client, way);
+        assert!(
+            matches!(
+                followed,
+                Err(GraftErr::Logical(LogicalErr::LogRoleConflict { .. }))
+            ),
+            "{followed:?}"
+        );
+        assert_eq!(client.content(), before);
+        assert_eq!(client.log(), *old.id());
+    }
+    // Nobody asks for it.
+    let reads = world.bucket.0.lock().reads.clone();
+    assert!(
+        !reads.iter().any(|key| key.contains(&local.serialize())),
+        "{reads:?}"
+    );
+}

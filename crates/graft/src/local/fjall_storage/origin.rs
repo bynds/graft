@@ -6,12 +6,12 @@
 //! must not be taken for a part of it. So nobody asks a remote about a log before
 //! [`ReadGuard::check_not_local`] or [`ReadGuard::is_fetched_log`] allows it.
 
-use super::{FjallStorageErr, ReadGuard};
+use super::{FjallStorageErr, ReadGuard, ReadWriteGuard};
 #[cfg(not(target_family = "wasm"))]
 use super::{StoredCommit, fjall_typed::ReadableExt};
 use crate::{
     LogicalErr,
-    core::{LogId, logref::LogRef, lsn::LSN, pageset::PageSet},
+    core::{LogId, VolumeId, logref::LogRef, lsn::LSN, pageset::PageSet},
     snapshot::Snapshot,
 };
 
@@ -76,6 +76,23 @@ impl ReadGuard<'_> {
             return Ok(None);
         }
         Ok(Some((snapshot(target, new_count), pages)))
+    }
+
+    /// [`Self::pages_to_keep`] for a volume that is pulled to the end of its log.
+    pub(crate) fn pages_to_pull(&self, vid: &VolumeId) -> Result<Option<(Snapshot, PageSet)>> {
+        let volume = self.volume(vid)?;
+        let head = self.latest_lsn(&volume.remote)?;
+        let local_head = self.latest_lsn(&volume.local)?;
+        // With local changes, a pull goes no further than commits that change no page.
+        let (Some(applied), Some(changes), None) = (
+            volume.remote_commit(),
+            volume.remote_changes(head),
+            volume.local_changes(local_head),
+        ) else {
+            return Ok(None);
+        };
+        let at = |lsn| LogRef::new(volume.remote.clone(), lsn);
+        self.pages_to_keep(&at(applied), &at(*changes.end()))
     }
 
     /// The pages of a snapshot that are not cached.
@@ -156,5 +173,16 @@ impl ReadGuard<'_> {
             }
         }
         Ok(origins)
+    }
+}
+
+impl ReadWriteGuard<'_> {
+    /// Moves a volume to the end of its log, which was retired, unless that takes away a
+    /// page that it can read, see [`ReadGuard::pages_to_pull`]. Returns whether it is there.
+    pub(crate) fn sync_to_end(self, vid: &VolumeId) -> Result<bool> {
+        if self.read.pages_to_pull(vid)?.is_some() {
+            return Ok(false);
+        }
+        self.sync_remote_to_local(vid.clone()).map(|()| true)
     }
 }

@@ -858,7 +858,8 @@ impl Runtime {
     /// when they are read.
     ///
     /// The old log has a say only in where it continues. If it names a log that does
-    /// not continue it, nothing changes for that one, whatever is known of it here.
+    /// not continue it, nothing changes for that one, whatever is known of it here. The
+    /// other log must say so within its first 128 commits, or have been fetched before.
     ///
     /// The old log stays in the local store, as snapshots and other volumes may
     /// use it. Once none does, pass [`Followed::from`] and each of
@@ -879,7 +880,7 @@ impl Runtime {
     pub fn log_follow(&self, vid: &VolumeId) -> Result<Followed> {
         let guard = self.lock_volume(vid)?;
         let (ctx, vid) = (self.inner.ctx.clone(), vid.clone());
-        self.block_on(async move { follow_successor(&ctx, &vid, &guard).await })?
+        self.block_on(async move { follow_successor(&ctx, &vid, &guard, true).await })?
     }
 
     /// Pushes the volume's local commits to the remote, as one commit or

@@ -105,6 +105,7 @@ impl Runtime {
     /// the root role in the old log. An old log that is unknown here is fetched,
     /// and is held to what the successor says of it. Fails with
     /// - [`LogicalErr::NoPredecessor`] if `successor` does not continue a log,
+    /// - [`LogicalErr::AnchorMismatch`] if it names another anchor than the old log has,
     /// - [`LogicalErr::SuccessionConflict`] if the old log has ended with
     ///   another successor,
     /// - [`LogicalErr::SuccessorOutdated`] if the old log was written to since.
@@ -113,7 +114,19 @@ impl Runtime {
     ///   volume on the old log has changes that could never be pushed. Delete
     ///   the volume if they are not needed.
     pub fn log_retire(&self, successor: &LogId) -> Result<()> {
-        let (old, link) = self.predecessor(successor)?;
+        let (old, link, pinned) = self.predecessor(successor)?;
+        let log = old.clone();
+        let result = self.retire(old, link);
+        // Then nobody but the successor has said this of the log, and it did not hold.
+        if result.is_err()
+            && let Some((anchor, head)) = pinned
+        {
+            self.storage().read_write().undo_pin(&log, anchor, &head)?;
+        }
+        result
+    }
+
+    fn retire(&self, old: LogId, link: Succession) -> Result<()> {
         let recorded = self.log_trust(&old)?.state.and_then(|state| state.retired);
         if let Some(recorded) = recorded {
             return Ok(check_same_succession(&old, &recorded, &link)?);
@@ -124,8 +137,13 @@ impl Runtime {
     }
 
     /// The log that `successor` continues, and what is to be written there.
-    /// If nothing is known of that log, pins what `successor` says of it.
-    fn predecessor(&self, successor: &LogId) -> Result<(LogId, Succession)> {
+    /// If nothing is known of that log, pins what `successor` says of it, and returns that
+    /// as well.
+    #[allow(clippy::type_complexity)]
+    fn predecessor(
+        &self,
+        successor: &LogId,
+    ) -> Result<(LogId, Succession, Option<([u8; 32], HeadMark)>)> {
         let info = self.log_trust(successor)?;
         let log = || successor.clone();
         let (anchor, state) = match (info.mode, info.state) {
@@ -139,10 +157,14 @@ impl Runtime {
             .log;
         let is_unknown = {
             let reader = self.storage().read();
-            reader.log_mode(&old.log)? == LogMode::Unpinned
-                && reader.latest_lsn(&old.log)?.is_none()
+            let mode = reader.log_mode(&old.log)?;
+            // Nobody could follow a log to one that means another log.
+            if mode.anchor().is_some_and(|anchor| *anchor != old.anchor) {
+                return Err(LogicalErr::AnchorMismatch { log: old.log }.into());
+            }
+            mode == LogMode::Unpinned && reader.latest_lsn(&old.log)?.is_none()
         };
-        if is_unknown {
+        let pinned = if is_unknown {
             let hash = old.through_hash.try_into().map_err(|_| {
                 let reason = "the successor of the log does not name a signed commit of it";
                 LogicalErr::InvalidHeadMark { log: old.log.clone(), reason }
@@ -150,9 +172,12 @@ impl Runtime {
             let head = HeadMark { lsn: old.through_lsn, hash };
             let writer = self.storage().read_write();
             writer.pin_anchor_and_head(&old.log, old.anchor, &head)?;
-        }
+            Some((old.anchor, head))
+        } else {
+            None
+        };
         let link = Succession { log: log(), anchor, ..old };
-        Ok((old.log, link))
+        Ok((old.log, link, pinned))
     }
 
     /// Creates the log `successor` with the content of `vid`, and a volume on

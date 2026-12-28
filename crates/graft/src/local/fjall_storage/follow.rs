@@ -258,7 +258,8 @@ impl ReadWriteGuard<'_> {
     /// pull, and can be repeated. Snapshots stay as they are.
     ///
     /// The volume gets what the last log has at `landing`. Returns `None` if that is not
-    /// where it is to go any more, because someone has written since.
+    /// where it is to go any more, because someone has written since, or if it would lose
+    /// a page. Someone may have read one of the old log since the others were fetched.
     pub(crate) fn move_to_successor(
         self,
         vid: &VolumeId,
@@ -271,6 +272,13 @@ impl ReadWriteGuard<'_> {
         let Some(last) = chain.last().filter(|_| remote == landing) else {
             return Ok(None);
         };
+        if let Some(applied) = volume.remote_commit() {
+            let applied = LogRef::new(volume.remote.clone(), applied);
+            let target = LogRef::new(last.log.clone(), landing);
+            if self.read.pages_to_keep(&applied, &target)?.is_some() {
+                return Ok(None);
+            }
+        }
         // The old log vouches for the anchor of the new one. If it was only trusted on
         // first use, that says no more than the same of the new one.
         let mode = self.read.log_mode(&volume.remote)?;

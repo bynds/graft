@@ -811,12 +811,18 @@ fn a_volume_does_not_move_on_what_does_not_hold_any_more() {
     );
     assert!(moved.unwrap().is_none());
     assert_eq!(reader.log(), *old.id());
-    let moved = storage.read_write().move_to_successor(
-        &reader.vid,
-        std::slice::from_ref(&link),
-        new.head().lsn,
-    );
-    assert!(moved.unwrap().is_some());
+    let move_there = || {
+        let links = std::slice::from_ref(&link);
+        let writer = storage.read_write();
+        let moved = writer.move_to_successor(&reader.vid, links, new.head().lsn);
+        moved.unwrap()
+    };
+    // Its cached pages would not be there.
+    assert!(move_there().is_none());
+    assert_eq!(reader.log(), *old.id());
+    let end = new.head().lsn;
+    storage.reuse_pages(old.id(), new.id(), end).unwrap();
+    assert!(move_there().is_some());
 }
 
 /// A pull asks for the next commit, and a push asks for nothing.

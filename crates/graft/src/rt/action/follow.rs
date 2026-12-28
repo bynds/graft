@@ -10,6 +10,7 @@ use futures::TryStreamExt;
 
 use parking_lot::Mutex;
 
+use super::pull::MAX_REPEATS;
 use super::{
     Action, HydrateSnapshot, Result, SyncGuard, fetch_log::MAX_BOOTSTRAP_BYTES, fetch_whole_log,
     resolve_pending,
@@ -36,9 +37,13 @@ use crate::{
 /// goes on from there, as what is known to have ended is not fetched again.
 const MAX_FETCHED: usize = 64;
 
-/// How often the pages are fetched again if the volume or the log was written to
-/// meanwhile.
-const MAX_REPEATS: usize = 8;
+/// How many commits of a log are read to find the one that says what it continues.
+///
+/// The rules of a log allow it anywhere. `Runtime::log_succeed` writes it after the
+/// genesis, a commit for each 64 of at most 4096 keys, and one with the pages, so after
+/// 65 commits at most. A log that has it later must be fetched for another reason first,
+/// for example because its anchor was pinned.
+const MAX_BEFORE_SUCCESSION: u64 = 128;
 
 /// For how long the background does not try again to follow a log, after that has
 /// failed for another reason than the connection.
@@ -46,7 +51,19 @@ const RETRY_INTERVAL_MS: u64 = 10 * 60_000;
 
 /// The logs that could not be followed, and when that was tried last.
 #[derive(Debug, Default)]
-pub(crate) struct FailedFollows(Mutex<HashMap<LogId, u64>>);
+pub(crate) struct FailedFollows(Mutex<HashMap<LogId, u64>>, Mutex<HashMap<Named, Verdict>>);
+
+/// A log, and the one that it names as its successor.
+type Named = (LogId, LogId);
+
+/// Why a log is not the successor of the one that names it.
+#[derive(Debug, Clone, Copy)]
+enum Verdict {
+    /// Its commits say something else, or nothing for too long. They cannot change.
+    Final,
+    /// It has not said it before this LSN, where it had no commit.
+    NotBefore(LSN),
+}
 
 impl FailedFollows {
     /// Whether it is too early to try again. A pull that the application asks for
@@ -96,7 +113,7 @@ pub(crate) fn follows(ctx: &RtCtx) -> bool {
 /// Moves a volume to the last of the logs that continue its own, as a part of a pull.
 pub(crate) async fn follow_in_pull(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) -> Result<()> {
     let log = ctx.storage.read().volume(vid)?.remote;
-    let followed = follow_successor(ctx, vid, guard).await;
+    let followed = follow_successor(ctx, vid, guard, false).await;
     ctx.failed_follows.note(&log, &followed);
     let log = match followed {
         Err(err) if is_inaccessible(&err) => {
@@ -144,16 +161,20 @@ fn is_inaccessible(err: &GraftErr) -> bool {
 /// read before. So it never stops at a log in between: that one has ended, and its
 /// pages may be gone.
 ///
+/// If a log was found not to continue the one that names it, it is only read again if
+/// `ask_again`.
+///
 /// Until the last step the volume is as it was, and so is what this client trusts. What
 /// the others have stored is of use when this is repeated.
 pub(crate) async fn follow_successor(
     ctx: &RtCtx,
     vid: &VolumeId,
     guard: &SyncGuard,
+    ask_again: bool,
 ) -> Result<Followed> {
     resolve_pending(ctx, vid, guard).await?;
     let log = ctx.storage.read().volume(vid)?.remote;
-    let chain = Arc::new(find_chain(ctx, &log, guard).await?);
+    let chain = Arc::new(find_chain(ctx, &log, guard, ask_again).await?);
 
     let mut reused_pages = 0;
     for _ in 0..=MAX_REPEATS {
@@ -248,7 +269,12 @@ fn followed(
 /// nothing is stored of a log because it was named, until its own commits say that it
 /// continues the other, see [`check_named`]. What is stored then is what any fetch of it
 /// stores.
-async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<Succession>> {
+async fn find_chain(
+    ctx: &RtCtx,
+    log: &LogId,
+    guard: &SyncGuard,
+    ask_again: bool,
+) -> Result<Vec<Succession>> {
     let mut chain: Vec<Succession> = Vec::new();
     let mut current = log.clone();
     let mut link = find_successor(ctx, log).await?;
@@ -266,7 +292,7 @@ async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<S
             }
             fetched += 1;
         }
-        let commits = check_named(ctx, &current, &link).await?;
+        let commits = check_named(ctx, &current, &link, ask_again).await?;
         // `log` was found to be trusted enough itself.
         let _vouched = ctx.storage.vouch(&successor);
         if ctx.storage.read().latest_lsn(&successor)?.is_none() {
@@ -317,8 +343,14 @@ async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<S
 ///
 /// If the log is known here to be a signed one, or was pinned, its anchor must be that
 /// one, and nothing else is asked. Otherwise this reads its commits up to the one that
-/// says it, which is normally the third, and returns them.
-async fn check_named(ctx: &RtCtx, log: &LogId, link: &Succession) -> Result<Vec<Commit>> {
+/// says it, which is normally the third, and returns them. It does not read more than
+/// [`MAX_BEFORE_SUCCESSION`], and remembers if they do not say it.
+async fn check_named(
+    ctx: &RtCtx,
+    log: &LogId,
+    link: &Succession,
+    ask_again: bool,
+) -> Result<Vec<Commit>> {
     let named = &link.log;
     let expected = {
         let reader = ctx.storage.read();
@@ -337,16 +369,59 @@ async fn check_named(ctx: &RtCtx, log: &LogId, link: &Succession) -> Result<Vec<
         log: log.clone(),
         successor: named.clone(),
     };
-    let lsns = (LSN::FIRST..=LSN::LAST).iter();
+    let key = (log.clone(), named.clone());
+    let known = ctx.failed_follows.1.lock().get(&key).copied();
+    match known.filter(|_| !ask_again) {
+        Some(Verdict::Final) => return Err(mismatch().into()),
+        Some(Verdict::NotBefore(lsn)) if ctx.remote.get_commit(named, lsn).await?.is_none() => {
+            return Err(mismatch().into());
+        }
+        _ => {}
+    }
+    let mut commits = Vec::new();
+    let found = read_named(ctx, named, link.anchor, &mut commits).await;
+    let verdict = match &found {
+        Ok(Some(continued)) if *continued == expected => {
+            ctx.failed_follows.1.lock().remove(&key);
+            return Ok(commits);
+        }
+        Ok(None) if commits.is_empty() => {
+            let log = named.clone();
+            return Err(LogicalErr::GenesisNotFound { log, scanned_through: None }.into());
+        }
+        Ok(None) => match LSN::try_from(commits.len() as u64 + 1) {
+            Ok(next) if next.to_u64() <= MAX_BEFORE_SUCCESSION => Verdict::NotBefore(next),
+            _ => Verdict::Final,
+        },
+        // It has something else to say, or an invalid commit.
+        Ok(Some(_)) | Err(GraftErr::Logical(_)) => Verdict::Final,
+        Err(_) => {
+            found?;
+            return Err(mismatch().into());
+        }
+    };
+    ctx.failed_follows.1.lock().insert(key, verdict);
+    found?;
+    Err(mismatch().into())
+}
+
+/// Reads and verifies the first commits of a log with this anchor, up to the one that
+/// says what it continues, and returns that. `None` if none of them does.
+async fn read_named(
+    ctx: &RtCtx,
+    named: &LogId,
+    anchor: [u8; 32],
+    commits: &mut Vec<Commit>,
+) -> Result<Option<Succession>> {
+    let lsns = (LSN::FIRST..=LSN::new(MAX_BEFORE_SUCCESSION)).iter();
     let mut objects = pin!(ctx.remote.stream_commit_objects(named, lsns));
-    let mut bytes = 0u64;
-    let mut commits: Vec<Commit> = Vec::new();
+    let mut held_bytes = 0u64;
     let mut trust: Option<TrustHead> = None;
     while let Some(object) = objects.try_next().await? {
-        bytes = bytes.saturating_add(object.len() as u64);
-        if bytes > MAX_BOOTSTRAP_BYTES {
+        held_bytes = held_bytes.saturating_add(object.len() as u64);
+        if held_bytes > MAX_BOOTSTRAP_BYTES {
             let log = named.clone();
-            return Err(LogicalErr::BootstrapTooLarge { log, held_bytes: bytes }.into());
+            return Err(LogicalErr::BootstrapTooLarge { log, held_bytes }.into());
         }
         let commit = object.decode()?;
         match (&mut trust, commits.last()) {
@@ -358,28 +433,20 @@ async fn check_named(ctx: &RtCtx, log: &LogId, link: &Succession) -> Result<Vec<
             }
             (_, previous) if commit.is_v2() => {
                 let prior = commits.iter().map(Ok::<_, LogicalErr>);
-                let (_, state) = verify_genesis(&commit, previous, prior, Some(link.anchor))?;
-                trust = Some(TrustHead::new(&commit, state).ok_or_else(mismatch)?);
+                let (_, state) = verify_genesis(&commit, previous, prior, Some(anchor))?;
+                trust = TrustHead::new(&commit, state);
             }
             _ => commit.verify_leaf_index(None)?,
         }
         commits.push(commit);
         if let Some(continued) = trust
             .as_ref()
-            .and_then(|trust| trust.state.succeeds.as_ref())
+            .and_then(|trust| trust.state.succeeds.clone())
         {
-            return if continued.log == expected {
-                Ok(commits)
-            } else {
-                Err(mismatch().into())
-            };
+            return Ok(Some(continued.log));
         }
     }
-    if commits.is_empty() {
-        let log = named.clone();
-        return Err(LogicalErr::GenesisNotFound { log, scanned_through: None }.into());
-    }
-    Err(mismatch().into())
+    Ok(None)
 }
 
 async fn find_successor(ctx: &RtCtx, log: &LogId) -> Result<Succession> {

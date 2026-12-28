@@ -41,6 +41,8 @@ pub enum Listing {
     DropsLast,
     /// It says that there is more, but not where.
     LosesPlace,
+    /// Each page begins with the last key of the one before.
+    Repeats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +76,8 @@ pub struct BucketState {
     pub broken: Option<(&'static str, u16, &'static str)>,
     /// The keys that were asked for, in order.
     pub reads: Vec<String>,
+    /// The keys of all requests, as soon as they are made.
+    pub started: BTreeSet<String>,
     /// How many requests of the cleaner and its clients were answered.
     pub requests: usize,
     /// After this many more requests nothing is answered any more.
@@ -154,7 +158,9 @@ impl BucketState {
             "" => get("start-after"),
             token => token,
         };
-        let mut left = names.into_iter().filter(|(name, _)| name.as_str() > after);
+        let mut left = names.into_iter().filter(|(name, _)| {
+            name.as_str() > after || name == after && self.listing == Listing::Repeats
+        });
         let page: Vec<_> = left.by_ref().take(self.page_size).collect();
         let mut body = String::from("<ListBucketResult>");
         if self.listing == Listing::LosesPlace {
@@ -337,6 +343,9 @@ impl HttpTransport for Bucket {
         let delay = {
             let mut state = self.0.lock();
             state.waiting.0 += 1;
+            let path = percent_decode(request.uri().path());
+            let key = path.trim_start_matches(&format!("/{BUCKET}/"));
+            state.started.insert(key.to_owned());
             state.waiting.1 = state.waiting.1.max(state.waiting.0);
             state.delay
         };
@@ -442,6 +451,7 @@ impl World {
                 refuses: None,
                 broken: None,
                 reads: Vec::new(),
+                started: BTreeSet::new(),
                 requests: 0,
                 requests_left: None,
                 delay: None,
@@ -579,6 +589,13 @@ impl World {
         let new = self.rotate(&mut old);
         self.wait(8 * DAY);
         (old, new)
+    }
+
+    /// A client that knows nothing.
+    pub fn client(&self) -> crate::rt::runtime::Runtime {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let builder = RuntimeBuilder::new(self.remote.clone(), storage);
+        builder.build().unwrap()
     }
 
     /// A new client can verify all of the log, and reads what was written.

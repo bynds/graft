@@ -156,18 +156,14 @@ fn clean_reports_as_json() {
     assert_eq!(code, Some(0));
     assert_eq!(document["dry_run"], false);
     assert_eq!(document["stopped"], serde_json::Value::Null);
-    let logs = document["logs"].as_array().unwrap();
-    let reasons: Vec<_> = logs
-        .iter()
-        .map(|log| (&log["name"], &log["reason"]))
-        .collect();
-    assert_eq!(
-        reasons,
-        [
-            (&old.clone().into(), &"too_recent".into()),
-            (&new.clone().into(), &"in_use".into())
-        ]
-    );
+    // Two ids of the same millisecond are in no particular order.
+    let entry = |document: &serde_json::Value, name: &str| {
+        let logs = document["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        logs.iter().find(|log| log["name"] == name).unwrap().clone()
+    };
+    assert_eq!(entry(&document, &old)["reason"], "too_recent");
+    assert_eq!(entry(&document, &new)["reason"], "in_use");
 
     for (args, outcome) in [
         (&["--grace-days", "0"][..], "to_be_cleaned"),
@@ -175,8 +171,7 @@ fn clean_reports_as_json() {
     ] {
         let (code, document) = run(args);
         assert_eq!(code, Some(0));
-        let log = &document["logs"][0];
-        assert_eq!(log["name"], old);
+        let log = entry(&document, &old);
         assert_eq!(log["outcome"], outcome);
         assert_eq!((&log["segments"], &log["commits"]), (&1.into(), &3.into()));
         assert_eq!(log["successor"], new);

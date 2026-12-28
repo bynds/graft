@@ -851,6 +851,30 @@ impl ReadWriteGuard<'_> {
         })
     }
 
+    /// Takes back [`Self::pin_anchor_and_head`] for a log of which nothing was known
+    /// before. If the log turned out to have this anchor, it is one that was trusted on
+    /// first use. Does nothing while a change of its keys is not finished.
+    #[cfg(feature = "trust-changes")]
+    pub(crate) fn undo_pin(self, log: &LogId, anchor: [u8; 32], head: &HeadMark) -> Result<()> {
+        if self.read.pending_trust(log)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = self.read.storage.batch();
+        self.update_log_integrity(&mut batch, log, |record| {
+            record.pin.take_if(|pin| pin == head);
+            match &mut record.mode {
+                LogMode::Expecting { anchor: pinned } if *pinned == anchor => {
+                    record.mode = LogMode::Unpinned;
+                }
+                LogMode::Signed { source, .. } if *source == AnchorSource::Configured => {
+                    *source = AnchorSource::FirstUse;
+                }
+                _ => {}
+            }
+        })?;
+        batch.commit_synced()
+    }
+
     /// Takes back [`Self::pin_head`], if `head` is exactly what is pinned and
     /// was not fetched yet. Nothing does this but the application.
     pub(crate) fn unpin_head(self, log: &LogId, head: &HeadMark) -> Result<()> {

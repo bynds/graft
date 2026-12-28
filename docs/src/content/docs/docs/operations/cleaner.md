@@ -89,7 +89,7 @@ The cleaner deletes the Segments, up to 1000 with each request, and looks whethe
 
 ### If a run is cut off
 
-A run can end at any time, for example because the platform that it runs on has a time limit. The next one with `--delete` checks everything again and goes on. It begins with the Segments that are still there, so **every run that gets to the point of deleting gets further than the one before**. What is deleted already costs it one listing request for each 1000 Segments in the store that are from the lifetime of the Log, and one more request for each 1000 that are gone.
+A run can end at any time, for example because the platform that it runs on has a time limit. The next one with `--delete` checks everything again and goes on. It begins with the Segments that are still there, so **every run that gets to the point of deleting gets further than the one before**. It lists the Segments in the store that are from the lifetime of the Log twice, before and after it deletes, with one request for each 1000. What is deleted already costs no more than one further request for each 1000 that are gone.
 
 But it does have to get to that point. Nothing of the checks is kept from one run to the next, as the store may have changed. Their time depends on the store. These are the requests that they take, of which up to 32 are on their way at a time:
 

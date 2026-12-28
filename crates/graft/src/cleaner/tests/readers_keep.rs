@@ -1048,3 +1048,61 @@ fn the_log_of_a_deleted_volume_stays_a_local_one() {
     let again = runtime.volume_open(None, Some(volume.local.clone()), None);
     assert_eq!(again.unwrap().local, volume.local);
 }
+
+/// Someone reads a page of the old log while its replacements are downloaded. Then it is
+/// cached, and must not be lost either.
+#[test]
+fn a_page_that_is_read_meanwhile_is_kept() {
+    for follows in [false, true] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let client = Reader::new(&world, &old);
+        client.pull().unwrap();
+        client.read(2).unwrap();
+        // What changes pages 1 and 2: the new log, or the end of the old one.
+        let mut new = None;
+        if follows {
+            new = Some(world.rotate(&mut old));
+        }
+        let changed = new.as_mut().unwrap_or(&mut old);
+        world.write(changed, 4, &[(2, 99)]);
+        world.write(changed, 4, &[(1, 98)]);
+        let replacement = changed.segment_keys().iter().rev().nth(1).unwrap().clone();
+        let new = new.unwrap_or_else(|| world.rotate(&mut old));
+
+        world.bucket.0.lock().started.clear();
+        world.bucket.0.lock().delay = Some(std::time::Duration::from_millis(200));
+        std::thread::scope(|scope| {
+            let moving = scope.spawn(|| {
+                if follows {
+                    client.runtime.log_follow(&client.vid).map(|_| ())
+                } else {
+                    client.pull()
+                }
+            });
+            // The request for page 2 is on its way, and that for page 1 will not be made.
+            while !world.bucket.0.lock().started.contains(&replacement) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Someone else has it at once.
+            let snapshot = client.runtime.volume_snapshot(&client.vid).unwrap();
+            let storage = client.runtime.storage();
+            let commit = &old.log.content.commits[1];
+            assert_eq!(snapshot.page_count, PageCount::new(4));
+            let mut batch = storage.batch();
+            let sid = commit.segment_id().unwrap().clone();
+            batch.write_page(sid, PageIdx::FIRST, page(1));
+            batch.commit().unwrap();
+            let moved = moving.join().unwrap();
+            if follows {
+                moved.unwrap();
+            } else {
+                assert_retired(moved, &old, &new);
+            }
+        });
+        world.bucket.0.lock().delay = None;
+        world.bucket.0.lock().broken = Some(("", 403, "AccessDenied"));
+        assert_eq!(client.read(1).unwrap(), page(98), "{follows}");
+        assert_eq!(client.read(2).unwrap(), page(99), "{follows}");
+    }
+}
