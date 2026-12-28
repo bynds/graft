@@ -13,7 +13,7 @@ use tokio_stream::StreamExt;
 use tryiter::TryIteratorExt;
 
 #[cfg(feature = "follow-successors")]
-use crate::rt::action::{follow_to_end, follows};
+use crate::rt::action::{follow_in_pull, follows};
 use crate::{
     GraftErr, LogicalErr,
     rt::{
@@ -310,7 +310,7 @@ async fn push_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Resu
         Err(GraftErr::Logical(LogicalErr::LogRetired { .. }))
     ) && may_follow(ctx, &log)
     {
-        follow_to_end(ctx, &vid, &sync_guard).await?;
+        follow_in_pull(ctx, &vid, &sync_guard).await?;
         return RemoteCommit { vid }.run_locked(ctx, sync_guard).await;
     }
     pushed

@@ -103,8 +103,12 @@ pub enum Kept {
     #[error("the data of its successor {successor} is not complete: {reason}")]
     SuccessorData { successor: LogId, reason: String },
 
-    #[error("its segment {segment} is also named by log {log}")]
-    SharedSegment { segment: SegmentId, log: LogId },
+    #[error("its segment {segment} is also named by the object {key} of log {log}")]
+    SharedSegment {
+        segment: SegmentId,
+        log: LogId,
+        key: String,
+    },
 
     #[error(
         "the store does not list {missing} of its commits, although they are there. So it cannot be \
@@ -270,10 +274,9 @@ impl Run<'_> {
             if let Some(other) = [Some(first), second.as_ref()]
                 .into_iter()
                 .flatten()
-                .find(|other| *other != log)
+                .find(|other| other.log != *log)
             {
-                let (segment, log) = (segment.clone(), other.clone());
-                return Err(Kept::SharedSegment { segment, log }.into());
+                return Err(shared(segment, other).into());
             }
         }
         Ok(())
@@ -402,19 +405,13 @@ impl Cleaner {
         Ok(())
     }
 
-    /// The data of the successor must be there: all of it, or, if the
-    /// configuration says so, only objects of the right names and sizes.
+    /// The data of the successor must be there. For each of its segments there must
+    /// be an object of the right size. Unless the configuration says otherwise, two
+    /// states are downloaded and verified as well: where it begins, which is what the
+    /// old log ends with and what is lost if the successor does not have it, and its
+    /// newest one.
     fn check_data(&self, scratch: &Scratch, next: &Verified) -> Checked<()> {
         let incomplete = |reason| Kept::SuccessorData { successor: next.log.clone(), reason };
-        if !self.config.skip_data_check {
-            return scratch.audit(next).map_err(|err| match err {
-                // What a client is told if a segment is not there.
-                GraftErr::Logical(LogicalErr::LogRetired { .. }) => {
-                    incomplete("a segment is missing".into()).into()
-                }
-                err => wrong_data(err, incomplete),
-            });
-        }
         for lsn in lsns(next.head) {
             let commit = scratch.commit(&next.log, lsn)?;
             let Some(segment) = commit.segment_idx() else {
@@ -429,12 +426,26 @@ impl Cleaner {
                 return Err(incomplete(format!("segment {sid} is {what}")).into());
             }
         }
+        if self.config.skip_data_check {
+            return Ok(());
+        }
+        let base = next.state.succeeds.as_ref().map(|other| other.base_lsn);
+        for lsn in base.into_iter().chain([next.head]) {
+            scratch.audit(next, lsn).map_err(|err| match err {
+                // What a client is told if a segment is not there.
+                GraftErr::Logical(LogicalErr::LogRetired { .. }) => {
+                    incomplete("a segment is missing".into()).into()
+                }
+                err => wrong_data(err, incomplete),
+            })?;
+        }
         Ok(())
     }
 
     /// Which logs name which segments, according to every commit on the remote.
     /// They are not verified: a false one can only prevent a deletion. An object
-    /// that is not a commit names nothing for any client.
+    /// that is not a commit names nothing for any client. One that cannot be read may
+    /// be a commit that names any of them, so this fails then.
     fn index_segments(&self, logs: &[LogId]) -> Result<SharedIndex, CleanErr> {
         let mut index = SharedIndex::new();
         for log in logs {
@@ -445,16 +456,19 @@ impl Cleaner {
                 let commit = match self.wait(self.remote.get_commit(log, lsn)) {
                     Ok(commit) => commit,
                     Err(err) if err.is_invalid_data() => None,
-                    Err(err) => return Err(err.into()),
+                    Err(source) => {
+                        let (log, source) = (log.clone(), source.into());
+                        return Err(CleanErr::UnreadableCommit { log, key, source });
+                    }
                 };
                 let Some(segment) = commit.as_ref().and_then(Commit::segment_id) else {
                     continue;
                 };
                 let (first, second) = index
                     .entry(segment.clone())
-                    .or_insert_with(|| (log.clone(), None));
-                if first != log {
-                    second.get_or_insert_with(|| log.clone());
+                    .or_insert_with(|| (LogRef::new(log.clone(), lsn), None));
+                if first.log != *log {
+                    second.get_or_insert_with(|| LogRef::new(log.clone(), lsn));
                 }
             }
         }
@@ -533,9 +547,10 @@ impl Scratch {
     /// The successor must not need a segment that is to be deleted.
     fn check_disjoint(&self, segments: &[SegmentId], next: &Verified) -> Checked<()> {
         let deleted: HashSet<&SegmentId> = segments.iter().collect();
-        for segment in self.segments(next)? {
-            if deleted.contains(&segment) {
-                return Err(Kept::SharedSegment { segment, log: next.log.clone() }.into());
+        for lsn in lsns(next.head) {
+            let commit = self.commit(&next.log, lsn)?;
+            if let Some(segment) = commit.segment_id().filter(|sid| deleted.contains(sid)) {
+                return Err(shared(segment, &commit.logref()).into());
             }
         }
         Ok(())
@@ -611,13 +626,21 @@ impl Scratch {
         Ok(hashes)
     }
 
-    /// Downloads every page of the newest state of a log and verifies it.
-    fn audit(&self, log: &Verified) -> Result<(), GraftErr> {
-        let page_count = self.commit(&log.log, log.head)?.page_count;
-        let snapshot = Snapshot::new(log.log.clone(), LSN::FIRST..=log.head, page_count);
+    /// Downloads every page that a log has at `lsn` and verifies it.
+    fn audit(&self, log: &Verified, lsn: LSN) -> Result<(), GraftErr> {
+        let page_count = self.commit(&log.log, lsn)?.page_count;
+        let snapshot = Snapshot::new(log.log.clone(), LSN::FIRST..=lsn, page_count);
         self.0.snapshot_hydrate(snapshot.clone())?;
         self.0.verify_snapshot_trust(&snapshot)?;
         self.0.verify_snapshot_commit_hashes(&snapshot)
+    }
+}
+
+fn shared(segment: &SegmentId, by: &LogRef) -> Kept {
+    Kept::SharedSegment {
+        segment: segment.clone(),
+        log: by.log.clone(),
+        key: commit_key(&by.log, by.lsn),
     }
 }
 

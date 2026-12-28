@@ -1,6 +1,6 @@
 //! Moving a volume from a log that has ended to the one that continues it.
 
-use super::{FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, StoredCommit};
+use super::{FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard};
 use crate::{
     LogicalErr,
     core::{
@@ -59,6 +59,52 @@ impl ReadGuard<'_> {
         Ok(base_lsn)
     }
 
+    /// Where in the last log of `chain` the volume is after it has moved there.
+    /// `chain` is what each log says of the next one, beginning with that of the
+    /// volume. Fails if the volume must not move.
+    ///
+    /// Moving must never take a page away that the volume can read. Of a log that has
+    /// ended, only the commits are sure to be there. So a volume moves to one that
+    /// has not ended, whose pages can be fetched, or it does not move at all.
+    ///
+    /// Local changes were never pushed, and cannot be any more. They stay changes
+    /// that are to be pushed, now to the last log. That is only right if they were
+    /// made on top of what that one begins with, so nothing but the keys may have
+    /// changed in the logs in between. Otherwise this fails with
+    /// [`LogicalErr::CannotCarryChanges`].
+    pub(crate) fn landing(&self, volume: &Volume, chain: &[Succession]) -> Result<LSN> {
+        let cannot_carry = || LogicalErr::CannotCarryChanges {
+            vid: volume.vid.clone(),
+            log: volume.remote.clone(),
+        };
+        let head = self.latest_lsn(&volume.local)?;
+        let has_changes = volume.local_changes(head).is_some();
+        let mut carries = volume.pending_commit.is_none();
+        // What the volume has of a log, and then what it has if it begins with the
+        // next one.
+        let (mut log, mut applied) = (&volume.remote, volume.remote_commit());
+        for link in chain {
+            if self.successor_of(log)?.as_ref() != Some(link) {
+                return Err(LogicalErr::LogNotRetired { log: log.clone() }.into());
+            }
+            let base_lsn = self.check_successor(log, link)?;
+            carries &= !has_changes || self.has_applied(log, applied, link.through_lsn)?;
+            (log, applied) = (&link.log, Some(base_lsn));
+        }
+        self.check_not_retired(log)?;
+        if !carries {
+            return Err(cannot_carry().into());
+        }
+        // What others have written to the last log since is to be pulled if there are
+        // local changes. Then the volume has diverged as it would have on any log.
+        let landing = if has_changes {
+            applied
+        } else {
+            self.latest_lsn(log)?
+        };
+        Ok(landing.ok_or_else(|| LogicalErr::LogNotRetired { log: log.clone() })?)
+    }
+
     /// Checks that the successor begins with the pages that `log` ends with. Needs
     /// no pages, only their hashes, which old unsigned commits may not have.
     fn check_same_content(&self, log: &LogId, link: &Succession, base_lsn: LSN) -> Result<()> {
@@ -104,8 +150,8 @@ impl FjallStorage {
         reader.check_same_content(log, link, base_lsn)
     }
 
-    /// Copies the pages that `new` has in common with `old` and that are cached
-    /// for `old`, so that they need not be downloaded again. Returns how many.
+    /// Copies the pages that `new` has at `at` in common with `old` and that are
+    /// cached for `old`, so that they need not be downloaded again. Returns how many.
     ///
     /// A page is stored under its segment, and the new log has other segments. But
     /// its commits have the hash of each page, which depends on nothing else. A
@@ -114,16 +160,15 @@ impl FjallStorage {
     /// This only fills the cache. Any part of it may be lost or repeated. The old
     /// pages stay until their log is forgotten: other volumes, snapshots and
     /// readers may use them.
-    pub(crate) fn reuse_pages(&self, old: &LogId, new: &LogId) -> Result<u64> {
+    pub(crate) fn reuse_pages(&self, old: &LogId, new: &LogId, at: LSN) -> Result<u64> {
         let reader = self.read();
-        let newest = |log: &LogId| -> Result<Option<Snapshot>> {
-            Ok(reader
-                .latest_header(log)?
-                .map(|StoredCommit { header, .. }| {
-                    Snapshot::new(log.clone(), LSN::FIRST..=header.lsn, header.page_count)
-                }))
+        let snapshot = |log: &LogId, lsn: Option<LSN>| -> Result<Option<Snapshot>> {
+            let Some(lsn) = lsn else { return Ok(None) };
+            let page_count = reader.page_count(log, lsn)?;
+            Ok(page_count.map(|count| Snapshot::new(log.clone(), LSN::FIRST..=lsn, count)))
         };
-        let (Some(old), Some(new)) = (newest(old)?, newest(new)?) else {
+        let newest = reader.latest_lsn(old)?;
+        let (Some(old), Some(new)) = (snapshot(old, newest)?, snapshot(new, Some(at))?) else {
             return Ok(0);
         };
         let mut remaining = PageSet::from_range(new.page_count.pageidxs());
@@ -177,50 +222,25 @@ impl FjallStorage {
 }
 
 impl ReadWriteGuard<'_> {
-    /// Moves a volume from its log, which has ended, to the successor, in one
-    /// batch. The volume keeps its id, its local log and what is only there. The
-    /// caller holds the volume's sync lock, and has checked the successor.
-    ///
-    /// Local changes were never pushed, and cannot be any more. They stay changes
-    /// that are to be pushed, now to the successor. That is only right if they were
-    /// made on top of what the successor begins with. Otherwise this fails with
-    /// [`LogicalErr::CannotCarryChanges`], and nothing changes.
+    /// Moves a volume from its log, which has ended, to the last one of `chain`, in
+    /// one batch. The volume keeps its id, its local log and what is only there. The
+    /// caller holds the volume's sync lock, and has checked each successor.
     ///
     /// A write that is in progress fails with `VolumeConcurrentWrite`, as after a
     /// pull, and can be repeated. Snapshots stay as they are.
-    pub(crate) fn move_to_successor(self, vid: &VolumeId, link: &Succession) -> Result<Volume> {
+    pub(crate) fn move_to_successor(self, vid: &VolumeId, chain: &[Succession]) -> Result<Volume> {
         let volume = self.read.volume(vid)?;
-        let log = volume.remote.clone();
-        // Someone may have forgotten a log since that was checked, or pinned a head.
-        if self.read.successor_of(&log)?.as_ref() != Some(link) {
-            return Err(LogicalErr::LogNotRetired { log }.into());
-        }
-        let base_lsn = self.read.check_successor(&log, link)?;
-        let cannot_carry = || LogicalErr::CannotCarryChanges {
-            vid: volume.vid.clone(),
-            log: log.clone(),
-        };
-        if volume.pending_commit.is_some() {
-            return Err(cannot_carry().into());
-        }
-        let head = self.read.latest_lsn(&volume.local)?;
-        let has_changes = volume.local_changes(head).is_some();
-        let applied = volume.remote_commit();
-        if has_changes && !self.read.has_applied(&log, applied, link.through_lsn)? {
-            return Err(cannot_carry().into());
-        }
-        let remote = if has_changes {
-            // What others have written to the successor since is to be pulled, and
-            // then the volume has diverged as it would have on any log.
-            Some(base_lsn)
-        } else {
-            self.read.latest_lsn(&link.log)?
+        // Someone may have written since that was checked, forgotten a log, or
+        // pinned a head.
+        let remote = self.read.landing(&volume, chain)?;
+        let Some(last) = chain.last() else {
+            return Ok(volume);
         };
         let local_watermark = volume.local_watermark();
         let mut moved = Volume {
-            remote: link.log.clone(),
+            remote: last.log.clone(),
             leaf_hash_min_lsn: None,
-            sync: remote.map(|remote| SyncPoint { remote, local_watermark }),
+            sync: Some(SyncPoint { remote, local_watermark }),
             ..volume
         };
         if let Some(sync) = self.read.neutral_sync(&moved)? {

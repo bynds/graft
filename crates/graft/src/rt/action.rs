@@ -19,7 +19,7 @@ mod pull;
 #[cfg(feature = "follow-successors")]
 pub use follow::Followed;
 #[cfg(feature = "follow-successors")]
-pub(crate) use follow::{FailedFollows, follow_successor, follow_to_end, follows};
+pub(crate) use follow::{FailedFollows, follow_in_pull, follow_successor, follows};
 pub(crate) use pull::{pull_volume, settle_pull};
 pub(crate) use remote_commit::{SyncGuard, fetch_whole_log, resolve_pending};
 

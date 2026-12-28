@@ -23,6 +23,8 @@ mod attacks;
 mod random;
 #[cfg(feature = "follow-successors")]
 mod readers;
+#[cfg(feature = "follow-successors")]
+mod readers_keep;
 mod world;
 
 use world::{DAY, Dates, Db, World, key, public};

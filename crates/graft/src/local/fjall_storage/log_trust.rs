@@ -821,14 +821,7 @@ impl ReadWriteGuard<'_> {
 
     /// The mode of a log after `anchor` is pinned, if it can be.
     fn mode_with_anchor(&self, log: &LogId, mode: LogMode, anchor: [u8; 32]) -> Result<LogMode> {
-        if self.read.is_local_log(log)? {
-            return Err(LogicalErr::LogRoleConflict {
-                log: log.clone(),
-                is: "local",
-                wanted: "remote",
-            }
-            .into());
-        }
+        self.read.check_no_local_log(log)?;
         if mode.anchor().is_some_and(|current| *current != anchor) {
             return Err(LogicalErr::AnchorMismatch { log: log.clone() }.into());
         }

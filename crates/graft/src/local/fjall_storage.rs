@@ -35,12 +35,13 @@ use crate::{
     trust::{
         blocked::LogEvent,
         head::{HeadFinding, HeadMark},
-        mode::LogMode,
         verify::TrustHead,
     },
     volume::{SyncPoint, Volume},
 };
 
+#[cfg(not(target_family = "wasm"))]
+mod bind_hashes;
 mod blocked;
 pub(crate) mod fetched;
 mod fjall_repr;
@@ -50,6 +51,7 @@ mod follow;
 mod keys;
 pub(crate) mod log_trust;
 mod neutral;
+mod origin;
 mod pending_push;
 mod pending_trust;
 mod reclaim;
@@ -781,6 +783,21 @@ impl FjallStorage {
         batch.batch.remove_typed(&self.ks.volumes, vid.clone());
         batch.batch.remove_typed(&self.ks.pending_push, vid.clone());
         batch.commit()
+    }
+
+    /// Test-only: stores a commit as a version without leaf hashes did.
+    #[cfg(all(
+        test,
+        feature = "cleaner",
+        feature = "follow-successors",
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn store_without_hashes_for_test(&self, mut commit: Commit) {
+        commit.leaf_hashes = LeafHashIndex::default();
+        commit.leaf_hashes_required = false;
+        let mut batch = self.batch();
+        batch.store_commit(commit, false);
+        batch.commit().unwrap();
     }
 
     pub fn volume_from_logref(
@@ -1700,7 +1717,7 @@ impl<'a> ReadWriteGuard<'a> {
         if let Some(local) = &local
             && !local_elsewhere
             && (self.read.latest_lsn(local)?.is_some()
-                || self.read.log_mode(local)? != LogMode::Unpinned
+                || self.read.stored_integrity(local)?.is_some()
                 || self.read.pending_trust(local)?.is_some())
         {
             return Err(conflict(local, "remote", "local"));

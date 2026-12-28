@@ -1,6 +1,9 @@
 //! Moves a volume to the successor of its log.
 
-use std::{collections::HashMap, sync::atomic::Ordering};
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+};
 
 use parking_lot::Mutex;
 
@@ -19,8 +22,9 @@ use crate::{
     volume::Volume,
 };
 
-/// The most logs that one pull goes through. The next one goes on from there.
-const MAX_FOLLOWED: usize = 64;
+/// The most logs that are fetched to find the last one of a chain. The next attempt
+/// goes on from there, as what is known to have ended is not fetched again.
+const MAX_FETCHED: usize = 64;
 
 /// For how long the background does not try again to follow a log, after that has
 /// failed for another reason than the connection.
@@ -62,8 +66,9 @@ pub struct Followed {
     /// Names the log that the volume is on now, its anchor and its newest commit
     /// that is known here.
     pub locator: LogLocator,
-    /// The log that continues that one, if it has ended as well.
-    pub next: Option<LogId>,
+    /// The logs between the two, which have ended as well. Their commits are stored
+    /// here.
+    pub passed: Vec<LogId>,
     /// How many pages of the old log were taken over instead of being downloaded.
     /// Pages that are cached for neither log are fetched when they are read.
     pub reused_pages: u64,
@@ -74,34 +79,27 @@ pub(crate) fn follows(ctx: &RtCtx) -> bool {
     ctx.follow_successors.load(Ordering::Relaxed)
 }
 
-/// Moves a volume to the last of the logs that continue its own.
-pub(crate) async fn follow_to_end(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) -> Result<()> {
-    for _ in 0..MAX_FOLLOWED {
-        let log = ctx.storage.read().volume(vid)?.remote;
-        let followed = follow_successor(ctx, vid, guard).await;
-        ctx.failed_follows.note(&log, &followed);
-        let followed = match followed {
-            Err(err) if is_inaccessible(&err) => {
-                tracing::debug!(%log, %err, "cannot get at the successor of a log");
-                ctx.storage.read().check_not_retired(&log)?;
-                return Err(err);
-            }
-            result => result?,
-        };
-        if followed.next.is_none() {
-            let log = followed.volume.remote;
-            // As after any other pull.
-            return match ctx.storage.read().blocked_slot(&log)? {
-                Some(slot) => {
-                    let (lsn, cause) = (slot.lsn, slot.cause);
-                    Err(LogicalErr::SlotBlocked { log, lsn, cause }.into())
-                }
-                None => Ok(()),
-            };
-        }
-    }
+/// Moves a volume to the last of the logs that continue its own, as a part of a pull.
+pub(crate) async fn follow_in_pull(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) -> Result<()> {
     let log = ctx.storage.read().volume(vid)?.remote;
-    Ok(ctx.storage.read().check_not_retired(&log)?)
+    let followed = follow_successor(ctx, vid, guard).await;
+    ctx.failed_follows.note(&log, &followed);
+    let log = match followed {
+        Err(err) if is_inaccessible(&err) => {
+            tracing::debug!(%log, %err, "cannot get at the successor of a log");
+            ctx.storage.read().check_not_retired(&log)?;
+            return Err(err);
+        }
+        result => result?.volume.remote,
+    };
+    // As after any other pull.
+    match ctx.storage.read().blocked_slot(&log)? {
+        Some(slot) => {
+            let (lsn, cause) = (slot.lsn, slot.cause);
+            Err(LogicalErr::SlotBlocked { log, lsn, cause }.into())
+        }
+        None => Ok(()),
+    }
 }
 
 /// Whether the remote does not show a log to this client: it answers that there
@@ -119,16 +117,18 @@ fn is_inaccessible(err: &GraftErr) -> bool {
     }
 }
 
-/// Moves a volume from its log, which has ended, to the one that continues it.
+/// Moves a volume from its log, which has ended, to the one that continues it now.
 /// The caller holds the volume's sync lock.
 ///
-/// 1. Learn the successor from the end of the log, if it is not known yet.
-/// 2. Pin the anchor of the successor, unless that of this log was only trusted
-///    on first use, and fetch its commits.
-/// 3. Check that it says that it continues this log, from there, with the same
-///    content.
-/// 4. Copy the cached pages.
-/// 5. Move the volume, in one batch.
+/// 1. Find the last log, see [`find_chain`].
+/// 2. Check that the volume may move there, see
+///    [`landing`](crate::local::fjall_storage::ReadGuard::landing).
+/// 3. Copy the cached pages.
+/// 4. Move the volume, in one batch.
+///
+/// Whether this fails or not, the volume can still read every page that it could
+/// read before. So it never stops at a log in between: that one has ended, and its
+/// pages may be gone.
 ///
 /// Until the last step the volume is as it was. What the others have stored is of
 /// use when this is repeated.
@@ -139,44 +139,31 @@ pub(crate) async fn follow_successor(
 ) -> Result<Followed> {
     resolve_pending(ctx, vid, guard).await?;
     let log = ctx.storage.read().volume(vid)?.remote;
-    let link = find_successor(ctx, &log).await?;
-    check_no_circle(ctx, &log)?;
-    let successor = link.log.clone();
-    tracing::debug!(%vid, %log, %successor, "following a retired log");
-    pin_successor(ctx, &log, &link)?;
+    let chain = Arc::new(find_chain(ctx, &log, guard).await?);
 
-    #[cfg(feature = "precept")]
-    precept::sometimes_fault!(
-        "log_follow: before fetch",
-        crate::fault::fault_crash(),
-        { "vid": vid }
-    );
-
-    match fetch_whole_log(ctx, successor.clone()).await {
-        // What is there of it can be used.
-        Err(GraftErr::Logical(LogicalErr::SlotBlocked { .. } | LogicalErr::LogRetired { .. })) => {}
-        result => result?,
-    }
-    // Without a pinned anchor that is no error of the fetch.
-    if ctx.storage.read().latest_lsn(&successor)?.is_none() {
-        let log = successor;
-        return Err(LogicalErr::GenesisNotFound { log, scanned_through: None }.into());
-    }
-
-    let (storage, old, held) = (ctx.storage.clone(), log.clone(), guard.clone());
-    let link_checked = link.clone();
+    let (storage, vid_moved, held) = (ctx.storage.clone(), vid.clone(), guard.clone());
+    let links = chain.clone();
     let reused_pages = run_blocking(move || {
         let _held = held;
-        storage.verify_successor(&old, &link_checked)?;
+        let landing = {
+            let reader = storage.read();
+            reader.landing(&reader.volume(&vid_moved)?, &links)?
+        };
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
             "log_follow: before reuse",
             crate::fault::fault_crash(),
-            { "log": old }
+            { "vid": vid_moved }
         );
 
-        storage.reuse_pages(&old, &link_checked.log)
+        match links.last() {
+            Some(last) => {
+                let from = storage.read().volume(&vid_moved)?.remote;
+                storage.reuse_pages(&from, &last.log, landing)
+            }
+            None => Ok(0),
+        }
     })
     .await?;
 
@@ -187,7 +174,7 @@ pub(crate) async fn follow_successor(
         { "vid": vid }
     );
 
-    let volume = ctx.storage.read_write().move_to_successor(vid, &link)?;
+    let volume = ctx.storage.read_write().move_to_successor(vid, &chain)?;
 
     #[cfg(feature = "precept")]
     precept::sometimes_fault!(
@@ -197,34 +184,80 @@ pub(crate) async fn follow_successor(
     );
 
     let reader = ctx.storage.read();
+    let mut passed: Vec<LogId> = chain.iter().map(|link| link.log.clone()).collect();
+    passed.pop();
     Ok(Followed {
-        volume,
         from: log,
         locator: LogLocator {
-            head: reader.head_mark(&successor)?,
-            anchor: Some(link.anchor),
-            log: successor.clone(),
+            head: reader.head_mark(&volume.remote)?,
+            anchor: chain.last().map(|link| link.anchor),
+            log: volume.remote.clone(),
         },
-        next: reader.successor_of(&successor)?.map(|next| next.log),
+        volume,
+        passed,
         reused_pages,
     })
 }
 
-/// Fails if the logs that continue `log`, as far as they are known, lead back to
-/// it. Whoever holds a root key of each can make that.
-fn check_no_circle(ctx: &RtCtx, log: &LogId) -> Result<()> {
-    let reader = ctx.storage.read();
+/// Fetches the logs that continue `log`, one after the other, up to one that has not
+/// ended. Returns what each says of the next.
+///
+/// Pins the anchor of each, unless that of `log` was only trusted on first use, and
+/// checks that it says that it continues the one before, from there, with the same
+/// content. That needs their commits only, which are never deleted.
+async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<Succession>> {
+    let mut chain: Vec<Succession> = Vec::new();
     let mut current = log.clone();
-    for _ in 0..MAX_FOLLOWED {
-        match reader.successor_of(&current)? {
-            Some(next) if next.log == *log => {
-                return Err(LogicalErr::SuccessionCircle { log: log.clone() }.into());
-            }
-            Some(next) => current = next.log,
-            None => break,
+    let mut link = find_successor(ctx, log).await?;
+    let mut fetched = 0;
+    loop {
+        // Whoever holds a root key of each can make them lead back.
+        let successor = link.log.clone();
+        if chain.iter().any(|link| link.log == successor) {
+            return Err(LogicalErr::SuccessionCircle { log: successor }.into());
         }
+        tracing::debug!(log = %current, %successor, "following a retired log");
+        if ctx.storage.read().successor_of(&successor)?.is_none() {
+            if fetched == MAX_FETCHED {
+                return Err(LogicalErr::LogRetired { log: current, successor }.into());
+            }
+            fetched += 1;
+        }
+        pin_successor(ctx, &current, &link)?;
+
+        #[cfg(feature = "precept")]
+        precept::sometimes_fault!(
+            "log_follow: before fetch",
+            crate::fault::fault_crash(),
+            { "log": successor }
+        );
+
+        match fetch_whole_log(ctx, successor.clone()).await {
+            // What is there of it can be used.
+            Err(GraftErr::Logical(
+                LogicalErr::SlotBlocked { .. } | LogicalErr::LogRetired { .. },
+            )) => {}
+            result => result?,
+        }
+        // Without a pinned anchor that is no error of the fetch.
+        if ctx.storage.read().latest_lsn(&successor)?.is_none() {
+            let log = successor;
+            return Err(LogicalErr::GenesisNotFound { log, scanned_through: None }.into());
+        }
+
+        let (storage, held, checked) = (ctx.storage.clone(), guard.clone(), link.clone());
+        run_blocking(move || {
+            let _held = held;
+            storage.verify_successor(&current, &checked)
+        })
+        .await?;
+        chain.push(link);
+        match ctx.storage.read().successor_of(&successor)? {
+            Some(next) => link = next,
+            None => return Ok(chain),
+        }
+        current = successor;
     }
-    Ok(())
 }
 
 /// Requires the successor to have the anchor that `log` names.

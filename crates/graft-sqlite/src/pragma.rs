@@ -607,17 +607,10 @@ impl GraftPragma {
                 }
 
                 let followed = runtime.log_follow(&file.vid)?;
-                let mut out = format!(
+                Ok(Some(format!(
                     "Followed Log {} to remote Log {}",
                     followed.from, followed.volume.remote
-                );
-                if let Some(next) = followed.next {
-                    write!(
-                        &mut out,
-                        "\nThat one is retired as well and continues in Log {next}.\n  (use 'pragma graft_follow' again)"
-                    )?;
-                }
-                Ok(Some(out))
+                )))
             }
             #[cfg(feature = "follow-successors")]
             GraftPragma::FollowSuccessors { set } => {

@@ -40,6 +40,9 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Fetches new commits and metadata from a remote.
 ///
+/// Fails if a volume writes to the log directly: that one is not on the remote, and
+/// what someone has put there in its name must not become a part of it.
+///
 /// The unseen part of the log is fetched in chunks of at most
 /// [`FETCH_CHUNK_COMMITS`] commits or [`FETCH_CHUNK_BYTES`] bytes. Each chunk,
 /// with the older checkpoints it refers to, is verified and stored as one
@@ -144,9 +147,23 @@ impl Action for FetchLog {
 impl FetchLog {
     /// Runs the fetch, and tells what it did.
     pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
-        ctx.storage.read().check_fetch(&self.log)?;
+        {
+            let reader = ctx.storage.read();
+            reader.check_not_local(&self.log)?;
+            reader.check_fetch(&self.log)?;
+        }
         self.check_not_retired(ctx)?;
         let fetched = self.fetch_commits(ctx).await;
+        #[cfg(not(target_family = "wasm"))]
+        let fetched = match fetched {
+            // Maybe only because the rows are from a version without leaf hashes.
+            Err(GraftErr::Logical(LogicalErr::PriorHistoryMismatch { .. }))
+                if bind_log(ctx, &self.log).await? =>
+            {
+                self.fetch_commits(ctx).await
+            }
+            fetched => fetched,
+        };
         self.check_not_retired(ctx)?;
         fetched
     }
@@ -476,6 +493,20 @@ impl FetchLog {
         }
         Ok(false)
     }
+}
+
+/// Adds the hashes to all commits of a log that lack them although the remote has
+/// them. Returns whether there were any.
+#[cfg(not(target_family = "wasm"))]
+async fn bind_log(ctx: &RtCtx, log: &LogId) -> Result<bool> {
+    let commits = ctx.storage.read().commits_without_hashes(log)?;
+    let mut bound = false;
+    for commit in commits {
+        if let Some(commit) = ctx.remote.get_commit(&commit.log, commit.lsn).await? {
+            bound |= ctx.storage.bind_leaf_hashes(commit)?;
+        }
+    }
+    Ok(bound)
 }
 
 impl Bootstrap {

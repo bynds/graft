@@ -301,6 +301,13 @@ pub enum LogicalErr {
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
+    /// The volume or snapshot has a copy of commits of `log`, as a fork has.
+    #[error(
+        "A page is not in the object store any more. It is a copy from log {log}, which is retired \
+         and continues in log {successor}"
+    )]
+    SourceRetired { log: LogId, successor: LogId },
+
     #[cfg(feature = "follow-successors")]
     #[error("Log {log} is not retired. There is no other log to follow")]
     LogNotRetired { log: LogId },

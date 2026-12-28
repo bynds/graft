@@ -29,7 +29,7 @@ use itertools::Itertools;
 
 use crate::{
     GraftErr,
-    core::{LogId, SegmentId},
+    core::{LogId, SegmentId, logref::LogRef},
     remote::{
         Remote, RemoteConfig, RemoteErr,
         cleaner_store::{CleanerStore, LOGS, log_dir, segment_key},
@@ -98,6 +98,16 @@ pub enum CleanErr {
     #[error(transparent)]
     Remote(#[from] RemoteErr),
 
+    #[error(
+        "the object {key} cannot be read, so it is not known which segment it names: {source}. As \
+         long as it is there, no log can be cleaned. Find out who wrote it to log {log}"
+    )]
+    UnreadableCommit {
+        log: LogId,
+        key: String,
+        source: Box<RemoteErr>,
+    },
+
     #[error(transparent)]
     Graft(#[from] GraftErr),
 }
@@ -152,8 +162,9 @@ pub struct Summary {
 type CleanResult = Result<(), CleanErr>;
 
 /// The logs that name a segment, according to objects that were not verified:
-/// the first one, and another one if there is any. More are of no interest.
-type SharedIndex = HashMap<SegmentId, (LogId, Option<LogId>)>;
+/// a commit of the first one, and of another one if there is any. More are of no
+/// interest.
+type SharedIndex = HashMap<SegmentId, (LogRef, Option<LogRef>)>;
 
 /// What the directory of the records shows.
 #[derive(Debug, Default)]

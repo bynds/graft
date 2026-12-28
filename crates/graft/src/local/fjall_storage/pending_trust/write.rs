@@ -134,14 +134,7 @@ impl ReadGuard<'_> {
     /// Fails if this log cannot be made a signed one because of the volumes
     /// that use it.
     pub(crate) fn check_may_create(&self, log: &LogId) -> Result<()> {
-        if self.is_local_log(log)? {
-            return Err(LogicalErr::LogRoleConflict {
-                log: log.clone(),
-                is: "local",
-                wanted: "remote",
-            }
-            .into());
-        }
+        self.check_no_local_log(log)?;
         // Its commit is unsigned and may still arrive. If it does, it either
         // comes before the genesis or is refused, so nothing would break. But
         // the push was recorded for an unsigned log, and could no longer be

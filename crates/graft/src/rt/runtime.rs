@@ -679,8 +679,11 @@ impl Runtime {
         let range = idx
             .frame_for_pageidx(pageidx)
             .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
-        let log = commit.log.clone();
-        self.run_action(FetchSegment { range, leaf_hashes: hashes.clone(), log })?;
+        self.run_action(FetchSegment {
+            range,
+            leaf_hashes: hashes.clone(),
+            commit: commit.logref(),
+        })?;
         let reader = self.storage().read();
         let page = reader
             .read_page(idx.sid.clone(), pageidx)?
@@ -805,7 +808,9 @@ impl Runtime {
     /// pinned head is missing.
     ///
     /// If the log was retired, the error is [`LogicalErr::LogRetired`], each time.
-    /// The volume has all of the log then, and can be read. What others write goes
+    /// The volume has all of the log then, and can be read. Pages of it that replace
+    /// cached ones are fetched at once. If they are gone, the volume stays as it was, so
+    /// that it can be read no less than before. What others write goes
     /// to the log that continues it: [`Self::log_successor`] names that one, and
     /// [`Self::log_follow`] moves the volume to it. With
     /// [`RuntimeBuilder::follow_successors`] the pull does so itself.
@@ -841,20 +846,23 @@ impl Runtime {
     /// [`LogicalErr::CannotCarryChanges`]. See [`Self::volume_salvage`] for a way
     /// to get at them.
     ///
-    /// This is one step. If [`Followed::next`] is set, the new log was retired as
-    /// well, and this can be called again. If this is interrupted, the volume is on
-    /// one log or the other, and in the first case this can be repeated.
+    /// If the new log was retired as well, this goes on to the last one, and moves the
+    /// volume there at once. It never moves it to a log in between, whose pages may be
+    /// gone. So whether this works, fails or is interrupted, the volume can still read
+    /// every page that it could read before.
     ///
     /// The old log stays in the local store, as snapshots and other volumes may
-    /// use it. Once none does, pass [`Followed::from`] to [`Self::log_forget`],
-    /// and then call [`Self::reclaim`].
+    /// use it. Once none does, pass [`Followed::from`] and each of
+    /// [`Followed::passed`] to [`Self::log_forget`], and then call [`Self::reclaim`].
     ///
     /// Fails with
     /// - [`LogicalErr::LogNotRetired`] if there is nothing to follow,
     /// - [`LogicalErr::SuccessorMismatch`] if the new log does not continue this
     ///   one,
     /// - [`LogicalErr::SuccessorOutdated`] if it lacks commits of this one,
-    /// - [`LogicalErr::SuccessionCircle`] if the logs lead back to this one,
+    /// - [`LogicalErr::SuccessionCircle`] if the logs lead back to one of them,
+    /// - [`LogicalErr::LogRetired`] if there are more than 64 that were not known yet.
+    ///   The next call goes on from there,
     /// - the error of a fetch if the new log cannot be fetched. That is
     ///   [`LogicalErr::GenesisNotFound`] if it does not exist.
     #[cfg(feature = "follow-successors")]
@@ -1224,7 +1232,7 @@ impl Runtime {
     }
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
-        self.run_action(HydrateSnapshot { snapshot })
+        self.run_action(HydrateSnapshot { snapshot, pages: None })
     }
 
     /// Verifies the signatures of the snapshot's remote log again, from its

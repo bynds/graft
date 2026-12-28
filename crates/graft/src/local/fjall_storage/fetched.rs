@@ -759,6 +759,7 @@ impl ReadWriteGuard<'_> {
             trust,
         } = verified;
         run.truncate(end);
+        self.read.check_not_local(log)?;
         let mut batch = self.read.storage.batch();
         // After the rejected commits are gone: none of those has landed.
         let trust_landed = self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;

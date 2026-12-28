@@ -311,15 +311,34 @@ fn follow_crash_points() {
     ];
     for (fault, moved) in steps {
         // By a pull that does it by itself, and with a change that is not pushed.
-        for (auto, changes) in [(false, false), (false, true), (true, false), (true, true)] {
-            println!("{fault}, auto: {auto}, changes: {changes}");
+        // The log that continues the first one may have ended as well.
+        for options in 0..8 {
+            let [auto, changes, is_chain] = [1, 2, 4].map(|bit| options & bit != 0);
+            println!("{fault}, auto: {auto}, changes: {changes}, chain: {is_chain}");
             let host = Host::new(fault);
             let runtime = host.open();
             let volume = host.start(&runtime);
             let locator = runtime.log_locator(&volume.remote).unwrap();
             let (other, vid) = host.resume(&locator);
-            let successor = other.log_succeed(&vid).unwrap().locator.log;
+            let new = other.log_succeed(&vid).unwrap();
+            let mut successor = new.locator.log;
             other.log_retire(&successor).unwrap();
+            if is_chain {
+                let last = other.log_succeed(&new.volume.vid).unwrap().locator.log;
+                other.log_retire(&last).unwrap();
+                // What a cleaner leaves of the two logs.
+                for log in [&volume.remote, &successor] {
+                    let head = other.head_mark(log).unwrap().unwrap().lsn;
+                    for lsn in 1..=head.to_u64() {
+                        let commit = other.get_commit(log, LSN::new(lsn)).unwrap().unwrap();
+                        if let Some(segment) = commit.segment_id() {
+                            let segments = host.bucket.path().join("segments");
+                            std::fs::remove_file(segments.join(segment.serialize())).unwrap();
+                        }
+                    }
+                }
+                successor = last;
+            }
             let fill = if changes { 2 } else { 1 };
             if changes {
                 write(&runtime, &volume.vid, 2);

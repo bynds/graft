@@ -40,7 +40,7 @@ Deleting is final. Read this page before you use `--delete`, and look at a dry r
 | `--grace-days` | How many days a Log stays as it is after it was retired | `7` |
 | `--limit` | How many Logs one run cleans at most | `10` |
 | `--delete` | Delete. Without it, the run is a dry run | off |
-| `--skip-data-check` | Do not download the data of a successor, see below | off |
+| `--skip-data-check` | Do not download the data of a successor, only look whether it is there, see below | off |
 | `--skip-shared-check` | Do not read the commits of all other Logs, see below | off |
 
 The exit code is `0` if every Log was either cleaned or left alone for a reason that is known. It is not `0` if the run was stopped, or if the cleaner could not find out about some Log, for example because the store did not answer.
@@ -70,7 +70,7 @@ The cleaner deletes the Segments of a Log only if all of this is true. Otherwise
 - The Log was retired longer ago than the grace period. This is measured with the clock of the store, not with that of the machine that the cleaner runs on.
 - The successor is valid too, and one of the trusted keys has signed that it continues exactly this Log.
 - Where the successor begins, it has the same pages as the old Log had where it ended.
-- All data of the successor can be downloaded and is undamaged. This downloads the whole database into the directory for temporary files (`$TMPDIR`), so there must be enough space. With `--skip-data-check` the cleaner only checks that the Segments exist and are large enough. It then does not notice damaged data.
+- The successor has its data. For each of its Segments there is an object that is large enough. The cleaner also downloads and verifies all pages of two states: the one with which the successor begins, which is the last copy of what the old Log ended with, and the newest one. This may take twice the size of the database in the directory for temporary files (`$TMPDIR`), so there must be enough space. With `--skip-data-check` it downloads nothing, and does not notice damaged data. In neither case does it look for damage in versions in between that were overwritten.
 - No other Log uses a Segment of this one. Graft never does that, but a compromised client that could write to the old Log could have named a Segment of another Log in it, to have that deleted. To find out, the cleaner reads every commit of every Log below the prefix, also of those that were cleaned, in each run that has something to clean. With `--skip-shared-check` it does not. Use that only if there are so many commits that this takes too long, and if you trust every key that could write to the retired Logs.
 - Every page in the commits of the Log has a hash. Without one, a client that still uses the Log could not tell a deleted Segment from another one that someone puts in its place. Commits from before Graft had these hashes have none, so a Log that has such a commit always stays.
 - The directory of the Log holds its commits and nothing else, and the newest object there is the commit that retired it.
@@ -121,9 +121,15 @@ Give the cleaner credentials of its own, and nobody else the right to delete. Fo
 
 The cleaner needs no right to delete below `logs/`. Do not give it that.
 
-Clients need no access to `cleaner/`. Someone else who can write there cannot have anything deleted, and clients do not notice. But a Log for which there is a `cleaned` object is not cleaned any more, which costs you the space. If you do not want that, deny your clients `prod/cleaner/*`.
+Clients need no access to `cleaner/`. Someone else who can write there cannot have anything deleted, and clients do not notice. But a Log for which there is an object named `cleaned`, `record` or `done` is not cleaned any more, which costs you the space. If you do not want that, deny your clients `prod/cleaner/*`.
 
-Someone who can write to the rest of the prefix can also keep a Log from being cleaned, by adding objects to its directory. The report says so. They cannot have anything deleted without a trusted key.
+Someone who can create objects in the rest of the prefix can also prevent cleaning. They cannot have anything deleted without a trusted key. There are three ways, and the report names the object each time:
+
+- An object in the directory of a Log keeps that Log.
+- A commit in any Log, also one that they make up, that names a Segment of a retired Log keeps that one. It needs no signature, as clients that use unsigned Logs would accept it.
+- **An object that cannot be read keeps every Log**, if it has the name of a commit, in whatever Log. The store may refuse to serve it, for example because it was archived. It could be a commit that names any Segment. So the run fails for each Log that could be cleaned otherwise.
+
+Look at the object, and find out who wrote it. If no client of yours did, delete it with your own credentials, as those of the cleaner do not allow that, and run the cleaner again. Do not use `--skip-shared-check` to get around this. It would also ignore the commits that are genuine.
 
 Whoever holds one of the trusted keys can have the Segments of the Logs deleted that this key is a `root` key of. Whoever has the credentials of the cleaner can delete everything below `segments/`.
 
@@ -131,7 +137,7 @@ Whoever holds one of the trusted keys can have the Segments of the Logs deleted 
 
 - **Versioning:** On a bucket with versioning, a delete only hides an object. The space comes back when a lifecycle rule removes the old versions. Until then a mistake can be undone.
 - **Object lock:** Objects that are locked cannot be deleted. The run stops with an error at the first such object, and so does each later run, before it gets to other Logs, until the lock is over. Choose a grace period that is longer than the lock. A bucket whose objects are locked for ever cannot be cleaned.
-- **Clocks and headers:** The store must send the headers `Date` and `Last-Modified`. Without them the age of a Log is not known, and it is not cleaned.
+- **Clocks and headers:** The store must send the headers `Date` and `Last-Modified`. Without them the age of a Log is not known, and it is not cleaned. Some stores, such as MinIO, may let whoever uploads an object choose its time (this was not tested). There the holder of a `root` key can shorten the grace period of their own Log, which they may retire anyway.
 
 ## If a Log is left alone
 
@@ -142,6 +148,11 @@ Whoever holds one of the trusted keys can have the Segments of the Logs deleted 
 | a key which is not a trusted one | If the key is yours, add it to the file. If not, find out who retired the Log |
 | an object that does not belong to a log | Find out who wrote the object. Remove it if it is junk |
 | pages without a hash | Nothing. The Log stays |
+| its segment is also named by an object of another log | Look at that object, see [Permissions](#permissions). If it is a genuine commit, the Log stays |
+| the store does not list some of its commits | Run the cleaner again later. If that does not help, there is something wrong with the store |
+| the limit for this run is reached | Nothing. A later run looks at it. Or use a larger `--limit` |
+| it continues a log which has to be cleaned first | See what the report says about that one |
+| an object cannot be read, so it is not known which segment it names | See [Permissions](#permissions). Until it is gone, nothing is cleaned |
 | it cannot be verified | A commit is missing or was changed. Do not delete anything by hand before you know why |
 | something is wrong with its successor | **Do not delete the old Log.** It may be the only good copy |
 | it continues a log which is still there | See what the report says about that one |

@@ -238,7 +238,7 @@ fn a_volume_follows_and_stays_the_same_volume() {
         assert_eq!(followed.volume.local, writer.volume.local);
         assert_eq!(followed.volume.remote, *new.log());
         assert_eq!(followed.from, *old.log());
-        assert_eq!(followed.next, None);
+        assert!(followed.passed.is_empty());
         assert_eq!(followed.locator.log, *new.log());
         assert_eq!(followed.locator.head, Some(new.head()));
         let tagged = writer.runtime.tag_get("main").unwrap();
@@ -421,14 +421,14 @@ fn a_push_that_lost_to_the_retirement_is_carried_over() {
 }
 
 #[test]
-fn a_chain_is_followed_step_by_step_or_at_once() {
+fn a_chain_is_followed_to_its_end() {
     let (bucket, key) = (Bucket::new(), new_key());
     let first = Client::owner(&bucket, &key);
-    let steps = Client::reader(&bucket, first.log());
+    let by_hand = Client::reader(&bucket, first.log());
     let at_once = Client::follower(&bucket, first.log(), None);
     let synced = Client::follower(&bucket, first.log(), None);
     let writer = Client::follower(&bucket, first.log(), Some(key));
-    for client in [&steps, &at_once, &synced, &writer] {
+    for client in [&by_hand, &at_once, &synced, &writer] {
         client.pull().unwrap();
     }
     let second = first.rotate();
@@ -438,14 +438,11 @@ fn a_chain_is_followed_step_by_step_or_at_once() {
     third.write(&[(2, 6)]);
     third.push().unwrap();
 
-    let followed = steps.follow().unwrap();
-    assert_eq!(followed.volume.remote, *second.log());
-    assert_eq!(followed.next.as_ref(), Some(third.log()));
-    assert_eq!(steps.content(), second.content());
-    assert_retired(steps.pull(), second.log(), third.log());
-    let followed = steps.follow().unwrap();
-    assert_eq!((&followed.from, followed.next), (second.log(), None));
-    assert_eq!(steps.content(), third.content());
+    let followed = by_hand.follow().unwrap();
+    assert_eq!(followed.volume.remote, *third.log());
+    assert_eq!(followed.from, *first.log());
+    assert_eq!(followed.passed, [second.log().clone()]);
+    assert_eq!(by_hand.content(), third.content());
 
     assert!(at_once.runtime.follows_successors());
     at_once.pull().unwrap();
@@ -456,8 +453,10 @@ fn a_chain_is_followed_step_by_step_or_at_once() {
         client.pull().unwrap();
     }
 
-    // Its changes are based on the second log no more than on the first.
+    // Its changes do not fit, as others have written to the second log. So it does not
+    // go there either.
     writer.write(&[(3, 7)]);
+    let expected = writer.content();
     let failures = writer.runtime.sync_volumes().unwrap();
     let [SyncFailure::Volume { err, .. }] = failures.as_slice() else {
         panic!("{failures:?}");
@@ -469,7 +468,8 @@ fn a_chain_is_followed_step_by_step_or_at_once() {
         ),
         "{err:?}"
     );
-    assert_eq!(writer.current(), *second.log());
+    assert_eq!(writer.current(), *first.log());
+    assert_eq!(writer.content(), expected);
 }
 
 #[test]

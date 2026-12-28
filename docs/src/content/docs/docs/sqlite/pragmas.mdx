@@ -184,7 +184,7 @@ Moves the current Volume from a remote Log that was retired to the one that cont
 pragma graft_follow;
 ```
 
-Both Logs must agree that the one continues the other. Changes that were not pushed come along if they were made on top of the last state of the old Log. Otherwise this fails with `SQLITE_CONSTRAINT`, and `pragma graft_salvage` gets them out. If the new Log was retired as well, says so, and can be called again. Fails with `SQLITE_AUTH` if the Log is not retired.
+Both Logs must agree that the one continues the other. Changes that were not pushed come along if they were made on top of the last state of the old Log. Otherwise this fails with `SQLITE_CONSTRAINT`, and `pragma graft_salvage` gets them out. If the new Log was retired as well, this goes on to the last one. If it fails, the Volume stays where it is. Fails with `SQLITE_AUTH` if the Log is not retired.
 
 See [Following a retired Log](/docs/operations/retired-logs/).
 
@@ -334,7 +334,7 @@ Fetches and merges changes from the remote Log. Similar to `git pull`.
 pragma graft_pull;
 ```
 
-If the remote Log is retired, this fails with `SQLITE_AUTH`, each time, after it has merged what there is. The message names the Log that continues it. The database can still be read, but does not get the changes that others make. See [`pragma graft_follow`](#pragma-graft_follow).
+If the remote Log is retired, this fails with `SQLITE_AUTH`, each time, after it has merged what there is. If pages of that were deleted already, it leaves the database as it was. The message names the Log that continues it. The database can still be read, but does not get the changes that others make. See [`pragma graft_follow`](#pragma-graft_follow).
 
 ### `pragma graft_push`
 

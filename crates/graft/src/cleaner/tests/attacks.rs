@@ -255,7 +255,7 @@ fn a_retired_successor_still_counts() {
     world.wait(8 * DAY);
     assert_matches!(
         kept(&world, &old),
-        Kept::SuccessorData { reason, .. } if reason == "a segment is missing"
+        Kept::SuccessorData { reason, .. } if reason.ends_with("is missing")
     );
 }
 
@@ -371,4 +371,95 @@ fn two_runs_can_clean_the_same_log() {
     }
     assert_cleaned(&world, &old);
     world.assert_intact(&new);
+}
+
+/// An object that cannot be read may be a commit that names any segment. So nothing
+/// is deleted, wherever it is, and the report says which object it is.
+#[test]
+fn an_object_that_cannot_be_read_is_named() {
+    let world = World::new();
+    let (old, _) = world.removable();
+    let junk = LogId::random();
+    let key = crate::remote::Remote::testonly_commit_path(&junk, LSN::FIRST);
+    for (status, code) in [
+        (400, "InvalidRequest"),
+        (403, "AccessDenied"),
+        (403, "InvalidObjectState"),
+    ] {
+        world.put(&key, "x");
+        // Not the newest one, which is looked at for another reason.
+        world.put(
+            &crate::remote::Remote::testonly_commit_path(&junk, LSN::new(2)),
+            "x",
+        );
+        let part = Box::leak(key.clone().into_boxed_str());
+        world.bucket.0.lock().broken = Some((part, status, code));
+        let (outcomes, summary) = world.run_with(world.config.clone());
+        let summary = summary.unwrap();
+        assert_eq!((summary.deleted, summary.failed), (0, 1));
+        let Outcome::Failed(err) = &outcomes[&old.id().serialize()] else {
+            panic!("{outcomes:?}");
+        };
+        let message = err.to_string();
+        assert!(message.contains(&key), "{message}");
+        assert!(message.contains(&junk.to_string()), "{message}");
+    }
+    world.remove(&key);
+    world.bucket.0.lock().broken = None;
+    world.run();
+    assert_cleaned(&world, &old);
+}
+
+/// Anyone can name a segment, in a log that they make up. The report says where.
+#[test]
+fn a_made_up_log_that_names_a_segment_is_named() {
+    let world = World::new();
+    let (old, _) = world.removable();
+    let forged = LogId::random();
+    let segment = old.log.content.commits[1].segment_id().unwrap().clone();
+    let commit = Commit::new(forged.clone(), LSN::FIRST, crate::core::PageCount::new(3));
+    let commit = crate::trust::fixtures::with_pages(commit, segment, &[1, 2, 3]);
+    let path = crate::remote::Remote::testonly_commit_path(&forged, LSN::FIRST);
+    let commit = crate::trust::fixtures::unsigned(commit);
+    world.put(&path, commit.encode_to_bytes());
+    assert_matches!(
+        kept(&world, &old),
+        Kept::SharedSegment { log, key, .. } if log == forged && key == path
+    );
+    world.remove(&path);
+    world.run();
+    assert_cleaned(&world, &old);
+}
+
+/// Where the successor begins, it has what the old log ends with. That must be there,
+/// also if it was overwritten since: it is the last copy. So must be its newest state.
+#[test]
+fn the_successor_must_have_what_it_began_with_and_what_it_has() {
+    for skip_data_check in [false, true] {
+        for segment in [0, 1] {
+            for damaged in [false, true] {
+                let world = World::new();
+                let mut old = world.db(1);
+                let mut new = world.rotate(&mut old);
+                world.write(&mut new, 4, &[(1, 21), (2, 22), (3, 23), (4, 24)]);
+                let key = &new.segment_keys()[segment];
+                let mut content = world.objects()[key].to_vec();
+                world.remove(key);
+                if damaged {
+                    let middle = content.len() / 2;
+                    content[middle] ^= 1;
+                    world.put(key, content);
+                }
+                world.wait(8 * DAY);
+                let config = CleanerConfig { skip_data_check, ..world.config.clone() };
+                let (mut outcomes, _) = world.run_with(config);
+                let outcome = outcomes.remove(&old.id().serialize()).unwrap();
+                if skip_data_check && damaged {
+                    assert_matches!(outcome, Outcome::Deleted(_));
+                } else {
+                    assert_matches!(outcome, Outcome::Kept(Kept::SuccessorData { .. }));
+                }
+            }
+        }
+    }
 }

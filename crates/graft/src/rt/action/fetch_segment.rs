@@ -5,7 +5,7 @@ use crate::local::fjall_storage::PageHashes;
 
 use crate::{
     GraftErr, LogicalErr,
-    core::LogId,
+    core::logref::LogRef,
     remote::{RemoteErr, segment::segment_frame_iter},
     rt::{
         action::{Action, Result, fetch_whole_log},
@@ -13,21 +13,56 @@ use crate::{
     },
 };
 
-/// Explains why pages of `log` could not be fetched, if the reason is that their
+/// Explains why pages of `commit` could not be fetched, if the reason is that their
 /// segment is not there.
 ///
 /// Once a log was retired, the cleaner deletes its segments, and what they had is
 /// in its successor. So that is the error if the log turns out to have ended. A
 /// client that was away does not know that yet. The commits are all still there and
 /// say so. If the log has not ended, `err` stays: a store must not lose a segment.
-async fn explain_missing(ctx: &RtCtx, log: &LogId, err: GraftErr) -> GraftErr {
+///
+/// `commit` can be a copy in a local log. The remote knows nothing of that log, so
+/// it is asked about the one that the copy was made from, if that is still known.
+async fn explain_missing(ctx: &RtCtx, commit: &LogRef, err: GraftErr) -> GraftErr {
     if !matches!(&err, GraftErr::Remote(remote) if remote.is_not_found()) {
         return err;
     }
-    match fetch_whole_log(ctx, log.clone()).await {
-        Err(retired @ GraftErr::Logical(LogicalErr::LogRetired { .. })) => retired,
-        _ => err,
+    let origins = match ctx.storage.read().origins(commit) {
+        Ok(origins) => origins,
+        Err(_) => return err,
+    };
+    for origin in origins {
+        if let Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) =
+            fetch_whole_log(ctx, origin.log).await
+        {
+            return if log == commit.log {
+                LogicalErr::LogRetired { log, successor }.into()
+            } else {
+                LogicalErr::SourceRetired { log, successor }.into()
+            };
+        }
     }
+    err
+}
+
+/// The hashes to check pages of `commit` with, which is stored without any. An old
+/// version may have left them out, so this looks at the commit on the remote.
+#[cfg(not(target_family = "wasm"))]
+async fn find_hashes(ctx: &RtCtx, commit: &LogRef) -> Result<PageHashes> {
+    let origins = ctx.storage.read().origins(commit)?;
+    for origin in origins {
+        let stored = ctx.storage.read().commit_header(&origin)?;
+        if stored.has_leaf_hashes() {
+            return Ok(PageHashes::Indexed(origin));
+        }
+        let Some(commit) = ctx.remote.get_commit(&origin.log, origin.lsn).await? else {
+            return Err(LogicalErr::StoredCommitMismatch { commit: origin }.into());
+        };
+        if ctx.storage.bind_leaf_hashes(commit)? {
+            return Ok(PageHashes::Indexed(origin));
+        }
+    }
+    Ok(PageHashes::Unbound)
 }
 
 /// Fetches one or more Segment frames and loads the pages into Storage.
@@ -35,15 +70,15 @@ async fn explain_missing(ctx: &RtCtx, log: &LogId, err: GraftErr) -> GraftErr {
 pub struct FetchSegment {
     pub range: SegmentRangeRef,
     pub leaf_hashes: PageHashes,
-    /// The log whose commit names the segment.
-    pub log: LogId,
+    /// The stored commit that names the segment.
+    pub commit: LogRef,
 }
 
 impl Action for FetchSegment {
     async fn run(self, ctx: &RtCtx) -> Result<()> {
-        let log = self.log.clone();
+        let commit = self.commit.clone();
         match self.fetch(ctx).await {
-            Err(err) => Err(explain_missing(ctx, &log, err).await),
+            Err(err) => Err(explain_missing(ctx, &commit, err).await),
             Ok(()) => Ok(()),
         }
     }
@@ -52,6 +87,13 @@ impl Action for FetchSegment {
 impl FetchSegment {
     async fn fetch(self, ctx: &RtCtx) -> Result<()> {
         let storage = &ctx.storage;
+        #[cfg(not(target_family = "wasm"))]
+        let leaf_hashes = match self.leaf_hashes {
+            PageHashes::Unbound => find_hashes(ctx, &self.commit).await?,
+            indexed => indexed,
+        };
+        #[cfg(target_family = "wasm")]
+        let leaf_hashes = self.leaf_hashes;
         let bytes = ctx
             .remote
             .get_segment_range(&self.range.sid, self.range.bytes)
@@ -68,7 +110,7 @@ impl FetchSegment {
                     source,
                 })?
                 .ok_or_else(|| LogicalErr::PageNotFound { sid: self.range.sid.clone(), pageidx })?;
-            self.leaf_hashes
+            leaf_hashes
                 .verify_page(&reader, &self.range.sid, pageidx, &page)?;
             batch.write_page(self.range.sid.clone(), pageidx, page);
         }
@@ -95,7 +137,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        core::{PageIdx, SegmentId, page::Page, pageset::PageSet},
+        core::{LogId, PageIdx, SegmentId, page::Page, pageset::PageSet},
         local::fjall_storage::FjallStorage,
         remote::{RemoteConfig, segment::SegmentBuilder},
     };
@@ -117,7 +159,7 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
-            log: LogId::random(),
+            commit: LogRef::new(LogId::random(), crate::core::lsn::LSN::FIRST),
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;
@@ -147,7 +189,7 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
-            log: LogId::random(),
+            commit: LogRef::new(LogId::random(), crate::core::lsn::LSN::FIRST),
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;

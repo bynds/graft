@@ -29,16 +29,16 @@ use crate::{
 /// The second root key of [`revoked_root_world`].
 const REVOKED: u8 = 5;
 
-struct Reader {
-    runtime: Runtime,
-    vid: VolumeId,
+pub(super) struct Reader {
+    pub runtime: Runtime,
+    pub vid: VolumeId,
 }
 
-type Pulled = Result<(), GraftErr>;
+pub(super) type Pulled = Result<(), GraftErr>;
 
 impl Reader {
     /// A client that has only the id of a log.
-    fn bare(world: &World, log: &LogId) -> Self {
+    pub fn bare(world: &World, log: &LogId) -> Self {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let signer = Arc::new(crate::rt::test_signer::Signer::new(1));
         let builder = RuntimeBuilder::new(world.remote.clone(), storage).signer(signer);
@@ -48,7 +48,7 @@ impl Reader {
     }
 
     /// One that has the anchor as well, and has not asked for the log yet.
-    fn new(world: &World, db: &Db) -> Self {
+    pub fn new(world: &World, db: &Db) -> Self {
         let reader = Self::bare(world, db.id());
         let anchor = db.log.anchor();
         reader.runtime.pin_anchor(db.id(), anchor).unwrap();
@@ -56,28 +56,28 @@ impl Reader {
     }
 
     /// One that has all of the log as it is now, and its pages.
-    fn pulled(world: &World, db: &Db) -> Self {
+    pub fn pulled(world: &World, db: &Db) -> Self {
         let reader = Self::new(world, db);
         reader.pull().unwrap();
         reader.content();
         reader
     }
 
-    fn pin(self, db: &Db, lsn: usize) -> Self {
+    pub fn pin(self, db: &Db, lsn: usize) -> Self {
         let pinned = mark(&db.log.content.commits[lsn - 1]);
         self.runtime.pin_head(db.id(), &pinned).unwrap();
         self
     }
 
-    fn pull(&self) -> Pulled {
+    pub fn pull(&self) -> Pulled {
         self.runtime.volume_pull(self.vid.clone())
     }
 
-    fn push(&self) -> Pulled {
+    pub fn push(&self) -> Pulled {
         self.runtime.volume_push(self.vid.clone())
     }
 
-    fn write(&self, fill: u8) {
+    pub fn write(&self, fill: u8) {
         let mut write = self.runtime.volume_writer(self.vid.clone()).unwrap();
         write
             .write_page(PageIdx::FIRST, Page::test_filled(fill))
@@ -85,16 +85,16 @@ impl Reader {
         write.commit().unwrap();
     }
 
-    fn log(&self) -> LogId {
+    pub fn log(&self) -> LogId {
         self.runtime.volume_get(&self.vid).unwrap().remote
     }
 
-    fn read(&self, page: u32) -> Result<Page, GraftErr> {
+    pub fn read(&self, page: u32) -> Result<Page, GraftErr> {
         let reader = self.runtime.volume_reader(self.vid.clone())?;
         reader.read_page(PageIdx::must_new(page))
     }
 
-    fn content(&self) -> Vec<Page> {
+    pub fn content(&self) -> Vec<Page> {
         let reader = self.runtime.volume_reader(self.vid.clone()).unwrap();
         let pages = reader.page_count().iter();
         pages.map(|page| reader.read_page(page).unwrap()).collect()
@@ -102,7 +102,7 @@ impl Reader {
 
     /// Is told where the log continues, each time, and gets there.
     #[track_caller]
-    fn assert_follows(&self, old: &Db, new: &Db) {
+    pub fn assert_follows(&self, old: &Db, new: &Db) {
         for _ in 0..2 {
             assert_retired(self.pull(), old, new);
         }
@@ -116,20 +116,20 @@ impl Reader {
     }
 
     #[track_caller]
-    fn assert_on(&self, db: &Db) {
+    pub fn assert_on(&self, db: &Db) {
         assert_eq!(self.log(), *db.id());
         assert_eq!(self.content(), pages_of(db));
         self.pull().unwrap();
     }
 }
 
-fn pages_of(db: &Db) -> Vec<Page> {
+pub(super) fn pages_of(db: &Db) -> Vec<Page> {
     let pages = 1..=db.head().page_count.to_u32();
     let fill = |page| db.pages.get(&page).copied().unwrap_or(0);
     pages.map(|page| Page::test_filled(fill(page))).collect()
 }
 
-fn mark(commit: &Commit) -> HeadMark {
+pub(super) fn mark(commit: &Commit) -> HeadMark {
     HeadMark {
         lsn: commit.lsn,
         hash: commit.commit_hash.clone().unwrap(),
@@ -137,7 +137,7 @@ fn mark(commit: &Commit) -> HeadMark {
 }
 
 #[track_caller]
-fn assert_retired(pulled: Pulled, old: &Db, new: &Db) {
+pub(super) fn assert_retired(pulled: Pulled, old: &Db, new: &Db) {
     let Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) = pulled else {
         panic!("{pulled:?}");
     };
@@ -145,14 +145,14 @@ fn assert_retired(pulled: Pulled, old: &Db, new: &Db) {
 }
 
 /// Waits until the grace period is over, and cleans.
-fn clean(world: &World, old: &Db) {
+pub(super) fn clean(world: &World, old: &Db) {
     world.wait(8 * DAY);
     world.run();
     assert_cleaned(world, old);
 }
 
 /// What anyone who may create objects can do.
-fn create(world: &World, key: &str, content: impl Into<Bytes>) -> bool {
+pub(super) fn create(world: &World, key: &str, content: impl Into<Bytes>) -> bool {
     let is_free = !world.objects().contains_key(key);
     if is_free {
         world.put(key, content);
@@ -160,7 +160,7 @@ fn create(world: &World, key: &str, content: impl Into<Bytes>) -> bool {
     is_free
 }
 
-fn encoded(commit: &Commit) -> Bytes {
+pub(super) fn encoded(commit: &Commit) -> Bytes {
     bilrost::Message::encode_to_bytes(commit)
 }
 
@@ -237,11 +237,11 @@ fn a_chain_of_cleaned_logs_is_followed() {
             cached.pull().unwrap();
             bare.pull().unwrap();
         } else {
-            for pair in logs.windows(2) {
-                assert_retired(bare.pull(), &pair[0], &pair[1]);
-                assert_retired(cached.pull(), &pair[0], &pair[1]);
-                bare.runtime.log_follow(&bare.vid).unwrap();
-                cached.runtime.log_follow(&cached.vid).unwrap();
+            for client in [&bare, &cached] {
+                assert_retired(client.pull(), &logs[0], &logs[1]);
+                let followed = client.runtime.log_follow(&client.vid).unwrap();
+                let passed: Vec<_> = logs[1..3].iter().map(|log| log.id().clone()).collect();
+                assert_eq!(followed.passed, passed);
             }
         }
         bare.assert_on(last);
@@ -377,7 +377,7 @@ fn nothing_after_the_end_of_a_log_makes_a_difference() {
     assert_retired(client.pull(), &old, &new);
 }
 
-fn leak(text: String) -> &'static str {
+pub(super) fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
 }
 
@@ -795,11 +795,15 @@ fn a_volume_does_not_move_on_what_does_not_hold_any_more() {
     }
     let pinned = mark(other.last().unwrap());
     reader.runtime.pin_head(old.id(), &pinned).unwrap();
-    let moved = storage.read_write().move_to_successor(&reader.vid, &link);
+    let moved = storage
+        .read_write()
+        .move_to_successor(&reader.vid, &[link.clone()]);
     assert!(moved.is_err());
     assert_eq!(reader.log(), *old.id());
     reader.runtime.unpin_head(old.id(), &pinned).unwrap();
-    let moved = storage.read_write().move_to_successor(&reader.vid, &link);
+    let moved = storage
+        .read_write()
+        .move_to_successor(&reader.vid, &[link.clone()]);
     moved.unwrap();
 }
 

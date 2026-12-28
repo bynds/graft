@@ -11,7 +11,7 @@ The host of a database can move it to a new Log, for example because the old one
 
 The next pull gets everything that is left of the old Log, and then fails with `LogRetired`, which is `SQLITE_AUTH` in SQL. So does every pull after that, and every push. They cost no request.
 
-The database can still be read, and has the content with which the new Log begins. What others have written since is only in the new Log.
+The database can still be read, and has the content with which the new Log begins. The pull has fetched the pages that replace cached ones, as they may be deleted soon. If they are gone already, the database stays as it was before the pull. What others have written since is only in the new Log.
 
 - `pragma graft_status` and `pragma graft_info` say that the remote Log is retired, and name the successor. In Rust, `VolumeStatus::successor` does.
 - `pragma graft_successor` prints the locator of the new Log, with its anchor. In Rust, `Runtime::log_successor` returns it. Whoever trusts the old Log can trust this: one of its `root` keys has signed it.
@@ -33,7 +33,9 @@ Both Logs have to agree about where the one ends and the other begins, and about
 
 **Keys:** The new Log has taken over the keys that were not revoked. So a client that could write to the old Log can write to the new one, and any other gets the same error as before.
 
-**Several steps:** If the new Log was retired as well, `graft_follow` says so. Call it again. If the Logs lead back to where they began, which only someone with a `root` key of each can arrange, this fails with `SuccessionCircle`.
+**Several Logs:** If the new Log was retired as well, the Volume goes to the last one, in one step. If that one cannot be reached, or if the changes that were not pushed do not fit because others have written to a Log in between, the Volume does not move at all. It never stops half way: the pages of a Log in between may be deleted. If the Logs lead back to one of them, which only someone with a `root` key of each can arrange, this fails with `SuccessionCircle`.
+
+**Nothing gets lost by trying.** Whether following works or not, every page that could be read before can be read after it.
 
 ### By itself
 
@@ -44,14 +46,14 @@ If the object store shows the client nothing of the new Log, because its credent
 ### Afterwards
 
 - What the client hands on is the locator of the new Log. `pragma graft_locator` prints it.
-- The old Log stays in the local store: its commits, its pages, its anchor and keys, and the heads that were pinned. Snapshots that were made before are read from it and held to those pins, and other Volumes may still be on it. The new Log does not need any of this. Once nothing uses the old Log, an application gets the space back with `Runtime::log_forget` for the Log that `log_follow` returned, and then `Runtime::reclaim`. There is no pragma for this.
+- The old Log stays in the local store: its commits, its pages, its anchor and keys, and the heads that were pinned. Snapshots that were made before are read from it and held to those pins, and other Volumes may still be on it. The new Log does not need any of this. Once nothing uses the old Log, an application gets the space back with `Runtime::log_forget` for the Logs that `log_follow` returned, `from` and `passed`, and then `Runtime::reclaim`. There is no pragma for this.
 - A head that was pinned for the old Log says nothing about the new one. The commits of the new Log that were fetched while following are stored, so an older state of it is not accepted later. If the client got a newer head from elsewhere, pin that.
 
 ## After the old Log was cleaned
 
 [`graft-tool clean`](/docs/operations/cleaner/) deletes the pages of a retired Log after a grace period. It keeps the commits, for ever. So **a client can be away for as long as it likes.** When it comes back, it reads the rest of the commits in their order, learns which keys were added and revoked in the meantime, gets to the last commit, and fails with `LogRetired` like any other. Then it can follow. The new Log has the pages.
 
-What it cannot do any more is to read a page of the old Log that it has not cached. That fails with `LogRetired` as well, also if the client did not know yet that the Log has ended. If the application needs the old state itself, for example in a snapshot or a fork, call `Runtime::snapshot_hydrate` before the grace period is over. The history of the old Log cannot be read from the object store after that. A fork or a salvaged copy has a Log of its own, which has not ended, so for a page that it shares with the old Log and that is not cached, the error is that of a missing object.
+What it cannot do any more is to read a page of the old Log that it has not cached. That fails with `LogRetired` as well, also if the client did not know yet that the Log has ended. If the application needs the old state itself, for example in a snapshot or a fork, call `Runtime::snapshot_hydrate` before the grace period is over. The history of the old Log cannot be read from the object store after that. A fork or a salvaged copy has a Log of its own, which has not ended. If it needs a page that it shares with the old Log and that is not cached, the error is `SourceRetired`, which names the old Log and the new one. If the old Log was forgotten in the local store, it is that of a missing object. A copy cannot follow, so hydrate it in time.
 
 A late client that has something to push cannot do harm either. The place of its commit is taken, as it was before the Log was cleaned. The push fails with `LogRetired`, or with `VolumeDiverged` if others had pushed before the end, and the changes stay in the database.
 
@@ -65,10 +67,12 @@ Someone who may create objects in the bucket, but has no key that is valid, can 
 
 Clients never look below `cleaner/`, where the cleaner makes its notes.
 
+A client that was updated from a version without page hashes, such as 0.2.1, may have stored commits without the hashes that they have in the object store. It adds them from there before it downloads a page of such a commit. If a fork was made from it by the old version and the original was forgotten since, that is not possible, and the pages of the fork that are not cached are not checked.
+
 ### Logs that an older cleaner deleted
 
 An earlier version of the cleaner deleted the commits as well. Clients cannot tell such a Log from one that the store has lost: one that has pulled before is told that there is nothing new, and one that has not is told that the Log does not exist. The places of the commits are free there. So what a late client pushes may be taken and never read, and someone who may create objects can put commits there, unsigned ones for a client that does not know that the Log is signed. Give these clients the locator of the new Log.
 
 ## Browsers
 
-The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. Open the new Log instead, see the [README of the package](https://github.com/orbitinghail/graft/tree/main/packages/graft-web).
+The module for browsers reports a retired Log and its successor, but cannot follow, as that would make the download larger. For the same reason it does not say `SourceRetired`: there a page that a copy lacks is just missing. Open the new Log instead, see the [README of the package](https://github.com/orbitinghail/graft/tree/main/packages/graft-web).
