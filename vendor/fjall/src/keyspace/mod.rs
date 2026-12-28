@@ -12,7 +12,6 @@ mod test;
 
 use crate::{
     file::{fsync_directory, KEYSPACES_FOLDER, LSM_CURRENT_VERSION_MARKER},
-    flush::Task as FlushTask,
     ingestion::Ingestion,
     locked_file::LockedFileGuard,
     poison::PoisonSignal,
@@ -26,7 +25,7 @@ use options::CreateOptions;
 use std::{
     ops::RangeBounds,
     path::Path,
-    sync::{atomic::AtomicBool, Arc, MutexGuard},
+    sync::{atomic::AtomicBool, Arc, MutexGuard, Weak},
     time::Duration,
 };
 use write_delay::perform_write_stall;
@@ -175,6 +174,24 @@ impl std::ops::Deref for Keyspace {
     }
 }
 
+/// A keyspace that this does not keep open.
+///
+/// For whatever a keyspace itself leads to, such as the lists of what there is to flush and
+/// to compact. Otherwise what is in those when the database is dropped, or is put there
+/// later, would keep the keyspace, and with it the journal and the lock, for good.
+#[derive(Clone)]
+pub struct WeakKeyspace {
+    pub(crate) id: InternalKeyspaceId,
+    inner: Weak<KeyspaceInner>,
+}
+
+impl WeakKeyspace {
+    /// `None` if nobody has a handle any more.
+    pub(crate) fn upgrade(&self) -> Option<Keyspace> {
+        self.inner.upgrade().map(Keyspace)
+    }
+}
+
 impl PartialEq for Keyspace {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
@@ -190,6 +207,20 @@ impl std::hash::Hash for Keyspace {
 }
 
 impl Keyspace {
+    pub(crate) fn downgrade(&self) -> WeakKeyspace {
+        WeakKeyspace {
+            id: self.id,
+            inner: Arc::downgrade(&self.0),
+        }
+    }
+
+    /// Whether there is nobody to flush and to compact: a worker has failed, or the database
+    /// was dropped. Who waits for that would wait forever.
+    fn has_no_workers(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.is_poisoned.is_poisoned() || self.supervisor.is_closing.load(Acquire)
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn id(&self) -> InternalKeyspaceId {
@@ -752,9 +783,10 @@ impl Keyspace {
                 return Ok(());
             }
 
-            self.supervisor.flush_manager.wait_for_empty();
-
-            while self.tree.sealed_memtable_count() > 0 {
+            while self.supervisor.flush_manager.len() > 0 || self.tree.sealed_memtable_count() > 0 {
+                if self.has_no_workers() {
+                    return Err(crate::Error::Poisoned);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
 
@@ -810,9 +842,7 @@ impl Keyspace {
 
         drop(journal_writer);
 
-        self.supervisor.flush_manager.enqueue(Arc::new(FlushTask {
-            keyspace: self.clone(),
-        }));
+        self.supervisor.flush_manager.enqueue(self);
 
         // Without waiting: this may be a worker. See `worker_pool::handle_message`.
         self.worker_messager.try_send(WorkerMessage::Flush).ok();
@@ -855,7 +885,7 @@ impl Keyspace {
     }
 
     fn check_write_halt(&self) {
-        while self.tree.l0_run_count() >= 30 && !self.is_poisoned.is_poisoned() {
+        while self.tree.l0_run_count() >= 30 && !self.has_no_workers() {
             // Nobody else may write, so nothing else asks for one.
             self.request_compaction(1);
             std::thread::sleep(Duration::from_millis(10));
@@ -879,8 +909,7 @@ impl Keyspace {
             throttled = true;
         }
 
-        // No worker is left if one has failed.
-        while self.tree.sealed_memtable_count() >= 4 && !self.is_poisoned.is_poisoned() {
+        while self.tree.sealed_memtable_count() >= 4 && !self.has_no_workers() {
             log::debug!(
                 "Halting writes because we have 4+ sealed memtables in {:?} queued up",
                 self.name,
@@ -907,7 +936,7 @@ impl Keyspace {
 
         self.worker_messager
             .try_send(WorkerMessage::RotateMemtable(
-                self.clone(),
+                self.downgrade(),
                 active_memtable.id(),
             ))
             .ok();

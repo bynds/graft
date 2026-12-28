@@ -1558,6 +1558,10 @@ impl<'a> WriteBatch<'a> {
             .insert_typed(&self.ks.pages, PageKey::new(sid, pageidx), page);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.batch.is_empty()
+    }
+
     pub fn commit(self) -> Result<(), FjallStorageErr> {
         self.batch.commit()?;
         announce(self.announce_to, self.log_events);

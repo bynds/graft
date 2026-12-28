@@ -12,7 +12,7 @@ use crate::{
     snapshot_tracker::SnapshotTracker,
     write_buffer_manager::WriteBufferManager,
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{atomic::AtomicBool, Arc, Mutex, RwLock};
 
 pub struct SupervisorInner {
     pub db_config: crate::Config,
@@ -35,6 +35,9 @@ pub struct SupervisorInner {
     pub(crate) journal_manager: Arc<RwLock<JournalManager>>,
 
     pub(crate) backpressure_lock: Mutex<()>,
+
+    /// Set when the database is dropped, whose workers end then. Keyspaces can outlive it.
+    pub(crate) is_closing: AtomicBool,
 }
 
 #[derive(Clone)]

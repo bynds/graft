@@ -43,7 +43,10 @@ use lsm_tree::{AbstractTree, SeqNo, SequenceNumberCounter};
 use std::{
     fs::remove_dir_all,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicUsize, Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize},
+        Arc, Mutex, OnceLock, RwLock,
+    },
 };
 
 pub type Keyspaces = HashMap<KeyspaceKey, Keyspace>;
@@ -84,6 +87,9 @@ impl Drop for DatabaseInner {
         log::debug!("Dropping database");
 
         self.stop_signal.send();
+        self.supervisor
+            .is_closing
+            .store(true, std::sync::atomic::Ordering::Release);
 
         while self
             .active_thread_counter
@@ -112,7 +118,7 @@ impl Drop for DatabaseInner {
             .journal_manager
             .write()
             .expect("lock is poisoned")
-            .clear();
+            .close();
 
         if self.config.clean_path_on_drop {
             log::info!(
@@ -838,6 +844,7 @@ impl Database {
             journal: active_journal,
             journal_manager: Arc::new(RwLock::new(journal_manager)),
             backpressure_lock: Mutex::default(),
+            is_closing: AtomicBool::default(),
             seqno,
         });
 
@@ -1046,11 +1053,7 @@ impl Database {
                 );
 
                 // IMPORTANT: Add task to flush manager, so it can be flushed
-                db.supervisor
-                    .flush_manager
-                    .enqueue(Arc::new(crate::flush::Task {
-                        keyspace: keyspace.clone(),
-                    }));
+                db.supervisor.flush_manager.enqueue(keyspace);
 
                 // There are no workers yet to make space in the queue.
                 keyspace.worker_messager.try_send(WorkerMessage::Flush).ok();
@@ -1197,6 +1200,7 @@ impl Database {
             journal,
             journal_manager: Arc::new(RwLock::new(JournalManager::new())),
             backpressure_lock: Mutex::default(),
+            is_closing: AtomicBool::default(),
             seqno,
         });
 

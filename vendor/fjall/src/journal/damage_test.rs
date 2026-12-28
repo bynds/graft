@@ -2040,6 +2040,30 @@ fn empty_batch() -> crate::Result<()> {
     let marked = db.supervisor.journal.get_writer()?.pos()?;
     assert_eq!(end + MARKER_LEN as u64, marked);
 
+    // Of a database that leaves flushing to its user, too
+    {
+        let folder = tempdir()?;
+        let db = Database::builder(&folder)
+            .manual_journal_persist(true)
+            .open()?;
+        let mut batch = db.batch();
+        batch.insert(
+            &db.keyspace("default", KeyspaceCreateOptions::default)?,
+            "a",
+            "x",
+        );
+        batch.commit()?;
+        let written = |db: &Database| db.supervisor.journal.get_writer()?.written();
+        assert_eq!(MARKER_LEN as u64, written(&db)?);
+        db.batch().commit()?;
+        assert_eq!(MARKER_LEN as u64, written(&db)?);
+        db.batch().durability(Some(PersistMode::Buffer)).commit()?;
+        // In this order, as asking for the position flushes.
+        let flushed = written(&db)?;
+        let end = db.supervisor.journal.get_writer()?.pos()?;
+        assert_eq!(end, flushed);
+    }
+
     db.is_poisoned.poison();
     for mode in [None, Some(PersistMode::SyncAll)] {
         let result = db.batch().durability(mode).commit();

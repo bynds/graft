@@ -366,13 +366,18 @@ not have, and do not compile for it.
   memtables and few workers, writers then waited forever for a compaction that nobody had
   been told to do. Now messages only wake workers. What there is to flush and which
   keyspaces to compact is kept apart from them, each compaction that changed something
-  asks for another one, and a writer that has to wait asks for one as well. Writers that
-  wait also end if a worker has failed.
+  asks for another one, and a writer that has to wait asks for one as well. Writers stop
+  waiting if a worker has failed or the database was dropped; what they wrote is in the
+  journal then, and the next open flushes it.
 - When the last handle of a database is dropped, its journal is synced and closed before
   the lock of the database is released. In the release a worker thread could still do that
-  after `drop` had returned.
-- A batch without changes fails on a database that cannot be written to, and syncs if
-  that was asked for. The release returned `Ok` for it in any case.
+  after `drop` had returned. A keyspace can outlive its database. What it then asks to
+  flush or to compact does not keep it open, and a journal that it seals stays for the
+  next open.
+- A batch without changes fails on a database that cannot be written to, and flushes or
+  syncs what was written before, as its durability says. The release returned `Ok` for it
+  in any case. A transaction without changes still does: it may only have read, which is
+  no error, and its `Ok` says nothing about earlier writes.
 - The replay of a `Keyspace::clear` does not remove tables that are newer than it. The
   release lost what was ingested after a clear, as no journal has that.
 - `DatabaseBuilder::journal_recovery_mode` with `JournalRecoveryMode::Salvage` opens

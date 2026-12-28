@@ -44,6 +44,9 @@ impl std::fmt::Debug for Item {
 pub struct JournalManager {
     items: Vec<Item>,
     disk_space_in_bytes: u64,
+
+    /// Whether the database was dropped. An item keeps its keyspaces open, and those this.
+    is_closed: bool,
 }
 
 impl Drop for JournalManager {
@@ -63,14 +66,21 @@ impl JournalManager {
         Self {
             items: Vec::with_capacity(10),
             disk_space_in_bytes: 0,
+            is_closed: false,
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    /// Forgets all journals for good. They stay on the disk, for the next one who opens the
+    /// database.
+    pub(crate) fn close(&mut self) {
+        self.is_closed = true;
         self.items.clear();
     }
 
     pub(crate) fn enqueue(&mut self, item: Item) {
+        if self.is_closed {
+            return;
+        }
         self.disk_space_in_bytes = self.disk_space_in_bytes.saturating_add(item.size_in_bytes);
         self.items.push(item);
     }

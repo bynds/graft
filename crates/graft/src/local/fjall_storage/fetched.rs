@@ -733,6 +733,11 @@ impl ReadWriteGuard<'_> {
         }
         let mut batch = self.read.storage.batch();
         self.stage_log_boundary(&mut batch, log, verified_from)?;
+        // This comes before the error that the caller has, which must not be hidden by one
+        // of a store that takes no writes, if there is nothing to write.
+        if batch.is_empty() {
+            return Ok(());
+        }
         batch.commit()
     }
 

@@ -2,7 +2,7 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::Keyspace;
+use crate::{keyspace::WeakKeyspace, Keyspace};
 use std::{
     collections::VecDeque,
     sync::{Mutex, MutexGuard},
@@ -18,7 +18,7 @@ pub struct CompactionManager(Mutex<State>);
 #[derive(Default)]
 struct State {
     /// Each keyspace is in here once, with how often it is to be compacted.
-    requests: VecDeque<(Keyspace, usize)>,
+    requests: VecDeque<(WeakKeyspace, usize)>,
     /// How many workers take requests until there are none.
     active: usize,
 }
@@ -37,7 +37,7 @@ impl CompactionManager {
         if let Some((_, open)) = requests.find(|(other, _)| other.id == keyspace.id) {
             *open = times.max(*open);
         } else {
-            state.requests.push_back((keyspace.clone(), times));
+            state.requests.push_back((keyspace.downgrade(), times));
         }
     }
 
@@ -49,14 +49,18 @@ impl CompactionManager {
 
     pub fn next(&self) -> Option<Keyspace> {
         let mut state = self.state();
-        let Some((keyspace, times)) = state.requests.pop_front() else {
-            state.active -= 1;
-            return None;
-        };
-        if times > 1 {
-            state.requests.push_back((keyspace.clone(), times - 1));
+        while let Some((keyspace, times)) = state.requests.pop_front() {
+            // Nobody needs one that is gone.
+            let Some(found) = keyspace.upgrade() else {
+                continue;
+            };
+            if times > 1 {
+                state.requests.push_back((keyspace, times - 1));
+            }
+            return Some(found);
         }
-        Some(keyspace)
+        state.active -= 1;
+        None
     }
 
     /// Whether a worker has to be woken: there are requests, and not all of the `workers`
@@ -67,8 +71,6 @@ impl CompactionManager {
     }
 
     pub fn clear(&self) {
-        // Outside of the lock, as this may be the last handle.
-        let requests = std::mem::take(&mut self.state().requests);
-        drop(requests);
+        self.state().requests.clear();
     }
 }

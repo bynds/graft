@@ -107,8 +107,8 @@ impl WriteBatch {
         }
 
         if self.is_empty() {
-            // There is nothing to write, but what was written before may have to be synced.
-            if let Some(mode @ (PersistMode::SyncData | PersistMode::SyncAll)) = self.durability {
+            // There is nothing to write, but the mode is for what was written before, too.
+            if let Some(mode) = self.durability {
                 journal_writer
                     .persist(mode)
                     .inspect_err(|_| self.db.is_poisoned.poison())?;

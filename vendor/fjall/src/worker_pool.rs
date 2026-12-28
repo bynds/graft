@@ -3,8 +3,8 @@
 // (found in the LICENSE-* files in the repository)
 
 use crate::{
-    compaction::worker::run as run_compaction, flush::worker::run as run_flush, poison::PoisonDart,
-    stats::Stats, supervisor::Supervisor, Keyspace,
+    compaction::worker::run as run_compaction, flush::worker::run as run_flush,
+    keyspace::WeakKeyspace, poison::PoisonDart, stats::Stats, supervisor::Supervisor,
 };
 use lsm_tree::AbstractTree;
 use lsm_tree::MemtableId;
@@ -25,7 +25,7 @@ pub enum WorkerMessage {
     Flush,
     Compact,
     Close,
-    RotateMemtable(Keyspace, MemtableId),
+    RotateMemtable(WeakKeyspace, MemtableId),
 }
 
 impl std::fmt::Debug for WorkerMessage {
@@ -38,7 +38,7 @@ impl std::fmt::Debug for WorkerMessage {
                 Self::Compact => Cow::Borrowed("WorkerMessage:Compact"),
                 Self::Close => Cow::Borrowed("WorkerMessage:Close"),
                 Self::RotateMemtable(k, memtable_id) =>
-                    Cow::Owned(format!("WorkerMessage:Rotate({:?}, {memtable_id})", k.name)),
+                    Cow::Owned(format!("WorkerMessage:Rotate({}, {memtable_id})", k.id)),
             }
         )
     }
@@ -256,14 +256,24 @@ pub(crate) fn run_pending_inline(
 }
 
 fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool> {
+    // NOTE: Let one worker prioritize flushing if there are pending flushes
+    let only_flushes = ctx.pool_size > 1 && ctx.worker_id == 0;
+
+    // Before anything that takes a while: from now on nobody has to wake this one.
+    if !only_flushes && !matches!(item, WorkerMessage::Close) {
+        ctx.supervisor.compactions.begin();
+    }
+
     match item {
         WorkerMessage::Close => {
             return Ok(true);
         }
         WorkerMessage::RotateMemtable(keyspace, memtable_id) => {
-            log::trace!("acquiring journal lock");
-            let journal_writer = keyspace.supervisor.journal.get_writer()?;
-            keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
+            if let Some(keyspace) = keyspace.upgrade() {
+                log::trace!("acquiring journal lock");
+                let journal_writer = keyspace.supervisor.journal.get_writer()?;
+                keyspace.inner_rotate_memtable(journal_writer, memtable_id)?;
+            }
         }
         // What there is to do is done below.
         WorkerMessage::Flush | WorkerMessage::Compact => {}
@@ -275,8 +285,7 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
     // after this task was added.
     flush_all(ctx)?;
 
-    // NOTE: Let one worker prioritize flushing if there are pending flushes
-    if ctx.pool_size > 1 && ctx.worker_id == 0 {
+    if only_flushes {
         // The message may have been meant for another one.
         if ctx.supervisor.compactions.needs(ctx.pool_size - 1) {
             ctx.sender.try_send(WorkerMessage::Compact).ok();
@@ -284,7 +293,6 @@ fn handle_message(ctx: &WorkerState, item: WorkerMessage) -> crate::Result<bool>
         return Ok(false);
     }
 
-    ctx.supervisor.compactions.begin();
     while let Some(keyspace) = ctx.supervisor.compactions.next() {
         let version = keyspace.tree.current_version().id();
         run_compaction(&keyspace, &ctx.supervisor.snapshot_tracker, &ctx.stats)?;
@@ -382,7 +390,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Database, KeyspaceCreateOptions};
+    use crate::{Database, Keyspace, KeyspaceCreateOptions};
     use test_log::test;
 
     // https://github.com/fjall-rs/fjall/pull/303
@@ -446,7 +454,7 @@ mod tests {
             for _ in 0..3 {
                 scope.spawn(|| {
                     while !is_done.load(Relaxed) {
-                        let message = WorkerMessage::RotateMemtable(other.clone(), 0);
+                        let message = WorkerMessage::RotateMemtable(other.downgrade(), 0);
                         db.worker_pool.sender.try_send(message).ok();
                     }
                 });
@@ -577,6 +585,141 @@ mod tests {
         db.supervisor.compactions.begin();
         worker_tick(&first)?;
         assert_eq!(0, first.rx.len(), "the other one is at it");
+        Ok(())
+    }
+
+    /// A worker that is busy with a flush looks for compactions after that, so nobody has to
+    /// pass on a message for it, over and over.
+    #[test]
+    fn no_message_for_a_busy_worker() -> crate::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let db = Database::builder(&folder)
+            .worker_threads_unchecked(0)
+            .open()?;
+        let ks = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        let worker = |worker_id| WorkerState {
+            pool_size: 2,
+            worker_id,
+            supervisor: db.supervisor.clone(),
+            rx: db.worker_pool.rx.clone(),
+            sender: db.worker_pool.sender.clone(),
+            stats: db.stats.clone(),
+        };
+        ks.insert("a", "a")?;
+        ks.rotate_memtable()?;
+        let lock = ks.tree.get_flush_lock();
+        std::thread::scope(|scope| {
+            let busy = scope.spawn(|| worker_tick(&worker(1)));
+            while db.outstanding_flushes() > 0 {
+                std::thread::yield_now();
+            }
+            ks.request_compaction(1);
+            worker_tick(&worker(0))?;
+            assert_eq!(0, db.worker_pool.rx.len());
+            drop(lock);
+            busy.join().expect("no panic")
+        })?;
+        assert!(!db.supervisor.compactions.needs(usize::MAX));
+        Ok(())
+    }
+
+    /// What a keyspace asks for after the database was dropped does not keep it open.
+    #[test]
+    fn keyspace_that_outlives_the_database() -> crate::Result<()> {
+        type Use = fn(&Keyspace) -> crate::Result<()>;
+        let uses: [(bool, Use); 4] = [
+            (false, |ks| {
+                let mut ingestion = ks.start_ingestion()?;
+                ingestion.write("b", "x")?;
+                ingestion.finish()
+            }),
+            (false, |ks| ks.rotate_memtable().map(|_| ())),
+            (false, |ks| {
+                ks.request_rotation();
+                ks.request_compaction(1);
+                Ok(())
+            }),
+            // Without workers, writes do all that is to be done, and start journals.
+            (true, |ks| {
+                for item in 0..200u8 {
+                    ks.insert([item], [1; 1_000])?;
+                }
+                Ok(())
+            }),
+        ];
+        for (is_inline, use_it) in uses {
+            let folder = tempfile::tempdir()?;
+            let builder = Database::builder(&folder).journal_sizes_unchecked(20_000, 60_000);
+            let db = if is_inline {
+                builder.worker_threads_unchecked(0).inline_maintenance(true)
+            } else {
+                builder.worker_threads(1)
+            }
+            .open()?;
+            let options = || KeyspaceCreateOptions::default().max_memtable_size(5_000);
+            let other = db.keyspace("other", options)?;
+            other.insert("a", "x")?;
+            drop(other);
+            let ks = db.keyspace("default", options)?;
+            ks.insert("a", "x")?;
+            drop(db);
+            use_it(&ks)?;
+            ks.insert("c", "x")?;
+            let count = ks.iter().count();
+            drop(ks);
+
+            assert!(crate::journal::closed::read(folder.path())?.is_some());
+            let db = Database::builder(&folder).open()?;
+            assert_eq!(count, db.keyspace("default", options)?.iter().count());
+            assert!(db.keyspace("other", options)?.contains_key("a")?);
+        }
+        Ok(())
+    }
+
+    /// Who waits for workers does not when there are none any more.
+    #[test]
+    fn nobody_waits_for_workers_that_are_gone() -> crate::Result<()> {
+        use std::time::Duration;
+
+        for is_poisoned in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let db = Database::builder(&folder)
+                .worker_threads_unchecked(0)
+                .open()?;
+            let halted = db.keyspace("halted", KeyspaceCreateOptions::default)?;
+            for item in 0..30u8 {
+                halted.insert([item], "x")?;
+                // So that they overlap
+                halted.insert([100], "x")?;
+                halted.tree.flush_active_memtable(0)?;
+            }
+            let rotated = db.keyspace("rotated", KeyspaceCreateOptions::default)?;
+            rotated.insert("a", "x")?;
+
+            std::thread::scope(|scope| -> crate::Result<()> {
+                let halted = scope.spawn(|| halted.insert("a", "x"));
+                let rotated = scope.spawn(|| rotated.rotate_memtable_and_wait());
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!halted.is_finished() && !rotated.is_finished());
+                let db = if is_poisoned {
+                    db.is_poisoned.poison();
+                    Some(db)
+                } else {
+                    drop(db);
+                    None
+                };
+                // The write was done before the wait.
+                halted.join().expect("no panic")?;
+                let result = rotated.join().expect("no panic");
+                assert!(matches!(result, Err(crate::Error::Poisoned)));
+                drop(db);
+                Ok(())
+            })?;
+            drop((halted, rotated));
+            let db = Database::builder(&folder).open()?;
+            let options = KeyspaceCreateOptions::default;
+            assert_eq!(32, db.keyspace("halted", options)?.iter().count());
+        }
         Ok(())
     }
 

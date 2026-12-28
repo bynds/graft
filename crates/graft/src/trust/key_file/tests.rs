@@ -196,15 +196,14 @@ fn key_file_mode() {
     assert!(!dir.path().join("target").exists());
 }
 
-/// A key file that cannot be written to the disk is an error, and one that is where nobody
-/// writes is not.
+/// A key file that could not be written to the disk is an error, and one that cannot be
+/// synced at all is not.
 #[cfg(unix)]
 #[test]
 fn a_key_file_that_cannot_be_synced() {
     use std::io::{Error, ErrorKind};
 
     for kind in [
-        ErrorKind::ReadOnlyFilesystem,
         ErrorKind::PermissionDenied,
         ErrorKind::InvalidInput,
         ErrorKind::Unsupported,
@@ -212,7 +211,15 @@ fn a_key_file_that_cannot_be_synced() {
         ignore_unsyncable(Error::from(kind)).unwrap();
     }
     const EIO: i32 = 5;
-    let failed = ignore_unsyncable(Error::from_raw_os_error(EIO)).unwrap_err();
-    assert_eq!(failed.raw_os_error(), Some(EIO));
+    // Of a file system that stopped to take writes after an error
+    const EROFS: i32 = 30;
+    for failure in [EIO, EROFS] {
+        let failed = ignore_unsyncable(Error::from_raw_os_error(failure)).unwrap_err();
+        assert_eq!(failed.raw_os_error(), Some(failure));
+    }
+    #[cfg(target_vendor = "apple")]
+    for unknown in [25, 45, 102] {
+        ignore_unsyncable(Error::from_raw_os_error(unknown)).unwrap();
+    }
     ignore_unsyncable(Error::from(ErrorKind::StorageFull)).unwrap_err();
 }

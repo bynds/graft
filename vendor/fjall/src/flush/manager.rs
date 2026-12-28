@@ -2,12 +2,11 @@
 // This source code is licensed under both the Apache 2.0 and MIT License
 // (found in the LICENSE-* files in the repository)
 
-use crate::flush::Task;
-use std::sync::Arc;
+use crate::{flush::Task, keyspace::WeakKeyspace, Keyspace};
 
 pub struct FlushManager {
-    sender: flume::Sender<Arc<Task>>,
-    receiver: flume::Receiver<Arc<Task>>,
+    sender: flume::Sender<WeakKeyspace>,
+    receiver: flume::Receiver<WeakKeyspace>,
 }
 
 impl FlushManager {
@@ -28,17 +27,17 @@ impl FlushManager {
         let _ = self.receiver.drain().count();
     }
 
-    pub fn wait_for_empty(&self) {
-        while !self.receiver.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    pub fn enqueue(&self, keyspace: &Keyspace) {
+        self.sender.send(keyspace.downgrade()).ok();
+    }
+
+    /// The next task whose keyspace is still there. The memtables of others are gone.
+    pub fn dequeue(&self) -> Option<Task> {
+        loop {
+            let keyspace = self.receiver.try_recv().ok()?;
+            if let Some(keyspace) = keyspace.upgrade() {
+                return Some(Task { keyspace });
+            }
         }
-    }
-
-    pub fn enqueue(&self, task: Arc<Task>) {
-        self.sender.send(task).ok();
-    }
-
-    pub fn dequeue(&self) -> Option<Arc<Task>> {
-        self.receiver.try_recv().ok()
     }
 }

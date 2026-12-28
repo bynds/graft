@@ -164,19 +164,31 @@ impl CommitSigner for SecretKeyFile {
     }
 }
 
-/// Ignores that a file cannot be synced where this process could not have made it: on a
-/// read-only file system, in somebody else's directory, or on something that has no disk.
-/// A failure to write it is an error.
+/// Ignores that something cannot be synced at all: it has no disk, its file system does
+/// not support it, or its directory is somebody else's.
+///
+/// A failure to write it is an error. So is `EROFS`: a sync on a file system that is
+/// mounted read-only succeeds, but one that became read-only after an error reports it.
 #[cfg(unix)]
 fn ignore_unsyncable(err: io::Error) -> io::Result<()> {
-    use io::ErrorKind::{InvalidInput, PermissionDenied, ReadOnlyFilesystem, Unsupported};
+    use io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    // `sync_all` is `F_FULLFSYNC` there, which a volume on a network, or one that is not
+    // Apple's, may not know. The standard library has no kind for these two.
+    #[cfg(target_vendor = "apple")]
+    let is_unknown = {
+        const ENOTTY: i32 = 25;
+        const ENOTSUP: i32 = 45;
+        matches!(err.raw_os_error(), Some(ENOTTY | ENOTSUP))
+    };
+    #[cfg(not(target_vendor = "apple"))]
+    let is_unknown = false;
     match err.kind() {
-        InvalidInput | PermissionDenied | ReadOnlyFilesystem | Unsupported => {
-            tracing::debug!(%err, "cannot sync a key file");
-            Ok(())
-        }
-        _ => Err(err),
+        InvalidInput | PermissionDenied | Unsupported => {}
+        _ if is_unknown => {}
+        _ => return Err(err),
     }
+    tracing::debug!(%err, "cannot sync a key file");
+    Ok(())
 }
 
 /// Makes the name of a new file durable. Without this a power loss could take
