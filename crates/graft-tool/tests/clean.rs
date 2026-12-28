@@ -140,6 +140,63 @@ fn clean_deletes_only_when_told_to() {
     assert_eq!(setup.files(), expected);
 }
 
+/// The same as one document. Programs rely on these names.
+#[test]
+fn clean_reports_as_json() {
+    let setup = Setup::new();
+    let (old, new) = (setup.old.log().serialize(), setup.new.log().serialize());
+    let run = |args: &[&str]| {
+        let output = setup.clean(&[args, &["--json"]].concat());
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["schema"], 1);
+        assert_eq!(document["trusted_keys"].as_array().unwrap().len(), 1);
+        (output.status.code(), document)
+    };
+    let (code, document) = run(&["--delete"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(document["dry_run"], false);
+    assert_eq!(document["stopped"], serde_json::Value::Null);
+    let logs = document["logs"].as_array().unwrap();
+    let reasons: Vec<_> = logs
+        .iter()
+        .map(|log| (&log["name"], &log["reason"]))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (&old.clone().into(), &"too_recent".into()),
+            (&new.clone().into(), &"in_use".into())
+        ]
+    );
+
+    for (args, outcome) in [
+        (&["--grace-days", "0"][..], "to_be_cleaned"),
+        (&["--grace-days", "0", "--delete"], "cleaned"),
+    ] {
+        let (code, document) = run(args);
+        assert_eq!(code, Some(0));
+        let log = &document["logs"][0];
+        assert_eq!(log["name"], old);
+        assert_eq!(log["outcome"], outcome);
+        assert_eq!((&log["segments"], &log["commits"]), (&1.into(), &3.into()));
+        assert_eq!(log["successor"], new);
+        assert_eq!(log["signer"], document["trusted_keys"][0]);
+        let expected = serde_json::json!({
+            "cleaned": 1, "left_alone": 1, "failed": 0, "cleaned_before": 0, "no_space": 0,
+        });
+        assert_eq!(document["summary"], expected);
+    }
+
+    // The mark cannot be written, so the run is stopped.
+    let setup = Setup::new();
+    std::fs::write(setup.path("remote/cleaner"), "").unwrap();
+    let output = setup.clean(&["--grace-days", "0", "--delete", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(document["stopped"].is_string(), "{document}");
+    assert_eq!(document["summary"], serde_json::Value::Null);
+}
+
 #[test]
 fn clean_fails_if_something_is_wrong() {
     let setup = Setup::new();

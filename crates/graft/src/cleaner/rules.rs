@@ -7,16 +7,24 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    pin::pin,
     sync::Arc,
     time::Duration,
 };
 
-use super::{CleanErr, Cleaner, Deletion, Run, SharedIndex, keys::signer_id};
+use futures::{StreamExt, TryStreamExt, future, stream};
+
+use super::{CleanErr, Cleaner, Deletion, READ_CONCURRENCY, Run, SharedIndex, keys::signer_id};
 use crate::{
     GraftErr, LogicalErr,
     core::{
-        LogId, PageIdx, SegmentId, commit::Commit, compute_leaf_hash, logref::LogRef, lsn::LSN,
-        page::Page, pageset::PageSet,
+        LogId, PageIdx, SegmentId,
+        commit::Commit,
+        compute_leaf_hash,
+        logref::LogRef,
+        lsn::{LSN, LSNRangeExt},
+        page::Page,
+        pageset::PageSet,
     },
     local::fjall_storage::FjallStorage,
     remote::{
@@ -116,8 +124,41 @@ pub enum Kept {
     )]
     ListingIncomplete { missing: usize },
 
+    #[error(
+        "there is not enough space for temporary files to check it: {reason}. Make some, or set \
+         TMPDIR to another directory"
+    )]
+    NoSpace { reason: String },
+
     #[error("the limit for this run is reached; a later run will look at it")]
     Limit,
+}
+
+impl Kept {
+    /// A name of the reason that does not change, for programs.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotALog => "not_a_log",
+            Self::NotRetired => "in_use",
+            Self::OldVersion => "old_version",
+            Self::NoPageHashes { .. } => "no_page_hashes",
+            Self::UnexpectedObject { .. } => "unexpected_object",
+            Self::UnreadableHead { .. } => "unreadable_head",
+            Self::Unverified { .. } => "unverified",
+            Self::UntrustedRetirement { .. } => "untrusted_retirement",
+            Self::PredecessorExists { .. } => "predecessor_first",
+            Self::TooRecent { .. } => "too_recent",
+            Self::SuccessorUnverified { .. } => "successor_unverified",
+            Self::SuccessorMismatch { .. } => "successor_mismatch",
+            Self::UntrustedSuccession { .. } => "untrusted_succession",
+            Self::ContentDiffers { .. } => "content_differs",
+            Self::SuccessorData { .. } => "successor_data",
+            Self::SharedSegment { .. } => "shared_segment",
+            Self::ListingIncomplete { .. } => "listing_incomplete",
+            Self::NoSpace { .. } => "no_space",
+            Self::Limit => "limit",
+        }
+    }
 }
 
 fn show(key: &Option<KeyId>) -> String {
@@ -133,7 +174,7 @@ fn days(duration: Duration) -> String {
 }
 
 /// Why the examination of a log ended early.
-enum Stop {
+pub(super) enum Stop {
     Kept(Kept),
     Failed(CleanErr),
 }
@@ -150,7 +191,14 @@ impl<E: Into<CleanErr>> From<E> for Stop {
     }
 }
 
-type Checked<T> = Result<T, Stop>;
+pub(super) type Checked<T> = Result<T, Stop>;
+
+/// How many logs are listed at a time to find out who uses a segment. The names of their
+/// objects are held in memory.
+const LISTED_LOGS: usize = 8;
+
+/// The names of the objects of a log that claims to be retired. `None` if it has none.
+pub(super) type Survey = Checked<Option<BTreeSet<String>>>;
 
 /// A deletion that is allowed, and the segments to delete.
 type Allowed = (Deletion, Vec<SegmentId>);
@@ -183,29 +231,28 @@ struct Verified {
 }
 
 /// A client with an empty store of its own.
-struct Scratch(Runtime);
+pub(super) struct Scratch(Runtime);
 
 impl Run<'_> {
     /// Decides whether `log` may be deleted. `None` if there is nothing of it.
     pub(super) fn examine(
         &mut self,
         log: &LogId,
+        survey: Survey,
         logs: &[LogId],
     ) -> Result<Option<Result<Allowed, Kept>>, CleanErr> {
-        match self.check(log, logs) {
+        match self.check(log, survey, logs) {
             Ok(allowed) => Ok(allowed.map(Ok)),
             Err(Stop::Kept(kept)) => Ok(Some(Err(kept))),
             Err(Stop::Failed(err)) => Err(err),
         }
     }
 
-    fn check(&mut self, log: &LogId, logs: &[LogId]) -> Checked<Option<Allowed>> {
+    fn check(&mut self, log: &LogId, survey: Survey, logs: &[LogId]) -> Checked<Option<Allowed>> {
         let cleaner = self.cleaner;
-        let keys = cleaner.wait(cleaner.store.list_keys(&log_dir(log)))?;
-        if keys.is_empty() {
+        let Some(keys) = survey? else {
             return Ok(None);
-        }
-        cleaner.check_claims_retirement(log, &keys)?;
+        };
         if self.limit_reached() {
             return Err(Kept::Limit.into());
         }
@@ -287,9 +334,13 @@ impl Cleaner {
     /// Looks at the names of the objects and at the newest commit, and leaves
     /// the log alone if it does not even claim to be retired. Most logs end
     /// here. Nothing is verified yet.
-    fn check_claims_retirement(&self, log: &LogId, keys: &BTreeSet<String>) -> Checked<()> {
+    pub(super) async fn survey(&self, log: &LogId) -> Survey {
+        let keys = self.store.list_keys(&log_dir(log)).await?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
         let mut head = None;
-        for key in keys {
+        for key in &keys {
             let lsn =
                 parse_commit_key(log, key).ok_or(Kept::UnexpectedObject { key: key.clone() })?;
             head = head.max(Some(lsn));
@@ -298,17 +349,17 @@ impl Cleaner {
         let Some(head) = head else {
             return Err(Kept::NotRetired.into());
         };
-        let commit = self
-            .wait(self.remote.get_commit(log, head))
+        let commit = self.remote.get_commit(log, head).await;
+        let commit = commit
             .map_err(|err| wrong_data(err, unreadable))?
             .ok_or_else(|| unreadable("it is gone".into()))?;
         if retirement_of(&commit).is_none() {
             return Err(Kept::NotRetired.into());
         }
-        Ok(())
+        Ok(Some(keys))
     }
 
-    fn scratch(&self) -> Result<Scratch, CleanErr> {
+    pub(super) fn scratch(&self) -> Result<Scratch, CleanErr> {
         let storage = FjallStorage::open_temporary().map_err(GraftErr::from)?;
         RuntimeBuilder::new(self.remote.clone(), Arc::new(storage))
             .driven_handle(self.tokio.handle().clone())
@@ -323,19 +374,16 @@ impl Cleaner {
     /// turns out to be signed with a trusted key.
     fn claimed_anchor(&self, log: &LogId) -> Checked<[u8; 32]> {
         let unverified = |reason| Kept::Unverified { reason };
-        let mut lsn = LSN::FIRST;
-        loop {
-            let commit = self
-                .wait(self.remote.get_commit(log, lsn))
-                .map_err(|err| wrong_data(err, unverified))?
-                .ok_or_else(|| unverified(format!("there is no commit at LSN {lsn}")))?;
-            if commit.is_v2() {
-                return match commit.decode_trust() {
-                    Ok(DecodedPayload::Genesis { anchor, .. }) => Ok(anchor),
-                    _ => Err(unverified("its first signed commit is no genesis".into()).into()),
-                };
-            }
-            lsn = lsn.saturating_next();
+        let commits = (LSN::FIRST..=LSN::LAST).iter();
+        let commits = self.remote.stream_commits_ordered(log, commits);
+        let first = commits.try_skip_while(|commit| future::ready(Ok(!commit.is_v2())));
+        let first = self
+            .wait(pin!(first).try_next())
+            .map_err(|err| wrong_data(err, unverified))?
+            .ok_or_else(|| unverified("it has no genesis".into()))?;
+        match first.decode_trust() {
+            Ok(DecodedPayload::Genesis { anchor, .. }) => Ok(anchor),
+            _ => Err(unverified("its first signed commit is no genesis".into()).into()),
         }
     }
 
@@ -412,34 +460,35 @@ impl Cleaner {
     /// newest one.
     fn check_data(&self, scratch: &Scratch, next: &Verified) -> Checked<()> {
         let incomplete = |reason| Kept::SuccessorData { successor: next.log.clone(), reason };
+        let mut expected = Vec::new();
         for lsn in lsns(next.head) {
             let commit = scratch.commit(&next.log, lsn)?;
-            let Some(segment) = commit.segment_idx() else {
-                continue;
-            };
-            let frames = segment.frames.iter().map(|frame| frame.frame_size());
-            let expected = frames.fold(0u64, u64::saturating_add);
-            let size = self.wait(self.store.size(&segment_key(&segment.sid)))?;
-            if size.is_none_or(|size| size < expected) {
-                let what = size.map_or("missing".into(), |size| format!("only {size} bytes"));
-                let sid = &segment.sid;
-                return Err(incomplete(format!("segment {sid} is {what}")).into());
+            if let Some(segment) = commit.segment_idx() {
+                let frames = segment.frames.iter().map(|frame| frame.frame_size());
+                let size = frames.fold(0u64, u64::saturating_add);
+                expected.push((segment.sid.clone(), size));
             }
+        }
+        let sizes = stream::iter(expected).map(|(sid, expected)| async move {
+            let size = self.store.size(&segment_key(&sid)).await?;
+            Ok::<_, Stop>((sid, expected, size))
+        });
+        let wrong = sizes
+            .buffered(READ_CONCURRENCY)
+            .try_skip_while(|(_, expected, size)| {
+                future::ready(Ok(size.is_some_and(|size| size >= *expected)))
+            });
+        if let Some((sid, _, size)) = self.wait(pin!(wrong).try_next())? {
+            let what = size.map_or("missing".into(), |size| format!("only {size} bytes"));
+            return Err(incomplete(format!("segment {sid} is {what}")).into());
         }
         if self.config.skip_data_check {
             return Ok(());
         }
         let base = next.state.succeeds.as_ref().map(|other| other.base_lsn);
-        for lsn in base.into_iter().chain([next.head]) {
-            scratch.audit(next, lsn).map_err(|err| match err {
-                // What a client is told if a segment is not there.
-                GraftErr::Logical(LogicalErr::LogRetired { .. }) => {
-                    incomplete("a segment is missing".into()).into()
-                }
-                err => wrong_data(err, incomplete),
-            })?;
-        }
-        Ok(())
+        scratch
+            .audit(next, base.into_iter().chain([next.head]))
+            .map_err(|err| wrong_data(err, incomplete))
     }
 
     /// Which logs name which segments, according to every commit on the remote.
@@ -447,36 +496,56 @@ impl Cleaner {
     /// that is not a commit names nothing for any client. One that cannot be read may
     /// be a commit that names any of them, so this fails then.
     fn index_segments(&self, logs: &[LogId]) -> Result<SharedIndex, CleanErr> {
-        let mut index = SharedIndex::new();
-        for log in logs {
-            for key in self.wait(self.store.list_keys(&log_dir(log)))? {
-                let Some(lsn) = parse_commit_key(log, &key) else {
-                    continue;
-                };
-                let commit = match self.wait(self.remote.get_commit(log, lsn)) {
-                    Ok(commit) => commit,
-                    Err(err) if err.is_invalid_data() => None,
-                    Err(source) => {
-                        let (log, source) = (log.clone(), source.into());
-                        return Err(CleanErr::UnreadableCommit { log, key, source });
-                    }
-                };
-                let Some(segment) = commit.as_ref().and_then(Commit::segment_id) else {
-                    continue;
-                };
-                let (first, second) = index
-                    .entry(segment.clone())
-                    .or_insert_with(|| (LogRef::new(log.clone(), lsn), None));
-                if first.log != *log {
-                    second.get_or_insert_with(|| LogRef::new(log.clone(), lsn));
+        let keys = stream::iter(logs)
+            .map(|log| async move {
+                let keys = self.store.list_keys(&log_dir(log)).await?;
+                let commits = keys.into_iter().filter_map(|key| {
+                    Some((LogRef::new(log.clone(), parse_commit_key(log, &key)?), key))
+                });
+                Ok::<_, CleanErr>(stream::iter(commits.collect::<Vec<_>>()).map(Ok))
+            })
+            .buffer_unordered(LISTED_LOGS)
+            .try_flatten();
+        let commits = keys.map_ok(|(at, key)| async move {
+            match self.remote.get_commit(&at.log, at.lsn).await {
+                Ok(commit) => Ok((at, commit.and_then(|commit| commit.segment_id().cloned()))),
+                Err(err) if err.is_invalid_data() => Ok((at, None)),
+                Err(source) => {
+                    Err(CleanErr::UnreadableCommit { log: at.log, key, source: source.into() })
                 }
             }
-        }
-        Ok(index)
+        });
+        let index = commits.try_buffer_unordered(READ_CONCURRENCY).try_fold(
+            SharedIndex::new(),
+            |mut index, (at, segment)| {
+                if let Some(segment) = segment {
+                    let (first, second) =
+                        index.entry(segment).or_insert_with(|| (at.clone(), None));
+                    if first.log != at.log {
+                        second.get_or_insert(at);
+                    }
+                }
+                future::ready(Ok(index))
+            },
+        );
+        self.wait(index)
     }
 }
 
 impl Scratch {
+    /// Test-only: the data check for a successor. Returns how many pages are stored then.
+    #[cfg(all(test, feature = "signer-software", feature = "testutil"))]
+    pub(super) fn check_data_for_test(
+        &self,
+        cleaner: &Cleaner,
+        log: &LogId,
+        anchor: [u8; 32],
+    ) -> usize {
+        let next = self.verify(log, anchor).unwrap();
+        assert!(cleaner.check_data(self, &next).is_ok());
+        self.0.storage().cached_pages_for_test()
+    }
+
     /// Fetches and verifies the whole log. Fails unless it has this anchor and
     /// every object up to its end is a valid commit.
     fn verify(&self, log: &LogId, anchor: [u8; 32]) -> Result<Verified, GraftErr> {
@@ -626,13 +695,17 @@ impl Scratch {
         Ok(hashes)
     }
 
-    /// Downloads every page that a log has at `lsn` and verifies it.
-    fn audit(&self, log: &Verified, lsn: LSN) -> Result<(), GraftErr> {
-        let page_count = self.commit(&log.log, lsn)?.page_count;
-        let snapshot = Snapshot::new(log.log.clone(), LSN::FIRST..=lsn, page_count);
-        self.0.snapshot_hydrate(snapshot.clone())?;
-        self.0.verify_snapshot_trust(&snapshot)?;
-        self.0.verify_snapshot_commit_hashes(&snapshot)
+    /// Downloads every page that a log has at any of these commits and compares it with
+    /// its hash. Keeps none of them.
+    fn audit(&self, log: &Verified, lsns: impl Iterator<Item = LSN>) -> Result<(), GraftErr> {
+        let mut snapshots = Vec::new();
+        for lsn in lsns {
+            let page_count = self.commit(&log.log, lsn)?.page_count;
+            let snapshot = Snapshot::new(log.log.clone(), LSN::FIRST..=lsn, page_count);
+            self.0.verify_snapshot_trust(&snapshot)?;
+            snapshots.push(snapshot);
+        }
+        self.0.check_remote_pages(snapshots)
     }
 }
 

@@ -10,9 +10,12 @@ use std::{
 
 use clap::{ArgGroup, Args};
 use graft::{
-    cleaner::{Cleaner, CleanerConfig, DEFAULT_MAX_LOGS, LogReport, Outcome, keys::TrustedKeys},
+    cleaner::{
+        Cleaner, CleanerConfig, DEFAULT_MAX_LOGS, LogReport, Outcome, Summary, keys::TrustedKeys,
+    },
     remote::RemoteConfig,
 };
+use serde_json::{Value, json};
 
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 /// Far more than any list of keys has.
@@ -60,19 +63,33 @@ pub struct CleanArgs {
     /// uses a segment that is about to be deleted
     #[arg(long)]
     skip_shared_check: bool,
+
+    /// Print the report as one JSON document, for programs
+    #[arg(long)]
+    json: bool,
 }
 
+/// The number of the JSON format. It changes if a field goes away or gets another
+/// meaning, and not if one is added.
+const JSON_SCHEMA: u32 = 1;
+/// No log failed, but some could not be checked for lack of temporary space.
+const EXIT_NO_SPACE: u8 = 3;
+
 /// Fails if the run stopped, and if nothing could be found out about a log.
-/// That a log was left alone is not a failure.
+/// That a log was left alone is not a failure, but if that was for lack of space, the
+/// exit code says so.
 pub fn run(args: CleanArgs) -> Result<ExitCode, String> {
     let path = &args.trusted_keys;
     let trusted = read_keys(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    println!("trusted keys:");
-    for id in trusted.ids() {
-        println!("  {id} ({})", id.fingerprint());
-    }
-    if !args.delete {
-        println!("dry run: nothing is deleted without --delete");
+    let keys: Vec<String> = trusted.ids().map(|id| id.to_string()).collect();
+    if !args.json {
+        println!("trusted keys:");
+        for id in trusted.ids() {
+            println!("  {id} ({})", id.fingerprint());
+        }
+        if !args.delete {
+            println!("dry run: nothing is deleted without --delete");
+        }
     }
 
     let grace = Duration::from_secs(u64::from(args.grace_days) * SECONDS_PER_DAY);
@@ -96,6 +113,9 @@ pub fn run(args: CleanArgs) -> Result<ExitCode, String> {
         (None, None) => return Err("no remote was given".into()),
     };
     let cleaner = Cleaner::new(&remote, config).map_err(|err| err.to_string())?;
+    if args.json {
+        return Ok(run_json(&cleaner, &keys, args.delete));
+    }
     let summary = cleaner
         .run(&mut |report| print(&report, args.delete))
         .map_err(|err| format!("the run was stopped: {err}"))?;
@@ -109,11 +129,69 @@ pub fn run(args: CleanArgs) -> Result<ExitCode, String> {
         "{} {cleaned}, {} left alone, {} failed, {} cleaned before",
         summary.deleted, summary.kept, summary.failed, summary.cleaned
     );
-    Ok(if summary.failed == 0 {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(exit_code(&summary))
+}
+
+fn exit_code(summary: &Summary) -> ExitCode {
+    match summary {
+        Summary { failed: 1.., .. } => ExitCode::FAILURE,
+        Summary { no_space: 1.., .. } => ExitCode::from(EXIT_NO_SPACE),
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// Prints one document at the end of the run, also if it was stopped.
+fn run_json(cleaner: &Cleaner, trusted_keys: &[String], delete: bool) -> ExitCode {
+    let mut logs = Vec::new();
+    let result = cleaner.run(&mut |report| logs.push(to_json(&report, delete)));
+    let (summary, stopped, code) = match &result {
+        Ok(summary) => {
+            let numbers = json!({
+                "cleaned": summary.deleted,
+                "left_alone": summary.kept,
+                "failed": summary.failed,
+                "cleaned_before": summary.cleaned,
+                "no_space": summary.no_space,
+            });
+            (numbers, Value::Null, exit_code(summary))
+        }
+        Err(err) => (Value::Null, err.to_string().into(), ExitCode::FAILURE),
+    };
+    let document = json!({
+        "schema": JSON_SCHEMA,
+        "dry_run": !delete,
+        "trusted_keys": trusted_keys,
+        "logs": logs,
+        "summary": summary,
+        "stopped": stopped,
+    });
+    println!("{document}");
+    code
+}
+
+fn to_json(report: &LogReport, delete: bool) -> Value {
+    let name = &report.name;
+    match &report.outcome {
+        Outcome::Kept(reason) => json!({
+            "name": name,
+            "outcome": "left_alone",
+            "reason": reason.code(),
+            "message": reason.to_string(),
+        }),
+        Outcome::Failed(err) => json!({
+            "name": name,
+            "outcome": "failed",
+            "message": err.to_string(),
+        }),
+        Outcome::Deleted(deletion) => json!({
+            "name": name,
+            "outcome": if delete { "cleaned" } else { "to_be_cleaned" },
+            "segments": deletion.segments,
+            "commits": deletion.commits,
+            "signer": deletion.signer.to_string(),
+            "successor": deletion.successor.serialize(),
+        }),
+    }
 }
 
 fn read_keys(path: &Path) -> Result<TrustedKeys, String> {
@@ -157,4 +235,21 @@ fn printable(text: &impl ToString) -> String {
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lack_of_space_has_its_own_exit_code() {
+        let code = |failed, no_space| {
+            let summary = Summary { failed, no_space, ..Summary::default() };
+            format!("{:?}", exit_code(&summary))
+        };
+        let expected = |code: u8| format!("{:?}", ExitCode::from(code));
+        assert_eq!(code(0, 0), expected(0));
+        assert_eq!(code(1, 1), expected(1));
+        assert_eq!(code(0, 1), expected(3));
+    }
 }

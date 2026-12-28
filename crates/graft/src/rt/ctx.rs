@@ -44,6 +44,9 @@ pub struct RtCtx {
     pub follow_successors: AtomicBool,
     #[cfg(feature = "follow-successors")]
     pub failed_follows: crate::rt::action::FailedFollows,
+    /// The volumes on a log that was retired whose newest pages were deleted before
+    /// the volume got them. Nothing brings those back.
+    pub ends_gone: parking_lot::Mutex<Vec<crate::core::VolumeId>>,
     pub signer: Option<Arc<dyn CommitSigner>>,
     pub notifier: Option<Arc<dyn SyncNotifier>>,
     pub head_source: Option<Arc<dyn HeadSource>>,
@@ -65,6 +68,7 @@ impl RtCtx {
             follow_successors: AtomicBool::new(false),
             #[cfg(feature = "follow-successors")]
             failed_follows: Default::default(),
+            ends_gone: Default::default(),
             signer: None,
             notifier: None,
             head_source: None,

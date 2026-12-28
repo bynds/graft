@@ -74,6 +74,18 @@ pub struct BucketState {
     pub broken: Option<(&'static str, u16, &'static str)>,
     /// The keys that were asked for, in order.
     pub reads: Vec<String>,
+    /// How many requests of the cleaner and its clients were answered.
+    pub requests: usize,
+    /// After this many more requests nothing is answered any more.
+    pub requests_left: Option<usize>,
+    /// How long each answer takes.
+    pub delay: Option<Duration>,
+    /// How many requests are waiting for an answer, and the most that ever were.
+    pub waiting: (usize, usize),
+    /// Whether the store has the request that deletes several objects.
+    pub no_batches: bool,
+    /// Whether the store says that it has deleted an object, and has not.
+    pub keeps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -138,7 +150,10 @@ impl BucketState {
         if self.listing == Listing::DropsLast {
             names.pop_last();
         }
-        let after = get("continuation-token");
+        let after = match get("continuation-token") {
+            "" => get("start-after"),
+            token => token,
+        };
         let mut left = names.into_iter().filter(|(name, _)| name.as_str() > after);
         let page: Vec<_> = left.by_ref().take(self.page_size).collect();
         let mut body = String::from("<ListBucketResult>");
@@ -181,13 +196,38 @@ impl BucketState {
         }
         self.changes.push((method.clone(), key.to_owned()));
         if method == Method::DELETE {
-            self.objects.remove(key);
+            if !self.keeps {
+                self.objects.remove(key);
+            }
             return (204, Bytes::new());
         }
         let modified = self.now;
         self.objects
             .insert(key.to_owned(), Object { content: body, modified });
         (200, Bytes::new())
+    }
+
+    fn delete_all(&mut self, request: &str) -> (u16, Bytes) {
+        if self.no_batches {
+            return error(501, "NotImplemented");
+        }
+        let mut result = String::from("<DeleteResult>");
+        let keys = request.split("<Key>").skip(1);
+        let keys: Vec<_> = keys
+            .map(|rest| rest.split("</Key>").next().unwrap())
+            .collect();
+        assert!((1..=1000).contains(&keys.len()));
+        for key in keys {
+            let (status, _) = self.change(&Method::DELETE, key, Bytes::new(), false);
+            result += &if status == 204 {
+                format!("<Deleted><Key>{key}</Key></Deleted>")
+            } else {
+                format!(
+                    "<Error><Key>{key}</Key><Code>AccessDenied</Code><Message>no</Message></Error>"
+                )
+            };
+        }
+        (200, (result + "</DeleteResult>").into())
     }
 
     fn answer(&mut self, request: http::Request<Buffer>) -> http::Response<HttpBody> {
@@ -202,9 +242,21 @@ impl BucketState {
         let mut response = http::Response::builder();
         let method = &parts.method;
         let mut length = None;
-        let (status, body) = if self.changes_left == Some(0) {
+        self.requests += 1;
+        let is_cut_off = match &mut self.requests_left {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
+        let (status, body) = if self.changes_left == Some(0) || is_cut_off {
             // The process that crashed gets no more answers.
             error(403, "AccessDenied")
+        } else if key.is_empty() && method == Method::POST {
+            assert_eq!(parts.uri.query(), Some("delete"));
+            self.delete_all(&String::from_utf8(body.to_vec()).unwrap())
         } else if key.is_empty() {
             assert_eq!(method, Method::GET);
             self.list(parts.uri.query().unwrap())
@@ -224,7 +276,16 @@ impl BucketState {
             } else {
                 assert_eq!(method, Method::GET);
                 let range = parts.headers.get(http::header::RANGE);
-                read(&object.content, range.map(|range| range.to_str().unwrap()))
+                let range = range.map(|range| range.to_str().unwrap());
+                let (status, body) = read(&object.content, range);
+                if let (206, Some((from, _))) = (status, range.unwrap_or_default().split_once('-'))
+                {
+                    let from: usize = from["bytes=".len()..].parse().unwrap();
+                    let (to, size) = (from + body.len() - 1, object.content.len());
+                    response =
+                        response.header("content-range", format!("bytes {from}-{to}/{size}"));
+                }
+                (status, body)
             }
         } else {
             error(404, "NoSuchKey")
@@ -270,9 +331,21 @@ impl HttpTransport for Bucket {
         if self.1 == User::Client {
             let path = request.uri().path();
             assert_ne!(request.method(), Method::DELETE, "a client deletes {path}");
+            assert_ne!(request.method(), Method::POST, "a client deletes");
             assert!(!path.contains("cleaner"), "a client looks at {path}");
         }
-        Ok(self.0.lock().answer(request))
+        let delay = {
+            let mut state = self.0.lock();
+            state.waiting.0 += 1;
+            state.waiting.1 = state.waiting.1.max(state.waiting.0);
+            state.delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut state = self.0.lock();
+        state.waiting.0 -= 1;
+        Ok(state.answer(request))
     }
 }
 
@@ -369,6 +442,12 @@ impl World {
                 refuses: None,
                 broken: None,
                 reads: Vec::new(),
+                requests: 0,
+                requests_left: None,
+                delay: None,
+                waiting: (0, 0),
+                no_batches: false,
+                keeps: false,
             })),
             User::Client,
         );

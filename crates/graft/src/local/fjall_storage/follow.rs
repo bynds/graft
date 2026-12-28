@@ -8,7 +8,11 @@ use crate::{
         lsn::LSN, page::Page, pageset::PageSet,
     },
     snapshot::Snapshot,
-    trust::{payload::Succession, state::Predecessor},
+    trust::{
+        mode::{AnchorSource, LogMode},
+        payload::Succession,
+        state::Predecessor,
+    },
     volume::{SyncPoint, Volume},
 };
 
@@ -141,7 +145,31 @@ impl ReadGuard<'_> {
     }
 }
 
+/// While this exists, a client that only uses signed logs with a known anchor may
+/// fetch the log. Someone who may say so has named its anchor, and it was found there.
+///
+/// This is only kept in memory, and does not let anybody read the log. That it has a
+/// known anchor is stored when a volume moves there.
+pub(crate) struct Vouched<'a> {
+    storage: &'a FjallStorage,
+    log: LogId,
+}
+
+impl Drop for Vouched<'_> {
+    fn drop(&mut self) {
+        let mut vouched = self.storage.vouched.lock();
+        if let Some(index) = vouched.iter().position(|log| *log == self.log) {
+            vouched.swap_remove(index);
+        }
+    }
+}
+
 impl FjallStorage {
+    pub(crate) fn vouch(&self, log: &LogId) -> Vouched<'_> {
+        self.vouched.lock().push(log.clone());
+        Vouched { storage: self, log: log.clone() }
+    }
+
     /// Checks everything about the successor of `log` before a volume moves to
     /// it. The successor must have been fetched.
     pub(crate) fn verify_successor(&self, log: &LogId, link: &Succession) -> Result<()> {
@@ -228,14 +256,25 @@ impl ReadWriteGuard<'_> {
     ///
     /// A write that is in progress fails with `VolumeConcurrentWrite`, as after a
     /// pull, and can be repeated. Snapshots stay as they are.
-    pub(crate) fn move_to_successor(self, vid: &VolumeId, chain: &[Succession]) -> Result<Volume> {
+    ///
+    /// The volume gets what the last log has at `landing`. Returns `None` if that is not
+    /// where it is to go any more, because someone has written since.
+    pub(crate) fn move_to_successor(
+        self,
+        vid: &VolumeId,
+        chain: &[Succession],
+        landing: LSN,
+    ) -> Result<Option<Volume>> {
         let volume = self.read.volume(vid)?;
-        // Someone may have written since that was checked, forgotten a log, or
-        // pinned a head.
+        // Someone may also have forgotten a log, or pinned a head.
         let remote = self.read.landing(&volume, chain)?;
-        let Some(last) = chain.last() else {
-            return Ok(volume);
+        let Some(last) = chain.last().filter(|_| remote == landing) else {
+            return Ok(None);
         };
+        // The old log vouches for the anchor of the new one. If it was only trusted on
+        // first use, that says no more than the same of the new one.
+        let mode = self.read.log_mode(&volume.remote)?;
+        let is_vouched = !matches!(mode, LogMode::Signed { source: AnchorSource::FirstUse, .. });
         let local_watermark = volume.local_watermark();
         let mut moved = Volume {
             remote: last.log.clone(),
@@ -247,8 +286,17 @@ impl ReadWriteGuard<'_> {
             moved = moved.with_sync(Some(sync));
         }
         let mut batch = self.read.storage.batch();
+        if is_vouched {
+            self.update_log_integrity(&mut batch, &moved.remote, |record| {
+                if let LogMode::Signed { source, .. } = &mut record.mode
+                    && *source == AnchorSource::FirstUse
+                {
+                    *source = AnchorSource::Configured;
+                }
+            })?;
+        }
         batch.write_volume(moved.clone());
         batch.commit()?;
-        self.read.with_log_boundary(moved)
+        Ok(Some(self.read.with_log_boundary(moved)?))
     }
 }

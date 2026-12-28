@@ -42,8 +42,13 @@ Deleting is final. Read this page before you use `--delete`, and look at a dry r
 | `--delete` | Delete. Without it, the run is a dry run | off |
 | `--skip-data-check` | Do not download the data of a successor, only look whether it is there, see below | off |
 | `--skip-shared-check` | Do not read the commits of all other Logs, see below | off |
+| `--json` | Print the report as one JSON document, see [below](#output-for-programs) | off |
 
-The exit code is `0` if every Log was either cleaned or left alone for a reason that is known. It is not `0` if the run was stopped, or if the cleaner could not find out about some Log, for example because the store did not answer.
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Every Log was either cleaned or left alone for a reason that is known |
+| `3` | The same, but at least one Log was left alone because there was not enough space for temporary files. Make some: no later run gets further without it |
+| other | The run was stopped, or the cleaner could not find out about some Log, for example because the store did not answer |
 
 ## What stays
 
@@ -70,7 +75,7 @@ The cleaner deletes the Segments of a Log only if all of this is true. Otherwise
 - The Log was retired longer ago than the grace period. This is measured with the clock of the store, not with that of the machine that the cleaner runs on.
 - The successor is valid too, and one of the trusted keys has signed that it continues exactly this Log.
 - Where the successor begins, it has the same pages as the old Log had where it ended.
-- The successor has its data. For each of its Segments there is an object that is large enough. The cleaner also downloads and verifies all pages of two states: the one with which the successor begins, which is the last copy of what the old Log ended with, and the newest one. This may take twice the size of the database in the directory for temporary files (`$TMPDIR`), so there must be enough space. With `--skip-data-check` it downloads nothing, and does not notice damaged data. In neither case does it look for damage in versions in between that were overwritten.
+- The successor has its data. For each of its Segments there is an object that is large enough. The cleaner also downloads and verifies all pages of two states: the one with which the successor begins, which is the last copy of what the old Log ended with, and the newest one. Pages that both have are downloaded once. No page is stored: the directory for temporary files (`$TMPDIR`) only gets the commits of the two Logs, which take about 110 kB for each 1000 pages that were changed. For a database of 307 MB, of which the successor had replaced every page, 24 MB were measured. On a file system without sparse files, add 64 MB. With `--skip-data-check` it downloads nothing, and does not notice damaged data. In neither case does it look for damage in versions in between that were overwritten.
 - No other Log uses a Segment of this one. Graft never does that, but a compromised client that could write to the old Log could have named a Segment of another Log in it, to have that deleted. To find out, the cleaner reads every commit of every Log below the prefix, also of those that were cleaned, in each run that has something to clean. With `--skip-shared-check` it does not. Use that only if there are so many commits that this takes too long, and if you trust every key that could write to the retired Logs.
 - Every page in the commits of the Log has a hash. Without one, a client that still uses the Log could not tell a deleted Segment from another one that someone puts in its place. Commits from before Graft had these hashes have none, so a Log that has such a commit always stays.
 - The directory of the Log holds its commits and nothing else, and the newest object there is the commit that retired it.
@@ -80,9 +85,19 @@ What is not deleted: Segments that no commit names, which failed pushes leave be
 
 ## How a Log is cleaned
 
-The cleaner deletes the Segments, one after the other, and then writes `cleaner/<LogId>/cleaned`. This says for people who read it what was deleted and which key had allowed it. The next runs skip a Log that has it, and only count it.
+The cleaner deletes the Segments, up to 1000 with each request, and looks whether any of them is still listed. If not, it writes `cleaner/<LogId>/cleaned`. This says for people who read it what was deleted and which key had allowed it. The next runs skip a Log that has it, and only count it. If the store has no request that deletes several objects, or it fails for some of them, the cleaner deletes them one by one, 32 at a time.
 
-If a run is interrupted, the next one with `--delete` checks everything again and deletes what is left. It can, as the commits are still there.
+### If a run is cut off
+
+A run can end at any time, for example because the platform that it runs on has a time limit. The next one with `--delete` checks everything again and goes on. It begins with the Segments that are still there, so **every run that gets to the point of deleting gets further than the one before**. What is deleted already costs it one listing request for each 1000 Segments in the store that are from the lifetime of the Log, and one more request for each 1000 that are gone.
+
+But it does have to get to that point. Nothing of the checks is kept from one run to the next, as the store may have changed. Their time depends on the store. These are the requests that they take, of which up to 32 are on their way at a time:
+
+- two for each Log that was not cleaned yet, which are made in every run,
+- if any Log can be cleaned: one for each commit of each Log below the prefix, also of those that were cleaned before. `--skip-shared-check` avoids this,
+- for each Log that can be cleaned: one for each commit of the Log and of its successor, five at a time, one for each Segment of the successor, and those that download its data, 16 at a time, each of up to 64 pages. `--skip-data-check` avoids the last.
+
+So a time limit must be longer than these take together. Do a dry run to find out: it makes all of these requests, and deletes nothing. If the checks take C seconds, a run that is cut off after T seconds has deleted for T − C seconds. With one Log and N Segments, of which r are deleted in a second, it takes about N / (r × (T − C)) runs. If T is less than C, no run gets anywhere.
 
 It does no harm to run two cleaners at the same time. One of them may stop with an error.
 
@@ -139,6 +154,27 @@ Whoever holds one of the trusted keys can have the Segments of the Logs deleted 
 - **Object lock:** Objects that are locked cannot be deleted. The run stops with an error at the first such object, and so does each later run, before it gets to other Logs, until the lock is over. Choose a grace period that is longer than the lock. A bucket whose objects are locked for ever cannot be cleaned.
 - **Clocks and headers:** The store must send the headers `Date` and `Last-Modified`. Without them the age of a Log is not known, and it is not cleaned. Some stores, such as MinIO, may let whoever uploads an object choose its time (this was not tested). There the holder of a `root` key can shorten the grace period of their own Log, which they may retire anyway.
 
+## Output for programs
+
+With `--json` the cleaner prints one JSON document when the run ends, and nothing else to the standard output. The names below do not change without a new number in `schema`. There may be more fields later.
+
+| Field | Meaning |
+| --- | --- |
+| `schema` | `1` |
+| `dry_run` | Whether nothing was deleted for lack of `--delete` |
+| `trusted_keys` | The ids of the trusted keys |
+| `logs` | What became of each Log, except those that an earlier run had cleaned |
+| `summary` | The numbers `cleaned`, `left_alone`, `failed`, `cleaned_before` and `no_space`, which is a part of `left_alone`. In a dry run, `cleaned` counts what would be. `null` if the run was stopped |
+| `stopped` | Why the run was stopped, or `null` |
+
+Each entry of `logs` has a `name`, which is normally the id of a Log, but can be any name that someone gave to an object, and an `outcome`:
+
+- `cleaned`, or `to_be_cleaned` in a dry run: with the numbers `segments` and `commits`, and the ids `signer` and `successor`.
+- `left_alone`: with a `message` for people and a `reason`, which is one of `not_a_log`, `in_use`, `old_version`, `no_page_hashes`, `unexpected_object`, `unreadable_head`, `unverified`, `untrusted_retirement`, `predecessor_first`, `too_recent`, `successor_unverified`, `successor_mismatch`, `untrusted_succession`, `content_differs`, `successor_data`, `shared_segment`, `listing_incomplete`, `no_space` and `limit`.
+- `failed`: with a `message`.
+
+If the settings are wrong, for example the file with the keys, the run does not begin. Then there is no document, but a message on the standard error output. The text that is printed without `--json` can change at any time.
+
 ## If a Log is left alone
 
 | The report says | What to do |
@@ -150,6 +186,7 @@ Whoever holds one of the trusted keys can have the Segments of the Logs deleted 
 | pages without a hash | Nothing. The Log stays |
 | its segment is also named by an object of another log | Look at that object, see [Permissions](#permissions). If it is a genuine commit, the Log stays |
 | the store does not list some of its commits | Run the cleaner again later. If that does not help, there is something wrong with the store |
+| there is not enough space for temporary files | Make some, or set `TMPDIR` to another directory. The exit code is `3` |
 | the limit for this run is reached | Nothing. A later run looks at it. Or use a larger `--limit` |
 | it continues a log which has to be cleaned first | See what the report says about that one |
 | an object cannot be read, so it is not known which segment it names | See [Permissions](#permissions). Until it is gone, nothing is cleaned |

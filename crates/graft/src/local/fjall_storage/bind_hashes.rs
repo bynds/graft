@@ -7,7 +7,12 @@
 //! genesis says. Commits that never had hashes look the same here, so only the
 //! object on the remote shows the difference.
 
-use super::{FjallStorage, FjallStorageErr, ReadGuard, fjall_typed::ReadableExt};
+use bytestring::ByteString;
+
+use super::{
+    FjallStorage, FjallStorageErr, ReadGuard, WriteBatch,
+    fjall_typed::{ReadableExt, WriteBatchExt},
+};
 use crate::{
     LogicalErr,
     core::{LogId, commit::Commit, logref::LogRef},
@@ -29,7 +34,78 @@ impl ReadGuard<'_> {
     }
 }
 
+/// Marks a commit that has no leaf hashes on the remote either.
+fn no_hashes_marker(commit: &LogRef) -> ByteString {
+    format!("no-leaf-hashes/{}/{}", commit.log.serialize(), commit.lsn).into()
+}
+
+/// What is known here of the leaf hashes of a stored commit.
+pub(crate) enum KnownHashes {
+    /// This commit has them. It is the same one, or the one that it was copied from.
+    Of(LogRef),
+    /// There are none.
+    None,
+    /// One of these may have them on the remote. If one has, and it comes to the
+    /// commit hash, it is the original.
+    Ask(Vec<LogRef>),
+}
+
 impl FjallStorage {
+    /// Finds out what is known of the hashes of a commit that is stored without any.
+    pub(crate) fn known_hashes(&self, commit: &LogRef) -> Result<KnownHashes> {
+        let reader = self.read();
+        if reader
+            .snapshot
+            .contains_key(&reader.ks().meta, &no_hashes_marker(commit))?
+        {
+            return Ok(KnownHashes::None);
+        }
+        let Some(stored) = reader.snapshot.get(&reader.ks().log, commit)? else {
+            return Ok(KnownHashes::None);
+        };
+        let origins = match reader.origin(commit)? {
+            Some(origin) => vec![origin],
+            None => reader.possible_origins(&stored)?,
+        };
+        for origin in &origins {
+            if reader.commit_header(origin)?.has_leaf_hashes() {
+                if reader.origin(commit)?.is_none() {
+                    let (copy, origin) = (commit.clone(), origin.clone());
+                    self.note(commit, |batch| {
+                        batch.batch.insert_typed(&self.ks.copied_from, copy, origin);
+                    })?;
+                }
+                return Ok(KnownHashes::Of(origin.clone()));
+            }
+        }
+        Ok(KnownHashes::Ask(origins))
+    }
+
+    /// Remembers that the remote has no hashes for `commit`.
+    pub(crate) fn note_no_hashes(&self, commit: &LogRef) -> Result<()> {
+        self.note(commit, |batch| {
+            batch
+                .batch
+                .insert_typed(&self.ks.meta, no_hashes_marker(commit), ());
+        })
+    }
+
+    fn note(&self, commit: &LogRef, write: impl FnOnce(&mut WriteBatch<'_>)) -> Result<()> {
+        let writer = self.read_write();
+        // The row may be gone, and another one may come.
+        if !writer.read.snapshot.contains_key(&self.ks.log, commit)? {
+            return Ok(());
+        }
+        let mut batch = self.batch();
+        write(&mut batch);
+        batch.commit()
+    }
+
+    /// Waits until no other frame of any commit is looking for hashes.
+    pub(crate) async fn lock_binding(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.binding.lock().await
+    }
+
     /// Completes the stored row of `commit`, which is what the remote has. Returns
     /// whether it has hashes now.
     ///
@@ -43,7 +119,6 @@ impl FjallStorage {
         let row = &stored.header;
         // A row of a signed commit would also lack its signature.
         if commit.is_v2()
-            || commit.commit_hash.is_none()
             || commit.commit_hash != row.commit_hash
             || commit.page_count != row.page_count
             || commit.segment_idx != row.segment_idx

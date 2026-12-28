@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 
+use futures::{StreamExt, stream};
 use itertools::Itertools;
 
 use crate::{
@@ -32,7 +33,7 @@ use crate::{
     core::{LogId, SegmentId, logref::LogRef},
     remote::{
         Remote, RemoteConfig, RemoteErr,
-        cleaner_store::{CleanerStore, LOGS, log_dir, segment_key},
+        cleaner_store::{CleanerStore, LOGS, SEGMENTS, log_dir, segment_key},
     },
     trust::key::KeyId,
 };
@@ -42,6 +43,12 @@ mod rules;
 
 use keys::TrustedKeys;
 pub use rules::Kept;
+use rules::Survey;
+
+/// How many requests that read are on their way at a time.
+const READ_CONCURRENCY: usize = 32;
+/// How many logs are looked at before the first of them is cleaned.
+const SURVEYED_LOGS: usize = 256;
 
 /// The directory that has a directory for each log that was cleaned. Only the cleaner
 /// reads it, and only to save time.
@@ -108,8 +115,36 @@ pub enum CleanErr {
         source: Box<RemoteErr>,
     },
 
+    #[error(
+        "log {log}: {left} of its segments were deleted, but the store still lists them. The next \
+         run tries again"
+    )]
+    NotDeleted { log: LogId, left: usize },
+
     #[error(transparent)]
     Graft(#[from] GraftErr),
+}
+
+impl CleanErr {
+    /// Whether there was no space for the temporary store. That says nothing about the
+    /// log, and goes on until someone makes some.
+    fn is_no_space(&self) -> bool {
+        use crate::local::fjall_storage::FjallStorageErr;
+        let io = match self {
+            Self::Setup(io) | Self::Graft(GraftErr::Storage(FjallStorageErr::IoErr(io))) => io,
+            Self::Graft(GraftErr::Storage(
+                FjallStorageErr::FjallErr(err) | FjallStorageErr::SyncErr(err),
+            )) => match err {
+                fjall::Error::Io(io) | fjall::Error::Storage(fjall::LsmError::Io(io)) => io,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        )
+    }
 }
 
 impl From<opendal::Error> for CleanErr {
@@ -127,6 +162,17 @@ pub enum Outcome {
     Failed(CleanErr),
     /// Its segments were deleted, or would be.
     Deleted(Deletion),
+}
+
+impl Outcome {
+    /// For a log about which `err` prevented a conclusion.
+    fn undecided(err: CleanErr) -> Self {
+        if err.is_no_space() {
+            Self::Kept(Kept::NoSpace { reason: err.to_string() })
+        } else {
+            Self::Failed(err)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +203,8 @@ pub struct Summary {
     pub failed: usize,
     /// The logs that an earlier run is done with. They are not reported.
     pub cleaned: usize,
+    /// Those of `kept` that could not be checked, as there was no space for that.
+    pub no_space: usize,
 }
 
 type CleanResult = Result<(), CleanErr>;
@@ -248,11 +296,19 @@ impl Cleaner {
         for name in others {
             run.report(name, Outcome::Kept(Kept::NotALog));
         }
-        for log in &logs {
-            if run.records.cleaned.contains(log) {
-                run.summary.cleaned += 1;
-            } else if !run.records.old.contains(log) {
-                run.clean(log, &logs)?;
+        run.summary.cleaned = logs
+            .iter()
+            .filter(|log| run.records.cleaned.contains(log))
+            .count();
+        let done =
+            |log: &&LogId| run.records.cleaned.contains(log) || run.records.old.contains(log);
+        let left: Vec<LogId> = logs.iter().filter(|log| !done(log)).cloned().collect();
+        // Most logs are in use, and this is all that is asked about them.
+        for some in left.chunks(SURVEYED_LOGS) {
+            let surveys = stream::iter(some).map(|log| self.survey(log));
+            let surveys = self.wait(surveys.buffered(READ_CONCURRENCY).collect::<Vec<_>>());
+            for (log, survey) in some.iter().zip(surveys) {
+                run.clean(log, survey, &logs)?;
             }
         }
         Ok(run.summary)
@@ -262,11 +318,22 @@ impl Cleaner {
         self.tokio.block_on(future)
     }
 
-    /// Deletes the segments, one after the other, and notes that this was done. It
-    /// makes no difference if some are gone already.
+    /// Deletes the segments, and notes that this was done.
+    ///
+    /// Whatever an earlier run has deleted costs this one next to nothing: first go those
+    /// that are listed, so that a run that is cut off again has got further. The others
+    /// are deleted as well if that takes few requests, in case that the listing is wrong.
+    /// The note is only written when none of them is listed any more.
     fn carry_out(&self, log: &LogId, deletion: &Deletion, segments: &[SegmentId]) -> CleanResult {
-        for segment in segments {
-            self.wait(self.store.delete(&segment_key(segment)))?;
+        let keys: Vec<String> = segments.iter().map(segment_key).collect();
+        let listed = self.wait(self.list_segments(&keys))?;
+        let (there, gone): (Vec<_>, Vec<_>) =
+            keys.iter().cloned().partition(|key| listed.contains(key));
+        self.wait(self.store.delete_all(&there))?;
+        self.wait(self.store.delete_again(&gone));
+        let left = self.wait(self.list_segments(&keys))?.len();
+        if left > 0 {
+            return Err(CleanErr::NotDeleted { log: log.clone(), left });
         }
         let note = format!(
             "{} segments were deleted and {} commits kept.\nretired with key {}\ncontinued in {}\n",
@@ -279,6 +346,20 @@ impl Cleaner {
         }
     }
 
+    /// Which of these segments are listed. The ids begin with the time, so that those of
+    /// one log are not far from each other in the listing.
+    async fn list_segments(&self, keys: &[String]) -> Result<BTreeSet<String>, CleanErr> {
+        let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else {
+            return Ok(BTreeSet::new());
+        };
+        let listed = self.store.list_range(SEGMENTS, first, last).await?;
+        Ok(keys
+            .iter()
+            .filter(|key| listed.contains(*key))
+            .cloned()
+            .collect())
+    }
+
     /// Whether the remote has any object of the log, except segments.
     fn log_exists(&self, log: &LogId) -> Result<bool, CleanErr> {
         Ok(!self.wait(self.store.list_keys(&log_dir(log)))?.is_empty())
@@ -288,7 +369,10 @@ impl Cleaner {
 impl Run<'_> {
     fn report(&mut self, name: String, outcome: Outcome) {
         match &outcome {
-            Outcome::Kept(_) => self.summary.kept += 1,
+            Outcome::Kept(kept) => {
+                self.summary.kept += 1;
+                self.summary.no_space += usize::from(matches!(kept, Kept::NoSpace { .. }));
+            }
             Outcome::Failed(_) => self.summary.failed += 1,
             Outcome::Deleted(_) => self.summary.deleted += 1,
         }
@@ -327,9 +411,9 @@ impl Run<'_> {
 
     /// Deletes the segments of `log` if that is allowed. Fails only if a deletion
     /// does.
-    fn clean(&mut self, log: &LogId, logs: &[LogId]) -> CleanResult {
-        let outcome = match self.examine(log, logs) {
-            Err(err) => Outcome::Failed(err),
+    fn clean(&mut self, log: &LogId, survey: Survey, logs: &[LogId]) -> CleanResult {
+        let outcome = match self.examine(log, survey, logs) {
+            Err(err) => Outcome::undecided(err),
             // There is only an empty directory.
             Ok(None) => return Ok(()),
             Ok(Some(Err(kept))) => {

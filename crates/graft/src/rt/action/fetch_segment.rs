@@ -1,11 +1,13 @@
 use std::fmt::Debug;
 
 use crate::core::commit::SegmentRangeRef;
+#[cfg(not(target_family = "wasm"))]
+use crate::local::fjall_storage::bind_hashes::KnownHashes;
 use crate::local::fjall_storage::PageHashes;
 
 use crate::{
     GraftErr, LogicalErr,
-    core::logref::LogRef,
+    core::{PageIdx, logref::LogRef, page::Page},
     remote::{RemoteErr, segment::segment_frame_iter},
     rt::{
         action::{Action, Result, fetch_whole_log},
@@ -22,46 +24,48 @@ use crate::{
 /// say so. If the log has not ended, `err` stays: a store must not lose a segment.
 ///
 /// `commit` can be a copy in a local log. The remote knows nothing of that log, so
-/// it is asked about the one that the copy was made from, if that is still known.
+/// it is asked about the one that the copy was made from, if that is known.
 async fn explain_missing(ctx: &RtCtx, commit: &LogRef, err: GraftErr) -> GraftErr {
     if !matches!(&err, GraftErr::Remote(remote) if remote.is_not_found()) {
         return err;
     }
-    let origins = match ctx.storage.read().origins(commit) {
-        Ok(origins) => origins,
-        Err(_) => return err,
+    let Ok(Some(origin)) = ctx.storage.read().origin(commit) else {
+        return err;
     };
-    for origin in origins {
-        if let Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) =
-            fetch_whole_log(ctx, origin.log).await
-        {
-            return if log == commit.log {
-                LogicalErr::LogRetired { log, successor }.into()
-            } else {
-                LogicalErr::SourceRetired { log, successor }.into()
-            };
+    match fetch_whole_log(ctx, origin.log).await {
+        Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) if log == commit.log => {
+            LogicalErr::LogRetired { log, successor }.into()
         }
+        Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) => {
+            LogicalErr::SourceRetired { log, successor }.into()
+        }
+        _ => err,
     }
-    err
 }
 
 /// The hashes to check pages of `commit` with, which is stored without any. An old
-/// version may have left them out, so this looks at the commit on the remote.
+/// version may have left them out, so this looks at the commit on the remote, once.
+///
+/// If it cannot be read there, the pages are not checked, as they are not for a commit
+/// that has no hashes. The next page asks again.
 #[cfg(not(target_family = "wasm"))]
 async fn find_hashes(ctx: &RtCtx, commit: &LogRef) -> Result<PageHashes> {
-    let origins = ctx.storage.read().origins(commit)?;
+    let storage = &ctx.storage;
+    let _asking = storage.lock_binding().await;
+    let origins = match storage.known_hashes(commit)? {
+        KnownHashes::Of(origin) => return Ok(PageHashes::Indexed(origin)),
+        KnownHashes::None => return Ok(PageHashes::Unbound),
+        KnownHashes::Ask(origins) => origins,
+    };
     for origin in origins {
-        let stored = ctx.storage.read().commit_header(&origin)?;
-        if stored.has_leaf_hashes() {
-            return Ok(PageHashes::Indexed(origin));
-        }
-        let Some(commit) = ctx.remote.get_commit(&origin.log, origin.lsn).await? else {
-            return Err(LogicalErr::StoredCommitMismatch { commit: origin }.into());
+        let Ok(Some(found)) = ctx.remote.get_commit(&origin.log, origin.lsn).await else {
+            return Ok(PageHashes::Unbound);
         };
-        if ctx.storage.bind_leaf_hashes(commit)? {
+        if storage.bind_leaf_hashes(found)? {
             return Ok(PageHashes::Indexed(origin));
         }
     }
+    storage.note_no_hashes(commit)?;
     Ok(PageHashes::Unbound)
 }
 
@@ -94,41 +98,52 @@ impl FetchSegment {
         };
         #[cfg(target_family = "wasm")]
         let leaf_hashes = self.leaf_hashes;
-        let bytes = ctx
-            .remote
-            .get_segment_range(&self.range.sid, self.range.bytes)
-            .await?;
-        let mut pages = segment_frame_iter(&bytes);
-        let reader = storage.read();
         let mut batch = storage.batch();
-        for pageidx in self.range.pageset.iter() {
-            let page = pages
-                .next()
-                .transpose()
-                .map_err(|source| RemoteErr::InvalidSegment {
-                    sid: self.range.sid.clone(),
-                    source,
-                })?
-                .ok_or_else(|| LogicalErr::PageNotFound { sid: self.range.sid.clone(), pageidx })?;
-            leaf_hashes
-                .verify_page(&reader, &self.range.sid, pageidx, &page)?;
+        read_pages(ctx, &self.range, &leaf_hashes, |pageidx, page| {
             batch.write_page(self.range.sid.clone(), pageidx, page);
-        }
-        // The range holds exactly the expected pages. Anything after them is
-        // a malformed segment, even though the expected pages verified.
-        if pages.next().is_some() {
-            return Err(RemoteErr::InvalidSegment {
-                sid: self.range.sid.clone(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "data after the expected pages",
-                ),
-            }
-            .into());
-        }
+        })
+        .await?;
         batch.commit()?;
         Ok(())
     }
+}
+
+/// Downloads some frames of a segment and hands over each page, once it was compared with
+/// its hash. After an error, what was handed over must not be used.
+pub(super) async fn read_pages(
+    ctx: &RtCtx,
+    range: &SegmentRangeRef,
+    leaf_hashes: &PageHashes,
+    mut on_page: impl FnMut(PageIdx, Page),
+) -> Result<()> {
+    let bytes = ctx
+        .remote
+        .get_segment_range(&range.sid, range.bytes.clone())
+        .await?;
+    let mut pages = segment_frame_iter(&bytes);
+    let reader = ctx.storage.read();
+    for pageidx in range.pageset.iter() {
+        let page = pages
+            .next()
+            .transpose()
+            .map_err(|source| RemoteErr::InvalidSegment { sid: range.sid.clone(), source })?
+            .ok_or_else(|| LogicalErr::PageNotFound { sid: range.sid.clone(), pageidx })?;
+        leaf_hashes.verify_page(&reader, &range.sid, pageidx, &page)?;
+        on_page(pageidx, page);
+    }
+    // The range holds exactly the expected pages. Anything after them is
+    // a malformed segment, even though the expected pages verified.
+    if pages.next().is_some() {
+        return Err(RemoteErr::InvalidSegment {
+            sid: range.sid.clone(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "data after the expected pages",
+            ),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

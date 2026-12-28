@@ -24,6 +24,7 @@ use graft::{
         key::PublicKeyRecord,
         key_file::SecretKeyFile,
         locator::LogLocator,
+        mode::LogMode,
         signer::{CommitSigner, SignErr},
     },
     volume::Volume,
@@ -360,6 +361,9 @@ fn follow_crash_points() {
             let expected = if moved { &successor } else { &volume.remote };
             assert_eq!(now.remote, *expected);
             assert_eq!(now.local, volume.local);
+            // Nothing is pending for the other log. If it is known, then by its commits.
+            let mode = runtime.log_trust(&successor).unwrap().mode;
+            assert!(!matches!(mode, LogMode::Expecting { .. }), "{mode:?}");
             assert_content(&runtime, &vid, fill);
             let pulled = runtime.volume_pull(vid.clone());
             if moved {

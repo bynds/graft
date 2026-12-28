@@ -877,6 +877,7 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
             }),
             pin: mode.anchor().map(|_| mark(log.last().unwrap())),
             floor: mode.is_signed().then_some(lsn!(8)),
+            local: false,
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);

@@ -53,6 +53,9 @@ pub(crate) struct LogIntegrity {
     /// The highest LSN of a pinned commit that is stored. No volume is served
     /// that has not got that far.
     pub floor: Option<LSN>,
+    /// Volumes wrote to this log directly, and the last of them was deleted. It is not
+    /// on the remote. While there is a volume, a local log has no record.
+    pub local: bool,
 }
 
 impl LogIntegrity {
@@ -104,6 +107,8 @@ struct LogIntegrityRecord {
     pin_hash: Bytes,
     #[bilrost(13)]
     floor_lsn: Option<LSN>,
+    #[bilrost(14)]
+    local: bool,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -139,6 +144,7 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
                 .map(|pin| Bytes::copy_from_slice(&<[u8; 32]>::from(pin.hash.clone())))
                 .unwrap_or_default(),
             floor_lsn: value.floor,
+            local: value.local,
         }
     }
 }
@@ -196,6 +202,7 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             blocked: record.blocked.map(BlockedSlot::try_from).transpose()?,
             pin,
             floor: record.floor_lsn,
+            local: record.local,
         })
     }
 }
@@ -502,6 +509,10 @@ impl ReadGuard<'_> {
     /// Whether the remote may be asked about the log.
     pub(crate) fn check_fetch(&self, log: &LogId) -> Result<()> {
         if !self.storage.requires_signed() {
+            return Ok(());
+        }
+        #[cfg(feature = "follow-successors")]
+        if self.storage.vouched.lock().contains(log) {
             return Ok(());
         }
         match self.log_mode(log)? {
@@ -886,6 +897,10 @@ impl ReadWriteGuard<'_> {
         }
         let blocked = self.read.blocked_slot(log)?;
         batch.log_events.extend(events(log, blocked.as_ref(), None));
+        #[cfg(not(target_family = "wasm"))]
+        for key in snapshot.prefix(&ks.copied_from, log).keys() {
+            batch.batch.remove_typed(&ks.copied_from, key?);
+        }
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());
         self.stage_forget_trust(&mut batch, log)?;

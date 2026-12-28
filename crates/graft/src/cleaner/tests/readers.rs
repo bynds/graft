@@ -795,16 +795,28 @@ fn a_volume_does_not_move_on_what_does_not_hold_any_more() {
     }
     let pinned = mark(other.last().unwrap());
     reader.runtime.pin_head(old.id(), &pinned).unwrap();
-    let moved = storage
-        .read_write()
-        .move_to_successor(&reader.vid, &[link.clone()]);
+    let moved = storage.read_write().move_to_successor(
+        &reader.vid,
+        std::slice::from_ref(&link),
+        new.head().lsn,
+    );
     assert!(moved.is_err());
     assert_eq!(reader.log(), *old.id());
     reader.runtime.unpin_head(old.id(), &pinned).unwrap();
-    let moved = storage
-        .read_write()
-        .move_to_successor(&reader.vid, &[link.clone()]);
-    moved.unwrap();
+    // The log had fewer commits when the pages were fetched.
+    let moved = storage.read_write().move_to_successor(
+        &reader.vid,
+        std::slice::from_ref(&link),
+        LSN::FIRST,
+    );
+    assert!(moved.unwrap().is_none());
+    assert_eq!(reader.log(), *old.id());
+    let moved = storage.read_write().move_to_successor(
+        &reader.vid,
+        std::slice::from_ref(&link),
+        new.head().lsn,
+    );
+    assert!(moved.unwrap().is_some());
 }
 
 /// A pull asks for the next commit, and a push asks for nothing.

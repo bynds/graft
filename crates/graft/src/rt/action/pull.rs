@@ -4,7 +4,10 @@ use super::{Action, HydrateSnapshot, Result, SyncGuard, fetch_whole_log, resolve
 #[cfg(feature = "follow-successors")]
 use super::{follow_in_pull, follows};
 use crate::{
-    GraftErr, LogicalErr, core::VolumeId, local::fjall_storage::FjallStorageErr, rt::ctx::RtCtx,
+    GraftErr, LogicalErr,
+    core::{VolumeId, logref::LogRef},
+    local::fjall_storage::FjallStorageErr,
+    rt::ctx::RtCtx,
 };
 
 /// Fetches the log of a volume and moves the volume to its newest commit. The
@@ -53,7 +56,7 @@ pub(crate) async fn settle_pull(
     };
     #[cfg(not(feature = "follow-successors"))]
     let followed = fetched;
-    if is_retired && keep_pages(ctx, vid).await.is_err() {
+    if is_retired && !keep_pages(ctx, vid).await? {
         return followed;
     }
     match ctx.storage.read_write().sync_remote_to_local(vid.clone()) {
@@ -74,15 +77,39 @@ pub(crate) async fn settle_pull(
 /// been deleted. If the newest version of a page is gone with them, the volume must
 /// keep the one that it has.
 ///
-/// So this fetches the pages that would replace cached ones. Fails if that is not
-/// possible.
-async fn keep_pages(ctx: &RtCtx, vid: &VolumeId) -> Result<()> {
-    let pages = ctx.storage.read().pages_to_keep(vid)?;
-    match pages {
-        Some((snapshot, pages)) => {
-            let hydrate = HydrateSnapshot { snapshot, pages: Some(pages) };
-            hydrate.run(ctx).await
+/// So this fetches the pages that would replace cached ones. Returns whether they are
+/// all here. Once it is known that they are gone, this makes no more requests.
+async fn keep_pages(ctx: &RtCtx, vid: &VolumeId) -> Result<bool> {
+    let hydrate = {
+        let reader = ctx.storage.read();
+        let volume = reader.volume(vid)?;
+        let head = reader.latest_lsn(&volume.remote)?;
+        let local_head = reader.latest_lsn(&volume.local)?;
+        // With local changes, a pull goes no further than commits that change no page.
+        let (Some(applied), Some(changes), None) = (
+            volume.remote_commit(),
+            volume.remote_changes(head),
+            volume.local_changes(local_head),
+        ) else {
+            return Ok(true);
+        };
+        if ctx.ends_gone.lock().contains(vid) {
+            return Ok(false);
         }
-        None => Ok(()),
+        let at = |lsn| LogRef::new(volume.remote.clone(), lsn);
+        reader.pages_to_keep(&at(applied), &at(*changes.end()))?
+    };
+    let Some((snapshot, pages)) = hydrate else {
+        return Ok(true);
+    };
+    let hydrate = HydrateSnapshot { snapshot, pages: Some(pages) };
+    match hydrate.run(ctx).await {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            if matches!(err, GraftErr::Logical(LogicalErr::LogRetired { .. })) {
+                ctx.ends_gone.lock().push(vid.clone());
+            }
+            Ok(false)
+        }
     }
 }

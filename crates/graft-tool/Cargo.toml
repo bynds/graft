@@ -12,16 +12,18 @@ rust-version = { workspace = true }
 graft = { path = "../graft" }
 
 clap = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 graft = { path = "../graft", features = ["testutil"] }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
 default = ["cleaner", "signer-software"]
 # `graft-tool clean`.
-cleaner = ["graft/cleaner"]
+cleaner = ["graft/cleaner", "dep:serde_json"]
 # `graft-tool key`.
 signer-software = ["graft/signer-software"]
 

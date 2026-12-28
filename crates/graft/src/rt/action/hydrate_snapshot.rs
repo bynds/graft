@@ -17,14 +17,17 @@ const HYDRATE_CONCURRENCY: usize = 5;
 #[derive(Debug)]
 pub struct HydrateSnapshot {
     pub snapshot: Snapshot,
-    /// Only these pages, or all.
+    /// Only these pages, which only fills the cache, or all.
     pub pages: Option<PageSet>,
 }
 
 impl Action for HydrateSnapshot {
     async fn run(self, ctx: &RtCtx) -> Result<(), GraftErr> {
         let reader = ctx.storage.read();
-        reader.check_serve_snapshot(&self.snapshot)?;
+        // Some pages alone are not shown to anyone yet. That is checked later.
+        if self.pages.is_none() {
+            reader.check_serve_snapshot(&self.snapshot)?;
+        }
         let mut remaining = self.pages.unwrap_or_else(|| {
             let last = self.snapshot.page_count.last_pageidx();
             last.map(|last| PageSet::from_range(PageIdx::FIRST..=last))

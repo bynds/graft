@@ -590,11 +590,6 @@ impl Pair {
                 let (log, anchor) = (self.old.log(), self.old.anchor());
                 reader.runtime.pin_anchor(log, anchor).unwrap();
             }
-            // The fetch finds that out.
-            let expected = match expected {
-                Some("AnchorMismatch") if !pinned => Some("SuccessorMismatch"),
-                expected => expected,
-            };
             assert_retired(reader.pull(), self.old.log(), self.new.log());
             let before = reader.runtime.volume_get(reader.vid()).unwrap();
             let content = reader.content();

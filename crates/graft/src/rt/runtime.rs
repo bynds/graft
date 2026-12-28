@@ -368,6 +368,7 @@ impl RuntimeBuilder {
             follow_successors: AtomicBool::new(self.follow_successors),
             #[cfg(feature = "follow-successors")]
             failed_follows: Default::default(),
+            ends_gone: Default::default(),
             signer: self.signer,
             notifier: self.notifier,
             head_source: self.head_source,
@@ -848,8 +849,16 @@ impl Runtime {
     ///
     /// If the new log was retired as well, this goes on to the last one, and moves the
     /// volume there at once. It never moves it to a log in between, whose pages may be
-    /// gone. So whether this works, fails or is interrupted, the volume can still read
-    /// every page that it could read before.
+    /// gone.
+    ///
+    /// Whether this works, fails or is interrupted, the volume can still read every
+    /// page that it could read before, and those that were cached without the remote.
+    /// For that it downloads the pages of the new log that take the place of cached
+    /// ones before it moves the volume, and fails if it cannot. Other pages are fetched
+    /// when they are read.
+    ///
+    /// The old log has a say only in where it continues. If it names a log that does
+    /// not continue it, nothing changes for that one, whatever is known of it here.
     ///
     /// The old log stays in the local store, as snapshots and other volumes may
     /// use it. Once none does, pass [`Followed::from`] and each of
@@ -859,6 +868,7 @@ impl Runtime {
     /// - [`LogicalErr::LogNotRetired`] if there is nothing to follow,
     /// - [`LogicalErr::SuccessorMismatch`] if the new log does not continue this
     ///   one,
+    /// - [`LogicalErr::AnchorMismatch`] if it has another anchor than this one says,
     /// - [`LogicalErr::SuccessorOutdated`] if it lacks commits of this one,
     /// - [`LogicalErr::SuccessionCircle`] if the logs lead back to one of them,
     /// - [`LogicalErr::LogRetired`] if there are more than 64 that were not known yet.
@@ -1233,6 +1243,13 @@ impl Runtime {
 
     pub fn snapshot_hydrate(&self, snapshot: Snapshot) -> Result<()> {
         self.run_action(HydrateSnapshot { snapshot, pages: None })
+    }
+
+    /// Downloads the pages of some snapshots of remote logs and verifies them, without
+    /// storing any.
+    #[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+    pub(crate) fn check_remote_pages(&self, snapshots: Vec<Snapshot>) -> Result<()> {
+        self.run_action(crate::rt::action::CheckRemotePages { snapshots })
     }
 
     /// Verifies the signatures of the snapshot's remote log again, from its

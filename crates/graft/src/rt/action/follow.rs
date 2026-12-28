@@ -2,22 +2,32 @@
 
 use std::{
     collections::HashMap,
+    pin::pin,
     sync::{Arc, atomic::Ordering},
 };
 
+use futures::TryStreamExt;
+
 use parking_lot::Mutex;
 
-use super::{Result, SyncGuard, fetch_whole_log, resolve_pending};
+use super::{
+    Action, HydrateSnapshot, Result, SyncGuard, fetch_log::MAX_BOOTSTRAP_BYTES, fetch_whole_log,
+    resolve_pending,
+};
 use crate::{
     GraftErr, LogicalErr,
-    core::{LogId, VolumeId},
+    core::{
+        LogId, VolumeId,
+        commit::Commit,
+        logref::LogRef,
+        lsn::{LSN, LSNRangeExt},
+    },
+    local::fjall_storage::{FjallStorageErr, fetched::FetchedCommits},
     remote::{ObjectErrorKind, RemoteErr},
     rt::{blocking::run_blocking, ctx::RtCtx},
     trust::{
-        blocked::now_ms,
-        locator::LogLocator,
-        mode::{AnchorSource, LogMode},
-        payload::Succession,
+        blocked::now_ms, genesis::verify_genesis, locator::LogLocator, payload::Succession,
+        verify::TrustHead,
     },
     volume::Volume,
 };
@@ -25,6 +35,10 @@ use crate::{
 /// The most logs that are fetched to find the last one of a chain. The next attempt
 /// goes on from there, as what is known to have ended is not fetched again.
 const MAX_FETCHED: usize = 64;
+
+/// How often the pages are fetched again if the volume or the log was written to
+/// meanwhile.
+const MAX_REPEATS: usize = 8;
 
 /// For how long the background does not try again to follow a log, after that has
 /// failed for another reason than the connection.
@@ -123,15 +137,15 @@ fn is_inaccessible(err: &GraftErr) -> bool {
 /// 1. Find the last log, see [`find_chain`].
 /// 2. Check that the volume may move there, see
 ///    [`landing`](crate::local::fjall_storage::ReadGuard::landing).
-/// 3. Copy the cached pages.
+/// 3. Copy the cached pages, and download those that take the place of cached ones.
 /// 4. Move the volume, in one batch.
 ///
 /// Whether this fails or not, the volume can still read every page that it could
 /// read before. So it never stops at a log in between: that one has ended, and its
 /// pages may be gone.
 ///
-/// Until the last step the volume is as it was. What the others have stored is of
-/// use when this is repeated.
+/// Until the last step the volume is as it was, and so is what this client trusts. What
+/// the others have stored is of use when this is repeated.
 pub(crate) async fn follow_successor(
     ctx: &RtCtx,
     vid: &VolumeId,
@@ -141,53 +155,77 @@ pub(crate) async fn follow_successor(
     let log = ctx.storage.read().volume(vid)?.remote;
     let chain = Arc::new(find_chain(ctx, &log, guard).await?);
 
-    let (storage, vid_moved, held) = (ctx.storage.clone(), vid.clone(), guard.clone());
-    let links = chain.clone();
-    let reused_pages = run_blocking(move || {
-        let _held = held;
-        let landing = {
-            let reader = storage.read();
-            reader.landing(&reader.volume(&vid_moved)?, &links)?
-        };
+    let mut reused_pages = 0;
+    for _ in 0..=MAX_REPEATS {
+        let (storage, moving, held) = (ctx.storage.clone(), vid.clone(), guard.clone());
+        let links = chain.clone();
+        let (landing, reused, hydrate) = run_blocking(move || {
+            let _held = held;
+            let volume = storage.read().volume(&moving)?;
+            let landing = storage.read().landing(&volume, &links)?;
+
+            #[cfg(feature = "precept")]
+            precept::sometimes_fault!(
+                "log_follow: before reuse",
+                crate::fault::fault_crash(),
+                { "vid": moving }
+            );
+
+            let last = links.last().map_or(&volume.remote, |last| &last.log);
+            let reused = storage.reuse_pages(&volume.remote, last, landing)?;
+            let hydrate = match volume.remote_commit() {
+                Some(applied) => storage.read().pages_to_keep(
+                    &LogRef::new(volume.remote.clone(), applied),
+                    &LogRef::new(last.clone(), landing),
+                )?,
+                None => None,
+            };
+            Ok::<_, FjallStorageErr>((landing, reused, hydrate))
+        })
+        .await?;
+        reused_pages += reused;
+        if let Some((snapshot, pages)) = hydrate {
+            let hydrate = HydrateSnapshot { snapshot, pages: Some(pages) };
+            hydrate.run(ctx).await?;
+        }
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
-            "log_follow: before reuse",
+            "log_follow: before move",
             crate::fault::fault_crash(),
-            { "vid": vid_moved }
+            { "vid": vid }
         );
 
-        match links.last() {
-            Some(last) => {
-                let from = storage.read().volume(&vid_moved)?.remote;
-                storage.reuse_pages(&from, &last.log, landing)
-            }
-            None => Ok(0),
-        }
-    })
-    .await?;
+        let writer = ctx.storage.read_write();
+        let Some(volume) = writer.move_to_successor(vid, &chain, landing)? else {
+            continue;
+        };
+        ctx.ends_gone.lock().retain(|gone| gone != vid);
 
-    #[cfg(feature = "precept")]
-    precept::sometimes_fault!(
-        "log_follow: before move",
-        crate::fault::fault_crash(),
-        { "vid": vid }
-    );
+        #[cfg(feature = "precept")]
+        precept::sometimes_fault!(
+            "log_follow: after move",
+            crate::fault::fault_crash(),
+            { "vid": vid }
+        );
 
-    let volume = ctx.storage.read_write().move_to_successor(vid, &chain)?;
+        return followed(ctx, log, &chain, volume, reused_pages);
+    }
+    Err(LogicalErr::StoreContention { log }.into())
+}
 
-    #[cfg(feature = "precept")]
-    precept::sometimes_fault!(
-        "log_follow: after move",
-        crate::fault::fault_crash(),
-        { "vid": vid }
-    );
-
+fn followed(
+    ctx: &RtCtx,
+    from: LogId,
+    chain: &[Succession],
+    volume: Volume,
+    reused_pages: u64,
+) -> Result<Followed> {
     let reader = ctx.storage.read();
     let mut passed: Vec<LogId> = chain.iter().map(|link| link.log.clone()).collect();
     passed.pop();
     Ok(Followed {
-        from: log,
+        from,
         locator: LogLocator {
             head: reader.head_mark(&volume.remote)?,
             anchor: chain.last().map(|link| link.anchor),
@@ -202,9 +240,14 @@ pub(crate) async fn follow_successor(
 /// Fetches the logs that continue `log`, one after the other, up to one that has not
 /// ended. Returns what each says of the next.
 ///
-/// Pins the anchor of each, unless that of `log` was only trusted on first use, and
-/// checks that it says that it continues the one before, from there, with the same
-/// content. That needs their commits only, which are never deleted.
+/// Checks that each has the anchor that the one before names, and says that it continues
+/// that one, from there, with the same content. That needs their commits only, which
+/// are never deleted.
+///
+/// A root key of one log gives no power over what this client thinks of another. So
+/// nothing is stored of a log because it was named, until its own commits say that it
+/// continues the other, see [`check_named`]. What is stored then is what any fetch of it
+/// stores.
 async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<Succession>> {
     let mut chain: Vec<Succession> = Vec::new();
     let mut current = log.clone();
@@ -223,7 +266,16 @@ async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<S
             }
             fetched += 1;
         }
-        pin_successor(ctx, &current, &link)?;
+        let commits = check_named(ctx, &current, &link).await?;
+        // `log` was found to be trusted enough itself.
+        let _vouched = ctx.storage.vouch(&successor);
+        if ctx.storage.read().latest_lsn(&successor)?.is_none() {
+            // They need not be read again.
+            let required_from = ctx.config.require_leaf_hashes.then_some(LSN::FIRST);
+            let fetched = FetchedCommits { commits, ..FetchedCommits::default() };
+            ctx.storage
+                .store_valid_prefix(&successor, fetched, None, required_from)?;
+        }
 
         #[cfg(feature = "precept")]
         precept::sometimes_fault!(
@@ -260,20 +312,74 @@ async fn find_chain(ctx: &RtCtx, log: &LogId, guard: &SyncGuard) -> Result<Vec<S
     }
 }
 
-/// Requires the successor to have the anchor that `log` names.
+/// Checks that the log that `log` names as its successor has the anchor named there, and
+/// that it says that it continues `log`. Stores nothing.
 ///
-/// But nobody has told this client the anchor of a log that it trusts since its
-/// first use. So it does not know the one of the successor any better, which
-/// makes a difference to a client that later uses signed logs with a known anchor
-/// only. That the anchor is the one named is then checked after the fetch, with
-/// everything else that the two logs say of each other.
-fn pin_successor(ctx: &RtCtx, log: &LogId, link: &Succession) -> Result<()> {
-    let mode = ctx.storage.read().log_mode(log)?;
-    if !matches!(mode, LogMode::Signed { source: AnchorSource::FirstUse, .. }) {
-        let writer = ctx.storage.read_write();
-        writer.pin_anchor(&link.log, link.anchor)?;
+/// If the log is known here to be a signed one, or was pinned, its anchor must be that
+/// one, and nothing else is asked. Otherwise this reads its commits up to the one that
+/// says it, which is normally the third, and returns them.
+async fn check_named(ctx: &RtCtx, log: &LogId, link: &Succession) -> Result<Vec<Commit>> {
+    let named = &link.log;
+    let expected = {
+        let reader = ctx.storage.read();
+        reader.check_not_local(named)?;
+        if let Some(anchor) = reader.log_mode(named)?.anchor() {
+            if *anchor != link.anchor {
+                return Err(LogicalErr::AnchorMismatch { log: named.clone() }.into());
+            }
+            return Ok(Vec::new());
+        }
+        let anchor = reader.log_mode(log)?.anchor().copied();
+        let anchor = anchor.ok_or_else(|| LogicalErr::UnsignedLog { log: log.clone() })?;
+        Succession { log: log.clone(), anchor, ..link.clone() }
+    };
+    let mismatch = || LogicalErr::SuccessorMismatch {
+        log: log.clone(),
+        successor: named.clone(),
+    };
+    let lsns = (LSN::FIRST..=LSN::LAST).iter();
+    let mut objects = pin!(ctx.remote.stream_commit_objects(named, lsns));
+    let mut bytes = 0u64;
+    let mut commits: Vec<Commit> = Vec::new();
+    let mut trust: Option<TrustHead> = None;
+    while let Some(object) = objects.try_next().await? {
+        bytes = bytes.saturating_add(object.len() as u64);
+        if bytes > MAX_BOOTSTRAP_BYTES {
+            let log = named.clone();
+            return Err(LogicalErr::BootstrapTooLarge { log, held_bytes: bytes }.into());
+        }
+        let commit = object.decode()?;
+        match (&mut trust, commits.last()) {
+            (Some(trust), Some(previous)) => {
+                trust.advance::<LogicalErr>(&commit, &previous.as_predecessor(), |lsn| {
+                    let earlier = commits.iter().find(|commit| commit.lsn == lsn);
+                    Ok(earlier.and_then(|commit| commit.commit_hash.clone()))
+                })?
+            }
+            (_, previous) if commit.is_v2() => {
+                let prior = commits.iter().map(Ok::<_, LogicalErr>);
+                let (_, state) = verify_genesis(&commit, previous, prior, Some(link.anchor))?;
+                trust = Some(TrustHead::new(&commit, state).ok_or_else(mismatch)?);
+            }
+            _ => commit.verify_leaf_index(None)?,
+        }
+        commits.push(commit);
+        if let Some(continued) = trust
+            .as_ref()
+            .and_then(|trust| trust.state.succeeds.as_ref())
+        {
+            return if continued.log == expected {
+                Ok(commits)
+            } else {
+                Err(mismatch().into())
+            };
+        }
     }
-    Ok(())
+    if commits.is_empty() {
+        let log = named.clone();
+        return Err(LogicalErr::GenesisNotFound { log, scanned_through: None }.into());
+    }
+    Err(mismatch().into())
 }
 
 async fn find_successor(ctx: &RtCtx, log: &LogId) -> Result<Succession> {

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use assert_matches::assert_matches;
 use bilrost::Message;
@@ -25,6 +25,8 @@ mod random;
 mod readers;
 #[cfg(feature = "follow-successors")]
 mod readers_keep;
+#[cfg(feature = "follow-successors")]
+mod readers_trust;
 mod world;
 
 use world::{DAY, Dates, Db, World, key, public};
@@ -58,13 +60,22 @@ fn cleaner_changes(world: &World) -> Vec<String> {
         .collect()
 }
 
-/// All that the cleaner does to clean a log, in order.
-fn expected_changes(db: &Db) -> Vec<String> {
-    let segments = db.segment_keys().into_iter();
-    segments
-        .map(|key| format!("DELETE {key}"))
-        .chain([format!("PUT {}", marker_key(db.id()))])
-        .collect()
+/// The cleaner has made the first `count` of the changes that it takes to clean a log, and
+/// no other. The segments go in any order, and the mark comes last.
+#[track_caller]
+fn assert_changes(world: &World, db: &Db, count: usize) {
+    let mut changes = cleaner_changes(world);
+    assert_eq!(changes.len(), count);
+    let segments = db.segment_keys();
+    if count > segments.len() {
+        let mark = format!("PUT {}", marker_key(db.id()));
+        assert_eq!(changes.pop(), Some(mark));
+        assert_eq!(changes.len(), segments.len());
+    }
+    let deleted: BTreeSet<_> = changes.iter().collect();
+    assert_eq!(deleted.len(), changes.len(), "{changes:?}");
+    let known: BTreeSet<_> = segments.iter().map(|key| format!("DELETE {key}")).collect();
+    assert!(changes.iter().all(|key| known.contains(key)), "{changes:?}");
 }
 
 /// The segments of the log are gone, all its commits are there, and it is marked.
@@ -102,7 +113,7 @@ fn cleaner_deletes_in_order() {
         outcomes[&live.id().serialize()],
         Outcome::Kept(Kept::NotRetired)
     );
-    assert_eq!(cleaner_changes(&world), expected_changes(&old));
+    assert_changes(&world, &old, 3);
     assert_cleaned(&world, &old);
     world.assert_intact(&new);
     world.assert_intact(&live);
@@ -115,27 +126,23 @@ fn cleaner_deletes_in_order() {
         kept: 2,
         failed: 0,
         cleaned: 1,
+        no_space: 0,
     };
     assert_eq!(summary.unwrap(), expected);
-    assert_eq!(cleaner_changes(&world), expected_changes(&old));
+    assert_changes(&world, &old, 3);
 }
 
 #[test]
 fn cleaner_deletes_and_resumes() {
-    let steps = {
-        let world = World::new();
-        let (old, _) = world.removable();
-        expected_changes(&old).len()
-    };
     // The run ends after each of its changes in turn. 0: before the first one.
-    for step in 0..steps {
+    for step in 0..3 {
         let world = World::new();
         let (old, new) = world.removable();
         let before = world.objects();
         world.bucket.0.lock().changes_left = Some(step);
         let (_, result) = world.run_with(world.config.clone());
         assert!(result.is_err() || step == 0, "step {step}: {result:?}");
-        assert_eq!(cleaner_changes(&world), expected_changes(&old)[..step]);
+        assert_changes(&world, &old, step);
         world.bucket.0.lock().changes_left = None;
         if step == 0 {
             assert!(world.objects() == before);
@@ -175,6 +182,7 @@ fn chains_are_cleaned_over_several_runs() {
             kept: 1,
             failed: 0,
             cleaned: logs.len() - 2,
+            no_space: 0,
         };
         assert_eq!(summary.unwrap(), expected);
         let (newest, cleaned) = logs.split_last().unwrap();
@@ -200,6 +208,192 @@ fn an_interrupted_deletion_is_checked_again() {
     world.put(&segment, data);
     world.run();
     assert_cleaned(&world, &old);
+}
+
+/// A retired log with one segment for each of `count` commits, which may be cleaned.
+fn log_with_segments(world: &World, count: u32) -> (Db, Db) {
+    let mut old = world.empty_db(1);
+    for index in 0..count {
+        world.write(&mut old, 4, &[(index % 4 + 1, index as u8)]);
+    }
+    let new = world.rotate(&mut old);
+    world.wait(8 * DAY);
+    (old, new)
+}
+
+fn count_left(world: &World, db: &Db) -> usize {
+    let objects = world.objects();
+    let keys = db.segment_keys();
+    keys.iter().filter(|key| objects.contains_key(*key)).count()
+}
+
+/// Every run is cut off after the same number of requests, which is a few more than the
+/// checks take. Each of them deletes something, and none has more to do because of what
+/// the others have done.
+#[test]
+fn runs_that_are_cut_off_come_to_an_end() {
+    const SEGMENTS: u32 = 200;
+    const BATCH: usize = 10;
+    for no_batches in [false, true] {
+        let world = World::new();
+        world.bucket.0.lock().page_size = 1000;
+        world.bucket.0.lock().no_batches = no_batches;
+        let (old, new) = log_with_segments(&world, SEGMENTS);
+        let cleaner = || {
+            let mut cleaner = world.cleaner(world.config.clone());
+            cleaner.store.batch = BATCH;
+            cleaner
+        };
+        let dry = CleanerConfig { delete: false, ..world.config.clone() };
+        world.bucket.0.lock().requests = 0;
+        world.run_with(dry).1.unwrap();
+        let checks = world.bucket.0.lock().requests;
+        // And the listing of the segments.
+        let budget = checks + 1 + 40;
+        let mut left = SEGMENTS as usize;
+        let mut runs = 0;
+        loop {
+            world.bucket.0.lock().requests_left = Some(budget);
+            world.bucket.0.lock().requests = 0;
+            let result = cleaner().run(&mut |_| {});
+            world.bucket.0.lock().requests_left = None;
+            let now = count_left(&world, &old);
+            runs += 1;
+            if world.objects().contains_key(&marker_key(old.id())) {
+                break;
+            }
+            assert!(result.is_err());
+            // Those that were on their way when it ended count for nothing.
+            assert!(now + 20 <= left || now == 0, "run {runs}: {left} -> {now}");
+            left = now;
+            assert!(runs < 20);
+        }
+        assert!(runs <= if no_batches { 14 } else { 2 }, "{runs}");
+        assert_cleaned(&world, &old);
+        world.assert_intact(&new);
+    }
+}
+
+/// What is deleted already is not deleted again one by one.
+#[test]
+fn a_run_goes_on_where_the_last_one_ended() {
+    let world = World::new();
+    world.bucket.0.lock().page_size = 1000;
+    let (old, _) = log_with_segments(&world, 100);
+    let gone = &old.segment_keys()[..90];
+    for key in gone {
+        world.remove(key);
+    }
+    let mut cleaner = world.cleaner(world.config.clone());
+    cleaner.store.batch = 5;
+    cleaner.run(&mut |_| {}).unwrap();
+    let changes = cleaner_changes(&world);
+    // First of all those that are there.
+    for change in &changes[..10] {
+        let key = change.strip_prefix("DELETE ").unwrap();
+        assert!(!gone.iter().any(|gone| gone == key), "{key}");
+    }
+    assert_eq!(changes.len(), 101);
+    assert_cleaned(&world, &old);
+}
+
+/// Some objects of a batch cannot be deleted. Then the log is not marked.
+#[test]
+fn a_batch_that_fails_in_part_is_no_success() {
+    let world = World::new();
+    let (old, new) = log_with_segments(&world, 20);
+    let locked = old.segment_keys()[7].clone();
+    world.bucket.0.lock().refuses = Some(Box::leak(locked.clone().into_boxed_str()));
+    for _ in 0..2 {
+        let result = world.run_with(world.config.clone()).1;
+        assert_matches!(result, Err(CleanErr::Remote(_)));
+        assert!(!world.objects().contains_key(&marker_key(old.id())));
+        assert_eq!(count_left(&world, &old), 1);
+    }
+    world.bucket.0.lock().refuses = None;
+    world.run();
+    assert_cleaned(&world, &old);
+    world.assert_intact(&new);
+}
+
+/// The store says that it has deleted the objects, and has not.
+#[test]
+fn a_log_is_not_marked_while_a_segment_is_listed() {
+    let world = World::new();
+    let (old, _) = log_with_segments(&world, 5);
+    world.bucket.0.lock().keeps = true;
+    let result = world.run_with(world.config.clone()).1;
+    assert_matches!(result, Err(CleanErr::NotDeleted { left: 5, .. }));
+    assert!(!world.objects().contains_key(&marker_key(old.id())));
+    world.bucket.0.lock().keeps = false;
+    world.run();
+    assert_cleaned(&world, &old);
+}
+
+/// The requests of a run do not wait for each other, but there is a limit.
+#[test]
+fn requests_overlap() {
+    let world = World::new();
+    world.bucket.0.lock().page_size = 1000;
+    let (old, _) = log_with_segments(&world, 200);
+    for _ in 0..40 {
+        world.empty_db(3);
+    }
+    let delay = Duration::from_millis(20);
+    world.bucket.0.lock().delay = Some(delay);
+    world.bucket.0.lock().waiting = (0, 0);
+    world.bucket.0.lock().requests = 0;
+    let started = std::time::Instant::now();
+    world.run();
+    let (took, state) = (started.elapsed(), world.bucket.0.lock());
+    let one_by_one = delay * state.requests as u32;
+    println!(
+        "{} requests in {took:?}, {:?} at once",
+        state.requests, state.waiting.1
+    );
+    assert!(took < one_by_one / 3, "{took:?} of {one_by_one:?}");
+    assert!((8..=64).contains(&state.waiting.1), "{}", state.waiting.1);
+    drop(state);
+    world.bucket.0.lock().delay = None;
+    assert_cleaned(&world, &old);
+}
+
+/// Checking the data of a log stores none of it.
+#[test]
+fn the_data_check_needs_no_space() {
+    let world = World::new();
+    let (old, mut new) = world.removable();
+    world.write(&mut new, 4, &[(1, 21), (2, 22)]);
+    let cleaner = world.cleaner(world.config.clone());
+    let scratch = cleaner.scratch().unwrap();
+    let checked = scratch.check_data_for_test(&cleaner, new.id(), new.log.anchor());
+    assert_eq!(checked, 0);
+    drop(old);
+}
+
+/// The store is full, which is not the fault of the log, and is said as such.
+#[test]
+fn a_full_disk_is_a_reason_of_its_own() {
+    use std::io::{Error, ErrorKind};
+
+    use crate::{GraftErr, local::fjall_storage::FjallStorageErr};
+
+    let storage = |err: FjallStorageErr| CleanErr::from(GraftErr::from(err));
+    for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
+        let err = || Error::from(kind);
+        assert!(CleanErr::Setup(err()).is_no_space());
+        assert!(storage(FjallStorageErr::IoErr(err())).is_no_space());
+        assert!(storage(fjall::Error::Io(err()).into()).is_no_space());
+        let err = fjall::Error::Storage(fjall::LsmError::Io(err()));
+        assert!(storage(FjallStorageErr::SyncErr(err)).is_no_space());
+    }
+    let undecided = |kind| Outcome::undecided(CleanErr::Setup(Error::from(kind)));
+    assert_matches!(
+        undecided(ErrorKind::StorageFull),
+        Outcome::Kept(Kept::NoSpace { .. })
+    );
+    assert_matches!(undecided(ErrorKind::NotFound), Outcome::Failed(_));
+    assert!(!storage(FjallStorageErr::ReadOnly).is_no_space());
 }
 
 /// Crashes over and over. Each run starts with the first segment, so it has to get a
@@ -239,7 +433,8 @@ fn cleaner_dry_run() {
             deleted: 2,
             kept: 1,
             failed: 0,
-            cleaned: 0
+            cleaned: 0,
+            no_space: 0
         }
     );
     assert_matches!(outcomes[&old.id().serialize()], Outcome::Deleted(_));
@@ -253,7 +448,8 @@ fn cleaner_dry_run() {
             deleted: 2,
             kept: 1,
             failed: 0,
-            cleaned: 0
+            cleaned: 0,
+            no_space: 0
         }
     );
     old.pages.clear();

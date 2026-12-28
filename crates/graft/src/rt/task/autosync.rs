@@ -54,7 +54,10 @@ impl Task for AutosyncTask {
             // wait for the next tick
             self.ticker.tick().await;
             let failures = sync_volumes(ctx).await?;
-            for (failure, is_error) in self.standing.sort_out(failures) {
+            for (failure, is_error) in self
+                .standing
+                .sort_out(failures, |vid| is_on_ended_log(ctx, vid))
+            {
                 if is_error {
                     tracing::error!("Autosync: {failure}");
                 } else {
@@ -100,24 +103,30 @@ impl Cause {
                 | LogicalErr::UnsignedPushPending { .. }),
             ) => Some(Self::Logical(discriminant(err))),
             GraftErr::Logical(LogicalErr::LogRetired { .. }) => Some(Self::Ended),
-            // After one of these, it is not tried again for a while, and the error
-            // is the one above.
-            #[cfg(feature = "follow-successors")]
-            GraftErr::Logical(
-                LogicalErr::SuccessorMismatch { .. }
-                | LogicalErr::SuccessorOutdated { .. }
-                | LogicalErr::SuccessionCircle { .. }
-                | LogicalErr::CannotCarryChanges { .. },
-            ) => Some(Self::Ended),
             _ => None,
         }
     }
 }
 
+/// Whether the log of a volume is known to have ended.
+fn is_on_ended_log(ctx: &RtCtx, vid: &VolumeId) -> bool {
+    let reader = ctx.storage.read();
+    let volume = reader.volume(vid);
+    volume.is_ok_and(|volume| reader.check_not_retired(&volume.remote).is_err())
+}
+
 impl StandingFailures {
     /// Takes the failures of a round. Returns each with whether it is to be
-    /// reported as an error.
-    fn sort_out(&mut self, failures: Vec<SyncFailure>) -> Vec<(SyncFailure, bool)> {
+    /// reported as an error. `is_ended` tells of a volume whether its log has ended.
+    ///
+    /// For such a volume every failure comes to the same: it has to move, and does not.
+    /// Why it could not be moved is only found out now and then. In between it is just
+    /// said that the log has ended, which is nothing new.
+    fn sort_out(
+        &mut self,
+        failures: Vec<SyncFailure>,
+        is_ended: impl Fn(&VolumeId) -> bool,
+    ) -> Vec<(SyncFailure, bool)> {
         let before = std::mem::take(&mut self.0);
         let mut sorted = Vec::with_capacity(failures.len());
         for failure in failures {
@@ -129,10 +138,17 @@ impl StandingFailures {
                 }
             };
             let known = before.get(&subject);
-            let cause = err.and_then(Cause::of);
+            let cause = match (&failure, err) {
+                (SyncFailure::Volume { vid, .. }, Some(GraftErr::Logical(_))) if is_ended(vid) => {
+                    Some(Cause::Ended)
+                }
+                _ => err.and_then(Cause::of),
+            };
             let is_error = err.is_some() && (cause.is_none() || cause.as_ref() != known);
-            // Nothing was tried with a busy volume, so nothing was learned.
-            if let Some(cause) = cause.or_else(|| known.filter(|_| err.is_none()).cloned()) {
+            // Nothing was tried with a busy volume, so nothing was learned. That a log has
+            // ended stays so, whatever else fails.
+            let stays = |cause: &&Cause| err.is_none() || **cause == Cause::Ended;
+            if let Some(cause) = cause.or_else(|| known.filter(stays).cloned()) {
                 self.0.insert(subject, cause);
             }
             sorted.push((failure, is_error));
@@ -342,8 +358,9 @@ mod tests {
             err: SignErr::Unavailable("locked".into()).into(),
         };
         let mut standing = StandingFailures::default();
+        let has_ended = std::cell::Cell::new(false);
         let mut errors = |failures: Vec<SyncFailure>| -> Vec<bool> {
-            let sorted = standing.sort_out(failures);
+            let sorted = standing.sort_out(failures, |vid| has_ended.get() && *vid == a);
             sorted.into_iter().map(|(_, is_error)| is_error).collect()
         };
         assert_eq!(errors(vec![no_signer(&a)]), [true]);
@@ -368,12 +385,28 @@ mod tests {
             ended(LogicalErr::LogRetired { log, successor })
         };
         assert_eq!(errors(vec![retired()]), [true]);
-        #[cfg(feature = "follow-successors")]
-        for _ in 0..2 {
-            let circle = ended(LogicalErr::SuccessionCircle { log: log.clone() });
-            assert_eq!(errors(vec![circle]), [false]);
+        has_ended.set(true);
+        let log = || log.clone();
+        for err in [
+            LogicalErr::AnchorMismatch { log: log() },
+            LogicalErr::GenesisNotFound {
+                log: log(),
+                scanned_through: Some(LSN::FIRST),
+            },
+            LogicalErr::MissingSignature { log: log(), lsn: LSN::FIRST },
+            LogicalErr::StoreContention { log: log() },
+        ] {
+            assert_eq!(errors(vec![ended(err)]), [false]);
             assert_eq!(errors(vec![retired()]), [false]);
         }
+        // The connection is another matter, and makes no news of the first one.
+        let offline = || SyncFailure::Volume {
+            vid: a.clone(),
+            err: crate::remote::RemoteErr::CreateOnlyNotEnforced.into(),
+        };
+        assert_eq!(errors(vec![offline()]), [true]);
+        assert_eq!(errors(vec![retired()]), [false]);
+        has_ended.set(false);
         // Anything else may be different the next time.
         assert_eq!(errors(vec![stale(&a)]), [true]);
         assert_eq!(errors(vec![stale(&a)]), [true]);
