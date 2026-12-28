@@ -8,7 +8,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     local::fjall_storage::FjallStorage,
     remote::Remote,
-    rt::notify::{SyncHint, SyncNotifier},
+    rt::{
+        action::DeletionChecks,
+        notify::{SyncHint, SyncNotifier},
+    },
     trust::{head_source::HeadSource, signer::CommitSigner, signing::SigningConfig},
 };
 
@@ -38,6 +41,11 @@ pub struct RtCtx {
     pub config: Arc<RuntimeConfig>,
     /// Whether local commits are synced. Not in the config: it can be changed.
     pub sync_local_commits: AtomicBool,
+    /// Whether a pull moves a volume to the successor of its log. It can be
+    /// changed as well.
+    #[cfg(feature = "follow-successors")]
+    pub follow_successors: AtomicBool,
+    pub deletion_checks: DeletionChecks,
     pub signer: Option<Arc<dyn CommitSigner>>,
     pub notifier: Option<Arc<dyn SyncNotifier>>,
     pub head_source: Option<Arc<dyn HeadSource>>,
@@ -55,6 +63,9 @@ impl RtCtx {
             remote,
             config: Arc::default(),
             sync_local_commits: AtomicBool::new(false),
+            #[cfg(feature = "follow-successors")]
+            follow_successors: AtomicBool::new(false),
+            deletion_checks: DeletionChecks::default(),
             signer: None,
             notifier: None,
             head_source: None,

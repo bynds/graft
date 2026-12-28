@@ -323,7 +323,7 @@ fn succeed_then_retire() {
 
         // Nor does another client that has not heard of it.
         let writer = Client::new(&bucket, old.log(), &key);
-        writer.pull().unwrap();
+        assert_err(writer.pull(), "LogRetired");
         writer.write(&[(1, 9)]);
         assert_err(writer.push(), "LogRetired");
 
@@ -691,3 +691,7 @@ fn the_old_log_is_reclaimed_locally() {
         content(runtime, &volume.vid)
     );
 }
+
+#[cfg(feature = "follow-successors")]
+#[path = "succession/follow.rs"]
+mod follow;

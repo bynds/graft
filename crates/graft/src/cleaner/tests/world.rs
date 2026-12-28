@@ -14,6 +14,7 @@ use opendal::{Buffer, HttpBody, HttpTransport, raw::Timestamp};
 use parking_lot::Mutex;
 
 use crate::{
+    GraftErr, LogicalErr,
     cleaner::{CleanErr, Cleaner, CleanerConfig, LogReport, Outcome, Summary, keys::TrustedKeys},
     core::{LogId, PageIdx, commit::Commit, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
@@ -57,7 +58,9 @@ pub struct Object {
     pub modified: SystemTime,
 }
 
-#[derive(Debug)]
+/// Changes the objects behind the back of whoever sent a request.
+pub type Interference = Box<dyn FnMut(&mut BTreeMap<String, Object>) + Send>;
+
 pub struct BucketState {
     pub objects: BTreeMap<String, Object>,
     pub now: SystemTime,
@@ -69,6 +72,18 @@ pub struct BucketState {
     /// After this many more changes nothing is answered any more.
     pub changes_left: Option<usize>,
     pub refuses: Option<&'static str>,
+    /// Whatever has this in its key may not be read.
+    pub unreadable: Option<&'static str>,
+    /// Runs once, before the first write to a key that has this in it.
+    pub before_put: Option<(&'static str, Interference)>,
+    /// The keys that were asked for, in order.
+    pub reads: Vec<String>,
+}
+
+impl std::fmt::Debug for BucketState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BucketState")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +198,15 @@ impl BucketState {
         let path = percent_decode(parts.uri.path());
         let path = path.strip_prefix(&format!("/{BUCKET}")).unwrap();
         let key = path.strip_prefix('/').unwrap_or_default();
+        if parts.method == Method::PUT
+            && let Some((_, mut change)) = self.before_put.take_if(|(part, _)| key.contains(*part))
+        {
+            change(&mut self.objects);
+        }
         let object = self.objects.get(key).cloned();
+        if parts.method == Method::GET {
+            self.reads.push(key.to_owned());
+        }
         let mut response = http::Response::builder();
         let method = &parts.method;
         let mut length = None;
@@ -196,6 +219,8 @@ impl BucketState {
         } else if method == Method::PUT || method == Method::DELETE {
             let create = parts.headers.contains_key(http::header::IF_NONE_MATCH);
             self.change(method, key, body.to_bytes(), create)
+        } else if self.unreadable.is_some_and(|part| key.contains(part)) {
+            error(403, "AccessDenied")
         } else if let Some(object) = object {
             if self.dates != Dates::NoLastModified {
                 response = response.header("last-modified", http_date(object.modified));
@@ -343,6 +368,9 @@ impl World {
             changes: Vec::new(),
             changes_left: None,
             refuses: None,
+            unreadable: None,
+            before_put: None,
+            reads: Vec::new(),
         })));
         let trusted = TrustedKeys::new([public(&key(1))]).unwrap();
         Self {
@@ -486,9 +514,18 @@ impl World {
         let volume = runtime
             .volume_open(None, None, Some(db.id().clone()))
             .unwrap();
-        runtime.volume_pull(volume.vid.clone()).unwrap();
-        let head = runtime.fetch_log(db.id().clone(), None, None).unwrap().head;
-        assert_eq!(head, Some(db.head().lsn));
+        let pulled = runtime.volume_pull(volume.vid.clone());
+        if db.log.content.state.as_ref().unwrap().retired.is_none() {
+            pulled.unwrap();
+        } else {
+            let err = pulled.unwrap_err();
+            assert!(matches!(
+                err,
+                GraftErr::Logical(LogicalErr::LogRetired { .. })
+            ));
+        }
+        let head = runtime.head_mark(db.id()).unwrap().unwrap();
+        assert_eq!(Some(&head.hash), db.head().commit_hash.as_ref());
         let snapshot = runtime.volume_snapshot(&volume.vid).unwrap();
         runtime.snapshot_hydrate(snapshot.clone()).unwrap();
         runtime.verify_snapshot_trust(&snapshot).unwrap();

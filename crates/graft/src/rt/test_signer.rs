@@ -40,6 +40,7 @@ impl Signer {
         }
     }
 
+    #[cfg(feature = "trust-changes")]
     pub fn before_signing(&self, hook: impl FnMut() -> Result<(), SignErr> + Send + 'static) {
         *self.hook.lock() = Some(Box::new(hook));
     }

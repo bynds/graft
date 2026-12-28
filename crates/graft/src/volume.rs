@@ -4,6 +4,7 @@ use bilrost::Message;
 use bytes::Bytes;
 
 use crate::core::{LogId, commit_hash::CommitHash, gid::VolumeId, lsn::LSN};
+use crate::trust::locator::LogLocator;
 
 #[derive(Debug, Clone, Message, PartialEq, Eq)]
 pub struct SyncPoint {
@@ -180,6 +181,7 @@ impl Volume {
                 head: latest_remote,
                 base: self.sync().map(|s| s.remote),
             },
+            successor: None,
         }
     }
 }
@@ -232,6 +234,10 @@ pub struct VolumeStatus {
     pub local_status: AheadStatus,
     pub remote: LogId,
     pub remote_status: AheadStatus,
+    /// The log that continues the remote log, with its anchor, if the remote log
+    /// has ended. The volume can still be read. See
+    /// [`Runtime::log_follow`](crate::rt::runtime::Runtime::log_follow).
+    pub successor: Option<LogLocator>,
 }
 
 /// Output a human readable concise description of the status of this volume.

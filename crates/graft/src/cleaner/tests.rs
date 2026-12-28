@@ -21,6 +21,8 @@ use crate::{
 
 mod attacks;
 mod random;
+#[cfg(feature = "follow-successors")]
+mod readers;
 mod world;
 
 use world::{DAY, Dates, Db, World, key, public};
@@ -87,6 +89,7 @@ fn cleaner_deletes_in_order() {
             commits: 4,
             segments: 2,
             resumed: false,
+            appeared: 0,
         });
     });
     assert_matches!(
@@ -596,4 +599,43 @@ fn trusted_key_files() {
     let err = TrustedKeys::parse("gs1:abc").unwrap_err();
     assert_matches!(err, TrustedKeysErr::SecretKey { line: 1 });
     assert!(!err.to_string().contains("abc"));
+}
+
+/// Someone writes to a log while it is being deleted. That is reported at once and
+/// by later runs, and not deleted. It cannot be told from the genuine commit if it
+/// has the name of one that is still to go.
+#[test]
+fn objects_that_appear_during_a_deletion_are_reported() {
+    for resumed in [false, true] {
+        let world = World::new();
+        let (old, _) = world.removable();
+        if resumed {
+            world.bucket.0.lock().changes_left = Some(4);
+            world.run_with(world.config.clone()).1.unwrap_err();
+            world.bucket.0.lock().changes_left = None;
+        }
+        let late = old.next_key();
+        let (key, now) = (late.clone(), world.bucket.0.lock().now);
+        let write = move |objects: &mut std::collections::BTreeMap<String, world::Object>| {
+            let content = Bytes::from_static(b"late");
+            objects.insert(key.clone(), world::Object { content, modified: now });
+        };
+        if resumed {
+            write(&mut world.bucket.0.lock().objects);
+        } else {
+            // After the log was verified.
+            world.bucket.0.lock().before_put = Some(("/record", Box::new(write)));
+        }
+        let outcomes = world.run();
+        assert_matches!(&outcomes[&old.id().serialize()], Outcome::Deleted(deletion) => {
+            assert_eq!((deletion.resumed, deletion.appeared), (resumed, 1));
+        });
+        assert!(world.objects().contains_key(&late));
+        let outcomes = world.run();
+        assert_matches!(
+            outcomes[&old.id().serialize()],
+            Outcome::Kept(Kept::DeletedBefore { objects: 1 })
+        );
+        assert!(world.objects().contains_key(&late));
+    }
 }

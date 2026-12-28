@@ -7,6 +7,8 @@ A Log only ever grows. To get space back, a client copies the content of a Volum
 
 The cleaner is a separate program so that clients never need the right to delete. Nothing depends on it. If it never runs, you only pay for the space.
 
+Clients of the old Log find out that it was retired when they pull, and can then [follow it to the new one](/docs/operations/retired-logs/). **The grace period must be longer than the longest time for which a client may be away**, and never less than a minute. One that comes back after the Log was deleted may need a new locator.
+
 :::caution
 Deleting is final. Read this page before you use `--delete`, and look at a dry run first.
 :::
@@ -37,7 +39,7 @@ Deleting is final. Read this page before you use `--delete`, and look at a dry r
 | `--bucket`, `--prefix` | The remote, as in the configuration of the clients | |
 | `--fs-root` | A remote on the local file system, instead of a bucket | |
 | `--trusted-keys` | The file with the public keys. Required | |
-| `--grace-days` | How many days a Log stays after it was retired | `7` |
+| `--grace-days` | How many days a Log stays after it was retired. Longer than any client may be away | `7` |
 | `--limit` | How many Logs one run deletes at most | `10` |
 | `--delete` | Delete. Without it, the run is a dry run | off |
 | `--skip-data-check` | Do not download the data of a successor, see below | off |
@@ -70,7 +72,9 @@ What is not deleted: Segments that no commit names, which failed pushes leave be
 
 If a run is interrupted, the next one with `--delete` finds the record without the `done` marker, and finishes first what was begun. It deletes what the record says and nothing else. Keep the trusted key in the file until then: without it the record is not accepted.
 
-Keep the objects below `cleaner/`. They are small, and they show what was deleted, when, and who had allowed it.
+If someone writes to the Log while it is being deleted, the run says so at its end, and later runs report the Log as deleted before. These objects stay. Look at what they are: they may be from a client that is too old to notice that the Log was retired. An object that has the name of a commit that is still to be deleted is deleted with the others.
+
+Keep the objects below `cleaner/`. They are small, and they show what was deleted, when, and who had allowed it. Clients that come late read the record to find out where the Log continues, so they must be able to read there.
 
 It does no harm to run two cleaners at the same time. One of them may stop with an error.
 
@@ -118,6 +122,7 @@ If someone else can write there after all, this is what they can do:
 - They can have a Log deleted that was retired with a trusted key, but without the other checks: before the grace period is over, although the data of the successor is damaged, or although another Log uses its Segments.
 - They can stop the cleaner. If it finds anything below `cleaner/` that it cannot have written, it deletes nothing at all and exits with an error. Find out where the object comes from before you remove it.
 - They can write a `done` marker, and the Log it is for then stays.
+- They can replace the record of a Log that was deleted, and clients that come late are then told that it is gone, and not where it continues. See [what they cannot do](/docs/operations/retired-logs/#after-the-old-log-was-deleted).
 
 Someone who can write to the rest of the prefix can also keep a Log from being deleted, by adding objects to its directory. The report says so. They cannot have anything deleted without a trusted key.
 

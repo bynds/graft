@@ -86,12 +86,28 @@ pub(crate) const MAX_COMMIT_CHECKPOINTS: usize = 16;
 pub(crate) const MAX_COMMIT_FRAMES: usize =
     MAX_COMMIT_PAGES.div_ceil(segment::FRAME_MAX_PAGES.to_u32() as usize);
 
+/// The directory that has a directory for each log whose deletion was started.
+pub(crate) const DELETION_RECORDS: &str = "cleaner/";
+
+/// The largest record of a deletion that a client reads. It has about 350 bytes for
+/// each commit of the log, so this is enough for some 190000 of them.
+#[cfg(feature = "follow-successors")]
+const MAX_DELETION_RECORD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Where the cleaner leaves the record of the deletion of `log`.
+pub(crate) fn deletion_record_key(log: &LogId) -> String {
+    format!("{DELETION_RECORDS}{}/record", log.serialize())
+}
+
 enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
     Commit(&'a LogId, LSN),
 
     /// Segments are stored at `/segments/{sid}`
     Segment(&'a SegmentId),
+
+    /// What the cleaner leaves of a log is at `/cleaner/{logid}/record`
+    DeletionRecord(&'a LogId),
 }
 
 impl RemotePath<'_> {
@@ -103,6 +119,7 @@ impl RemotePath<'_> {
                 &CBE64::from(lsn).to_string(),
             ),
             Self::Segment(sid) => format!("segments/{}", &sid.serialize()),
+            Self::DeletionRecord(log) => deletion_record_key(log),
         }
     }
 }
@@ -790,6 +807,34 @@ impl Remote {
         }
     }
 
+    /// Whether the remote has an object for this commit, whatever it is.
+    pub(crate) async fn has_commit_object(&self, log: &LogId, lsn: LSN) -> Result<bool> {
+        self.has_object(RemotePath::Commit(log, lsn)).await
+    }
+
+    /// Whether the remote has something where the cleaner leaves the record of
+    /// the deletion of a log.
+    pub(crate) async fn has_deletion_record(&self, log: &LogId) -> Result<bool> {
+        self.has_object(RemotePath::DeletionRecord(log)).await
+    }
+
+    /// Reads the start of an object. Clients need no right to do anything else.
+    async fn has_object(&self, path: RemotePath<'_>) -> Result<bool> {
+        match read_at_most(&self.store, &path.build(), 0).await {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Reads the record of the deletion of a log, which must be there. Returns
+    /// `None` if it is too large.
+    #[cfg(feature = "follow-successors")]
+    pub(crate) async fn get_deletion_record(&self, log: &LogId) -> Result<Option<Bytes>> {
+        let path = RemotePath::DeletionRecord(log).build();
+        Ok(read_at_most(&self.store, &path, MAX_DELETION_RECORD_BYTES).await?)
+    }
+
     /// Makes sure that the store refuses to create an object that exists.
     ///
     /// Two clients that push to the same log both try to create the commit
@@ -1252,6 +1297,16 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn no_such_key() -> http::Response<HttpBody> {
+        let body = Buffer::from("<Error><Code>NoSuchKey</Code></Error>");
+        let size = body.len() as u64;
+        http::Response::builder()
+            .status(404)
+            .body(HttpBody::new(stream::iter([Ok(body)]), Some(size)))
+            .unwrap()
+    }
+
     #[cfg(not(target_family = "wasm"))] // OpenDAL S3 service
     #[test]
     fn pushed_commit_equals_fetched_wire_value() {
@@ -1268,6 +1323,10 @@ pub(crate) mod tests {
                 &self,
                 req: http::Request<Buffer>,
             ) -> opendal::Result<http::Response<HttpBody>> {
+                if req.method() == http::Method::GET {
+                    // The push looks for the end of the log.
+                    return Ok(no_such_key());
+                }
                 assert_eq!(req.method(), http::Method::PUT);
                 if !req.uri().path().contains("/segments/") {
                     assert!(req.uri().path().contains("/commits/"));
@@ -1329,6 +1388,10 @@ pub(crate) mod tests {
                 &self,
                 req: http::Request<Buffer>,
             ) -> opendal::Result<http::Response<HttpBody>> {
+                if req.method() == http::Method::GET {
+                    // The push looks for the end of the log.
+                    return Ok(no_such_key());
+                }
                 assert_eq!(req.method(), http::Method::PUT);
                 if req.uri().path().contains("/commits/") {
                     let result = self.storage.volume_delete(&self.vid);

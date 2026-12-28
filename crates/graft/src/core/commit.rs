@@ -27,9 +27,14 @@ use crate::remote::{
 mod signed;
 
 pub(crate) use signed::count;
-pub use signed::{CommitSignature, MAX_TRUST_LEN, V2_PREIMAGE_LEN, v2_hash_of_preimage};
 #[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
-pub(crate) use signed::{digest_segment, read_v2_preimage};
+pub(crate) use signed::digest_segment;
+#[cfg(any(
+    feature = "follow-successors",
+    all(feature = "cleaner", not(target_family = "wasm"))
+))]
+pub(crate) use signed::read_v2_preimage;
+pub use signed::{CommitSignature, MAX_TRUST_LEN, V2_PREIMAGE_LEN, v2_hash_of_preimage};
 
 /// Entry size in the `LeafHashIndex`: 4 bytes for PageIdx (big-endian) + 32 bytes for hash.
 pub(crate) const LEAF_HASH_ENTRY_SIZE: usize = 4 + 32;

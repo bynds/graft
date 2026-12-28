@@ -148,6 +148,13 @@ fn print(report: &LogReport, delete: bool) {
                 deletion.signer.fingerprint(),
                 deletion.successor
             );
+            if deletion.appeared > 0 {
+                println!(
+                    "{name}: WARNING: {} objects were written to it meanwhile, and are still there. \
+                     Find out who wrote them: a client may have changes that are not in {}",
+                    deletion.appeared, deletion.successor
+                );
+            }
         }
     }
 }

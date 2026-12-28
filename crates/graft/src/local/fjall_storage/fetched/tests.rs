@@ -21,7 +21,7 @@ use crate::{
         key::{KeyId, ROLE_ROOT, ROLE_WRITER},
         payload::{Op, Succession},
     },
-    volume::{PendingCommit, Volume},
+    volume::PendingCommit,
 };
 
 const STRANGER: u8 = 9;
@@ -877,6 +877,8 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
             }),
             pin: mode.anchor().map(|_| mark(log.last().unwrap())),
             floor: mode.is_signed().then_some(lsn!(8)),
+            #[cfg(feature = "follow-successors")]
+            retired_by_record: mode.anchor().map(|_| other(lsn!(6))),
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);
@@ -926,6 +928,24 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
         [&expecting[..], &[10 << 2, 1]].concat(), // reached before the genesis
     ] {
         assert!(decode(&bytes).is_err(), "{bytes:?}");
+    }
+    #[cfg(feature = "follow-successors")]
+    {
+        let successor = |delta: u8, len: u8| {
+            let mut field = vec![delta << 2 | 1, len];
+            field.extend_from_slice(zerocopy::IntoBytes::as_bytes(&log.log));
+            field.resize(2 + usize::from(len), 6);
+            field
+        };
+        let ended = decode(&[&expecting[..], &successor(11, 88)].concat()).unwrap();
+        assert_eq!(ended.retired_by_record.unwrap().anchor, [6; 32]);
+        for bytes in [
+            [&expecting[..], &successor(11, 87)].concat(),
+            [&expecting[..], &successor(11, 89)].concat(),
+            successor(14, 88), // of a log without an anchor
+        ] {
+            assert!(decode(&bytes).is_err(), "{bytes:?}");
+        }
     }
 }
 
@@ -1380,6 +1400,7 @@ fn the_record_of_a_blocked_log_follows_its_head() {
     );
 }
 
+#[cfg(feature = "trust-changes")]
 mod head;
 
 /// What is wrong with a commit is said also by a store that takes no writes.

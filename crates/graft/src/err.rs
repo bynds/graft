@@ -301,6 +301,33 @@ pub enum LogicalErr {
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
+    /// The remote does not have the commits any more that this client knows, and
+    /// has a deletion record in their place that this client cannot verify.
+    #[error(
+        "Log {log} is not in the object store any more, and no successor of it is known that this \
+         client could trust. Get a new locator from someone who uses the database"
+    )]
+    LogGone { log: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error("Log {log} is not retired. There is no other log to follow")]
+    LogNotRetired { log: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error(
+        "Log {log} names log {successor} as its successor, but that one does not continue it from \
+         there with the same content"
+    )]
+    SuccessorMismatch { log: LogId, successor: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error(
+        "Volume {vid} has changes that were not pushed to log {log} before it was retired, and \
+         that are not based on its last state. They cannot be moved to its successor. Copy the \
+         volume (volume_salvage) if they are needed, and open a new one on the successor"
+    )]
+    CannotCarryChanges { vid: VolumeId, log: LogId },
+
     #[cfg(feature = "trust-changes")]
     #[error("Volume {vid} has changes that are not pushed. Push them first")]
     UnpushedChanges { vid: VolumeId },
@@ -321,7 +348,7 @@ pub enum LogicalErr {
         offered: LogId,
     },
 
-    #[cfg(feature = "trust-changes")]
+    #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
     /// Retiring the log would give up the commits that its successor lacks.
     #[error(
         "Log {successor} continues log {log} from LSN {through}, but the log ends at LSN {head}. \

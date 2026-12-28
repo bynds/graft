@@ -52,7 +52,10 @@ export const sidebar = [
   {
     label: "Operations",
     collapsed: true,
-    items: [{ label: "Deleting old Logs", slug: "docs/operations/cleaner" }],
+    items: [
+      { label: "Following a retired Log", slug: "docs/operations/retired-logs" },
+      { label: "Deleting old Logs", slug: "docs/operations/cleaner" },
+    ],
   },
   {
     label: "Internals",

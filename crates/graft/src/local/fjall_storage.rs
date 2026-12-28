@@ -45,6 +45,8 @@ mod blocked;
 pub(crate) mod fetched;
 mod fjall_repr;
 mod fjall_typed;
+#[cfg(feature = "follow-successors")]
+mod follow;
 mod keys;
 pub(crate) mod log_trust;
 mod neutral;

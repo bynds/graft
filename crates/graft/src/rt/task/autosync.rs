@@ -12,10 +12,12 @@ use tokio::time::Interval;
 use tokio_stream::StreamExt;
 use tryiter::TryIteratorExt;
 
+#[cfg(feature = "follow-successors")]
+use crate::rt::action::{follow_to_end, follows};
 use crate::{
     GraftErr, LogicalErr,
     rt::{
-        action::{Action, FetchLog, RemoteCommit, SyncGuard, resolve_pending},
+        action::{Action, FetchLog, RemoteCommit, SyncGuard, resolve_pending, settle_pull},
         ctx::RtCtx,
         task::{Result, Task},
     },
@@ -94,7 +96,14 @@ impl Cause {
                 | LogicalErr::AnchorPending { .. }
                 | LogicalErr::HeadPending { .. }
                 | LogicalErr::UnsignedPushPending { .. }
-                | LogicalErr::LogRetired { .. }),
+                | LogicalErr::LogRetired { .. }
+                | LogicalErr::LogGone { .. }),
+            ) => Some(Self::Logical(discriminant(err))),
+            #[cfg(feature = "follow-successors")]
+            GraftErr::Logical(
+                err @ (LogicalErr::SuccessorMismatch { .. }
+                | LogicalErr::SuccessorOutdated { .. }
+                | LogicalErr::CannotCarryChanges { .. }),
             ) => Some(Self::Logical(discriminant(err))),
             _ => None,
         }
@@ -159,6 +168,10 @@ enum Subtask {
 /// Pushes each volume that has local changes, or a push to recover, and pulls
 /// every other one. Volumes are handled independently of each other.
 ///
+/// A log that is retired is a failure of each of its volumes, not of the log, and
+/// costs no request. One that is gone is a failure of the log, and of each volume
+/// that has something to push.
+///
 /// Fails only if the local store cannot be read.
 pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
     let storage = &ctx.storage;
@@ -216,7 +229,7 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
         })
         .collect();
     while let Some(result) = futures.next().await {
-        failures.extend(result.err());
+        failures.extend(result.err().filter(|failure| !is_end_of_log(failure)));
     }
 
     // execute all scheduled actions. Each takes its volume's sync
@@ -235,7 +248,7 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
             };
             let sync_guard = Arc::new(sync_guard);
             let result = match action {
-                Subtask::Push { vid } => RemoteCommit { vid }.run_locked(ctx, sync_guard).await,
+                Subtask::Push { vid } => push_fetched(ctx, vid, sync_guard).await,
                 Subtask::Pull { vid } => pull_fetched(ctx, vid, sync_guard).await,
             };
             result.map_err(|err| SyncFailure::Volume { vid, err })
@@ -247,12 +260,44 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
     Ok(failures)
 }
 
+/// Whether a log could not be fetched because it has ended. The volumes on it
+/// report that.
+fn is_end_of_log(failure: &SyncFailure) -> bool {
+    matches!(
+        failure,
+        SyncFailure::Fetch {
+            err: GraftErr::Logical(LogicalErr::LogRetired { .. }),
+            ..
+        }
+    )
+}
+
 /// Moves a volume to the newest commit that is stored of its remote log.
 async fn pull_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Result<()> {
     // None was pending when the volume was looked at, but a push may have been
     // interrupted before this got the lock.
     resolve_pending(ctx, &vid, &sync_guard).await?;
-    Ok(ctx.storage.read_write().sync_remote_to_local(vid)?)
+    let fetched = {
+        let reader = ctx.storage.read();
+        reader.check_not_retired(&reader.volume(&vid)?.remote)
+    };
+    settle_pull(ctx, &vid, &sync_guard, fetched.map_err(GraftErr::from)).await
+}
+
+/// Pushes a volume, to the successor of its log if it is set to follow that.
+async fn push_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Result<()> {
+    let push = RemoteCommit { vid: vid.clone() };
+    let pushed = push.run_locked(ctx, sync_guard.clone()).await;
+    #[cfg(feature = "follow-successors")]
+    if matches!(
+        pushed,
+        Err(GraftErr::Logical(LogicalErr::LogRetired { .. }))
+    ) && follows(ctx)
+    {
+        follow_to_end(ctx, &vid, &sync_guard).await?;
+        return RemoteCommit { vid }.run_locked(ctx, sync_guard).await;
+    }
+    pushed
 }
 
 #[cfg(test)]

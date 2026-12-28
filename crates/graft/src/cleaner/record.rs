@@ -20,102 +20,39 @@
 //! did retire, and only the segments that this log names. What it can do is skip
 //! the other checks on that log, such as the grace period.
 //!
-//! The object is 8 bytes that identify it, the version (`u32`, big-endian), the
-//! BLAKE3 hash of the rest (32 bytes), and an encoded [`RecordBody`].
+//! The format is in [`trust::deletion`](crate::trust::deletion), as clients read
+//! records too.
 
-use bilrost::{DistinguishedOwnedMessage, Message};
+use bilrost::Message;
 use bytes::Bytes;
 use zerocopy::IntoBytes;
 
 use super::keys::TrustedKeys;
+pub(super) use crate::remote::{DELETION_RECORDS as RECORDS, deletion_record_key as record_key};
+pub use crate::trust::deletion::{RecordErr, retirement_of};
 use crate::{
     core::{
         LogId, PageIdx, SegmentId,
-        commit::{
-            Commit, SegmentFrameIdx, V2_PREIMAGE_LEN, digest_segment, read_v2_preimage,
-            v2_hash_of_preimage,
-        },
-        logref::LogRef,
+        commit::{Commit, SegmentFrameIdx, digest_segment, read_v2_preimage, v2_hash_of_preimage},
         lsn::LSN,
     },
-    remote::{
-        cleaner_store::{commit_key, segment_key},
-        decode_untrusted_commit,
-    },
+    remote::cleaner_store::{commit_key, segment_key},
     trust::{
+        deletion::{Link, RecordBody, decode_body, decode_commit, encode_body},
         genesis::PriorHistory,
         key::KeyId,
-        payload::{DecodedPayload, Op, Succession},
+        payload::{DecodedPayload, Succession},
     },
 };
-
-/// The directory that has a directory for each log whose deletion was started.
-pub const RECORDS: &str = "cleaner/";
 
 /// The largest record that is written or read. It has about 350 bytes for each
 /// commit of the log.
 pub const MAX_RECORD_BYTES: u64 = 512 * 1024 * 1024;
 
-const MAGIC: &[u8; 8] = b"GRAFTCLN";
-const VERSION: u32 = 1;
-const CTX_RECORD: &str = "graft 2026-12 cleaner record checksum v1";
-const HEADER_LEN: usize = 8 + 4 + 32;
 const FRAME_LEN: usize = 8 + 4;
-
-pub fn record_key(log: &LogId) -> String {
-    format!("{RECORDS}{}/record", log.serialize())
-}
 
 pub fn done_key(log: &LogId) -> String {
     format!("{RECORDS}{}/done", log.serialize())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum RecordErr {
-    #[error("it is not a deletion record")]
-    NotARecord,
-    #[error("it has version {0}, which this program does not know")]
-    UnknownVersion(u32),
-    #[error("its checksum is wrong")]
-    Checksum,
-    #[error("it is malformed: {0}")]
-    Malformed(&'static str),
-    #[error("it does not prove what it wants deleted: {0}")]
-    Unproven(&'static str),
-    #[error("the key that retired the log is not one of the trusted keys")]
-    Untrusted,
-}
-
-#[derive(Debug, Clone, Default, Message, PartialEq, Eq)]
-#[bilrost(distinguished)]
-pub(super) struct RecordBody {
-    /// The encoded unsigned commits before the genesis, from LSN 1 on.
-    #[bilrost(1)]
-    pub(super) prior: Vec<Bytes>,
-    /// The encoded genesis commit.
-    #[bilrost(2)]
-    pub(super) genesis: Bytes,
-    /// The commits between the genesis and the last one.
-    #[bilrost(3)]
-    pub(super) links: Vec<Link>,
-    /// The encoded last commit, which retired the log.
-    #[bilrost(4)]
-    pub(super) retirement: Bytes,
-}
-
-/// A signed commit without its signature and its leaf index.
-#[derive(Debug, Clone, Default, Message, PartialEq, Eq)]
-#[bilrost(distinguished)]
-pub(super) struct Link {
-    /// See [`Commit::v2_preimage`].
-    #[bilrost(1)]
-    pub(super) preimage: Bytes,
-    /// The 16 bytes of the id of its segment. Empty if it has none.
-    #[bilrost(2)]
-    pub(super) segment: Bytes,
-    /// The size (`u64`) and the last page (`u32`) of each frame, big-endian.
-    #[bilrost(3)]
-    pub(super) frames: Bytes,
 }
 
 /// Collects a record, one commit at a time from LSN 1 on.
@@ -153,16 +90,6 @@ impl RecordBuilder {
     }
 }
 
-fn encode_body(body: &RecordBody) -> Bytes {
-    let body = body.encode_to_vec();
-    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_be_bytes());
-    out.extend_from_slice(&blake3::derive_key(CTX_RECORD, &body));
-    out.extend_from_slice(&body);
-    out.into()
-}
-
 /// Changes a record and makes its checksum right again.
 #[cfg(test)]
 pub(super) fn tamper(record: &Bytes, change: impl FnOnce(&mut RecordBody)) -> Bytes {
@@ -190,11 +117,6 @@ impl Link {
                 .collect();
         }
         Ok(link)
-    }
-
-    fn preimage(&self) -> Result<&[u8; V2_PREIMAGE_LEN], RecordErr> {
-        let preimage = self.preimage.as_ref().try_into();
-        preimage.map_err(|_| RecordErr::Malformed("a commit has the wrong length"))
     }
 
     /// The segment that the commit names, if `digest` is that of this segment
@@ -292,6 +214,9 @@ impl Record {
     /// Every key to delete, in the order in which that must be done: first the
     /// segments, then the commits, of which the one that retired the log is the
     /// last. Until then whoever has the log can see that it was retired.
+    ///
+    /// Clients rely on this order: if a commit is gone, so are those before it,
+    /// see `check_ended` in `rt::action`.
     pub fn keys(&self) -> impl Iterator<Item = String> + '_ {
         self.segments
             .iter()
@@ -303,30 +228,6 @@ impl Record {
         let last = self.retired_at.to_u64();
         (1..=last).map(|lsn| commit_key(&self.log, LSN::new(lsn)))
     }
-}
-
-fn decode_body(bytes: &Bytes) -> Result<RecordBody, RecordErr> {
-    if bytes.len() < HEADER_LEN || bytes[..8] != *MAGIC {
-        return Err(RecordErr::NotARecord);
-    }
-    let version = u32::from_be_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    if version != VERSION {
-        return Err(RecordErr::UnknownVersion(version));
-    }
-    let body = bytes.slice(HEADER_LEN..);
-    if bytes[12..HEADER_LEN] != blake3::derive_key(CTX_RECORD, &body) {
-        return Err(RecordErr::Checksum);
-    }
-    RecordBody::decode_canonical(body).map_err(|_| RecordErr::Malformed("not canonical"))
-}
-
-fn decode_commit(bytes: &Bytes, log: &LogId) -> Result<Commit, RecordErr> {
-    let commit = decode_untrusted_commit(bytes.clone(), || LogRef::new(log.clone(), LSN::FIRST))
-        .map_err(|_| RecordErr::Malformed("a commit cannot be decoded"))?;
-    if commit.log != *log {
-        return Err(RecordErr::Unproven("a commit belongs to another log"));
-    }
-    Ok(commit)
 }
 
 /// Checks the hash and the signature of the last commit.
@@ -375,16 +276,4 @@ fn check_prior(body: &RecordBody, log: &LogId) -> Result<([u8; 32], Vec<SegmentI
         ));
     }
     Ok((anchor, segments))
-}
-
-/// The successor that a commit names, if it says that its log has ended.
-/// Verifies nothing.
-pub fn retirement_of(commit: &Commit) -> Option<Succession> {
-    match commit.decode_trust() {
-        Ok(DecodedPayload::Ops(ops)) => match ops.as_slice() {
-            [Op::Retire(successor)] => Some(successor.clone()),
-            _ => None,
-        },
-        _ => None,
-    }
 }

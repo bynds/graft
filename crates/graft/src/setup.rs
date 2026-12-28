@@ -37,6 +37,11 @@ pub struct GraftConfig {
     #[serde(default)]
     pub sync_local_commits: bool,
 
+    /// if true, a pull moves a volume whose log was retired to the log that
+    /// continues it
+    #[serde(default)]
+    pub follow_successors: bool,
+
     /// how this client signs, and whether it creates signed logs
     #[serde(default)]
     pub signing: SigningConfig,
@@ -77,6 +82,15 @@ pub fn setup_graft(config: GraftConfig) -> Result<Runtime, InitErr> {
         .signing(config.signing);
     if let Some(signer) = signer {
         builder = builder.signer(signer);
+    }
+    #[cfg(feature = "follow-successors")]
+    {
+        builder = builder.follow_successors(config.follow_successors);
+    }
+    #[cfg(not(feature = "follow-successors"))]
+    if config.follow_successors {
+        let reason = "follow_successors is set, but this build of Graft cannot do that";
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, reason).into());
     }
     Ok(builder.build()?)
 }

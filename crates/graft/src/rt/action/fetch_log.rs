@@ -19,10 +19,10 @@ use crate::{
     },
     remote::{CommitObject, Remote, RemoteErr},
     rt::{
-        action::{Action, Result},
+        action::{Action, Result, deleted::check_ended},
         ctx::RtCtx,
     },
-    trust::{blocked::BlockedSlot, head::HeadFinding, mode::LogMode},
+    trust::{blocked::{BlockedSlot, now_ms}, head::HeadFinding, mode::LogMode},
 };
 
 /// The most commits one fetch chunk holds before it is verified and stored,
@@ -56,6 +56,11 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 /// not end before it: the fetch fails with [`RemoteErr::HeadWithheld`] once it
 /// has stored what there is. A valid commit in its place is
 /// [`LogicalErr::HeadConflict`]. It is not stored, but does not block the log.
+///
+/// A log that was retired has an end. Once its last commit is stored, every
+/// fetch without a `max_lsn` fails with [`LogicalErr::LogRetired`], and needs no
+/// request. If the fetch finds nothing further, it also looks from time to time
+/// whether the log was deleted since, see [`check_ended`].
 ///
 /// If the anchor of the log is pinned but its genesis has not been verified,
 /// the unsigned commits before the genesis are kept in memory and stored with
@@ -140,8 +145,27 @@ impl Action for FetchLog {
 impl FetchLog {
     /// Runs the fetch, and tells what it did.
     pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
+        self.check_before(ctx)?;
+        let began = now_ms();
+        let fetched = self.fetch_commits(ctx).await;
+        if self.max_lsn.is_none() && is_at_end(&fetched) {
+            check_ended(ctx, &self.log, began).await?;
+        }
+        fetched
+    }
+
+    /// Whether there may be something to fetch.
+    fn check_before(&self, ctx: &RtCtx) -> Result<()> {
+        let reader = ctx.storage.read();
+        reader.check_fetch(&self.log)?;
+        if self.max_lsn.is_none() {
+            reader.check_not_retired(&self.log)?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_commits(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
         let storage = &ctx.storage;
-        storage.read().check_fetch(&self.log)?;
         let limits = chunk_limits(storage);
         let end = self.max_lsn.unwrap_or(LSN::LAST);
         let mut stored = 0;
@@ -457,6 +481,16 @@ impl Bootstrap {
         }
         Ok(())
     }
+}
+
+/// Whether a fetch without a `max_lsn` got as far as the remote has commits.
+fn is_at_end(fetched: &Result<FetchOutcome>) -> bool {
+    matches!(
+        fetched,
+        Ok(_)
+            | Err(GraftErr::Remote(RemoteErr::HeadWithheld { .. })
+                | GraftErr::Logical(LogicalErr::GenesisNotFound { .. }))
+    )
 }
 
 /// The chunk limits as (commits, bytes).

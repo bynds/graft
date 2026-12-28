@@ -7,7 +7,7 @@ use std::{
 
 use thiserror::Error;
 
-use super::head::HeadMark;
+use super::{head::HeadMark, payload::Succession};
 use crate::core::{LogId, gid::GidParseErr};
 
 /// A log, and its anchor if the log is known to be signed.
@@ -58,6 +58,16 @@ pub fn format_anchor(anchor: &[u8; 32]) -> String {
 impl From<LogId> for LogLocator {
     fn from(log: LogId) -> Self {
         Self { log, anchor: None, head: None }
+    }
+}
+
+impl From<Succession> for LogLocator {
+    fn from(other: Succession) -> Self {
+        Self {
+            log: other.log,
+            anchor: Some(other.anchor),
+            head: None,
+        }
     }
 }
 

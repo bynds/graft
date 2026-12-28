@@ -136,6 +136,10 @@ pub struct Deletion {
     pub segments: usize,
     /// An earlier run began with it.
     pub resumed: bool,
+    /// How many objects of the log are left that the record does not name. Someone
+    /// wrote them after the log was verified. They stay, as nobody has looked at
+    /// what is in them. Always zero in a dry run.
+    pub appeared: usize,
 }
 
 impl Deletion {
@@ -146,6 +150,7 @@ impl Deletion {
             commits: record.retired_at.to_u64(),
             segments: record.segments().len(),
             resumed,
+            appeared: 0,
         }
     }
 }
@@ -317,17 +322,22 @@ impl Cleaner {
     }
 
     /// Deletes what the record says, one object after the other, and nothing
-    /// else. Does not look at what is there.
-    fn carry_out(&self, record: &Record) -> Result<(), CleanErr> {
+    /// else. Does not look at what is there before. Returns how many objects of the
+    /// log there are afterwards.
+    fn carry_out(&self, record: &Record) -> Result<usize, CleanErr> {
         for key in record.keys() {
             self.wait(self.store.delete(&key))?;
         }
+        let appeared = self
+            .wait(self.store.list_keys(&log_dir(&record.log)))?
+            .len();
         let done = Bytes::from_static(b"every object that the record names was deleted\n");
         match self.wait(self.store.create(&done_key(&record.log), done)) {
             // Another run finished the same deletion.
-            Err(err) if err.kind() == opendal::ErrorKind::ConditionNotMatch => Ok(()),
-            result => Ok(result?),
+            Err(err) if err.kind() == opendal::ErrorKind::ConditionNotMatch => {}
+            result => result?,
         }
+        Ok(appeared)
     }
 
     /// Whether the remote has any object of the log, except segments.
@@ -356,11 +366,12 @@ impl Run<'_> {
             let outcome = if self.limit_reached() {
                 Outcome::Kept(Kept::Limit)
             } else {
+                let mut deletion = Deletion::new(record, true);
                 if self.cleaner.config.delete {
-                    self.cleaner.carry_out(record)?;
+                    deletion.appeared = self.cleaner.carry_out(record)?;
                 }
                 self.gone.insert(log.clone());
-                Outcome::Deleted(Deletion::new(record, true))
+                Outcome::Deleted(deletion)
             };
             self.report(log.serialize(), outcome);
         }
@@ -375,12 +386,13 @@ impl Run<'_> {
             Ok(None) => return Ok(()),
             Ok(Some(Err(kept))) => Outcome::Kept(kept),
             Ok(Some(Ok((record, content)))) => {
+                let mut deletion = Deletion::new(&record, false);
                 if self.cleaner.config.delete {
                     self.cleaner.write_record(log, &content)?;
-                    self.cleaner.carry_out(&record)?;
+                    deletion.appeared = self.cleaner.carry_out(&record)?;
                 }
                 self.gone.insert(log.clone());
-                Outcome::Deleted(Deletion::new(&record, false))
+                Outcome::Deleted(deletion)
             }
         };
         self.report(log.serialize(), outcome);

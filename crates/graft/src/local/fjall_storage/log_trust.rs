@@ -6,6 +6,8 @@ use std::sync::atomic::Ordering;
 
 use bilrost::{Message, OwnedMessage};
 use bytes::Bytes;
+#[cfg(feature = "follow-successors")]
+use zerocopy::IntoBytes;
 
 use super::{
     FjallStorage, FjallStorageErr, ReadGuard, ReadWriteGuard, WriteBatch,
@@ -53,6 +55,11 @@ pub(crate) struct LogIntegrity {
     /// The highest LSN of a pinned commit that is stored. No volume is served
     /// that has not got that far.
     pub floor: Option<LSN>,
+    /// The log that continues this one, if this one was deleted from the remote
+    /// before its last commit was fetched, and a verified record says so. See
+    /// `ReadWriteGuard::note_deleted`.
+    #[cfg(feature = "follow-successors")]
+    pub retired_by_record: Option<Succession>,
 }
 
 impl LogIntegrity {
@@ -104,6 +111,11 @@ struct LogIntegrityRecord {
     pin_hash: Bytes,
     #[bilrost(13)]
     floor_lsn: Option<LSN>,
+    /// Empty, or what [`successor_to_bytes`] returns. A build that cannot verify
+    /// a deletion record does not keep it, and is then told that the log is gone.
+    #[cfg(feature = "follow-successors")]
+    #[bilrost(14)]
+    retired_by_record: Bytes,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -139,6 +151,12 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
                 .map(|pin| Bytes::copy_from_slice(&<[u8; 32]>::from(pin.hash.clone())))
                 .unwrap_or_default(),
             floor_lsn: value.floor,
+            #[cfg(feature = "follow-successors")]
+            retired_by_record: value
+                .retired_by_record
+                .as_ref()
+                .map(successor_to_bytes)
+                .unwrap_or_default(),
         }
     }
 }
@@ -189,6 +207,10 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
         if record.floor_lsn.is_some() && !mode.is_signed() {
             return Err(DecodeErr::InvalidRecord("pinned head of an unsigned log"));
         }
+        #[cfg(feature = "follow-successors")]
+        if !record.retired_by_record.is_empty() && mode.anchor().is_none() {
+            return Err(DecodeErr::InvalidRecord("successor of an unsigned log"));
+        }
         Ok(Self {
             leaf_hash_min_lsn: record.leaf_hash_min_lsn,
             mode,
@@ -196,8 +218,42 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             blocked: record.blocked.map(BlockedSlot::try_from).transpose()?,
             pin,
             floor: record.floor_lsn,
+            #[cfg(feature = "follow-successors")]
+            retired_by_record: (!record.retired_by_record.is_empty())
+                .then(|| successor_from_bytes(&record.retired_by_record))
+                .transpose()?,
         })
     }
+}
+
+/// A successor as [`LogIntegrityRecord`] has it: the id of the log, its anchor, and
+/// the LSN and the hash of the commit it continues.
+#[cfg(feature = "follow-successors")]
+fn successor_to_bytes(successor: &Succession) -> Bytes {
+    let lsn = successor.through_lsn.to_u64().to_be_bytes();
+    let parts: [&[u8]; 4] = [
+        successor.log.as_bytes(),
+        &successor.anchor,
+        &lsn,
+        &successor.through_hash,
+    ];
+    parts.concat().into()
+}
+
+#[cfg(feature = "follow-successors")]
+fn successor_from_bytes(bytes: &[u8]) -> std::result::Result<Succession, DecodeErr> {
+    let parse = || {
+        let (log, rest) = bytes.split_at_checked(16)?;
+        let (anchor, rest) = rest.split_first_chunk()?;
+        let (lsn, hash) = rest.split_first_chunk()?;
+        Some(Succession {
+            log: LogId::try_from(log).ok()?,
+            anchor: *anchor,
+            through_lsn: LSN::try_from(u64::from_be_bytes(*lsn)).ok()?,
+            through_hash: hash.try_into().ok()?,
+        })
+    };
+    parse().ok_or(DecodeErr::InvalidRecord("invalid successor of a log"))
 }
 
 /// The [`TrustHead`] of a signed log, as it is stored. It belongs to the newest
@@ -418,6 +474,39 @@ impl FjallStorage {
 }
 
 impl ReadGuard<'_> {
+    /// The log that continues `log`, if `log` is known to have ended: from its
+    /// last commit, or from a deletion record that was verified.
+    pub(crate) fn successor_of(&self, log: &LogId) -> Result<Option<Succession>> {
+        let retired = self.trust_head(log)?.and_then(|head| head.state.retired);
+        #[cfg(feature = "follow-successors")]
+        if retired.is_none() {
+            let record = self.stored_integrity(log)?;
+            return Ok(record.and_then(|record| record.retired_by_record));
+        }
+        Ok(retired)
+    }
+
+    /// Whether the commit that ended `log` is stored.
+    #[cfg(feature = "trust-changes")]
+    pub(crate) fn ends_here(&self, log: &LogId) -> Result<bool> {
+        let head = self.trust_head(log)?;
+        Ok(head.is_some_and(|head| head.state.retired.is_some()))
+    }
+
+    /// Fails if `log` is known to have ended.
+    pub(crate) fn check_not_retired(&self, log: &LogId) -> Result<()> {
+        match self.successor_of(log)? {
+            Some(successor) => Err(LogicalErr::LogRetired {
+                log: log.clone(),
+                successor: successor.log,
+            }
+            .into()),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ReadGuard<'_> {
     pub(super) fn stored_integrity(&self, log: &LogId) -> Result<Option<LogIntegrity>> {
         self.snapshot.get(&self.ks().log_integrity, log)
     }
@@ -435,10 +524,8 @@ impl ReadGuard<'_> {
     /// Whether commits may be added to the log, and in which form.
     pub(crate) fn log_status(&self, log: &LogId) -> Result<LogStatus> {
         let record = self.stored_integrity(log)?.unwrap_or_default();
-        let retired = if record.mode.is_signed() {
-            self.trust_head(log)?
-                .and_then(|head| head.state.retired)
-                .map(|successor| successor.log)
+        let retired = if record.mode.anchor().is_some() {
+            self.successor_of(log)?.map(|successor| successor.log)
         } else {
             None
         };
@@ -463,6 +550,7 @@ impl ReadGuard<'_> {
             pin: record.pin,
             floor: record.floor,
             finding,
+            retired: self.successor_of(log)?,
         })
     }
 

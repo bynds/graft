@@ -492,8 +492,13 @@ impl Scratch {
     /// every object up to its end is a valid commit.
     fn verify(&self, log: &LogId, anchor: [u8; 32]) -> Result<Verified, GraftErr> {
         self.0.pin_anchor(log, anchor)?;
-        let fetched = self.0.fetch_log(log.clone(), None, None)?;
-        let (Some(head), Some(state)) = (fetched.head, self.0.log_trust(log)?.state) else {
+        match self.0.fetch_log(log.clone(), None, None) {
+            // Then all of it is there.
+            Err(GraftErr::Logical(LogicalErr::LogRetired { .. })) => {}
+            fetched => _ = fetched?,
+        }
+        let head = self.0.storage().read().latest_lsn(log)?;
+        let (Some(head), Some(state)) = (head, self.0.log_trust(log)?.state) else {
             return Err(LogicalErr::AnchorPending { log: log.clone() }.into());
         };
         Ok(Verified { log: log.clone(), head, state })

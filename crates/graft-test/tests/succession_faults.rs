@@ -294,3 +294,77 @@ fn a_pending_push_comes_first() {
     let locator = runtime.log_succeed(&old.vid).unwrap().locator;
     runtime.log_retire(&locator.log).unwrap();
 }
+
+/// Wherever it stops, the volume is on one log or the other, with the same
+/// content, and what was not pushed is still there. The next pull and the next
+/// attempt go on from there.
+#[test]
+fn follow_crash_points() {
+    let _fault_lock = graft_test::fault_lock();
+    graft_test::ensure_test_env();
+    let steps = [
+        ("log_follow: before fetch", false),
+        ("log_follow: before reuse", false),
+        ("log_follow: during reuse", false),
+        ("log_follow: before move", false),
+        ("log_follow: after move", true),
+    ];
+    for (fault, moved) in steps {
+        // By a pull that does it by itself, and with a change that is not pushed.
+        for (auto, changes) in [(false, false), (false, true), (true, false), (true, true)] {
+            println!("{fault}, auto: {auto}, changes: {changes}");
+            let host = Host::new(fault);
+            let runtime = host.open();
+            let volume = host.start(&runtime);
+            let locator = runtime.log_locator(&volume.remote).unwrap();
+            let (other, vid) = host.resume(&locator);
+            let successor = other.log_succeed(&vid).unwrap().locator.log;
+            other.log_retire(&successor).unwrap();
+            let fill = if changes { 2 } else { 1 };
+            if changes {
+                write(&runtime, &volume.vid, 2);
+            }
+
+            let vid = volume.vid.clone();
+            runtime.set_follow_successors(auto);
+            host.crash(0, || {
+                if auto {
+                    runtime.volume_pull(vid.clone())
+                } else {
+                    runtime.log_follow(&vid).map(|_| ())
+                }
+            });
+            drop(runtime);
+
+            let runtime = host.open();
+            let now = runtime.volume_get(&vid).unwrap();
+            let expected = if moved { &successor } else { &volume.remote };
+            assert_eq!(now.remote, *expected);
+            assert_eq!(now.local, volume.local);
+            assert_content(&runtime, &vid, fill);
+            let pulled = runtime.volume_pull(vid.clone());
+            if moved {
+                pulled.unwrap();
+            } else {
+                assert!(
+                    matches!(
+                        pulled,
+                        Err(GraftErr::Logical(LogicalErr::LogRetired { .. }))
+                    ),
+                    "{pulled:?}"
+                );
+                runtime.log_follow(&vid).unwrap();
+            }
+            assert_content(&runtime, &vid, fill);
+            runtime.volume_push(vid.clone()).unwrap();
+            assert_eq!(host.commits(&successor).len(), 3 + usize::from(changes));
+            let (last, vid) = host.resume(&runtime.log_locator(&successor).unwrap());
+            assert_content(&last, &vid, fill);
+
+            // Nothing that is left of the old log is needed.
+            runtime.log_forget(&volume.remote).unwrap();
+            runtime.reclaim().unwrap();
+            assert_content(&runtime, &volume.vid, fill);
+        }
+    }
+}

@@ -22,6 +22,17 @@ export type GraftErrorCode =
   | "busy"
   /** The volume and its remote both changed. */
   | "diverged"
+  /**
+   * The log of the volume has ended. The volume has all of it, and can be read.
+   * `successor` in its status names the log that has what others write now.
+   */
+  | "retired"
+  /**
+   * The log of the volume was deleted some time after it had ended, and this
+   * client was away for too long to know where it continues. What it has can be
+   * read. Ask whoever provides the log for the new one.
+   */
+  | "gone"
   /** SQLite refused a statement, or it failed. `sqliteCode` tells why. */
   | "sql"
   /** A statement took longer than its timeout. */
@@ -102,6 +113,19 @@ export interface VolumeStatus {
   diverged: boolean;
   /** Whether a push was interrupted. The next push or pull settles it. */
   pushPending: boolean;
+  /** The log that continues the one of the volume, if that is known to have ended. */
+  successor: Successor | null;
+}
+
+/**
+ * The log that continues another one. A root key of the old log has signed this,
+ * which the client has verified.
+ */
+export interface Successor {
+  /** Open a volume or a database on it with this. */
+  log: string;
+  /** The anchor of the log, 64 hexadecimal digits. */
+  anchor: string;
 }
 
 export interface SyncFailure {

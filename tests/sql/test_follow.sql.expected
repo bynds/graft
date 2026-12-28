@@ -1,0 +1,103 @@
+-- initialize two connections to the same database
+.connection 0
+.open "file:main?vfs=graft"
+pragma graft_switch="5rMJkf2zHE-2xMqqKcN8RLZh:74ggc1B6R4-2kkvcy9fi4CHJ:74ggc1B6jg-2udz14pbDayZC";
++-----------------------------------------------------------------------------------------------------------------------------+
+| Switched to Volume 5rMJkf2zHE-2xMqqKcN8RLZh with local Log 74ggc1B6R4-2kkvcy9fi4CHJ and remote Log 74ggc1B6jg-2udz14pbDayZC |
++-----------------------------------------------------------------------------------------------------------------------------+
+| Switched to Volume 5rMJkf2zHE-2xMqqKcN8RLZh with local Log 74ggc1B6R4-2kkvcy9fi4CHJ and remote Log 74ggc1B6jg-2udz14pbDayZC |
++-----------------------------------------------------------------------------------------------------------------------------+
+.connection 1
+.open "file:main?vfs=graft"
+
+-- a retired log is not followed unless that is set
+pragma graft_follow_successors;
++-----+
+| off |
++-----+
+| off |
++-----+
+pragma graft_follow_successors = on;
++----+
+| on |
++----+
+| on |
++----+
+
+-- the setting applies to all connections
+.connection 0
+pragma graft_follow_successors;
++----+
+| on |
++----+
+| on |
++----+
+
+-- nothing changes for a log that is not retired
+create table t(a);
+insert into t values (1);
+pragma graft_push;
++----------------------------------------------------------+
+| Pushed LSNs ..=2 from local Log 74ggc1B6R4-2kkvcy9fi4CHJ |
++----------------------------------------------------------+
+| Pushed LSNs ..=2 from local Log 74ggc1B6R4-2kkvcy9fi4CHJ |
+| to remote Log 74ggc1B6jg-2udz14pbDayZC @ 1               |
++----------------------------------------------------------+
+pragma graft_pull;
++---------------------------------------------------+
+| No changes to remote Log 74ggc1B6jg-2udz14pbDayZC |
++---------------------------------------------------+
+| No changes to remote Log 74ggc1B6jg-2udz14pbDayZC |
++---------------------------------------------------+
+pragma graft_successor;
++--------------------------------------------+
+| The remote Log is not known to be retired. |
++--------------------------------------------+
+| The remote Log is not known to be retired. |
++--------------------------------------------+
+pragma graft_status;
++--------------------------------------------------+
+|                   On tag main                    |
++--------------------------------------------------+
+| On tag main                                      |
+| Local Log 74ggc1B6R4-2kkvcy9fi4CHJ is grafted to |
+| remote Log 74ggc1B6jg-2udz14pbDayZC.             |
+|                                                  |
+| The Volume is up to date with the remote.        |
++--------------------------------------------------+
+(23) Graft error: Log 74ggc1B6jg-2udz14pbDayZC is not retired. There is no other log to follow in "pragma graft_follow;"
+Parse error near line 23: Graft error: Log 74ggc1B6jg-2udz14pbDayZC is not retired. There is no other log to follow (23)
+pragma graft_follow;
+select count(*) from t;
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+-- mistakes
+begin;
+select count(*) from t;
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+(2) Pragma error: cannot follow while there is an open transaction in "pragma graft_follow;"
+Parse error near line 29: Pragma error: cannot follow while there is an open transaction (2)
+pragma graft_follow;
+commit;
+(1) takes no argument; the setting is `graft_follow_successors` in "pragma graft_follow = on;"
+Parse error near line 31: takes no argument; the setting is `graft_follow_successors`
+pragma graft_follow = on;
+(1) argument must be `on` or `off` in "pragma graft_follow_successors = maybe;"
+Parse error near line 32: argument must be `on` or `off`
+pragma graft_follow_successors = maybe;
+pragma graft_follow_successors = off;
++-----+
+| off |
++-----+
+| off |
++-----+
+
+SQLite Exit Code = 1

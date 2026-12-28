@@ -101,6 +101,13 @@ a client that only pulls never does.
 - **Several databases:** A transaction that writes to more than one attached database needs `PRAGMA journal_mode = MEMORY` on all but one of them. SQLite does not report a failed sync otherwise, so `COMMIT` fails and the transaction is rolled back. Graft cannot do that if the main database of the connection is not a Graft one: a failed sync then goes unnoticed, until the next write or `pragma graft_sync_local` fails.
 - **Default:** `false`
 
+### `follow_successors`
+
+- **Environment variable:** `GRAFT_FOLLOW_SUCCESSORS`
+- **Description:** When a pull, also one of autosync, finds that the remote Log was retired, move the Volume to the Log that continues it. Without this the pull fails, and names that Log. See [Following a retired Log](/docs/operations/retired-logs/).
+- **At runtime:** [`pragma graft_follow_successors`](/docs/sqlite/pragmas/) shows and changes it. To follow once, use `pragma graft_follow`.
+- **Default:** `false`
+
 ### `require_signed`
 
 - **Environment variable:** `GRAFT_REQUIRE_SIGNED`

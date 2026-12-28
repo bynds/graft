@@ -14,6 +14,7 @@ import {
   type RemoteOptions,
   type Reply,
   type RequestHead,
+  type Successor,
   type SyncFailure,
   type ToWorker,
   type Volume,
@@ -29,6 +30,7 @@ export {
   PAGE_SIZE,
   type RemoteOptions,
   type S3Credentials,
+  type Successor,
   type SyncFailure,
   type Volume,
   type VolumeStatus,
@@ -180,9 +182,9 @@ export class Graft {
    * that another client pushed, that one is pulled.
    *
    * A database that is in the store already is opened also when the pull
-   * fails with `network`, `denied` or `diverged`, with a line for `log`: it
-   * works without the remote, and a diverged one can only be looked at when
-   * it is open. `pull()` of the database reports the failure.
+   * fails with `network`, `denied`, `diverged`, `retired` or `gone`, with a
+   * line for `log`: it works without the remote, and what is in it can only be
+   * looked at when it is open. `pull()` of the database reports the failure.
    */
   async openDatabase(name: string, options: { log?: string } = {}): Promise<Database> {
     const volume = await this.openVolume({ tag: name, ...options });
@@ -191,7 +193,8 @@ export class Graft {
         await this.pull(volume.vid);
       } catch (error) {
         const later =
-          error instanceof GraftError && ["network", "denied", "diverged"].includes(error.code);
+          error instanceof GraftError &&
+          ["network", "denied", "diverged", "retired", "gone"].includes(error.code);
         if (!later || (await this.status(volume.vid)).pageCount === 0) throw error;
         this.#options.log?.(`"${name}" was opened without a pull: ${error.message}`);
       }
@@ -252,7 +255,11 @@ export class Graft {
     await this.#request({ op: "push", vid });
   }
 
-  /** Fetches and applies the remote commits of a volume. */
+  /**
+   * Fetches and applies the remote commits of a volume. Fails with `retired`,
+   * after it has done so, if the log of the volume has ended: `status()` then has
+   * the log that continues it. The volume does not move there by itself.
+   */
   async pull(vid: string): Promise<void> {
     await this.#request({ op: "pull", vid });
   }

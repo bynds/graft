@@ -1,7 +1,5 @@
 //! Continues a signed log in a new one, and ends the old one.
 
-use std::sync::Arc;
-
 use super::{Result, Runtime};
 use crate::{
     GraftErr, LogicalErr,
@@ -98,8 +96,11 @@ impl Runtime {
     /// found. Does nothing if the log has ended with this successor already, so
     /// it can be repeated.
     ///
-    /// Other clients of the old log are not moved to the new one. Their pushes
-    /// fail with [`LogicalErr::LogRetired`], which names it.
+    /// The next push or pull of the other clients of the old log fails with
+    /// [`LogicalErr::LogRetired`], which names the new one. They move to it with
+    /// [`Self::log_follow`], or by themselves if
+    /// [`RuntimeBuilder::follow_successors`](super::RuntimeBuilder::follow_successors)
+    /// is set.
     ///
     /// `successor` must have been fetched, and the key of this client must have
     /// the root role in the old log. An old log that is unknown here is fetched,
@@ -114,7 +115,7 @@ impl Runtime {
     ///   the volume if they are not needed.
     pub fn log_retire(&self, successor: &LogId) -> Result<()> {
         let (old, link) = self.predecessor(successor)?;
-        let recorded = self.log_trust(&old)?.state.and_then(|state| state.retired);
+        let recorded = self.log_trust(&old)?.retired;
         if let Some(recorded) = recorded {
             return Ok(check_same_succession(&old, &recorded, &link)?);
         }
@@ -234,12 +235,6 @@ impl Runtime {
         let ctx = self.inner.ctx.clone();
         let push = RemoteCommit { vid: vid.clone() };
         self.block_on(async move { push.run_locked(&ctx, guard).await })?
-    }
-
-    /// Keeps pushes and pulls of the volume out while the guard exists.
-    fn lock_volume(&self, vid: &VolumeId) -> Result<SyncGuard> {
-        let lock = self.storage().volume_sync_lock(vid);
-        Ok(Arc::new(self.block_on(lock.lock_owned())?))
     }
 
     fn public_key(&self) -> Option<crate::trust::key::PublicKeyRecord> {

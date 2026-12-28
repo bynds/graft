@@ -57,6 +57,10 @@ pub struct ExtensionConfig {
     #[serde(default)]
     sync_local_commits: bool,
 
+    /// if true, a pull moves a volume to the successor of a retired log
+    #[serde(default)]
+    follow_successors: bool,
+
     /// how this client signs, and whether it creates signed logs
     #[serde(default)]
     signing: SigningConfig,
@@ -71,6 +75,7 @@ impl ExtensionConfig {
             require_leaf_hashes: self.require_leaf_hashes,
             require_signed: self.require_signed,
             sync_local_commits: self.sync_local_commits,
+            follow_successors: self.follow_successors,
             signing: self.signing.clone(),
         }
     }

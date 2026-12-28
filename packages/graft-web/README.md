@@ -64,6 +64,18 @@ Things to know:
 - The first push creates an object `probe/create-only` below the prefix, to see
   that the bucket refuses to create what exists. Graft cannot push to one that
   does not.
+- The host of a database can move it to a new log and retire the old one. A
+  `pull` then fails with `retired`, and what the client has can still be read. To
+  go on, open the new log under another name, and give up the old volume:
+
+  ```js
+  const { successor } = await graft.status(db.volume.vid);
+  const moved = await graft.openDatabase("notes-2", { log: successor.log });
+  ```
+
+  This downloads the pages again. After some time the host may delete the old log.
+  A client that was away for that long gets `gone`, and has to be told the new log
+  by the application.
 - One client at a time has a store open. A second one gets `locked`.
 
 ## Files

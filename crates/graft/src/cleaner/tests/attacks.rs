@@ -386,7 +386,10 @@ fn records_must_prove_every_segment() {
 /// The same, by someone who changes a genuine record and not the commits.
 #[test]
 fn changed_records_are_refused() {
-    use crate::cleaner::record::{Link, RecordBody, tamper};
+    use crate::{
+        cleaner::record::tamper,
+        trust::deletion::{Link, RecordBody},
+    };
     use bilrost::Message;
     let world = World::new();
     let mut old = upgraded_db(&world);

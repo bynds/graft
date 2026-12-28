@@ -27,8 +27,8 @@ use crate::{
     remote::Remote,
     rt::{
         action::{
-            Action, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit, fetch_whole_log,
-            resolve_pending,
+            Action, DeletionChecks, FetchLog, FetchSegment, HydrateSnapshot, RemoteCommit,
+            SyncGuard, pull_volume,
         },
         ctx::{RtCtx, RuntimeConfig},
         notify::{HINT_CAPACITY, SyncHint, SyncNotifier},
@@ -54,8 +54,12 @@ use crate::{
 };
 
 pub use crate::local::fjall_storage::{DroppedTail, DroppedTailKind, ReclaimStats};
-use crate::local::fjall_storage::{FjallStorage, FjallStorageErr, log_trust::Serve};
+use crate::local::fjall_storage::{FjallStorage, log_trust::Serve};
 pub use crate::rt::action::FetchOutcome;
+#[cfg(feature = "follow-successors")]
+pub use crate::rt::action::Followed;
+#[cfg(feature = "follow-successors")]
+use crate::rt::action::follow_successor;
 pub use crate::rt::task::autosync::SyncFailure;
 #[cfg(feature = "trust-changes")]
 use crate::{
@@ -195,6 +199,8 @@ pub struct RuntimeBuilder {
     autosync: Option<Duration>,
     config: RuntimeConfig,
     sync_local_commits: bool,
+    #[cfg(feature = "follow-successors")]
+    follow_successors: bool,
     signer: Option<Arc<dyn CommitSigner>>,
     notifier: Option<Arc<dyn SyncNotifier>>,
     head_source: Option<Arc<dyn HeadSource>>,
@@ -211,6 +217,8 @@ impl RuntimeBuilder {
             autosync: None,
             config: RuntimeConfig::default(),
             sync_local_commits: false,
+            #[cfg(feature = "follow-successors")]
+            follow_successors: false,
             signer: None,
             notifier: None,
             head_source: None,
@@ -271,6 +279,22 @@ impl RuntimeBuilder {
     /// [`VolumeWrite::commit`]: crate::volume_writer::VolumeWrite::commit
     pub fn sync_local_commits(mut self, sync: bool) -> Self {
         self.sync_local_commits = sync;
+        self
+    }
+
+    /// Lets a pull, also one of autosync, move a volume whose remote log was
+    /// retired to the log that continues it, and on from there if that one was
+    /// retired as well. See [`Runtime::log_follow`] for what is checked. Off by
+    /// default: the pull then fails with [`LogicalErr::LogRetired`].
+    ///
+    /// The pull fails like that as well if the remote shows this client nothing of
+    /// the new log. Its credentials may be good for the old one only.
+    ///
+    /// The application must be prepared for a volume to change its remote log. A
+    /// locator that it has stored still names the old one.
+    #[cfg(feature = "follow-successors")]
+    pub fn follow_successors(mut self, follow: bool) -> Self {
+        self.follow_successors = follow;
         self
     }
 
@@ -341,6 +365,9 @@ impl RuntimeBuilder {
             remote: self.remote,
             config: Arc::new(self.config),
             sync_local_commits: AtomicBool::new(self.sync_local_commits),
+            #[cfg(feature = "follow-successors")]
+            follow_successors: AtomicBool::new(self.follow_successors),
+            deletion_checks: DeletionChecks::default(),
             signer: self.signer,
             notifier: self.notifier,
             head_source: self.head_source,
@@ -575,6 +602,30 @@ impl Runtime {
             .store(sync, Ordering::Relaxed);
     }
 
+    /// Whether a pull follows a retired log to its successor, see
+    /// [`RuntimeBuilder::follow_successors`].
+    #[cfg(feature = "follow-successors")]
+    pub fn follows_successors(&self) -> bool {
+        self.inner.ctx.follow_successors.load(Ordering::Relaxed)
+    }
+
+    /// Changes [`RuntimeBuilder::follow_successors`] for this runtime and its
+    /// clones, from the next pull on.
+    #[cfg(feature = "follow-successors")]
+    pub fn set_follow_successors(&self, follow: bool) {
+        self.inner
+            .ctx
+            .follow_successors
+            .store(follow, Ordering::Relaxed);
+    }
+
+    /// Test-only: makes the next fetch look whether its log was deleted, however
+    /// recently that was done.
+    #[cfg(feature = "testutil")]
+    pub fn forget_deletion_checks_for_test(&self) {
+        self.inner.ctx.deletion_checks.clear();
+    }
+
     fn require_leaf_hashes(&self) -> bool {
         self.inner.ctx.config.require_leaf_hashes
     }
@@ -758,33 +809,71 @@ impl Runtime {
     /// If the log is blocked ([`LogicalErr::SlotBlocked`]), that is the error,
     /// but the volume has the commits before the blocked LSN then, unless a
     /// pinned head is missing.
+    ///
+    /// If the log was retired, the error is [`LogicalErr::LogRetired`], each time.
+    /// The volume has all of the log then, and can be read. What others write goes
+    /// to the log that continues it: [`Self::log_successor`] names that one, and
+    /// [`Self::log_follow`] moves the volume to it. With
+    /// [`RuntimeBuilder::follow_successors`] the pull does so itself.
+    ///
+    /// That is also the error if the log was deleted since, and this client can
+    /// verify the record that is left of it. If it cannot, because the keys of the
+    /// log were changed after its last pull, the error is [`LogicalErr::LogGone`].
+    /// Whether a log was deleted is looked up at most once in a minute.
     pub fn volume_pull(&self, vid: VolumeId) -> Result<()> {
         // One push or pull at a time per volume, so a pull never settles a
         // push that is still in flight.
-        let sync_lock = self.storage().volume_sync_lock(&vid);
-        let sync_guard = Arc::new(self.block_on(sync_lock.lock_owned())?);
+        let guard = self.lock_volume(&vid)?;
         let ctx = self.inner.ctx.clone();
-        self.block_on(async move {
-            resolve_pending(&ctx, &vid, &sync_guard).await?;
-            let log = ctx.storage.read().volume(&vid)?.remote;
-            let fetched = fetch_whole_log(&ctx, log).await;
-            if !matches!(
-                fetched,
-                Ok(()) | Err(GraftErr::Logical(LogicalErr::SlotBlocked { .. }))
-            ) {
-                return fetched;
-            }
-            let pulled = ctx.storage.read_write().sync_remote_to_local(vid);
-            // Below a pinned head nothing is pulled, and the block is why the
-            // log does not get there.
-            if fetched.is_err()
-                && let Err(FjallStorageErr::LogicalErr(LogicalErr::HeadPending { .. })) = pulled
-            {
-                return fetched;
-            }
-            pulled?;
-            fetched
-        })?
+        self.block_on(async move { pull_volume(&ctx, &vid, &guard).await })?
+    }
+
+    /// Keeps pushes and pulls of the volume out while the guard exists.
+    fn lock_volume(&self, vid: &VolumeId) -> Result<SyncGuard> {
+        let lock = self.storage().volume_sync_lock(vid);
+        Ok(Arc::new(self.block_on(lock.lock_owned())?))
+    }
+
+    /// Moves a volume whose remote log was retired to the log that continues it.
+    ///
+    /// The volume keeps its id, its tags and its local log, and has the content
+    /// that it had, or that a pull of the old log would have given it, and what
+    /// was written to the new log since. Whoever has it open sees the new log from
+    /// the next transaction on. Pages that are cached stay cached.
+    ///
+    /// Both logs have to agree: the old one, in a commit signed with one of its
+    /// root keys, names the new one, its anchor, and the commit it is continued
+    /// from, and the new one says the same of the old. Otherwise this fails, and
+    /// the volume stays where it is.
+    ///
+    /// Changes that were not pushed can never be pushed to the old log. If the
+    /// volume was up to date but for them, they are kept, and the next push writes
+    /// them to the new log. Otherwise this fails with
+    /// [`LogicalErr::CannotCarryChanges`]. See [`Self::volume_salvage`] for a way
+    /// to get at them.
+    ///
+    /// This is one step. If [`Followed::next`] is set, the new log was retired as
+    /// well, and this can be called again. If this is interrupted, the volume is on
+    /// one log or the other, and in the first case this can be repeated.
+    ///
+    /// The old log stays in the local store, as snapshots and other volumes may
+    /// use it. Once none does, pass [`Followed::from`] to [`Self::log_forget`],
+    /// and then call [`Self::reclaim`].
+    ///
+    /// Fails with
+    /// - [`LogicalErr::LogNotRetired`] if there is nothing to follow,
+    /// - [`LogicalErr::SuccessorMismatch`] if the new log does not continue this
+    ///   one,
+    /// - [`LogicalErr::SuccessorOutdated`] if it lacks commits of this one,
+    /// - [`LogicalErr::LogGone`] if either log was deleted and cannot be verified
+    ///   any more,
+    /// - the error of a fetch if the new log cannot be fetched. That is
+    ///   [`LogicalErr::GenesisNotFound`] if it does not exist.
+    #[cfg(feature = "follow-successors")]
+    pub fn log_follow(&self, vid: &VolumeId) -> Result<Followed> {
+        let guard = self.lock_volume(vid)?;
+        let (ctx, vid) = (self.inner.ctx.clone(), vid.clone());
+        self.block_on(async move { follow_successor(&ctx, &vid, &guard).await })?
     }
 
     /// Pushes the volume's local commits to the remote, as one commit or
@@ -823,7 +912,11 @@ impl Runtime {
             Some(sync) => volume.with_sync(Some(sync)),
             None => volume,
         };
-        Ok(volume.status(latest_local, latest_remote))
+        let successor = reader.successor_of(&volume.remote)?;
+        Ok(VolumeStatus {
+            successor: successor.map(LogLocator::from),
+            ..volume.status(latest_local, latest_remote)
+        })
     }
 
     pub fn volume_snapshot(&self, vid: &VolumeId) -> Result<Snapshot> {
@@ -850,6 +943,9 @@ impl Runtime {
     /// time, and `max_lsn` must be `None` until then. If a head is pinned, it
     /// must be found if `max_lsn` does not come before it, see
     /// [`Self::pin_head`].
+    ///
+    /// Without a `max_lsn` this fails with [`LogicalErr::LogRetired`] if the log
+    /// has ended. All of it is stored then.
     pub fn fetch_log(
         &self,
         log: LogId,
@@ -1020,6 +1116,17 @@ impl Runtime {
     pub fn log_locator(&self, log: &LogId) -> Result<LogLocator> {
         let anchor = self.storage().read().log_mode(log)?.anchor().copied();
         Ok(LogLocator { log: log.clone(), anchor, head: None })
+    }
+
+    /// The log that continues `log`, with its anchor, if `log` is known to have
+    /// ended. That is so once a pull has failed with [`LogicalErr::LogRetired`].
+    ///
+    /// `log` vouches for it, with the signature of one of its root keys. So a
+    /// client that trusts `log` can use this as it would a locator that it was
+    /// given. It has no head.
+    pub fn log_successor(&self, log: &LogId) -> Result<Option<LogLocator>> {
+        let successor = self.storage().read().successor_of(log)?;
+        Ok(successor.map(LogLocator::from))
     }
 
     /// Receives what happens to logs from now on, whichever call or background

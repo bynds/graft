@@ -4,6 +4,7 @@ use super::{
     blocked::BlockedSlot,
     head::{HeadFinding, HeadMark},
     key::fingerprint,
+    payload::Succession,
     state::TrustState,
 };
 use crate::core::lsn::LSN;
@@ -70,6 +71,10 @@ pub struct LogTrustInfo {
     pub floor: Option<LSN>,
     /// Why the last fetch since the store was opened did not reach `pin`.
     pub finding: Option<HeadFinding>,
+    /// The log that continues this one, if this one has ended. Known from its
+    /// last commit, or, if it was deleted before that was fetched, from the
+    /// deletion record.
+    pub retired: Option<Succession>,
 }
 
 impl LogTrustInfo {
