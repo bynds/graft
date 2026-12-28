@@ -142,8 +142,12 @@ CORS was the reason. Their console does.
   `pragma graft_sync_local_commits` work, and add nothing but time. If a flush
   fails, the request fails, and the store is opened again from what is on disk.
 - **Quota**: when the browser refuses to store more, requests fail with `quota`.
-  What is stored can still be read, for which the store keeps 8 MiB in reserve. A
-  small change can still be pushed. Open databases are closed.
+  What is stored can still be read. Open databases are closed, and can be opened
+  again to read them. The store keeps 8 MiB in reserve, so that a small change can
+  still be pushed. That is not enough if more than about that was written lately
+  (up to 64 MiB): every push and write, and a read of pages that have to be fetched,
+  then fails with `quota`. The client tries again with each such request, so they
+  work as soon as there is space, without opening the store again.
 - **Chromium counts at least 1 MiB for each open file** that was written to, so a
   small store takes about 50 MB of its quota while it is open.
 - **Browsers delete data** of origins that are not used, unless the page has
@@ -283,7 +287,8 @@ browser package takes care of all of it):
   (`Runtime::dropped_tails`). A store that was not closed, as when a tab is, copies its
   newest journal when it is opened, which takes as much space again for that moment. If
   the quota does not allow it, the store can only be read (`Runtime::is_read_only`),
-  and writes fail with `quota` until it is opened again with enough space.
+  and writes fail with `quota` until it is opened again with enough space. The browser
+  package does that by itself.
 
 ## Building
 

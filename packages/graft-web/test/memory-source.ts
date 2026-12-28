@@ -35,8 +35,23 @@ class MemoryFile implements SyncHandle {
     this.pending.push(change);
     if ("bytes" in change && change.at + change.bytes.length <= this.content.length) {
       this.content.set(change.bytes, change.at);
+    } else if ("bytes" in change) {
+      this.#grow(change.at + change.bytes.length);
+      this.content.set(change.bytes, change.at);
     } else {
       this.content = apply(this.content, change);
+    }
+  }
+
+  /** With room for more, so that appending does not copy the file each time. */
+  #grow(size: number): void {
+    const { buffer, length } = this.content;
+    if (size > buffer.byteLength) {
+      const content = new Uint8Array(2 * size);
+      content.set(this.content);
+      this.content = content.subarray(0, size);
+    } else {
+      this.content = new Uint8Array(buffer, 0, size).fill(0, length);
     }
   }
 
