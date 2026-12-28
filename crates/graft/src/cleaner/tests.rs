@@ -618,7 +618,10 @@ fn objects_that_appear_during_a_deletion_are_reported() {
         let (key, now) = (late.clone(), world.bucket.0.lock().now);
         let write = move |objects: &mut std::collections::BTreeMap<String, world::Object>| {
             let content = Bytes::from_static(b"late");
-            objects.insert(key.clone(), world::Object { content, modified: now });
+            objects.insert(
+                key.clone(),
+                world::Object { content, modified: now, etag: None },
+            );
         };
         if resumed {
             write(&mut world.bucket.0.lock().objects);

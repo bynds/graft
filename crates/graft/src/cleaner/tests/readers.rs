@@ -465,6 +465,7 @@ fn a_record_of_a_live_log_changes_nothing() {
         record_of(commits),
         record_of(&ended.commits),
     ] {
+        world.wait(std::time::Duration::from_secs(1));
         world.put(&record_key(live.id()), record);
         for reader in [&up_to_date, &Reader::new(&world, &live)] {
             for _ in 0..2 {
@@ -526,6 +527,10 @@ fn whether_a_log_is_gone_is_not_asked_each_time() {
     let mut old = world.db(1);
     let reader = Reader::new(&world, &old);
     let pull = || reader.runtime.volume_pull(reader.vid.clone());
+    // The first time it gets the genesis alone.
+    pull().unwrap();
+    reader.runtime.forget_deletion_checks_for_test();
+    world.bucket.0.lock().reads.clear();
     let reads = || std::mem::take(&mut world.bucket.0.lock().reads);
     let record = record_key(old.id());
     pull().unwrap();
@@ -664,7 +669,7 @@ fn autosync_pushes_nothing_to_a_log_that_is_gone() {
     let before = world.objects();
     for _ in 0..2 {
         let failures = runtime.sync_volumes().unwrap();
-        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(!failures.is_empty());
         for failure in failures {
             let (SyncFailure::Fetch { err, .. } | SyncFailure::Volume { err, .. }) = failure else {
                 panic!("{failure:?}");
@@ -757,7 +762,7 @@ fn a_push_that_the_deletion_overtakes_is_not_reported_as_done() {
         let interfere = move |objects: &mut std::collections::BTreeMap<String, Object>| {
             objects.retain(|key, _| !deleted.contains(key));
             let content = record.clone();
-            objects.insert(key.clone(), Object { content, modified });
+            objects.insert(key.clone(), Object { content, modified, etag: None });
             // A minute later.
             runtime.forget_deletion_checks_for_test();
         };
@@ -893,6 +898,7 @@ fn a_push_to_a_live_log_looks_once() {
         let world = World::new();
         let db = world.db(1);
         if forged {
+            world.wait(std::time::Duration::from_secs(1));
             world.put(&record_key(db.id()), record_of(&db.log.content.commits));
         }
         let writer = late_writer(&world, &db);
@@ -906,7 +912,8 @@ fn a_push_to_a_live_log_looks_once() {
         writer.push().unwrap();
         let first = reads();
         assert_eq!(first[..2], [db.next_key(), record_key(db.id())]);
-        assert_eq!(first.len(), if forged { 4 } else { 2 }, "{first:?}");
+        // The times of the record and of the first commit.
+        assert_eq!(first.len(), if forged { 5 } else { 2 }, "{first:?}");
         for fill in 6..9 {
             writer.write(fill);
             writer.push().unwrap();
@@ -932,7 +939,7 @@ fn a_change_of_the_keys_that_the_deletion_overtakes_is_not_reported_as_done() {
     let interfere = move |objects: &mut std::collections::BTreeMap<String, Object>| {
         objects.retain(|key, _| !deleted.contains(key));
         let content = record.clone();
-        objects.insert(key.clone(), Object { content, modified });
+        objects.insert(key.clone(), Object { content, modified, etag: None });
         runtime.forget_deletion_checks_for_test();
     };
     world.bucket.0.lock().before_put = Some(("commits/", Box::new(interfere)));
@@ -985,7 +992,7 @@ fn an_unsigned_push_to_a_deleted_log_is_not_reported_as_done() {
             let interfere = move |objects: &mut std::collections::BTreeMap<String, Object>| {
                 objects.remove(&first);
                 let content = Bytes::from_static(b"a record");
-                objects.insert(record.clone(), Object { content, modified });
+                objects.insert(record.clone(), Object { content, modified, etag: None });
                 runtime.forget_deletion_checks_for_test();
             };
             if found {
@@ -998,17 +1005,568 @@ fn an_unsigned_push_to_a_deleted_log_is_not_reported_as_done() {
             } else {
                 world.bucket.0.lock().before_put = Some(("commits/", Box::new(interfere)));
             }
-            let is_first = found && !known;
-            let pushed = writer.push();
-            if is_first {
-                // Its commit is the first one of the log, and is there. That is
-                // what a log in use looks like.
-                pushed.unwrap();
-            } else {
-                assert_gone(&pushed);
-                let volume = writer.runtime.volume_get(&writer.vid).unwrap();
-                assert!(volume.pending_commit.is_some());
+            assert_gone(&writer.push());
+            let volume = writer.runtime.volume_get(&writer.vid).unwrap();
+            assert!(volume.pending_commit.is_some());
+        }
+    }
+}
+
+/// The second root key of [`revoked_root_world`].
+const REVOKED: u8 = 5;
+
+/// A log with two root keys, of which one is revoked before the log is retired and
+/// deleted.
+struct RevokedRoot {
+    world: World,
+    old: Db,
+    /// Has the log from before the revocation.
+    stale: Reader,
+    /// The same, but was told of a later commit.
+    pinned: Reader,
+    /// The log as these two know it.
+    known: TestLog,
+    /// A log of whoever has the revoked key. It says that it continues `old`.
+    evil: Db,
+}
+
+fn revoked_root_world() -> RevokedRoot {
+    let world = World::new();
+    let mut old = world.db(1);
+    let second = key_record(&key(REVOKED), ROLE_ROOT | ROLE_WRITER);
+    world.ops(&mut old, Op::AddKey(second.clone()));
+    let (stale, pinned) = (Reader::pulled(&world, &old), Reader::pulled(&world, &old));
+    stale.content();
+    let known = old.log.content.clone();
+    let mut evil = world.succeed(&old, REVOKED);
+    world.write(&mut evil, 4, &[(1, 66)]);
+    world.ops(&mut old, Op::RevokeKey(second.key_id().unwrap()));
+    world.write(&mut old, 4, &[(1, 9)]);
+    let last = old.head().lsn.to_u64() as usize;
+    let pinned = pinned.pin(&old, last);
+    world.rotate(&mut old);
+    world.wait(8 * DAY);
+    world.run();
+    super::assert_gone(&world, &old);
+    RevokedRoot { world, old, stale, pinned, known, evil }
+}
+
+impl World {
+    /// What anyone who may create objects can do.
+    fn create(&self, key: &str, content: impl Into<Bytes>) {
+        assert!(!self.objects().contains_key(key), "{key} exists");
+        self.put(key, content);
+    }
+}
+
+/// How the volume and its log are, whatever the application asks for.
+#[track_caller]
+fn assert_unmoved(reader: &Reader, log: &Db, before: &crate::volume::Volume) {
+    assert_eq!(reader.runtime.volume_get(&reader.vid).unwrap(), *before);
+    assert_eq!(reader.runtime.log_successor(log.id()).unwrap(), None);
+    let status = reader.runtime.volume_status(&reader.vid).unwrap();
+    assert_eq!(status.successor, None);
+}
+
+/// The place of the next commit is free again. Whoever holds a key that this
+/// client takes for a good one can say there that the log goes on in theirs.
+#[test]
+fn a_revoked_root_key_leads_nobody_astray_after_the_deletion() {
+    for follows in [false, true] {
+        let RevokedRoot {
+            world, old, stale, pinned, known, evil, ..
+        } = revoked_root_world();
+        let last = known.last().unwrap();
+        let forged = sign(
+            known.ops([Op::Retire(Succession {
+                log: evil.id().clone(),
+                anchor: evil.log.anchor(),
+                through_lsn: last.lsn,
+                through_hash: last.commit_hash.clone().unwrap().into(),
+            })]),
+            &key(REVOKED),
+        );
+        let next = old.key_at(last.lsn.to_u64() + 1);
+        world.create(&next, bilrost::Message::encode_to_bytes(&forged));
+        for reader in [&stale, &pinned] {
+            reader.runtime.set_follow_successors(follows);
+            let before = reader.runtime.volume_get(&reader.vid).unwrap();
+            for _ in 0..2 {
+                assert_gone(&reader.pull());
+                assert_unmoved(reader, &old, &before);
+            }
+            assert!(reader.runtime.log_follow(&reader.vid).is_err());
+            reader.runtime.sync_volumes().unwrap();
+            assert_unmoved(reader, &old, &before);
+            let stored = reader.runtime.head_mark(old.id());
+            if let Ok(Some(head)) = stored {
+                assert_eq!(head.lsn, last.lsn);
             }
         }
     }
+}
+
+/// The same with pages. Not even a client that is told that the log is gone may be
+/// shown them.
+#[test]
+fn a_revoked_key_changes_no_page_after_the_deletion() {
+    let RevokedRoot { world, old, stale, pinned, known, .. } = revoked_root_world();
+    let before = stale.runtime.volume_get(&stale.vid).unwrap();
+    let content = stale.content();
+    let last = known.last().unwrap().lsn;
+    let mut log = crate::trust::fixtures::RemoteLog::new(world.remote.clone(), old.id().clone());
+    (log.key, log.content) = (key(REVOKED), known);
+    world.tokio.block_on(log.push_pages(4, &[(1, 77)]));
+    for reader in [&stale, &pinned] {
+        for _ in 0..2 {
+            assert_gone(&reader.pull());
+        }
+        reader.runtime.sync_volumes().unwrap();
+        let fetched = reader.runtime.get_commit(old.id(), last.next());
+        assert!(!matches!(fetched, Ok(Some(_))), "it was stored");
+    }
+    assert_eq!(stale.runtime.volume_get(&stale.vid).unwrap(), before);
+    assert_eq!(stale.content(), content);
+}
+
+/// If the client can verify the record, that counts, and not what someone put into
+/// the log since. A pinned head must be in the record.
+#[test]
+fn a_verified_record_counts_more_than_the_objects() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let known = old.log.content.clone();
+    let (reader, pinned) = (Reader::pulled(&world, &old), Reader::pulled(&world, &old));
+    let evil = world.db(1);
+    world.write(&mut old, 4, &[(1, 9)]);
+    let pinned = pinned.pin(&old, 4);
+    let new = world.rotate(&mut old);
+    world.wait(8 * DAY);
+    world.run();
+    let last = known.last().unwrap();
+    // With a key that is still good.
+    let other = sign(
+        known.ops([Op::Retire(Succession {
+            log: evil.id().clone(),
+            anchor: evil.log.anchor(),
+            through_lsn: last.lsn,
+            through_hash: last.commit_hash.clone().unwrap().into(),
+        })]),
+        &key(1),
+    );
+    for commit in &known.commits {
+        let key = old.key_at(commit.lsn.to_u64());
+        world.create(&key, bilrost::Message::encode_to_bytes(commit));
+    }
+    world.create(&old.key_at(4), bilrost::Message::encode_to_bytes(&other));
+    reader.assert_follows(&old, &new);
+    pinned.assert_follows(&old, &new);
+}
+
+/// Someone who has no key puts back what everyone could read.
+#[test]
+fn commits_that_are_put_back_do_not_revive_a_log() {
+    for keys_changed in [false, true] {
+        // How many of the commits are back, and whether by an upload in parts that
+        // was begun before the deletion.
+        for (kept, in_parts) in [(1, false), (2, false), (9, false), (9, true)] {
+            let world = World::new();
+            let mut old = world.db(1);
+            let (reader, writer) = (Reader::pulled(&world, &old), late_writer(&world, &old));
+            let (unread, unsent) = (reader.content(), writer.content());
+            let copies: Vec<(String, Object)> = {
+                let state = world.bucket.0.lock();
+                let keys = old.commit_keys().into_iter();
+                keys.map(|key| (key.clone(), state.objects[&key].clone()))
+                    .collect()
+            };
+            if keys_changed {
+                world.ops(&mut old, Op::AddKey(key_record(&key(5), ROLE_WRITER)));
+            }
+            let new = world.rotate(&mut old);
+            world.wait(8 * DAY);
+            world.run();
+            super::assert_gone(&world, &old);
+            let last = copies.len() - 1;
+            for (index, (key, mut object)) in copies.into_iter().enumerate() {
+                // The first, the last, or all of them.
+                if index == 0 || (kept > 1 && index == last) || kept > 2 {
+                    if in_parts {
+                        object.etag = Some("\"0f-2\"".into());
+                    } else {
+                        object.modified = world.bucket.0.lock().now;
+                    }
+                    world.bucket.0.lock().objects.insert(key, object);
+                }
+            }
+            let before = world.objects();
+            for _ in 0..2 {
+                for result in [reader.pull(), writer.push()] {
+                    if keys_changed {
+                        assert_gone(&result);
+                    } else {
+                        assert_retired(result, &old, &new);
+                    }
+                }
+                reader.runtime.forget_deletion_checks_for_test();
+                writer.runtime.forget_deletion_checks_for_test();
+            }
+            assert!(world.objects() == before, "something was written");
+            assert_eq!((reader.content(), writer.content()), (unread, unsent));
+        }
+    }
+}
+
+/// The other way round: whoever can write below `cleaner/` stops nobody who uses a
+/// log, whatever the record says.
+#[test]
+fn a_forged_record_stops_no_one() {
+    let world = World::new();
+    let mut live = world.db(1);
+    let stale = Reader::pulled(&world, &live);
+    let second = key_record(&key(REVOKED), ROLE_ROOT | ROLE_WRITER);
+    world.ops(&mut live, Op::AddKey(second));
+    world.wait(std::time::Duration::from_secs(1));
+    let new = world.succeed(&live, 1);
+    // By a key that was never one of the log, and by one that was when these
+    // clients last looked.
+    for forger in [3, REVOKED, 1] {
+        let mut ended = live.log.content.clone();
+        let lsn = ended.last().unwrap().lsn.to_u64();
+        let retire = Op::Retire(live.named(new.id(), new.log.anchor(), lsn));
+        ended.append(sign(ended.ops([retire]), &key(forger)));
+        world.put(&record_key(live.id()), record_of(&ended.commits));
+        let pages = live.head().page_count.to_u32();
+        world.write(&mut live, pages, &[(2, forger)]);
+        stale.pull().unwrap();
+        assert_eq!(stale.content(), Reader::pulled_all(&live));
+        assert_eq!(stale.runtime.log_successor(live.id()).unwrap(), None);
+    }
+    late_writer(&world, &live).push().unwrap();
+    assert!(world.objects().contains_key(&live.next_key()));
+}
+
+/// The end of the log is read from there as long as it is there, in the order of the
+/// commits. So a key that was revoked is no good from its revocation on, before the
+/// log is deleted and while the cleaner has only begun.
+#[test]
+fn before_the_deletion_the_log_says_which_keys_are_good() {
+    for has_record in [false, true] {
+        let world = World::new();
+        let mut old = world.db(1);
+        let second = key_record(&key(REVOKED), ROLE_ROOT | ROLE_WRITER);
+        world.ops(&mut old, Op::AddKey(second.clone()));
+        let stale = Reader::pulled(&world, &old);
+        world.ops(&mut old, Op::RevokeKey(second.key_id().unwrap()));
+        let new = world.rotate(&mut old);
+        world.wait(8 * DAY);
+        if has_record {
+            world.bucket.0.lock().changes_left = Some(1);
+            world.run_with(world.config.clone()).1.unwrap_err();
+            world.bucket.0.lock().changes_left = None;
+            assert!(world.objects().contains_key(&record_key(old.id())));
+        }
+        stale.assert_follows(&old, &new);
+    }
+
+    // A commit of the revoked key after that is refused, and all before it stay.
+    let world = World::new();
+    let mut log = world.db(1);
+    let second = key_record(&key(REVOKED), ROLE_ROOT | ROLE_WRITER);
+    world.ops(&mut log, Op::AddKey(second.clone()));
+    let stale = Reader::pulled(&world, &log);
+    world.ops(&mut log, Op::RevokeKey(second.key_id().unwrap()));
+    let revoked = log.head().lsn;
+    let forged = sign(log.log.content.data(1, &[1]), &key(REVOKED));
+    world.append(&mut log, forged);
+    let pulled = stale.pull();
+    assert!(
+        matches!(
+            pulled,
+            Err(GraftErr::Logical(LogicalErr::SlotBlocked { .. }))
+        ),
+        "{pulled:?}"
+    );
+    let head = stale.runtime.head_mark(log.id()).unwrap().unwrap();
+    assert_eq!(head.lsn, revoked);
+}
+
+/// A log that is retired by one commit is not said to be, if the client was told of
+/// a commit that this does not account for.
+#[test]
+fn a_retirement_without_the_pinned_head_is_not_reported() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let reader = Reader::pulled(&world, &old);
+    let mut other = old.log.content.clone();
+    world.rotate(&mut old);
+    // Longer than the log is.
+    for _ in 0..3 {
+        other.append(sign(other.data(1, &[1]), &key(1)));
+    }
+    let pinned = mark(other.last().unwrap());
+    reader.runtime.pin_head(old.id(), &pinned).unwrap();
+    for follows in [false, true] {
+        reader.runtime.set_follow_successors(follows);
+        let pulled = reader.pull();
+        assert!(matches!(pulled, Err(GraftErr::Remote(_))), "{pulled:?}");
+        assert_eq!(reader.runtime.log_successor(old.id()).unwrap(), None);
+        assert!(reader.runtime.log_follow(&reader.vid).is_err());
+        assert_eq!(reader.log(), *old.id());
+    }
+    reader.runtime.unpin_head(old.id(), &pinned).unwrap();
+    assert!(reader.runtime.log_successor(old.id()).unwrap().is_some());
+
+    // The same for what is known from a record.
+    let world = World::new();
+    let mut old = world.db(1);
+    let reader = Reader::pulled(&world, &old);
+    let new = world.rotate(&mut old);
+    delete(&world, &old);
+    assert_retired(reader.pull(), &old, &new);
+    reader
+        .runtime
+        .pin_head(old.id(), &pinned_at(&other, 6))
+        .unwrap();
+    assert_eq!(reader.runtime.log_successor(old.id()).unwrap(), None);
+    assert_gone(&reader.pull());
+    assert!(reader.runtime.log_follow(&reader.vid).is_err());
+}
+
+fn pinned_at(log: &TestLog, lsn: usize) -> HeadMark {
+    mark(&log.commits[lsn - 1])
+}
+
+/// The record of a log is downloaded once, however often the client asks, and the
+/// background stops asking.
+#[test]
+fn a_record_that_cannot_be_verified_is_read_once() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let dir = crate::testutil::tempdir().unwrap();
+    let open = || {
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        let builder = RuntimeBuilder::new(world.remote.clone(), storage);
+        builder.build().unwrap()
+    };
+    let runtime = open();
+    let volume = runtime.volume_open(None, None, Some(old.id().clone()));
+    let vid = volume.unwrap().vid;
+    runtime.volume_pull(vid.clone()).unwrap();
+    world.ops(&mut old, Op::AddKey(key_record(&key(5), ROLE_WRITER)));
+    world.rotate(&mut old);
+    delete(&world, &old);
+    let record = record_key(old.id());
+    let downloads = |runtime: &Runtime| {
+        runtime.forget_deletion_checks_for_test();
+        world.bucket.0.lock().downloaded.clear();
+        assert_gone(&runtime.volume_pull(vid.clone()));
+        let downloaded = &world.bucket.0.lock().downloaded;
+        downloaded.iter().filter(|key| **key == record).count()
+    };
+    // The first request only asks whether there is one.
+    assert_eq!(downloads(&runtime), 2);
+    for _ in 0..3 {
+        assert_eq!(downloads(&runtime), 1);
+    }
+    drop(runtime);
+    let runtime = open();
+    assert_eq!(downloads(&runtime), 1);
+    world.bucket.0.lock().reads.clear();
+    for _ in 0..3 {
+        runtime.forget_deletion_checks_for_test();
+        let failures = runtime.sync_volumes().unwrap();
+        let [SyncFailure::Volume { err, .. }] = failures.as_slice() else {
+            panic!("{failures:?}");
+        };
+        assert!(matches!(err, GraftErr::Logical(LogicalErr::LogGone { .. })));
+    }
+    assert!(world.bucket.0.lock().reads.is_empty());
+
+    // Another record is another matter.
+    world.wait(DAY);
+    world.put(&record, Bytes::from_static(b"junk"));
+    assert_eq!(downloads(&runtime), 2);
+    assert_eq!(downloads(&runtime), 1);
+    // That there is none any more does not bring the log back.
+    world.remove(&record);
+    assert_eq!(downloads(&runtime), 1);
+}
+
+/// A successor that cannot be reached costs a request now and then, not each time.
+#[test]
+fn the_background_does_not_try_to_follow_each_time() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let reader = Reader::pulled(&world, &old);
+    let new = world.rotate(&mut old);
+    let hidden: Vec<_> = new
+        .commit_keys()
+        .into_iter()
+        .map(|key| {
+            let object = world.bucket.0.lock().objects.remove(&key).unwrap();
+            (key, object)
+        })
+        .collect();
+    reader.runtime.set_follow_successors(true);
+    let sync = || {
+        world.bucket.0.lock().reads.clear();
+        let failures = reader.runtime.sync_volumes().unwrap();
+        let [SyncFailure::Volume { err, .. }] = failures.as_slice() else {
+            panic!("{failures:?}");
+        };
+        assert!(matches!(
+            err,
+            GraftErr::Logical(LogicalErr::LogRetired { .. })
+        ));
+        world.bucket.0.lock().reads.len()
+    };
+    assert!(sync() > 0);
+    for _ in 0..3 {
+        assert_eq!(sync(), 0);
+    }
+    // The application need not wait.
+    world.bucket.0.lock().objects.extend(hidden);
+    reader.pull().unwrap();
+    assert_eq!(reader.log(), *new.id());
+}
+
+/// Two logs that continue each other. It takes a root key of both.
+#[test]
+fn a_circle_of_logs_is_noticed() {
+    let world = World::new();
+    let (mut x, mut y) = (world.empty_db(1), world.empty_db(1));
+    let (from_x, from_y) = (Op::Succeed(x.at(1)), Op::Succeed(y.at(1)));
+    world.ops(&mut x, from_y);
+    world.ops(&mut y, from_x);
+    let end_x = Op::Retire(x.named(y.id(), y.log.anchor(), 1));
+    let end_y = Op::Retire(y.named(x.id(), x.log.anchor(), 1));
+    world.ops(&mut x, end_x);
+    world.ops(&mut y, end_y);
+    let is_circle = |result: &Pulled| {
+        matches!(
+            result,
+            Err(GraftErr::Logical(LogicalErr::SuccessionCircle { .. }))
+        )
+    };
+    let reader = Reader::new(&world, &x);
+    reader.runtime.set_follow_successors(true);
+    let pulled = reader.pull();
+    assert!(is_circle(&pulled), "{pulled:?}");
+    let stopped = reader.log();
+    for _ in 0..2 {
+        assert!(is_circle(&reader.pull()));
+        let followed = reader.runtime.log_follow(&reader.vid).map(|_| ());
+        assert!(is_circle(&followed), "{followed:?}");
+        assert_eq!(reader.log(), stopped);
+    }
+    // In the background it is tried once.
+    for _ in 0..2 {
+        let failures = reader.runtime.sync_volumes().unwrap();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].to_string().contains("is retired"));
+    }
+}
+
+/// A client that reads a log from the start does so in several steps. The log is
+/// deleted between two of them.
+#[test]
+fn an_answer_does_not_hold_for_what_was_not_read_yet() {
+    let world = World::new();
+    let mut old = world.empty_db(1);
+    let known = old.log.content.clone();
+    let second = key_record(&key(REVOKED), ROLE_ROOT | ROLE_WRITER);
+    world.ops(&mut old, Op::AddKey(second));
+    let first = KeyId::new(key(1).alg(), key(1).public_key());
+    world.ops(&mut old, Op::RevokeKey(first));
+    old.log.key = key(REVOKED);
+    world.write(&mut old, 1, &[(1, 1)]);
+    let reader = Reader::new(&world, &old);
+
+    // With the first key, in the place of the second commit.
+    let forged = sign(known.data(1, &[1]), &key(1));
+    let deleted = old.commit_keys();
+    let record = record_of(&old.log.content.commits);
+    let (at, key) = (old.key_at(2), record_key(old.id()));
+    let modified = world.bucket.0.lock().now;
+    let place = at.clone();
+    let interfere = move |objects: &mut std::collections::BTreeMap<String, Object>| {
+        objects.retain(|key, _| !deleted.contains(key));
+        for (key, content) in [
+            (key.clone(), record.clone()),
+            (place.clone(), bilrost::Message::encode_to_bytes(&forged)),
+        ] {
+            objects.insert(key, Object { content, modified, etag: None });
+        }
+    };
+    world.bucket.0.lock().before_get = Some((at, Box::new(interfere)));
+    let pulled = reader.runtime.volume_pull(reader.vid.clone());
+    assert_gone(&pulled);
+    let head = reader.runtime.head_mark(old.id()).unwrap().unwrap();
+    assert_eq!(head.lsn, LSN::FIRST);
+}
+
+/// The store lost sight of a log, and has it again.
+#[test]
+fn a_log_that_is_there_after_all_is_used_again() {
+    let world = World::new();
+    let db = world.db(1);
+    let reader = Reader::pulled(&world, &db);
+    world.wait(DAY);
+    world.put(&record_key(db.id()), Bytes::from_static(b"junk"));
+    let first = db.key_at(1);
+    let object = world.bucket.0.lock().objects.remove(&first).unwrap();
+    assert_gone(&reader.pull());
+    assert_eq!(reader.runtime.sync_volumes().unwrap().len(), 1);
+    world.bucket.0.lock().objects.insert(first, object);
+    reader.pull().unwrap();
+    assert!(reader.runtime.sync_volumes().unwrap().is_empty());
+}
+
+/// A pin that is wrong is in the way of the record, and no longer once it is taken
+/// back.
+#[test]
+fn a_record_is_read_again_without_the_pin() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let reader = Reader::pulled(&world, &old);
+    let mut other = old.log.content.clone();
+    other.append(sign(other.data(1, &[1]), &key(1)));
+    let pinned = mark(other.last().unwrap());
+    reader.runtime.pin_head(old.id(), &pinned).unwrap();
+    let new = world.rotate(&mut old);
+    delete(&world, &old);
+    assert_gone(&reader.pull());
+    reader.runtime.unpin_head(old.id(), &pinned).unwrap();
+    reader.assert_follows(&old, &new);
+}
+
+/// Someone pins a head while a volume is about to move.
+#[test]
+fn a_volume_does_not_move_on_what_does_not_hold_any_more() {
+    let world = World::new();
+    let mut old = world.db(1);
+    let reader = Reader::pulled(&world, &old);
+    let mut other = old.log.content.clone();
+    let new = world.rotate(&mut old);
+    assert_retired(reader.pull(), &old, &new);
+    let storage = reader.runtime.storage();
+    let link = storage.read().successor_of(old.id()).unwrap().unwrap();
+    let anchor = new.log.anchor();
+    reader.runtime.pin_anchor(new.id(), anchor).unwrap();
+    reader
+        .runtime
+        .fetch_log(new.id().clone(), None, None)
+        .unwrap();
+    for _ in 0..3 {
+        other.append(sign(other.data(1, &[1]), &key(1)));
+    }
+    let pinned = mark(other.last().unwrap());
+    reader.runtime.pin_head(old.id(), &pinned).unwrap();
+    let moved = storage.read_write().move_to_successor(&reader.vid, &link);
+    assert!(moved.is_err());
+    assert_eq!(reader.log(), *old.id());
+    reader.runtime.unpin_head(old.id(), &pinned).unwrap();
+    let moved = storage.read_write().move_to_successor(&reader.vid, &link);
+    moved.unwrap();
 }

@@ -198,7 +198,10 @@ impl ReadWriteGuard<'_> {
     pub(crate) fn move_to_successor(self, vid: &VolumeId, link: &Succession) -> Result<Volume> {
         let volume = self.read.volume(vid)?;
         let log = volume.remote.clone();
-        // Someone may have forgotten a log since that was checked.
+        // Someone may have forgotten a log since that was checked, or pinned a head.
+        if self.read.successor_of(&log)?.as_ref() != Some(link) {
+            return Err(LogicalErr::LogNotRetired { log }.into());
+        }
         let base_lsn = self.read.check_successor(&log, link)?;
         let cannot_carry = || LogicalErr::CannotCarryChanges {
             vid: volume.vid.clone(),
@@ -236,16 +239,36 @@ impl ReadWriteGuard<'_> {
         self.read.with_log_boundary(moved)
     }
 
-    /// Notes that `log` has ended, if `record`, which says so, can be verified
-    /// with what is known of the log. Returns its successor then.
-    ///
-    /// Only for a log that is gone from the remote. This is remembered, as the
-    /// commit that ended the log cannot be fetched any more.
+    /// Notes that `log` was deleted. If `record`, the content of its deletion
+    /// record, can be verified with what is known of the log, returns its successor,
+    /// which is remembered. Otherwise the id of the record is.
     pub(crate) fn note_deleted(
         self,
         log: &LogId,
-        record: &RecordBody,
+        record: Option<&RecordBody>,
+        id: [u8; 32],
     ) -> Result<Option<Succession>> {
+        let successor = match record {
+            Some(record) => self.verify_deleted(log, record)?,
+            None => None,
+        };
+        let mut batch = self.read.storage.batch();
+        self.update_log_integrity(&mut batch, log, |record| {
+            record.gone_record = successor.is_none().then_some(id);
+            record.retired_by_record = successor.clone();
+        })?;
+        batch.commit()?;
+        Ok(successor)
+    }
+
+    /// Takes back [`Self::note_deleted`], if it had no successor.
+    pub(crate) fn clear_gone(self, log: &LogId) -> Result<()> {
+        let mut batch = self.read.storage.batch();
+        self.update_log_integrity(&mut batch, log, |record| record.gone_record = None)?;
+        batch.commit()
+    }
+
+    fn verify_deleted(&self, log: &LogId, record: &RecordBody) -> Result<Option<Succession>> {
         let reader = &self.read;
         let integrity = reader.stored_integrity(log)?.unwrap_or_default();
         let known = match integrity.mode {
@@ -288,11 +311,6 @@ impl ReadWriteGuard<'_> {
             tracing::warn!(%log, %err, "the successor of a deleted log lacks commits of it");
             return Ok(None);
         }
-        let mut batch = reader.storage.batch();
-        self.update_log_integrity(&mut batch, log, |record| {
-            record.retired_by_record = Some(successor.clone());
-        })?;
-        batch.commit()?;
         Ok(Some(successor))
     }
 }

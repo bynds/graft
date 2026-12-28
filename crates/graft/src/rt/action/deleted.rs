@@ -9,10 +9,10 @@ use parking_lot::Mutex;
 use super::{Result, fetch_whole_log};
 use crate::{
     LogicalErr,
-    core::{LogId, logref::LogRef, lsn::LSN},
+    core::LogId,
     remote::{ObjectErrorKind, RemoteErr},
     rt::ctx::RtCtx,
-    trust::{blocked::now_ms, mode::LogMode},
+    trust::blocked::now_ms,
 };
 
 /// For how long an answer holds. A log that was not deleted at some time, and
@@ -56,22 +56,6 @@ impl DeletionChecks {
     }
 }
 
-/// Fails if `log` has ended, or is not on the remote any more. To be called when a
-/// fetch, which began at `began`, found no further commit of it.
-///
-/// Only signed logs can be retired. For any other nothing is looked up.
-pub(super) async fn check_ended(ctx: &RtCtx, log: &LogId, began: u64) -> Result<()> {
-    let is_signed = {
-        let reader = ctx.storage.read();
-        reader.check_not_retired(log)?;
-        reader.log_mode(log)? != LogMode::Unpinned
-    };
-    if is_signed {
-        check_not_deleted(ctx, log, began).await?;
-    }
-    Ok(())
-}
-
 /// To be called before a commit is recorded that is to be written to `log`. Fails
 /// if the log is retired or gone.
 ///
@@ -92,92 +76,130 @@ pub(crate) async fn check_writable(ctx: &RtCtx, log: &LogId) -> Result<()> {
     if may_fetch {
         fetch_whole_log(ctx, log.clone()).await?;
     }
-    check_not_deleted(ctx, log, began).await
+    check_not_deleted(ctx, log, Some(began)).await
 }
 
-/// To be called when the remote has created `commit`, before anyone is told.
+/// To be called when the remote has created a commit of `log`, before anyone is
+/// told, and when one is found that may have been created like that. `began` is
+/// from before.
 ///
 /// Too much time may have passed since [`check_writable`]. But if a commit was
 /// deleted to make room for this one, the deletion record is there: it was written
 /// before that. So this leaves no gap, whatever happened in between.
-pub(crate) async fn check_created(ctx: &RtCtx, commit: &LogRef, began: u64) -> Result<()> {
-    // The one that was just created says nothing.
-    look_up(ctx, &commit.log, commit.lsn.checked_prev(), began).await
+pub(crate) async fn check_created(ctx: &RtCtx, log: &LogId, began: u64) -> Result<()> {
+    check_not_deleted(ctx, log, Some(began)).await
 }
 
-/// Fails if `log` is gone. The end of the log must have been seen since `began`.
-pub(crate) async fn check_not_deleted(ctx: &RtCtx, log: &LogId, began: u64) -> Result<()> {
-    let known = ctx.storage.read().latest_lsn(log)?;
-    look_up(ctx, log, Some(known.unwrap_or(LSN::FIRST)), began).await
-}
-
-/// Fails if `log` is gone, unless it was not when that was looked up recently.
-/// `known` is a commit that it had, if there is any.
+/// Fails if `log` was deleted, or if that has begun. To be called after commits of
+/// the log were read, and before any use is made of them.
 ///
-/// If the client can verify the deletion record of the log, the error is
-/// [`LogicalErr::LogRetired`], and the successor is remembered. Otherwise it is
-/// [`LogicalErr::LogGone`]. So it is always without the feature
-/// `follow-successors`.
+/// # Why
 ///
-/// The record alone proves nothing, as others may be able to write one. The log
-/// is gone only if commits of it are, too. Clients cannot delete those, and the
-/// cleaner deletes them from the first to the last, after it has written the
-/// record. So if any is missing because of the cleaner, the first one is. The one
-/// that is known is looked up as well, as anyone can create the first one again. If
-/// there is no record, a missing commit is a fault of the store, and is treated as
-/// before.
-async fn look_up(ctx: &RtCtx, log: &LogId, known: Option<LSN>, began: u64) -> Result<()> {
+/// Once a commit is deleted, its place is free, and anyone who may create objects
+/// can put another one there. It has to be signed. But a client that was away does
+/// not know which keys were revoked meanwhile. What told it so in the place of the
+/// next commit is gone, and whoever holds such a key can go on from the last commit
+/// that the client knows. So of a log that was deleted, no commit may be believed
+/// that was not stored before.
+///
+/// # How
+///
+/// The cleaner writes the record first, and then deletes the commits from the first
+/// to the last. So if there is no record now, no place was free when the commits
+/// were read. If there is one, that is still so if the first commit is there, and
+/// is not a later copy: the store says when it got each of the two. Clients can
+/// neither delete an object nor choose its time. So a record that someone made up
+/// for a log that is in use does nothing.
+///
+/// What the commits say cannot decide this. A log in use for which someone made up
+/// a record, and one that was deleted and whose commits were put back, can have the
+/// same objects.
+///
+/// If the client can verify the record, the error is [`LogicalErr::LogRetired`],
+/// and the successor is remembered. Otherwise it is [`LogicalErr::LogGone`]. So it
+/// is always without the feature `follow-successors`.
+///
+/// If the end of the log was seen, `seen_end` is a time before that. The answer
+/// then holds for a while.
+pub(crate) async fn check_not_deleted(
+    ctx: &RtCtx,
+    log: &LogId,
+    seen_end: Option<u64>,
+) -> Result<()> {
     let gone = || Err(LogicalErr::LogGone { log: log.clone() }.into());
     match ctx.deletion_checks.recent(log) {
         Some(false) => return Ok(()),
         Some(true) => return gone(),
         None => {}
     }
-    let has_record = match ctx.remote.has_deletion_record(log).await {
-        Ok(has_record) => has_record,
+    let record = match ctx.remote.deletion_record_mark(log).await {
+        Ok(record) => record,
         // Credentials that are only good for this log. They would have to allow
         // reading its record to notice this.
         Err(RemoteErr::ObjectStore(err)) if err.kind() == ObjectErrorKind::PermissionDenied => {
             tracing::warn!("may not look up whether log {log} was deleted: {err}");
-            false
+            None
         }
         Err(err) => return Err(err.into()),
     };
-    let mut is_there = !has_record;
-    if has_record && let Some(known) = known {
-        is_there = true;
-        for lsn in [LSN::FIRST, known] {
-            is_there = is_there && ctx.remote.has_commit_object(log, lsn).await?;
+    let is_there = match &record {
+        // Once it was gone, a record that is gone as well proves nothing.
+        None => !was_gone(ctx, log)?,
+        Some(record) => {
+            let first = ctx.remote.first_commit_mark(log).await?;
+            first.is_some_and(|first| first.is_older_than(record))
         }
-    }
+    };
     if is_there {
-        ctx.deletion_checks.note(log, began, false);
+        // Only the store can have been wrong before.
+        #[cfg(feature = "follow-successors")]
+        if was_gone(ctx, log)? {
+            ctx.storage.read_write().clear_gone(log)?;
+        }
+        if let Some(began) = seen_end {
+            ctx.deletion_checks.note(log, began, false);
+        }
         return Ok(());
     }
     #[cfg(feature = "follow-successors")]
-    if let Some(successor) = read_successor(ctx, log).await? {
+    if let Some(record) = record
+        && let Some(successor) = read_successor(ctx, log, record.id).await?
+    {
         return Err(LogicalErr::LogRetired { log: log.clone(), successor }.into());
     }
-    ctx.deletion_checks.note(log, began, true);
+    ctx.deletion_checks.note(log, now_ms(), true);
     gone()
 }
 
-/// The successor of a log that is gone, if its deletion record can be verified.
-/// It is remembered then.
-#[cfg(feature = "follow-successors")]
-async fn read_successor(ctx: &RtCtx, log: &LogId) -> Result<Option<LogId>> {
-    let Some(record) = ctx.remote.get_deletion_record(log).await? else {
-        tracing::warn!(%log, "the deletion record of a log is too large");
-        return Ok(None);
-    };
-    match crate::trust::deletion::decode_body(&record) {
-        Ok(record) => {
-            let successor = ctx.storage.read_write().note_deleted(log, &record)?;
-            Ok(successor.map(|successor| successor.log))
-        }
-        Err(err) => {
-            tracing::warn!(%log, %err, "cannot read the deletion record of a log");
-            Ok(None)
-        }
+/// Whether the store remembers that the log was gone.
+fn was_gone(ctx: &RtCtx, log: &LogId) -> Result<bool> {
+    #[cfg(feature = "follow-successors")]
+    return Ok(ctx.storage.read().gone_record(log)?.is_some());
+    #[cfg(not(feature = "follow-successors"))]
+    {
+        let _ = (ctx, log);
+        Ok(false)
     }
+}
+
+/// The successor of a log that is gone, if its deletion record can be verified.
+/// Either way the answer is remembered, so that this record, whose id is `id`, is
+/// downloaded once.
+#[cfg(feature = "follow-successors")]
+async fn read_successor(ctx: &RtCtx, log: &LogId, id: [u8; 32]) -> Result<Option<LogId>> {
+    if ctx.storage.read().gone_record(log)? == Some(id) {
+        return Ok(None);
+    }
+    let record = match ctx.remote.get_deletion_record(log).await? {
+        None => {
+            tracing::warn!(%log, "the deletion record of a log is too large");
+            None
+        }
+        Some(record) => crate::trust::deletion::decode_body(&record)
+            .inspect_err(|err| tracing::warn!(%log, %err, "cannot read a deletion record"))
+            .ok(),
+    };
+    let writer = ctx.storage.read_write();
+    let successor = writer.note_deleted(log, record.as_ref(), id)?;
+    Ok(successor.map(|successor| successor.log))
 }

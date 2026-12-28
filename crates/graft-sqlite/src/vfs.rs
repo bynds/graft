@@ -177,7 +177,9 @@ impl ErrCtx {
                 #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
                 LogicalErr::SuccessorOutdated { .. } => vars::SQLITE_CONSTRAINT,
                 #[cfg(feature = "follow-successors")]
-                LogicalErr::CannotCarryChanges { .. } => vars::SQLITE_CONSTRAINT,
+                LogicalErr::CannotCarryChanges { .. } | LogicalErr::SuccessionCircle { .. } => {
+                    vars::SQLITE_CONSTRAINT
+                }
                 #[cfg(feature = "follow-successors")]
                 LogicalErr::LogNotRetired { .. } => vars::SQLITE_AUTH,
                 #[cfg(feature = "follow-successors")]

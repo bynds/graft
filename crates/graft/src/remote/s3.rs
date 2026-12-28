@@ -23,7 +23,7 @@ use std::{
         Arc,
         atomic::{AtomicI64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use bytes::Bytes;
@@ -96,6 +96,8 @@ pub struct HttpResponse {
     pub status: u16,
     /// The `content-length` header, which is all a `HEAD` request returns.
     pub content_length: Option<u64>,
+    /// The `last-modified` header, in milliseconds since the Unix epoch.
+    pub last_modified: Option<u64>,
     pub body: Bytes,
 }
 
@@ -434,6 +436,16 @@ impl Client {
         Ok(format!("{}{}", self.address.base_path, encode_path(key)))
     }
 
+    fn head(&self, path: &str) -> Result<HttpResponse> {
+        self.send(&Operation {
+            method: "HEAD",
+            path: path.to_owned(),
+            headers: vec![("cache-control", "no-cache".into())],
+            body: Bytes::new(),
+            max_response: 0,
+        })
+    }
+
     /// Reads at most `len` bytes from `offset`. Fewer means that the object
     /// ends there.
     fn get_range(&self, path: &str, offset: u64, len: u64) -> Result<Bytes> {
@@ -575,6 +587,17 @@ impl S3Service {
         })
     }
 
+    /// When the store got an object, which must be there.
+    pub(crate) fn modified(&self, key: &str) -> Result<Option<SystemTime>> {
+        let path = self.client.path(key)?;
+        let response = self.client.head(&path)?;
+        if response.status != 200 {
+            return Err(unexpected(response.status, "a request for a time", &path));
+        }
+        let since = response.last_modified.map(Duration::from_millis);
+        Ok(since.and_then(|since| UNIX_EPOCH.checked_add(since)))
+    }
+
     pub(crate) fn operator(self) -> Operator {
         // Not `Operator::from_parts`, which leaves out the layers that check
         // the length of a read and the options of a request.
@@ -623,13 +646,7 @@ impl Service for S3Service {
 
     async fn stat(&self, _: &OperationContext, key: &str, _: OpStat) -> Result<RpStat> {
         let path = self.client.path(key)?;
-        let response = self.client.send(&Operation {
-            method: "HEAD",
-            path: path.clone(),
-            headers: vec![("cache-control", "no-cache".into())],
-            body: Bytes::new(),
-            max_response: 0,
-        })?;
+        let response = self.client.head(&path)?;
         match (response.status, response.content_length) {
             (200, Some(length)) => Ok(RpStat::new(MetadataBuilder::file(length).build())),
             (status, _) => Err(unexpected(status, "a size request", &path)),

@@ -879,6 +879,8 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
             floor: mode.is_signed().then_some(lsn!(8)),
             #[cfg(feature = "follow-successors")]
             retired_by_record: mode.anchor().map(|_| other(lsn!(6))),
+            #[cfg(feature = "follow-successors")]
+            gone_record: Some([8; 32]),
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);

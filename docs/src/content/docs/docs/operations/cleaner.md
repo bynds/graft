@@ -122,7 +122,7 @@ If someone else can write there after all, this is what they can do:
 - They can have a Log deleted that was retired with a trusted key, but without the other checks: before the grace period is over, although the data of the successor is damaged, or although another Log uses its Segments.
 - They can stop the cleaner. If it finds anything below `cleaner/` that it cannot have written, it deletes nothing at all and exits with an error. Find out where the object comes from before you remove it.
 - They can write a `done` marker, and the Log it is for then stays.
-- They can replace the record of a Log that was deleted, and clients that come late are then told that it is gone, and not where it continues. See [what they cannot do](/docs/operations/retired-logs/#after-the-old-log-was-deleted).
+- They can replace the record of a Log that was deleted, and clients that come late are then told that it is gone, and not where it continues. Together with other rights or a revoked key they can do more, see [who can write below `cleaner/`](/docs/operations/retired-logs/#who-can-write-below-cleaner).
 
 Someone who can write to the rest of the prefix can also keep a Log from being deleted, by adding objects to its directory. The report says so. They cannot have anything deleted without a trusted key.
 

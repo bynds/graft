@@ -78,6 +78,8 @@ enum Subject {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cause {
+    /// The log has ended, and the volume is still on it, for whatever reason.
+    Ended,
     Logical(Discriminant<LogicalErr>),
     Sign(Discriminant<SignErr>),
 }
@@ -96,15 +98,18 @@ impl Cause {
                 | LogicalErr::AnchorPending { .. }
                 | LogicalErr::HeadPending { .. }
                 | LogicalErr::UnsignedPushPending { .. }
-                | LogicalErr::LogRetired { .. }
                 | LogicalErr::LogGone { .. }),
             ) => Some(Self::Logical(discriminant(err))),
+            GraftErr::Logical(LogicalErr::LogRetired { .. }) => Some(Self::Ended),
+            // After one of these, it is not tried again for a while, and the error
+            // is the one above.
             #[cfg(feature = "follow-successors")]
             GraftErr::Logical(
-                err @ (LogicalErr::SuccessorMismatch { .. }
+                LogicalErr::SuccessorMismatch { .. }
                 | LogicalErr::SuccessorOutdated { .. }
-                | LogicalErr::CannotCarryChanges { .. }),
-            ) => Some(Self::Logical(discriminant(err))),
+                | LogicalErr::SuccessionCircle { .. }
+                | LogicalErr::CannotCarryChanges { .. },
+            ) => Some(Self::Ended),
             _ => None,
         }
     }
@@ -169,8 +174,7 @@ enum Subtask {
 /// every other one. Volumes are handled independently of each other.
 ///
 /// A log that is retired is a failure of each of its volumes, not of the log, and
-/// costs no request. One that is gone is a failure of the log, and of each volume
-/// that has something to push.
+/// costs no request. The same goes for one that is gone, once that was found out.
 ///
 /// Fails only if the local store cannot be read.
 pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
@@ -185,6 +189,14 @@ pub(crate) async fn sync_volumes(ctx: &RtCtx) -> Result<Vec<SyncFailure>> {
         let reader = storage.read();
         let mut volumes = reader.iter_volumes().map_err(GraftErr::from);
         while let Some(volume) = volumes.try_next()? {
+            // Nothing will come of asking again. A pull of the application does.
+            #[cfg(feature = "follow-successors")]
+            if reader.gone_record(&volume.remote)?.is_some() {
+                let (vid, log) = (volume.vid, volume.remote);
+                let err = LogicalErr::LogGone { log }.into();
+                failures.push(SyncFailure::Volume { vid, err });
+                continue;
+            }
             let latest_local = reader.latest_lsn(&volume.local)?;
             let latest_remote = reader.latest_lsn(&volume.remote)?;
             let local_changes = volume.local_changes(latest_local).is_some();
@@ -277,22 +289,35 @@ async fn pull_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Resu
     // None was pending when the volume was looked at, but a push may have been
     // interrupted before this got the lock.
     resolve_pending(ctx, &vid, &sync_guard).await?;
-    let fetched = {
-        let reader = ctx.storage.read();
-        reader.check_not_retired(&reader.volume(&vid)?.remote)
-    };
-    settle_pull(ctx, &vid, &sync_guard, fetched.map_err(GraftErr::from)).await
+    let log = ctx.storage.read().volume(&vid)?.remote;
+    let fetched = ctx.storage.read().check_not_retired(&log);
+    let may_follow = may_follow(ctx, &log);
+    let fetched = fetched.map_err(GraftErr::from);
+    settle_pull(ctx, &vid, &sync_guard, fetched, may_follow).await
+}
+
+/// Whether to try to follow `log`. Not again if that has just failed.
+fn may_follow(ctx: &RtCtx, log: &LogId) -> bool {
+    #[cfg(feature = "follow-successors")]
+    return follows(ctx) && !ctx.failed_follows.is_recent(log);
+    #[cfg(not(feature = "follow-successors"))]
+    {
+        let _ = (ctx, log);
+        false
+    }
 }
 
 /// Pushes a volume, to the successor of its log if it is set to follow that.
 async fn push_fetched(ctx: &RtCtx, vid: VolumeId, sync_guard: SyncGuard) -> Result<()> {
+    #[cfg(feature = "follow-successors")]
+    let log = ctx.storage.read().volume(&vid)?.remote;
     let push = RemoteCommit { vid: vid.clone() };
     let pushed = push.run_locked(ctx, sync_guard.clone()).await;
     #[cfg(feature = "follow-successors")]
     if matches!(
         pushed,
         Err(GraftErr::Logical(LogicalErr::LogRetired { .. }))
-    ) && follows(ctx)
+    ) && may_follow(ctx, &log)
     {
         follow_to_end(ctx, &vid, &sync_guard).await?;
         return RemoteCommit { vid }.run_locked(ctx, sync_guard).await;
@@ -343,6 +368,21 @@ mod tests {
         assert_eq!(errors(vec![]), [false; 0]);
         assert_eq!(errors(vec![no_signer(&a), locked()]), [true, true]);
         assert_eq!(errors(vec![no_signer(&a), locked()]), [false, false]);
+        // A log that has ended is one matter, whatever is in the way of following
+        // it. That is tried now and then only.
+        let ended = |err: LogicalErr| SyncFailure::Volume { vid: a.clone(), err: err.into() };
+        let successor = LogId::random();
+        let retired = || {
+            let (log, successor) = (log.clone(), successor.clone());
+            ended(LogicalErr::LogRetired { log, successor })
+        };
+        assert_eq!(errors(vec![retired()]), [true]);
+        #[cfg(feature = "follow-successors")]
+        for _ in 0..2 {
+            let circle = ended(LogicalErr::SuccessionCircle { log: log.clone() });
+            assert_eq!(errors(vec![circle]), [false]);
+            assert_eq!(errors(vec![retired()]), [false]);
+        }
         // Anything else may be different the next time.
         assert_eq!(errors(vec![stale(&a)]), [true]);
         assert_eq!(errors(vec![stale(&a)]), [true]);

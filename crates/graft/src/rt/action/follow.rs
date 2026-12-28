@@ -1,6 +1,8 @@
 //! Moves a volume to the successor of its log.
 
-use std::sync::atomic::Ordering;
+use std::{collections::HashMap, sync::atomic::Ordering};
+
+use parking_lot::Mutex;
 
 use super::{Result, SyncGuard, fetch_whole_log, resolve_pending};
 use crate::{
@@ -9,6 +11,7 @@ use crate::{
     remote::{ObjectErrorKind, RemoteErr},
     rt::{blocking::run_blocking, ctx::RtCtx},
     trust::{
+        blocked::now_ms,
         locator::LogLocator,
         mode::{AnchorSource, LogMode},
         payload::Succession,
@@ -16,9 +19,37 @@ use crate::{
     volume::Volume,
 };
 
-/// The most logs that one pull goes through. Each was retired after the one
-/// before it, so there is an end.
-const MAX_FOLLOWED: usize = 1024;
+/// The most logs that one pull goes through. The next one goes on from there.
+const MAX_FOLLOWED: usize = 64;
+
+/// For how long the background does not try again to follow a log, after that has
+/// failed for another reason than the connection.
+const RETRY_INTERVAL_MS: u64 = 10 * 60_000;
+
+/// The logs that could not be followed, and when that was tried last.
+#[derive(Debug, Default)]
+pub(crate) struct FailedFollows(Mutex<HashMap<LogId, u64>>);
+
+impl FailedFollows {
+    /// Whether it is too early to try again. A pull that the application asks for
+    /// does not wait.
+    pub(crate) fn is_recent(&self, log: &LogId) -> bool {
+        let failed_at = self.0.lock().get(log).copied();
+        let age = failed_at.and_then(|at| now_ms().checked_sub(at));
+        age.is_some_and(|age| age < RETRY_INTERVAL_MS)
+    }
+
+    fn note(&self, log: &LogId, result: &Result<Followed>) {
+        let mut failed = self.0.lock();
+        match result {
+            // What the store or the network does may be different the next time.
+            Err(err) if matches!(err, GraftErr::Logical(_)) || is_inaccessible(err) => {
+                failed.insert(log.clone(), now_ms());
+            }
+            _ => _ = failed.remove(log),
+        }
+    }
+}
 
 /// A volume that was moved to the successor of its log, see
 /// [`Runtime::log_follow`](crate::rt::runtime::Runtime::log_follow).
@@ -47,9 +78,11 @@ pub(crate) fn follows(ctx: &RtCtx) -> bool {
 pub(crate) async fn follow_to_end(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) -> Result<()> {
     for _ in 0..MAX_FOLLOWED {
         let log = ctx.storage.read().volume(vid)?.remote;
-        let followed = match follow_successor(ctx, vid, guard).await {
+        let followed = follow_successor(ctx, vid, guard).await;
+        ctx.failed_follows.note(&log, &followed);
+        let followed = match followed {
             Err(err) if is_inaccessible(&err) => {
-                tracing::warn!(%log, %err, "cannot get at the successor of a log");
+                tracing::debug!(%log, %err, "cannot get at the successor of a log");
                 ctx.storage.read().check_not_retired(&log)?;
                 return Err(err);
             }
@@ -113,6 +146,7 @@ pub(crate) async fn follow_successor(
     }
     let log = ctx.storage.read().volume(vid)?.remote;
     let link = find_successor(ctx, &log).await?;
+    check_no_circle(ctx, &log)?;
     let successor = link.log.clone();
     tracing::debug!(%vid, %log, %successor, "following a retired log");
     pin_successor(ctx, &log, &link)?;
@@ -180,6 +214,23 @@ pub(crate) async fn follow_successor(
         next: reader.successor_of(&successor)?.map(|next| next.log),
         reused_pages,
     })
+}
+
+/// Fails if the logs that continue `log`, as far as they are known, lead back to
+/// it. Whoever holds a root key of each can make that.
+fn check_no_circle(ctx: &RtCtx, log: &LogId) -> Result<()> {
+    let reader = ctx.storage.read();
+    let mut current = log.clone();
+    for _ in 0..MAX_FOLLOWED {
+        match reader.successor_of(&current)? {
+            Some(next) if next.log == *log => {
+                return Err(LogicalErr::SuccessionCircle { log: log.clone() }.into());
+            }
+            Some(next) => current = next.log,
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 /// Requires the successor to have the anchor that `log` names.

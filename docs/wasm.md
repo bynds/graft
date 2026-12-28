@@ -191,6 +191,9 @@ that, in the browser:
   because of its size, about 100 kB. `pragma graft_follow` fails. Open the new log
   instead. A log that was deleted since is `gone`, whatever the cleaner has left
   of it.
+- A push needs two requests, or one if it only changes the size. If the client has
+  not looked for the end of the log in the last minute, it needs two more. The
+  budget for the requests of a push is for one that follows another.
 - The names `:memory:` and those that start with `file:` are refused.
 - Files of the page cannot be attached or imported. Use `query` with parameters.
 

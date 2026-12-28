@@ -367,6 +367,8 @@ impl RuntimeBuilder {
             sync_local_commits: AtomicBool::new(self.sync_local_commits),
             #[cfg(feature = "follow-successors")]
             follow_successors: AtomicBool::new(self.follow_successors),
+            #[cfg(feature = "follow-successors")]
+            failed_follows: Default::default(),
             deletion_checks: DeletionChecks::default(),
             signer: self.signer,
             notifier: self.notifier,
@@ -865,6 +867,7 @@ impl Runtime {
     /// - [`LogicalErr::SuccessorMismatch`] if the new log does not continue this
     ///   one,
     /// - [`LogicalErr::SuccessorOutdated`] if it lacks commits of this one,
+    /// - [`LogicalErr::SuccessionCircle`] if the logs lead back to this one,
     /// - [`LogicalErr::LogGone`] if either log was deleted and cannot be verified
     ///   any more,
     /// - the error of a fetch if the new log cannot be fetched. That is

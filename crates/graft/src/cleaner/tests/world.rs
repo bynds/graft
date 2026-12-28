@@ -56,6 +56,8 @@ pub enum Dates {
 pub struct Object {
     pub content: Bytes,
     pub modified: SystemTime,
+    /// If it is not that of an object that was uploaded at once.
+    pub etag: Option<String>,
 }
 
 /// Changes the objects behind the back of whoever sent a request.
@@ -76,8 +78,12 @@ pub struct BucketState {
     pub unreadable: Option<&'static str>,
     /// Runs once, before the first write to a key that has this in it.
     pub before_put: Option<(&'static str, Interference)>,
+    /// The same before the first read of this key.
+    pub before_get: Option<(String, Interference)>,
     /// The keys that were asked for, in order.
     pub reads: Vec<String>,
+    /// The keys of those that were asked for with GET.
+    pub downloaded: Vec<String>,
 }
 
 impl std::fmt::Debug for BucketState {
@@ -188,8 +194,10 @@ impl BucketState {
             return (204, Bytes::new());
         }
         let modified = self.now;
-        self.objects
-            .insert(key.to_owned(), Object { content: body, modified });
+        self.objects.insert(
+            key.to_owned(),
+            Object { content: body, modified, etag: None },
+        );
         (200, Bytes::new())
     }
 
@@ -203,9 +211,17 @@ impl BucketState {
         {
             change(&mut self.objects);
         }
+        if parts.method == Method::GET
+            && let Some((_, mut change)) = self.before_get.take_if(|(wanted, _)| wanted == key)
+        {
+            change(&mut self.objects);
+        }
         let object = self.objects.get(key).cloned();
-        if parts.method == Method::GET {
+        if parts.method == Method::GET || parts.method == Method::HEAD {
             self.reads.push(key.to_owned());
+        }
+        if parts.method == Method::GET {
+            self.downloaded.push(key.to_owned());
         }
         let mut response = http::Response::builder();
         let method = &parts.method;
@@ -225,6 +241,9 @@ impl BucketState {
             if self.dates != Dates::NoLastModified {
                 response = response.header("last-modified", http_date(object.modified));
             }
+            let hash = blake3::hash(&object.content).to_hex();
+            let etag = object.etag.unwrap_or_else(|| format!("\"{hash}\""));
+            response = response.header("etag", etag);
             length = Some(object.content.len() as u64);
             if method == Method::HEAD {
                 (200, Bytes::new())
@@ -370,7 +389,9 @@ impl World {
             refuses: None,
             unreadable: None,
             before_put: None,
+            before_get: None,
             reads: Vec::new(),
+            downloaded: Vec::new(),
         })));
         let trusted = TrustedKeys::new([public(&key(1))]).unwrap();
         Self {
@@ -422,6 +443,7 @@ impl World {
         let object = Object {
             content: content.into(),
             modified: state.now,
+            etag: None,
         };
         state.objects.insert(key.to_owned(), object);
     }

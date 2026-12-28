@@ -19,7 +19,7 @@ use crate::{
     },
     remote::{CommitObject, Remote, RemoteErr},
     rt::{
-        action::{Action, Result, deleted::check_ended},
+        action::{Action, Result, deleted::check_not_deleted},
         ctx::RtCtx,
     },
     trust::{blocked::{BlockedSlot, now_ms}, head::HeadFinding, mode::LogMode},
@@ -59,8 +59,8 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 ///
 /// A log that was retired has an end. Once its last commit is stored, every
 /// fetch without a `max_lsn` fails with [`LogicalErr::LogRetired`], and needs no
-/// request. If the fetch finds nothing further, it also looks from time to time
-/// whether the log was deleted since, see [`check_ended`].
+/// request. Before anything that was fetched is used, the fetch makes sure that the
+/// log was not deleted, see [`check_not_deleted`].
 ///
 /// If the anchor of the log is pinned but its genesis has not been verified,
 /// the unsigned commits before the genesis are kept in memory and stored with
@@ -146,12 +146,11 @@ impl FetchLog {
     /// Runs the fetch, and tells what it did.
     pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
         self.check_before(ctx)?;
-        let began = now_ms();
-        let fetched = self.fetch_commits(ctx).await;
-        if self.max_lsn.is_none() && is_at_end(&fetched) {
-            check_ended(ctx, &self.log, began).await?;
+        let fetched = self.fetch_commits(ctx).await?;
+        if self.max_lsn.is_none() {
+            ctx.storage.read().check_not_retired(&self.log)?;
         }
-        fetched
+        Ok(fetched)
     }
 
     /// Whether there may be something to fetch.
@@ -203,6 +202,7 @@ impl FetchLog {
                 .map_or(end, |last| last.min(end));
             tracing::debug!(log = ?self.log, start = %start, end = %range_end, "fetching log chunk");
 
+            let began = now_ms();
             let mut chunk = Chunk::default();
             let fetched = self
                 .fetch_chunk(
@@ -219,6 +219,12 @@ impl FetchLog {
                     &mut carried,
                 )
                 .await;
+            // Before any of it is used, also what it was refused for.
+            let last = chunk.commits.last().map(|commit| commit.lsn);
+            if mode.anchor().is_some() && start <= range_end {
+                let is_end = matches!(fetched, Ok(false)) && last != Some(range_end);
+                check_not_deleted(ctx, &self.log, is_end.then_some(began)).await?;
+            }
             let (stopped_early, rejection) = match (fetched, chunk.bad_object) {
                 (Ok(stopped_early), _) => (stopped_early, None),
                 // The commits before it are good if they verify.
@@ -239,7 +245,6 @@ impl FetchLog {
                     return Err(err);
                 }
             };
-            let last = chunk.commits.last().map(|commit| commit.lsn);
             if let Some(blocked) = &blocked
                 && rejection.is_none()
                 && last.is_none()
@@ -481,16 +486,6 @@ impl Bootstrap {
         }
         Ok(())
     }
-}
-
-/// Whether a fetch without a `max_lsn` got as far as the remote has commits.
-fn is_at_end(fetched: &Result<FetchOutcome>) -> bool {
-    matches!(
-        fetched,
-        Ok(_)
-            | Err(GraftErr::Remote(RemoteErr::HeadWithheld { .. })
-                | GraftErr::Logical(LogicalErr::GenesisNotFound { .. }))
-    )
 }
 
 /// The chunk limits as (commits, bytes).

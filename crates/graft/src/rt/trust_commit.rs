@@ -13,7 +13,7 @@ use crate::{
     },
     remote::RemoteErr,
     rt::{
-        action::{check_created, check_not_deleted, fetch_whole_log},
+        action::{check_created, fetch_whole_log},
         blocking::run_blocking,
         ctx::RtCtx,
     },
@@ -219,7 +219,7 @@ impl TrustRequest {
         };
         // Nothing that follows may write to a log that is gone.
         if !storage.read().ends_here(&self.log)? {
-            check_not_deleted(ctx, &self.log, began).await?;
+            check_created(ctx, &self.log, began).await?;
         }
         // The fetch settles it if it finds it.
         let Some(pending) = storage.read().pending_trust(&self.log)? else {
@@ -376,7 +376,7 @@ impl TrustRequest {
 
         match sent {
             Ok(()) => {
-                check_created(ctx, &fenced.commit().logref(), began).await?;
+                check_created(ctx, &self.log, began).await?;
                 self.store(ctx, fenced.commit().clone())?;
                 Ok(Sent::Settled)
             }

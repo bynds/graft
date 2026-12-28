@@ -133,11 +133,9 @@ export class Instance {
       // copies what it is given into its memory, and ends if that is full.
       const kept = response.body.subarray(0, maxResponse);
       this.#keep(kept as Uint8Array<ArrayBuffer>, length);
-      new DataView(this.#exports.memory.buffer).setFloat64(
-        contentLength >>> 0,
-        response.contentLength ?? -1,
-        true,
-      );
+      const numbers = new DataView(this.#exports.memory.buffer);
+      numbers.setFloat64(contentLength >>> 0, response.contentLength ?? -1, true);
+      numbers.setFloat64((contentLength >>> 0) + 8, response.lastModified ?? -1, true);
       return response.status;
     } catch (error) {
       this.#keep(encoder.encode(reasonOf(error)), length);

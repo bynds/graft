@@ -21,16 +21,18 @@ pub(crate) async fn pull_volume(ctx: &RtCtx, vid: &VolumeId, guard: &SyncGuard) 
     }
     let log = ctx.storage.read().volume(vid)?.remote;
     let fetched = fetch_whole_log(ctx, log).await;
-    settle_pull(ctx, vid, guard, fetched).await
+    settle_pull(ctx, vid, guard, fetched, true).await
 }
 
-/// The part of a pull that comes after the fetch, which ended with `fetched`.
+/// The part of a pull that comes after the fetch, which ended with `fetched`. Goes on
+/// to the successor of the log if `may_follow`, and if that is what the settings say.
 #[cfg_attr(not(feature = "follow-successors"), allow(unused_variables))]
 pub(crate) async fn settle_pull(
     ctx: &RtCtx,
     vid: &VolumeId,
     guard: &SyncGuard,
     fetched: Result<()>,
+    may_follow: bool,
 ) -> Result<()> {
     use LogicalErr::{AnchorPending, HeadPending, LogGone, LogRetired, SlotBlocked};
     if !matches!(
@@ -51,7 +53,7 @@ pub(crate) async fn settle_pull(
         Err(err) => return Err(err.into()),
     }
     #[cfg(feature = "follow-successors")]
-    if matches!(fetched, Err(GraftErr::Logical(LogRetired { .. }))) && follows(ctx) {
+    if may_follow && follows(ctx) && matches!(fetched, Err(GraftErr::Logical(LogRetired { .. }))) {
         return follow_to_end(ctx, vid, guard).await;
     }
     fetched

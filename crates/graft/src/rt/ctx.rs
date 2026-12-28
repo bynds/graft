@@ -45,6 +45,8 @@ pub struct RtCtx {
     /// changed as well.
     #[cfg(feature = "follow-successors")]
     pub follow_successors: AtomicBool,
+    #[cfg(feature = "follow-successors")]
+    pub failed_follows: crate::rt::action::FailedFollows,
     pub deletion_checks: DeletionChecks,
     pub signer: Option<Arc<dyn CommitSigner>>,
     pub notifier: Option<Arc<dyn SyncNotifier>>,
@@ -65,6 +67,8 @@ impl RtCtx {
             sync_local_commits: AtomicBool::new(false),
             #[cfg(feature = "follow-successors")]
             follow_successors: AtomicBool::new(false),
+            #[cfg(feature = "follow-successors")]
+            failed_follows: Default::default(),
             deletion_checks: DeletionChecks::default(),
             signer: None,
             notifier: None,

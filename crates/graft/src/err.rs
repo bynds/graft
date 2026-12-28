@@ -321,6 +321,10 @@ pub enum LogicalErr {
     SuccessorMismatch { log: LogId, successor: LogId },
 
     #[cfg(feature = "follow-successors")]
+    #[error("The logs that continue log {log} lead back to it, so none of them is the current one")]
+    SuccessionCircle { log: LogId },
+
+    #[cfg(feature = "follow-successors")]
     #[error(
         "Volume {vid} has changes that were not pushed to log {log} before it was retired, and \
          that are not based on its last state. They cannot be moved to its successor. Copy the \

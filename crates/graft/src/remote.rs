@@ -6,6 +6,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use crate::{
@@ -97,6 +98,45 @@ const MAX_DELETION_RECORD_BYTES: u64 = 64 * 1024 * 1024;
 /// Where the cleaner leaves the record of the deletion of `log`.
 pub(crate) fn deletion_record_key(log: &LogId) -> String {
     format!("{DELETION_RECORDS}{}/record", log.serialize())
+}
+
+/// What the store says of an object.
+#[derive(Debug, Default)]
+pub(crate) struct ObjectMark {
+    /// When the store got it.
+    modified: Option<SystemTime>,
+    /// Whether it was uploaded in parts.
+    in_parts: bool,
+    /// Differs if the object was written again.
+    #[cfg(feature = "follow-successors")]
+    pub id: [u8; 32],
+}
+
+impl ObjectMark {
+    /// S3 shows in the `ETag` whether an object was uploaded in parts.
+    fn new(modified: Option<SystemTime>, etag: Option<&str>) -> Self {
+        Self {
+            modified,
+            in_parts: etag.is_some_and(|etag| etag.contains('-')),
+            #[cfg(feature = "follow-successors")]
+            id: blake3::hash(format!("{modified:?} {etag:?}").as_bytes()).into(),
+        }
+    }
+
+    /// Whether the store has had this object since before it had `other`. So it was
+    /// not put in the place of one that was deleted after `other` was written.
+    ///
+    /// The time of an object that was uploaded in parts is when that began, which
+    /// may be long before it was there. Graft never does that with a commit.
+    ///
+    /// Also true if the store does not tell the times. The cleaner deletes nothing
+    /// from such a store.
+    pub(crate) fn is_older_than(&self, other: &Self) -> bool {
+        match (self.modified, other.modified) {
+            (Some(this), Some(other)) => this < other && !self.in_parts,
+            _ => true,
+        }
+    }
 }
 
 enum RemotePath<'a> {
@@ -648,6 +688,8 @@ pub struct Remote {
     store: Operator,
     /// Set for a filesystem remote, whose commits Graft publishes itself.
     fs_root: Option<Arc<FsRemote>>,
+    /// Set for a remote that uses Graft's own S3 client.
+    s3: Option<s3::S3Service>,
     /// Set once the store was seen to refuse a create-only write of an object
     /// that exists. Clones share it.
     creates_checked: Arc<OnceCell<()>>,
@@ -709,6 +751,7 @@ impl Remote {
         Ok(Self {
             store,
             fs_root,
+            s3: None,
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
@@ -724,9 +767,11 @@ impl Remote {
         host: Arc<dyn s3::S3Host>,
         credentials: Arc<dyn s3::credentials::CredentialProvider>,
     ) -> Result<Self> {
+        let s3 = s3::S3Service::new(config, host, credentials)?;
         Ok(Self {
-            store: s3::S3Service::new(config, host, credentials)?.operator(),
+            store: s3.clone().operator(),
             fs_root: None,
+            s3: Some(s3),
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
@@ -807,20 +852,45 @@ impl Remote {
         }
     }
 
-    /// Whether the remote has an object for this commit, whatever it is.
-    pub(crate) async fn has_commit_object(&self, log: &LogId, lsn: LSN) -> Result<bool> {
-        self.has_object(RemotePath::Commit(log, lsn)).await
+    /// What the store says of the first commit of a log, or of whatever has its
+    /// name. `None` if there is nothing.
+    pub(crate) async fn first_commit_mark(&self, log: &LogId) -> Result<Option<ObjectMark>> {
+        self.mark(RemotePath::Commit(log, LSN::FIRST)).await
     }
 
-    /// Whether the remote has something where the cleaner leaves the record of
-    /// the deletion of a log.
-    pub(crate) async fn has_deletion_record(&self, log: &LogId) -> Result<bool> {
-        self.has_object(RemotePath::DeletionRecord(log)).await
+    /// The same for what the cleaner leaves of a log.
+    pub(crate) async fn deletion_record_mark(&self, log: &LogId) -> Result<Option<ObjectMark>> {
+        self.mark(RemotePath::DeletionRecord(log)).await
+    }
+
+    async fn mark(&self, path: RemotePath<'_>) -> Result<Option<ObjectMark>> {
+        let path = path.build();
+        // This tells a missing object from other reasons for a 404, which the
+        // answer to a request without a body cannot.
+        if !self.has_object(&path).await? {
+            return Ok(None);
+        }
+        // Not through the operator, which adds much to the size of a module.
+        if let Some(fs) = &self.fs_root {
+            let modified = std::fs::metadata(fs.root.join(&path)).and_then(|file| file.modified());
+            return Ok(Some(ObjectMark::new(modified.ok(), None)));
+        }
+        if let Some(s3) = &self.s3 {
+            return Ok(Some(ObjectMark::new(s3.modified(&path)?, None)));
+        }
+        #[cfg(target_family = "wasm")]
+        return Ok(Some(ObjectMark::default()));
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let metadata = self.store.stat(&path).await?;
+            let modified = metadata.last_modified().map(SystemTime::from);
+            Ok(Some(ObjectMark::new(modified, metadata.etag())))
+        }
     }
 
     /// Reads the start of an object. Clients need no right to do anything else.
-    async fn has_object(&self, path: RemotePath<'_>) -> Result<bool> {
-        match read_at_most(&self.store, &path.build(), 0).await {
+    async fn has_object(&self, path: &str) -> Result<bool> {
+        match read_at_most(&self.store, path, 0).await {
             Ok(_) => Ok(true),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
             Err(err) => Err(err.into()),
@@ -1290,6 +1360,7 @@ pub(crate) mod tests {
         Remote {
             store,
             fs_root: None,
+            s3: None,
             creates_checked: Arc::default(),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]
@@ -2754,6 +2825,7 @@ pub(crate) mod tests {
         let remote = Remote {
             store: Operator::new(service).unwrap().with_context(context),
             fs_root: None,
+            s3: None,
             creates_checked: Arc::new(OnceCell::new_with(Some(()))),
             commit_size_limit: MAX_COMMIT_BYTES,
             #[cfg(feature = "testutil")]

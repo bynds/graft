@@ -60,6 +60,10 @@ pub(crate) struct LogIntegrity {
     /// `ReadWriteGuard::note_deleted`.
     #[cfg(feature = "follow-successors")]
     pub retired_by_record: Option<Succession>,
+    /// The deletion record that shows that the log is gone, but could not be
+    /// verified. See `ObjectMark::id`.
+    #[cfg(feature = "follow-successors")]
+    pub gone_record: Option<[u8; 32]>,
 }
 
 impl LogIntegrity {
@@ -116,6 +120,10 @@ struct LogIntegrityRecord {
     #[cfg(feature = "follow-successors")]
     #[bilrost(14)]
     retired_by_record: Bytes,
+    /// Empty, or 32 bytes.
+    #[cfg(feature = "follow-successors")]
+    #[bilrost(15)]
+    gone_record: Bytes,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -156,6 +164,11 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
                 .retired_by_record
                 .as_ref()
                 .map(successor_to_bytes)
+                .unwrap_or_default(),
+            #[cfg(feature = "follow-successors")]
+            gone_record: value
+                .gone_record
+                .map(|id| Bytes::copy_from_slice(&id))
                 .unwrap_or_default(),
         }
     }
@@ -222,6 +235,9 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             retired_by_record: (!record.retired_by_record.is_empty())
                 .then(|| successor_from_bytes(&record.retired_by_record))
                 .transpose()?,
+            // Without it, the record is read again.
+            #[cfg(feature = "follow-successors")]
+            gone_record: record.gone_record.as_ref().try_into().ok(),
         })
     }
 }
@@ -476,14 +492,26 @@ impl FjallStorage {
 impl ReadGuard<'_> {
     /// The log that continues `log`, if `log` is known to have ended: from its
     /// last commit, or from a deletion record that was verified.
+    ///
+    /// Not if the log is known to have a commit that this does not account for.
+    /// Then what says that it has ended is not what whoever pinned that has seen.
     pub(crate) fn successor_of(&self, log: &LogId) -> Result<Option<Succession>> {
-        let retired = self.trust_head(log)?.and_then(|head| head.state.retired);
+        let record = self.stored_integrity(log)?.unwrap_or_default();
         #[cfg(feature = "follow-successors")]
-        if retired.is_none() {
-            let record = self.stored_integrity(log)?;
-            return Ok(record.and_then(|record| record.retired_by_record));
+        if record.retired_by_record.is_some() {
+            return Ok(record.retired_by_record);
         }
-        Ok(retired)
+        if record.pin.is_some() {
+            return Ok(None);
+        }
+        Ok(self.trust_head(log)?.and_then(|head| head.state.retired))
+    }
+
+    /// See [`LogIntegrity::gone_record`].
+    #[cfg(feature = "follow-successors")]
+    pub(crate) fn gone_record(&self, log: &LogId) -> Result<Option<[u8; 32]>> {
+        let record = self.stored_integrity(log)?;
+        Ok(record.and_then(|record| record.gone_record))
     }
 
     /// Whether the commit that ended `log` is stored.
@@ -710,6 +738,11 @@ impl ReadGuard<'_> {
             }
             _ => {
                 record.pin = Some(head.clone());
+                // It was verified without this.
+                #[cfg(feature = "follow-successors")]
+                {
+                    record.retired_by_record = None;
+                }
                 Ok(())
             }
         }
@@ -925,7 +958,14 @@ impl ReadWriteGuard<'_> {
             return Err(LogicalErr::InvalidHeadMark { log: log.clone(), reason }.into());
         }
         let mut batch = self.read.storage.batch();
-        self.update_log_integrity(&mut batch, log, |record| record.pin = None)?;
+        self.update_log_integrity(&mut batch, log, |record| {
+            record.pin = None;
+            // The pin may have been why a deletion record was not accepted.
+            #[cfg(feature = "follow-successors")]
+            {
+                record.gone_record = None;
+            }
+        })?;
         batch.commit_synced()
     }
 

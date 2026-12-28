@@ -27,7 +27,7 @@ use crate::{
     },
     remote::{RemoteErr, S3_SINGLE_PUT_LIMIT, segment::SegmentBuilder},
     rt::{
-        action::{Action, FetchLog, check_created, check_not_deleted, check_writable},
+        action::{Action, FetchLog, check_created, check_writable},
         blocking::run_blocking,
         ctx::RtCtx,
     },
@@ -318,7 +318,7 @@ async fn send_commit(
     result?;
     let commit = push.commit.commit().clone();
     // If this fails, the record stays: it is not known then where the commit is.
-    check_created(ctx, &commit.logref(), began).await?;
+    check_created(ctx, &commit.log, began).await?;
     tracing::debug!(
         log = %commit.log,
         lsn = %commit.lsn,
@@ -371,7 +371,7 @@ pub(crate) async fn resolve_pending(
         let began = now_ms();
         match fetch_whole_log(ctx, log.clone()).await {
             // The commit may have been written to a log that is gone.
-            Ok(()) => check_not_deleted(ctx, &log, began).await?,
+            Ok(()) => check_created(ctx, &log, began).await?,
             Err(err) if has_passed_pending(ctx, vid, &err)? => {}
             Err(err) => return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await),
         }

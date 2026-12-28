@@ -62,6 +62,7 @@ impl S3Host for Parent {
                 status: u16::try_from(head["status"].as_u64().expect("a status"))
                     .expect("a status"),
                 content_length: head["contentLength"].as_u64(),
+                last_modified: head["lastModified"].as_u64(),
                 body,
             }),
         }
