@@ -1,6 +1,10 @@
 //! Creating signed logs and changing their keys, and what other clients make
 //! of that.
-#![cfg(all(feature = "testutil", feature = "signer-software"))]
+#![cfg(all(
+    feature = "testutil",
+    feature = "signer-software",
+    feature = "trust-changes"
+))]
 
 use std::sync::Arc;
 

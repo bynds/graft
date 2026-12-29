@@ -165,9 +165,9 @@ pragma graft_retire;
 ```
 
 <Aside type="caution">
-  This cannot be undone. Nobody can push to the old Log any more. Its other clients are not moved to
-  the new Log: their pushes fail with `SQLITE_AUTH` and a message that names it. Give them the new
-  locator, for `pragma graft_clone`.
+  This cannot be undone. Nobody can push to the old Log any more. The next push or pull of its other
+  clients fails with `SQLITE_AUTH` and a message that names the new Log. They get there with `pragma
+  graft_follow`.
 </Aside>
 
 The key of this client must have the role `root` in the old Log. If the old Log has ended with this successor already, this does nothing, so it can be repeated. That also works on another machine that has cloned the new Log.
@@ -175,6 +175,37 @@ The key of this client must have the role `root` in the old Log. If the old Log 
 Nothing is given up without notice. This fails if someone pushed to the old Log after `pragma graft_succeed`, or if a Volume here has changes for it that were not pushed. In the first case, switch back to the old Volume, pull, and call `pragma graft_succeed` again.
 
 This deletes nothing from the object store.
+
+### `pragma graft_follow`
+
+Moves the current Volume from a remote Log that was retired to the one that continues it. The Volume keeps its id, its tag and its cached pages, and other connections to it see the new Log from their next transaction on.
+
+```sql
+pragma graft_follow;
+```
+
+Both Logs must agree that the one continues the other. Changes that were not pushed come along if they were made on top of the last state of the old Log. Otherwise this fails with `SQLITE_CONSTRAINT`, and `pragma graft_salvage` gets them out. If the new Log was retired as well, this goes on to the last one. If it fails, the Volume stays where it is. Fails with `SQLITE_AUTH` if the Log is not retired.
+
+See [Following a retired Log](/docs/operations/retired-logs/).
+
+### `pragma graft_follow_successors [= on | off]`
+
+Shows or changes whether a pull does this by itself, also one of autosync. Starts with the value of [`follow_successors`](/docs/sqlite/config/) and is not stored.
+
+```sql
+pragma graft_follow_successors;
+pragma graft_follow_successors = on;
+```
+
+This applies to all connections of the process that use the extension.
+
+### `pragma graft_successor`
+
+If the remote Log is known to be retired, prints the locator of the Log that continues it, with its anchor. This is what `pragma graft_clone` takes.
+
+```sql
+pragma graft_successor;
+```
 
 ### `pragma graft_fork`
 
@@ -226,6 +257,7 @@ Displays:
 - Current snapshot
 - Snapshot page count
 - Snapshot size
+- The successor of the remote Log, if that is retired
 
 ### `pragma graft_status`
 
@@ -238,6 +270,8 @@ pragma graft_status;
 Indicates whether the local Log is ahead, behind, or up-to-date with the remote Log. Suggests actions like `pragma graft_pull` or `pragma graft_push` when appropriate.
 
 Also says if the remote Log is blocked. This happens if the Log is signed and the object store holds something that is not a valid commit where the next one belongs. The database can still be read and changed, but `pragma graft_pull` and `pragma graft_push` fail with `SQLITE_BUSY` until someone removes that object from the store.
+
+If the remote Log is retired, says so and names its successor. Suggests `pragma graft_follow`.
 
 If a head of the remote Log is pinned and was not reached, or the Volume was not pulled that far, says so, and what the object store had when it was last asked. Suggests `pragma graft_salvage` if a pull cannot get the Volume there.
 
@@ -299,6 +333,8 @@ Fetches and merges changes from the remote Log. Similar to `git pull`.
 ```sql
 pragma graft_pull;
 ```
+
+If the remote Log is retired, this fails with `SQLITE_AUTH`, each time, after it has merged what there is. If pages of that were deleted already, it leaves the database as it was. The message names the Log that continues it. The database can still be read, but does not get the changes that others make. See [`pragma graft_follow`](#pragma-graft_follow).
 
 ### `pragma graft_push`
 

@@ -40,6 +40,9 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Fetches new commits and metadata from a remote.
 ///
+/// Fails if a volume writes to the log directly: that one is not on the remote, and
+/// what someone has put there in its name must not become a part of it.
+///
 /// The unseen part of the log is fetched in chunks of at most
 /// [`FETCH_CHUNK_COMMITS`] commits or [`FETCH_CHUNK_BYTES`] bytes. Each chunk,
 /// with the older checkpoints it refers to, is verified and stored as one
@@ -48,14 +51,18 @@ pub const MAX_BOOTSTRAP_BYTES: u64 = 256 * 1024 * 1024;
 /// returns `Ok` once the remote has no further commit up to `max_lsn`. A chunk
 /// also ends with the genesis of a signed log.
 ///
-/// Once the log is known to be signed, the valid commits before an invalid one
-/// are stored too, and the fetch fails with [`LogicalErr::SlotBlocked`]. Later
+/// Once the log is known to be signed, the valid commits before one that cannot be
+/// read are stored too, and so are those before an invalid one. Then the fetch fails with [`LogicalErr::SlotBlocked`]. Later
 /// fetches read the object at that LSN again until it is gone or another one.
 ///
 /// If a head of the log is pinned and the fetch is to go that far, the log does
 /// not end before it: the fetch fails with [`RemoteErr::HeadWithheld`] once it
 /// has stored what there is. A valid commit in its place is
 /// [`LogicalErr::HeadConflict`]. It is not stored, but does not block the log.
+///
+/// A log that was retired has an end. Once its last commit is stored, every
+/// fetch without a `max_lsn` fails with [`LogicalErr::LogRetired`], and needs no
+/// request. Whatever someone puts after that commit makes no difference.
 ///
 /// If the anchor of the log is pinned but its genesis has not been verified,
 /// the unsigned commits before the genesis are kept in memory and stored with
@@ -140,8 +147,37 @@ impl Action for FetchLog {
 impl FetchLog {
     /// Runs the fetch, and tells what it did.
     pub async fn fetch(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
+        {
+            let reader = ctx.storage.read();
+            reader.check_not_local(&self.log)?;
+            reader.check_fetch(&self.log)?;
+        }
+        self.check_not_retired(ctx)?;
+        let fetched = self.fetch_commits(ctx).await;
+        #[cfg(not(target_family = "wasm"))]
+        let fetched = match fetched {
+            // Maybe only because the rows are from a version without leaf hashes.
+            Err(GraftErr::Logical(LogicalErr::PriorHistoryMismatch { .. }))
+                if bind_log(ctx, &self.log).await? =>
+            {
+                self.fetch_commits(ctx).await
+            }
+            fetched => fetched,
+        };
+        self.check_not_retired(ctx)?;
+        fetched
+    }
+
+    /// Fails if the end of the log is stored, and is not before `max_lsn`.
+    fn check_not_retired(&self, ctx: &RtCtx) -> Result<()> {
+        if self.max_lsn.is_none() {
+            ctx.storage.read().check_not_retired(&self.log)?;
+        }
+        Ok(())
+    }
+
+    async fn fetch_commits(&self, ctx: &RtCtx) -> Result<FetchOutcome> {
         let storage = &ctx.storage;
-        storage.read().check_fetch(&self.log)?;
         let limits = chunk_limits(storage);
         let end = self.max_lsn.unwrap_or(LSN::LAST);
         let mut stored = 0;
@@ -245,6 +281,8 @@ impl FetchLog {
                 }
             };
             if let Some(rejection) = outcome.rejected {
+                // Nothing follows the last commit, so nothing is in its way.
+                storage.read().check_not_retired(&self.log)?;
                 let digest = chunk.digests.get(&rejection.lsn).copied();
                 let err = storage.record_blocked(&self.log, rejection, digest)?;
                 self.note_conflict(ctx, &err)?;
@@ -329,8 +367,8 @@ impl FetchLog {
 
     /// Fetches the commits from `start` to at most `range_end` into `chunk`,
     /// with every older checkpoint they refer to. Returns whether the chunk
-    /// was closed by a limit or after a genesis rather than by the end of the
-    /// range or the log.
+    /// was closed by a limit, after a genesis or before an object that cannot be
+    /// read rather than by the end of the range or the log.
     /// On error, `chunk` holds what was fetched before it.
     ///
     /// While the genesis is looked for, the commits before the first signed one
@@ -378,6 +416,15 @@ impl FetchLog {
                     let object = match objects.try_next().await {
                         Ok(Some(object)) => object,
                         Ok(None) => break,
+                        // The commits before it may be the last ones of the
+                        // log. The next chunk begins with this one.
+                        Err(err)
+                            if state.is_signed
+                                && !chunk.commits.is_empty()
+                                && !err.is_invalid_data() =>
+                        {
+                            return Ok(true);
+                        }
                         Err(err) => return Err(chunk.failed_at(expected, err)),
                     };
                     let (size, digest) = (object.len() as u64, object.digest());
@@ -446,6 +493,20 @@ impl FetchLog {
         }
         Ok(false)
     }
+}
+
+/// Adds the hashes to all commits of a log that lack them although the remote has
+/// them. Returns whether there were any.
+#[cfg(not(target_family = "wasm"))]
+async fn bind_log(ctx: &RtCtx, log: &LogId) -> Result<bool> {
+    let commits = ctx.storage.read().commits_without_hashes(log)?;
+    let mut bound = false;
+    for commit in commits {
+        if let Some(commit) = ctx.remote.get_commit(&commit.log, commit.lsn).await? {
+            bound |= ctx.storage.bind_leaf_hashes(commit)?;
+        }
+    }
+    Ok(bound)
 }
 
 impl Bootstrap {

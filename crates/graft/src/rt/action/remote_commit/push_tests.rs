@@ -991,7 +991,11 @@ fn a_push_that_is_cancelled_stays_pending() {
 
 #[cfg(all(feature = "testutil", feature = "signer-software"))]
 mod blocked;
-#[cfg(all(feature = "testutil", feature = "signer-software"))]
+#[cfg(all(
+    feature = "testutil",
+    feature = "signer-software",
+    feature = "trust-changes"
+))]
 mod signed;
 
 /// Pages of a push that is not finished are referred to by nothing but its

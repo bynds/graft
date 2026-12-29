@@ -245,6 +245,8 @@ impl TrustRequest {
             Err(GraftErr::Logical(LogicalErr::GenesisNotFound { log, .. })) => {
                 Err(LogicalErr::AnchorPending { log }.into())
             }
+            // The plan says whether that is in the way.
+            Err(GraftErr::Logical(LogicalErr::LogRetired { .. })) => Ok(()),
             result => result,
         }
     }

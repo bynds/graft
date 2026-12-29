@@ -1060,3 +1060,99 @@ fn a_database_is_moved_to_a_new_log() {
     first.shutdown().unwrap();
     other.shutdown().unwrap();
 }
+
+/// Other clients of the old log stay on their connections and move with a pragma,
+/// or without one.
+#[test]
+fn a_connection_follows_a_retired_log() {
+    ensure_test_env();
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let key = Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "a".into()).unwrap());
+    let (first, conn) = host(&remote, &storage(), &key);
+    conn.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")
+        .unwrap();
+    pragma(&conn, "push").unwrap();
+    let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
+    let old_log = ticket.split('#').next().unwrap();
+
+    let clone = || {
+        let (runtime, conn) = host(&remote, &storage(), &key);
+        pragma(&conn, &format!("clone = '{ticket}'")).unwrap();
+        pragma(&conn, "pull").unwrap();
+        assert_eq!(count(&conn).unwrap(), 1);
+        assert_denied(pragma(&conn, "follow"));
+        let successor = pragma(&conn, "successor").unwrap();
+        assert_eq!(successor, "The remote Log is not known to be retired.");
+        (runtime, conn)
+    };
+    let (mut reader, conn2) = clone();
+    let (auto, conn3) = clone();
+    let conn2b = reader.open_sqlite("main", None);
+    assert_eq!(count(&conn2b).unwrap(), 1);
+
+    conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+    pragma(&conn, "push").unwrap();
+    let locator = pragma(&conn, "succeed").unwrap();
+    let new_log = locator.split('#').next().unwrap();
+    pragma(&conn, "retire").unwrap();
+
+    for _ in 0..2 {
+        let err = pragma(&conn2, "pull").unwrap_err();
+        assert!(err.to_string().contains(new_log), "{err}");
+        assert_denied(Err::<(), _>(err));
+        assert_eq!(count(&conn2).unwrap(), 2);
+    }
+    let status = pragma(&conn2, "status").unwrap();
+    let expected = format!("The remote Log is retired, successor: {new_log}.");
+    assert!(status.contains(&expected), "{status}");
+    let info = pragma(&conn2, "info").unwrap();
+    let expected = format!("Remote is retired, successor: {new_log}\n");
+    assert!(info.ends_with(&expected), "{info}");
+    // What `graft_clone` takes.
+    let successor = pragma(&conn2, "successor").unwrap();
+    assert_eq!(successor, locator.split('@').next().unwrap());
+
+    // Changes that were not pushed come along. The other connection notices with
+    // its next transaction.
+    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+    assert_denied(pragma(&conn2, "push"));
+    conn2b
+        .execute_batch("BEGIN; SELECT count(*) FROM t;")
+        .unwrap();
+    pragma(&conn2b, "follow").unwrap_err();
+    let followed = pragma(&conn2, "follow").unwrap();
+    assert_eq!(
+        followed,
+        format!("Followed Log {old_log} to remote Log {new_log}")
+    );
+    assert_eq!(count(&conn2b).unwrap(), 3);
+    conn2b.execute_batch("COMMIT").unwrap();
+    assert_eq!(count(&conn2b).unwrap(), 3);
+    pragma(&conn2, "push").unwrap();
+    pragma(&conn, "pull").unwrap();
+    conn.execute_batch("INSERT INTO t VALUES (4)").unwrap();
+    pragma(&conn, "push").unwrap();
+    pragma(&conn2, "pull").unwrap();
+    for conn in [&conn, &conn2, &conn2b] {
+        assert_eq!(count(conn).unwrap(), 4);
+    }
+    conn2b.execute_batch("INSERT INTO t VALUES (5)").unwrap();
+    assert_eq!(count(&conn2).unwrap(), 5);
+
+    assert_eq!(pragma(&conn3, "follow_successors").unwrap(), "off");
+    assert_eq!(pragma(&conn3, "follow_successors = on").unwrap(), "on");
+    let pulled = pragma(&conn3, "pull").unwrap();
+    assert_eq!(
+        pulled,
+        format!("Followed Log {old_log} to remote Log {new_log}\n")
+    );
+    assert_eq!(count(&conn3).unwrap(), 4);
+    assert!(pragma(&conn3, "pull").unwrap().starts_with("No changes"));
+    conn3.execute_batch("PRAGMA graft_hydrate").unwrap();
+    let audit = pragma(&conn3, "audit").unwrap();
+    assert!(audit.contains("(100%)"), "{audit}");
+    drop((conn, conn2, conn2b, conn3));
+    first.shutdown().unwrap();
+    reader.shutdown().unwrap();
+    auto.shutdown().unwrap();
+}

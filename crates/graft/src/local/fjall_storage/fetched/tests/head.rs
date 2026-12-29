@@ -2,7 +2,7 @@
 //! from a fetch then.
 
 use super::*;
-use crate::{local::fjall_storage::Planned, trust::key::PublicKeyRecord};
+use crate::{local::fjall_storage::Planned, trust::key::PublicKeyRecord, volume::Volume};
 
 fn pin_head(storage: &FjallStorage, log: &LogId, head: &HeadMark) -> Result<()> {
     storage.read_write().pin_head(log, head)

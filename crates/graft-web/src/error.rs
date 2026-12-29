@@ -30,6 +30,8 @@ pub enum Code {
     Busy,
     /// The volume and its remote both changed.
     Diverged,
+    /// The log of the volume has ended and continues in another one.
+    Retired,
     /// `SQLite` refused the statement, or it failed. `sqlite` tells why.
     Sql,
     /// The statement took longer than it was allowed to.
@@ -108,6 +110,7 @@ fn logical_code(err: &LogicalErr) -> Code {
     match err {
         LogicalErr::VolumeNotFound(_)
         | LogicalErr::PageNotFound { .. }
+        | LogicalErr::SourceRetired { .. }
         | LogicalErr::SnapshotForgotten { .. } => Code::NotFound,
         LogicalErr::VolumeConcurrentWrite(_)
         | LogicalErr::VolumeBusy(_)
@@ -118,6 +121,7 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::TrustCommitConflict { .. }
         | LogicalErr::SlotBlocked { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
+        LogicalErr::LogRetired { .. } => Code::Retired,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
         | LogicalErr::InvalidHeadMark { .. }

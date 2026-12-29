@@ -21,7 +21,7 @@ use crate::{
         key::{KeyId, ROLE_ROOT, ROLE_WRITER},
         payload::{Op, Succession},
     },
-    volume::{PendingCommit, Volume},
+    volume::PendingCommit,
 };
 
 const STRANGER: u8 = 9;
@@ -877,6 +877,7 @@ fn records_keep_their_content_and_inconsistent_ones_are_refused() {
             }),
             pin: mode.anchor().map(|_| mark(log.last().unwrap())),
             floor: mode.is_signed().then_some(lsn!(8)),
+            local: false,
         };
         let slice = record.clone().into_slice();
         assert_eq!(LogIntegrity::try_from_slice(slice).unwrap(), record);
@@ -1380,6 +1381,7 @@ fn the_record_of_a_blocked_log_follows_its_head() {
     );
 }
 
+#[cfg(feature = "trust-changes")]
 mod head;
 
 /// What is wrong with a commit is said also by a store that takes no writes.

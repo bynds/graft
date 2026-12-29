@@ -142,6 +142,18 @@ pub enum GraftPragma {
     #[cfg(feature = "trust-changes")]
     Retire,
 
+    /// `pragma graft_successor;`
+    #[cfg(feature = "follow-successors")]
+    Successor,
+
+    /// `pragma graft_follow;`
+    #[cfg(feature = "follow-successors")]
+    Follow,
+
+    /// `pragma graft_follow_successors [= on|off];`
+    #[cfg(feature = "follow-successors")]
+    FollowSuccessors { set: Option<bool> },
+
     /// `pragma graft_info;`
     Info,
 
@@ -269,6 +281,24 @@ impl TryFrom<&Pragma<'_>> for GraftPragma {
                 #[cfg(not(feature = "trust-changes"))]
                 "key_add" | "key_revoke" | "succeed" | "retire" => Err(pragma_fail(
                     "this build of Graft cannot change the keys of a Log",
+                )),
+                #[cfg(feature = "follow-successors")]
+                "successor" => Ok(GraftPragma::Successor),
+                #[cfg(feature = "follow-successors")]
+                "follow" => match p.arg {
+                    None => Ok(GraftPragma::Follow),
+                    // Someone may take it for the setting, or name a Log.
+                    Some(_) => Err(pragma_fail(
+                        "takes no argument; the setting is `graft_follow_successors`",
+                    )),
+                },
+                #[cfg(feature = "follow-successors")]
+                "follow_successors" => Ok(GraftPragma::FollowSuccessors {
+                    set: p.arg.map(parse_switch).transpose()?,
+                }),
+                #[cfg(not(feature = "follow-successors"))]
+                "successor" | "follow" | "follow_successors" => Err(pragma_fail(
+                    "this build of Graft cannot follow a retired Log",
                 )),
                 "info" => Ok(GraftPragma::Info),
                 "status" => Ok(GraftPragma::Status),
@@ -562,6 +592,35 @@ impl GraftPragma {
                 }))
             }
 
+            #[cfg(feature = "follow-successors")]
+            GraftPragma::Successor => {
+                let remote = runtime.volume_get(&file.vid)?.remote;
+                Ok(Some(match runtime.log_successor(&remote)? {
+                    Some(successor) => successor.to_string(),
+                    None => "The remote Log is not known to be retired.".into(),
+                }))
+            }
+            #[cfg(feature = "follow-successors")]
+            GraftPragma::Follow => {
+                if !file.is_idle() {
+                    return pragma_err!("cannot follow while there is an open transaction");
+                }
+
+                let followed = runtime.log_follow(&file.vid)?;
+                Ok(Some(format!(
+                    "Followed Log {} to remote Log {}",
+                    followed.from, followed.volume.remote
+                )))
+            }
+            #[cfg(feature = "follow-successors")]
+            GraftPragma::FollowSuccessors { set } => {
+                if let Some(follow) = set {
+                    runtime.set_follow_successors(follow);
+                }
+                let on = runtime.follows_successors();
+                Ok(Some(if on { "on" } else { "off" }.into()))
+            }
+
             GraftPragma::Info => Ok(Some(format_volume_info(runtime, file)?)),
             GraftPragma::Status => Ok(Some(format_volume_status(runtime, file)?)),
 
@@ -708,8 +767,11 @@ fn format_volume_info(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCt
     let snapshot = file.snapshot_or_latest()?;
     let page_count = file.page_count()?;
     let snapshot_size = PAGESIZE * page_count.to_usize();
+    #[cfg(feature = "follow-successors")]
+    let successor = runtime.log_successor(&remote)?;
 
-    Ok(formatdoc!(
+    #[cfg_attr(not(feature = "follow-successors"), allow(unused_mut))]
+    let mut out = formatdoc!(
         "
             Volume: {vid}
             Local: {local}
@@ -719,7 +781,12 @@ fn format_volume_info(runtime: &Runtime, file: &VolFile) -> Result<String, ErrCt
             Snapshot pages: {page_count}
             Snapshot size: {snapshot_size}
         "
-    ))
+    );
+    #[cfg(feature = "follow-successors")]
+    if let Some(successor) = successor {
+        writeln!(&mut out, "Remote is retired, successor: {}", successor.log)?;
+    }
+    Ok(out)
 }
 
 /// Carries out one operation on the keys of the remote log. Returns the log and
@@ -855,6 +922,21 @@ fn format_volume_status(runtime: &Runtime, file: &VolFile) -> Result<String, Err
         }
     }
 
+    if let Some(successor) = &status.successor {
+        if !f.ends_with('\n') {
+            writeln!(&mut f)?;
+        }
+        write!(
+            &mut f,
+            indoc! {"
+                The remote Log is retired, successor: {}.
+                Nothing can be pushed to it, and changes of others are not in it.
+                  (use 'pragma graft_follow' to move to the successor)
+            "},
+            successor.log,
+        )?;
+    }
+
     let info = runtime.log_trust(&status.remote)?;
     if let Some(blocked) = info.blocked {
         if !f.ends_with('\n') {
@@ -979,11 +1061,20 @@ fn fetch_or_pull(runtime: &Runtime, file: &mut VolFile, pull: bool) -> Result<St
     if pull {
         runtime.volume_pull(file.vid.clone())?;
     } else {
-        runtime.fetch_log(pre.remote, None, None)?;
+        runtime.fetch_log(pre.remote.clone(), None, None)?;
     }
     let post = runtime.volume_status(&file.vid)?;
 
     let mut f = String::new();
+
+    if post.remote != pre.remote {
+        writeln!(
+            &mut f,
+            "Followed Log {} to remote Log {}",
+            pre.remote, post.remote
+        )?;
+        return Ok(f);
+    }
 
     if let Some(diff) = AheadStatus::new(post.remote_status.base, pre.remote_status.base).changes()
     {

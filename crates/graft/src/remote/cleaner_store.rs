@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt, future, stream};
 use http::{HeaderMap, HeaderName, header};
 use opendal::{
     Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator, Result,
@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 
 use super::{
     FsRemote, RemoteConfig, RemoteErr, RemotePath, http_client, native_context, native_s3,
-    read_at_most, resolve_fs_root,
+    resolve_fs_root,
 };
 use crate::{
     core::{LogId, SegmentId, lsn::LSN},
@@ -35,6 +35,8 @@ use crate::{
 
 /// The directory that has a directory for each log.
 pub const LOGS: &str = "logs/";
+/// The directory that has the segments of all logs.
+pub const SEGMENTS: &str = "segments/";
 
 pub fn commit_key(log: &LogId, lsn: LSN) -> String {
     RemotePath::Commit(log, lsn).build()
@@ -74,13 +76,24 @@ struct RawTimes {
 /// are repeated a few times.
 const MAX_SAME_PAGE: u32 = 10;
 
+/// The most keys that one request deletes. This is also the limit of S3.
+const DELETE_BATCH: usize = 1000;
+/// How many requests that delete several objects are on their way at a time.
+const BATCH_CONCURRENCY: usize = 4;
+/// The same for those that delete one.
+const DELETE_CONCURRENCY: usize = 32;
+
+tokio::task_local! {
+    /// The last page that a listing has requested, and how often in a row. Several
+    /// listings can go on at a time.
+    static PAGE: Mutex<Option<(http::Uri, u32)>>;
+}
+
 /// What the answers of the store had that `OpenDAL` does not pass on.
 #[derive(Debug, Default)]
 struct Seen {
     /// The times in the last answer to a `HEAD` request.
     times: Option<RawTimes>,
-    /// The last page of a listing that was requested, and how often in a row.
-    page: Option<(http::Uri, u32)>,
 }
 
 /// Looks at requests and answers on their way.
@@ -92,13 +105,17 @@ struct Watch {
 impl Watch {
     /// A store that says that a listing goes on, but not where, would have
     /// `OpenDAL` ask for the same page for ever.
-    fn check_page(&self, uri: &http::Uri) -> Result<()> {
-        let mut seen = self.seen.lock();
-        let times = match &seen.page {
-            Some((last, times)) if last == uri => times + 1,
-            _ => 1,
-        };
-        seen.page = Some((uri.clone(), times));
+    fn check_page(uri: &http::Uri) -> Result<()> {
+        let times = PAGE.try_with(|page| {
+            let mut page = page.lock();
+            let times = match &*page {
+                Some((last, times)) if last == uri => times + 1,
+                _ => 1,
+            };
+            *page = Some((uri.clone(), times));
+            times
+        });
+        let times = times.unwrap_or_default();
         if times > MAX_SAME_PAGE {
             return Err(Error::new(
                 ErrorKind::Unexpected,
@@ -114,7 +131,7 @@ impl HttpTransport for Watch {
         let is_head = request.method() == http::Method::HEAD;
         let query = request.uri().query().unwrap_or_default();
         if query.split('&').any(|pair| pair.starts_with("list-type=")) {
-            self.check_page(request.uri())?;
+            Self::check_page(request.uri())?;
         }
         let response = self.inner.fetch(request).await?;
         if is_head {
@@ -145,6 +162,8 @@ enum Kind {
 pub struct CleanerStore {
     store: Operator,
     kind: Kind,
+    /// See [`DELETE_BATCH`]. One if the store has no request for several.
+    pub batch: usize,
 }
 
 impl CleanerStore {
@@ -161,6 +180,7 @@ impl CleanerStore {
                 Ok(Self {
                     store: Operator::new(service)?.with_context(native_context()),
                     kind: Kind::Fs(Arc::new(FsRemote::new(root))),
+                    batch: 1,
                 })
             }
             RemoteConfig::S3Compatible { bucket, prefix } => {
@@ -196,38 +216,61 @@ impl CleanerStore {
         Ok(Self {
             store: build(HttpTransporter::new(transport))?,
             kind: Kind::S3(seen),
+            batch: DELETE_BATCH,
         })
     }
 
     /// The names directly below `dir`, which ends with a slash. The name of a
     /// directory ends with one too.
     pub async fn list_names(&self, dir: &str) -> Result<BTreeSet<String>> {
-        self.list(dir, false).await
+        self.list(dir, false, None).await
     }
 
     /// The keys of all objects below `dir`, which ends with a slash, without
     /// `dir` itself.
     pub async fn list_keys(&self, dir: &str) -> Result<BTreeSet<String>> {
-        self.list(dir, true).await
+        self.list(dir, true, None).await
+    }
+
+    /// The keys of the objects below `dir` from `first` to `last`, by their bytes. This
+    /// does not ask for those before, and stops after those.
+    pub async fn list_range(&self, dir: &str, first: &str, last: &str) -> Result<BTreeSet<String>> {
+        self.list(dir, true, Some((first, last))).await
     }
 
     /// Fails unless the store lists each name once, and nothing from elsewhere:
     /// then it has lost its place in the listing, and may have left out others.
-    async fn list(&self, dir: &str, recursive: bool) -> Result<BTreeSet<String>> {
+    async fn list(
+        &self,
+        dir: &str,
+        recursive: bool,
+        range: Option<(&str, &str)>,
+    ) -> Result<BTreeSet<String>> {
+        PAGE.scope(Mutex::default(), self.list_pages(dir, recursive, range))
+            .await
+    }
+
+    async fn list_pages(
+        &self,
+        dir: &str,
+        recursive: bool,
+        range: Option<(&str, &str)>,
+    ) -> Result<BTreeSet<String>> {
         let broken = |what, path: &str| {
             Error::new(ErrorKind::Unexpected, what)
                 .with_context("listing", dir)
                 .with_context("entry", path)
         };
-        let is_fs = match &self.kind {
-            Kind::Fs(_) => true,
-            Kind::S3(seen) => {
-                seen.lock().page = None;
-                false
-            }
-        };
+        let is_fs = matches!(self.kind, Kind::Fs(_));
         let mut names = BTreeSet::new();
-        let mut entries = match self.store.lister_with(dir).recursive(recursive).await {
+        let mut lister = self.store.lister_with(dir).recursive(recursive);
+        // Without its last character, a key comes before itself.
+        if let Some((first, _)) = range.filter(|_| !is_fs)
+            && let Some((before, _)) = first.char_indices().next_back()
+        {
+            lister = lister.start_after(&first[..before]);
+        }
+        let mut entries = match lister.await {
             // Only here is that an empty directory. S3 has no directories, and
             // says this of a bucket that is missing.
             Err(err) if is_fs && err.kind() == ErrorKind::NotFound => return Ok(names),
@@ -247,6 +290,15 @@ impl CleanerStore {
             // nothing but their content matters.
             if is_fs && (name.is_empty() || recursive && entry.metadata().mode().is_dir()) {
                 continue;
+            }
+            if let Some((first, last)) = range {
+                // Only S3 lists them in this order.
+                if path > last && !is_fs {
+                    break;
+                }
+                if path < first || path > last {
+                    continue;
+                }
             }
             let name = if recursive { path } else { name };
             if !names.insert(name.to_owned()) {
@@ -297,11 +349,6 @@ impl CleanerStore {
         }
     }
 
-    /// Reads an object. Returns `None` if it is larger than `limit`.
-    pub async fn read(&self, key: &str, limit: u64) -> Result<Option<Bytes>> {
-        read_at_most(&self.store, key, limit).await
-    }
-
     /// Creates an object, durably. Fails with `ConditionNotMatch` if it exists.
     pub async fn create(&self, key: &str, content: Bytes) -> Result<()> {
         match &self.kind {
@@ -316,9 +363,41 @@ impl CleanerStore {
         }
     }
 
-    /// Deletes an object. If there is none, that is a success.
-    pub async fn delete(&self, key: &str) -> Result<()> {
-        self.store.delete(key).await
+    /// Deletes objects, as many as possible with each request, and several of them at a
+    /// time. If there is no such object, that is a success.
+    ///
+    /// An error means that some may be left. Not every store has the request for many
+    /// objects, and it can fail for some of them. So then they are deleted one by one,
+    /// and what that says counts.
+    pub async fn delete_all(&self, keys: &[String]) -> Result<()> {
+        let batch = self.batch.max(1);
+        for keys in keys.chunks(batch.saturating_mul(BATCH_CONCURRENCY)) {
+            let left: Vec<&[String]> = stream::iter(keys.chunks(batch))
+                .map(|keys| async move { (keys, self.delete_batch(keys).await) })
+                .buffered(BATCH_CONCURRENCY)
+                .filter_map(|(keys, is_done)| future::ready((!is_done).then_some(keys)))
+                .collect()
+                .await;
+            stream::iter(left.into_iter().flatten().map(Ok))
+                .try_for_each_concurrent(DELETE_CONCURRENCY, |key| self.store.delete(key))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes objects that should be gone already. This is only tried if it takes few
+    /// requests, and says nothing if it fails.
+    pub async fn delete_again(&self, keys: &[String]) {
+        for keys in keys.chunks(self.batch.max(1)) {
+            if !self.delete_batch(keys).await {
+                return;
+            }
+        }
+    }
+
+    /// Whether these objects were all deleted with one request.
+    async fn delete_batch(&self, keys: &[String]) -> bool {
+        self.batch > 1 && self.store.delete_iter(keys.iter().cloned()).await.is_ok()
     }
 }
 

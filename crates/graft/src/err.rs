@@ -301,6 +301,36 @@ pub enum LogicalErr {
     #[error("Log {log} is retired and continues in log {successor}")]
     LogRetired { log: LogId, successor: LogId },
 
+    /// The volume or snapshot has a copy of commits of `log`, as a fork has.
+    #[error(
+        "A page is not in the object store any more. It is a copy from log {log}, which is retired \
+         and continues in log {successor}"
+    )]
+    SourceRetired { log: LogId, successor: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error("Log {log} is not retired. There is no other log to follow")]
+    LogNotRetired { log: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error(
+        "Log {log} names log {successor} as its successor, but that one does not continue it from \
+         there with the same content"
+    )]
+    SuccessorMismatch { log: LogId, successor: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error("The logs that continue log {log} lead back to it, so none of them is the current one")]
+    SuccessionCircle { log: LogId },
+
+    #[cfg(feature = "follow-successors")]
+    #[error(
+        "Volume {vid} has changes that were not pushed to log {log} before it was retired, and \
+         that are not based on its last state. They cannot be moved to its successor. Copy the \
+         volume (volume_salvage) if they are needed, and open a new one on the successor"
+    )]
+    CannotCarryChanges { vid: VolumeId, log: LogId },
+
     #[cfg(feature = "trust-changes")]
     #[error("Volume {vid} has changes that are not pushed. Push them first")]
     UnpushedChanges { vid: VolumeId },
@@ -321,7 +351,7 @@ pub enum LogicalErr {
         offered: LogId,
     },
 
-    #[cfg(feature = "trust-changes")]
+    #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
     /// Retiring the log would give up the commits that its successor lacks.
     #[error(
         "Log {successor} continues log {log} from LSN {through}, but the log ends at LSN {head}. \

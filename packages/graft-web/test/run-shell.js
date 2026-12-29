@@ -5,7 +5,7 @@
 
 /** The files that the tests read. */
 export const DATASETS = ["datasets/bank.sql", "datasets/simple.sql"];
-export const TESTS = ["test_graft_sanity", "test_info_pragmas", "test_lock_basic", "test_sync_local"];
+export const TESTS = ["test_follow", "test_graft_sanity", "test_info_pragmas", "test_lock_basic", "test_sync_local"];
 
 /** What the shell prints, as the `.expected` files have it on a 32-bit target. */
 export const expectedOn32Bit = (/** @type {string} */ text) =>

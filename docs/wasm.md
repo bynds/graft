@@ -189,6 +189,11 @@ that, in the browser:
   that takes (the feature `trust-changes`), and `pragma graft_key_add`,
   `graft_key_revoke`, `graft_succeed` and `graft_retire` fail. It verifies signed logs, and `pragma graft_keys`
   works.
+- If the log of a volume was retired, `pull` fails with `retired`, and `successor`
+  in the status of the volume names the log that continues it. The module does not
+  move the volume there: that is the feature `follow-successors`, which is left out
+  because of its size, about 70 kB. `pragma graft_follow` fails. Open the new log
+  instead.
 - The names `:memory:` and those that start with `file:` are refused.
 - Files of the page cannot be attached or imported. Use `query` with parameters.
 

@@ -14,6 +14,7 @@ use opendal::{Buffer, HttpBody, HttpTransport, raw::Timestamp};
 use parking_lot::Mutex;
 
 use crate::{
+    GraftErr, LogicalErr,
     cleaner::{CleanErr, Cleaner, CleanerConfig, LogReport, Outcome, Summary, keys::TrustedKeys},
     core::{LogId, PageIdx, commit::Commit, lsn::LSN, page::Page},
     local::fjall_storage::FjallStorage,
@@ -40,6 +41,8 @@ pub enum Listing {
     DropsLast,
     /// It says that there is more, but not where.
     LosesPlace,
+    /// Each page begins with the last key of the one before.
+    Repeats,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -69,10 +72,35 @@ pub struct BucketState {
     /// After this many more changes nothing is answered any more.
     pub changes_left: Option<usize>,
     pub refuses: Option<&'static str>,
+    /// Reads of a key that has this in it are answered with this status and code.
+    pub broken: Option<(&'static str, u16, &'static str)>,
+    /// The keys that were asked for, in order.
+    pub reads: Vec<String>,
+    /// The keys of all requests, as soon as they are made.
+    pub started: BTreeSet<String>,
+    /// How many requests of the cleaner and its clients were answered.
+    pub requests: usize,
+    /// After this many more requests nothing is answered any more.
+    pub requests_left: Option<usize>,
+    /// How long each answer takes.
+    pub delay: Option<Duration>,
+    /// How many requests are waiting for an answer, and the most that ever were.
+    pub waiting: (usize, usize),
+    /// Whether the store has the request that deletes several objects.
+    pub no_batches: bool,
+    /// Whether the store says that it has deleted an object, and has not.
+    pub keeps: bool,
 }
 
 #[derive(Debug, Clone)]
-pub struct Bucket(pub Arc<Mutex<BucketState>>);
+pub struct Bucket(pub Arc<Mutex<BucketState>>, User);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum User {
+    /// Needs no right to delete, and does not look below `cleaner/`.
+    Client,
+    Cleaner,
+}
 
 fn error(status: u16, code: &str) -> (u16, Bytes) {
     let body = format!("<Error><Code>{code}</Code><Message>no</Message></Error>");
@@ -126,8 +154,13 @@ impl BucketState {
         if self.listing == Listing::DropsLast {
             names.pop_last();
         }
-        let after = get("continuation-token");
-        let mut left = names.into_iter().filter(|(name, _)| name.as_str() > after);
+        let after = match get("continuation-token") {
+            "" => get("start-after"),
+            token => token,
+        };
+        let mut left = names.into_iter().filter(|(name, _)| {
+            name.as_str() > after || name == after && self.listing == Listing::Repeats
+        });
         let page: Vec<_> = left.by_ref().take(self.page_size).collect();
         let mut body = String::from("<ListBucketResult>");
         if self.listing == Listing::LosesPlace {
@@ -169,7 +202,9 @@ impl BucketState {
         }
         self.changes.push((method.clone(), key.to_owned()));
         if method == Method::DELETE {
-            self.objects.remove(key);
+            if !self.keeps {
+                self.objects.remove(key);
+            }
             return (204, Bytes::new());
         }
         let modified = self.now;
@@ -178,24 +213,65 @@ impl BucketState {
         (200, Bytes::new())
     }
 
+    fn delete_all(&mut self, request: &str) -> (u16, Bytes) {
+        if self.no_batches {
+            return error(501, "NotImplemented");
+        }
+        let mut result = String::from("<DeleteResult>");
+        let keys = request.split("<Key>").skip(1);
+        let keys: Vec<_> = keys
+            .map(|rest| rest.split("</Key>").next().unwrap())
+            .collect();
+        assert!((1..=1000).contains(&keys.len()));
+        for key in keys {
+            let (status, _) = self.change(&Method::DELETE, key, Bytes::new(), false);
+            result += &if status == 204 {
+                format!("<Deleted><Key>{key}</Key></Deleted>")
+            } else {
+                format!(
+                    "<Error><Key>{key}</Key><Code>AccessDenied</Code><Message>no</Message></Error>"
+                )
+            };
+        }
+        (200, (result + "</DeleteResult>").into())
+    }
+
     fn answer(&mut self, request: http::Request<Buffer>) -> http::Response<HttpBody> {
         let (parts, body) = request.into_parts();
         let path = percent_decode(parts.uri.path());
         let path = path.strip_prefix(&format!("/{BUCKET}")).unwrap();
         let key = path.strip_prefix('/').unwrap_or_default();
         let object = self.objects.get(key).cloned();
+        if parts.method == Method::GET || parts.method == Method::HEAD {
+            self.reads.push(key.to_owned());
+        }
         let mut response = http::Response::builder();
         let method = &parts.method;
         let mut length = None;
-        let (status, body) = if self.changes_left == Some(0) {
+        self.requests += 1;
+        let is_cut_off = match &mut self.requests_left {
+            Some(0) => true,
+            Some(left) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        };
+        let (status, body) = if self.changes_left == Some(0) || is_cut_off {
             // The process that crashed gets no more answers.
             error(403, "AccessDenied")
+        } else if key.is_empty() && method == Method::POST {
+            assert_eq!(parts.uri.query(), Some("delete"));
+            self.delete_all(&String::from_utf8(body.to_vec()).unwrap())
         } else if key.is_empty() {
             assert_eq!(method, Method::GET);
             self.list(parts.uri.query().unwrap())
         } else if method == Method::PUT || method == Method::DELETE {
             let create = parts.headers.contains_key(http::header::IF_NONE_MATCH);
             self.change(method, key, body.to_bytes(), create)
+        } else if let Some((_, status, code)) = self.broken.filter(|(part, ..)| key.contains(part))
+        {
+            error(status, code)
         } else if let Some(object) = object {
             if self.dates != Dates::NoLastModified {
                 response = response.header("last-modified", http_date(object.modified));
@@ -206,7 +282,16 @@ impl BucketState {
             } else {
                 assert_eq!(method, Method::GET);
                 let range = parts.headers.get(http::header::RANGE);
-                read(&object.content, range.map(|range| range.to_str().unwrap()))
+                let range = range.map(|range| range.to_str().unwrap());
+                let (status, body) = read(&object.content, range);
+                if let (206, Some((from, _))) = (status, range.unwrap_or_default().split_once('-'))
+                {
+                    let from: usize = from["bytes=".len()..].parse().unwrap();
+                    let (to, size) = (from + body.len() - 1, object.content.len());
+                    response =
+                        response.header("content-range", format!("bytes {from}-{to}/{size}"));
+                }
+                (status, body)
             }
         } else {
             error(404, "NoSuchKey")
@@ -249,7 +334,27 @@ impl HttpTransport for Bucket {
         &self,
         request: http::Request<Buffer>,
     ) -> opendal::Result<http::Response<HttpBody>> {
-        Ok(self.0.lock().answer(request))
+        if self.1 == User::Client {
+            let path = request.uri().path();
+            assert_ne!(request.method(), Method::DELETE, "a client deletes {path}");
+            assert_ne!(request.method(), Method::POST, "a client deletes");
+            assert!(!path.contains("cleaner"), "a client looks at {path}");
+        }
+        let delay = {
+            let mut state = self.0.lock();
+            state.waiting.0 += 1;
+            let path = percent_decode(request.uri().path());
+            let key = path.trim_start_matches(&format!("/{BUCKET}/"));
+            state.started.insert(key.to_owned());
+            state.waiting.1 = state.waiting.1.max(state.waiting.0);
+            state.delay
+        };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let mut state = self.0.lock();
+        state.waiting.0 -= 1;
+        Ok(state.answer(request))
     }
 }
 
@@ -333,17 +438,29 @@ pub fn public(key: &SoftwareKey) -> PublicKeyRecord {
 
 impl World {
     pub fn new() -> Self {
-        let bucket = Bucket(Arc::new(Mutex::new(BucketState {
-            objects: BTreeMap::new(),
-            // Far from the local clock, which must not matter.
-            now: UNIX_EPOCH + 12_000 * DAY,
-            page_size: 3,
-            listing: Listing::default(),
-            dates: Dates::default(),
-            changes: Vec::new(),
-            changes_left: None,
-            refuses: None,
-        })));
+        let bucket = Bucket(
+            Arc::new(Mutex::new(BucketState {
+                objects: BTreeMap::new(),
+                // Far from the local clock, which must not matter.
+                now: UNIX_EPOCH + 12_000 * DAY,
+                page_size: 3,
+                listing: Listing::default(),
+                dates: Dates::default(),
+                changes: Vec::new(),
+                changes_left: None,
+                refuses: None,
+                broken: None,
+                reads: Vec::new(),
+                started: BTreeSet::new(),
+                requests: 0,
+                requests_left: None,
+                delay: None,
+                waiting: (0, 0),
+                no_batches: false,
+                keeps: false,
+            })),
+            User::Client,
+        );
         let trusted = TrustedKeys::new([public(&key(1))]).unwrap();
         Self {
             remote: Arc::new(s3_with_transport(bucket.clone())),
@@ -357,7 +474,7 @@ impl World {
     }
 
     pub fn cleaner(&self, config: CleanerConfig) -> Cleaner {
-        let store = CleanerStore::for_test(self.bucket.clone(), BUCKET);
+        let store = CleanerStore::for_test(Bucket(self.bucket.0.clone(), User::Cleaner), BUCKET);
         Cleaner::with_store(store, self.remote.clone(), config).unwrap()
     }
 
@@ -474,6 +591,13 @@ impl World {
         (old, new)
     }
 
+    /// A client that knows nothing.
+    pub fn client(&self) -> crate::rt::runtime::Runtime {
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        let builder = RuntimeBuilder::new(self.remote.clone(), storage);
+        builder.build().unwrap()
+    }
+
     /// A new client can verify all of the log, and reads what was written.
     #[track_caller]
     pub fn assert_intact(&self, db: &Db) {
@@ -486,9 +610,18 @@ impl World {
         let volume = runtime
             .volume_open(None, None, Some(db.id().clone()))
             .unwrap();
-        runtime.volume_pull(volume.vid.clone()).unwrap();
-        let head = runtime.fetch_log(db.id().clone(), None, None).unwrap().head;
-        assert_eq!(head, Some(db.head().lsn));
+        let pulled = runtime.volume_pull(volume.vid.clone());
+        if db.log.content.state.as_ref().unwrap().retired.is_none() {
+            pulled.unwrap();
+        } else {
+            let err = pulled.unwrap_err();
+            assert!(matches!(
+                err,
+                GraftErr::Logical(LogicalErr::LogRetired { .. })
+            ));
+        }
+        let head = runtime.head_mark(db.id()).unwrap().unwrap();
+        assert_eq!(Some(&head.hash), db.head().commit_hash.as_ref());
         let snapshot = runtime.volume_snapshot(&volume.vid).unwrap();
         runtime.snapshot_hydrate(snapshot.clone()).unwrap();
         runtime.verify_snapshot_trust(&snapshot).unwrap();

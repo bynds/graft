@@ -3,7 +3,10 @@ use std::time::SystemTime;
 use graft::{
     remote::s3::{HttpRequest, HttpResponse, credentials::Credentials},
     testutil::tempdir,
-    trust::fixtures::RemoteLog,
+    trust::{
+        fixtures::RemoteLog,
+        payload::{Op, Succession},
+    },
 };
 
 use super::*;
@@ -748,4 +751,98 @@ fn a_diverged_database_below_the_pinned_head_is_opened_and_salvaged() {
         code(&mut engine, json!({ "op": "volume-status", "vid": vid })),
         "diverged"
     );
+}
+
+/// The client is told where the log continues. It goes there by opening it.
+#[test]
+fn a_retired_log_is_reported_with_its_successor() {
+    let link = |log: &RemoteLog, from: &RemoteLog| {
+        let end = from.content.last().unwrap();
+        Succession {
+            log: log.log().clone(),
+            anchor: log.anchor(),
+            through_lsn: end.lsn,
+            through_hash: end.commit_hash.clone().unwrap().into(),
+        }
+    };
+    let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
+    let mut old = RemoteLog::new(remote.clone(), LogId::random());
+    let mut new = RemoteLog::new(remote.clone(), LogId::random());
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    tokio.block_on(async {
+        old.push_genesis().await;
+        old.push_pages(1, &[(1, 1)]).await;
+    });
+
+    let dir = tempdir().unwrap();
+    let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+    let mut engine = engine();
+    engine.runtime = Some(Runtime::new(remote, storage, None, true).unwrap());
+    let open = |log: &RemoteLog| json!({ "op": "volume-open", "log": log.log().to_string() });
+    let vid = ok(&mut engine, open(&old))["vid"].clone();
+    let pull = json!({ "op": "pull", "vid": vid });
+    let status = json!({ "op": "volume-status", "vid": vid });
+    ok(&mut engine, pull.clone());
+    assert_eq!(ok(&mut engine, status.clone())["successor"], Value::Null);
+
+    tokio.block_on(async {
+        new.push_genesis().await;
+        new.push_pages(1, &[(1, 1)]).await;
+        new.push_ops([Op::Succeed(link(&old, &old))]).await;
+        old.push_ops([Op::Retire(link(&new, &old))]).await;
+    });
+    for _ in 0..2 {
+        assert_eq!(code(&mut engine, pull.clone()), "retired");
+        let failures = ok(&mut engine, json!({ "op": "sync" }));
+        assert_eq!(failures[0]["code"], "retired", "{failures}");
+        assert_eq!(failures.as_array().unwrap().len(), 1);
+    }
+    let seen = ok(&mut engine, status);
+    let successor = json!({
+        "log": new.log().to_string(),
+        "anchor": format_anchor(&new.anchor()),
+    });
+    assert_eq!(seen["successor"], successor);
+    ok(
+        &mut engine,
+        json!({ "op": "read", "vid": vid, "pages": [1] }),
+    );
+    let vid = ok(&mut engine, open(&new))["vid"].clone();
+    ok(&mut engine, json!({ "op": "pull", "vid": vid }));
+    ok(
+        &mut engine,
+        json!({ "op": "read", "vid": vid, "pages": [1] }),
+    );
+
+    // A client that comes later, when the pages of the old log were deleted. One that
+    // has not seen the end of the log finds out when it reads a page.
+    for pulls in [true, false] {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
+        let copy = Arc::new(RemoteConfig::Memory.build().unwrap());
+        let mut late = self::engine();
+        late.runtime = Some(Runtime::new(copy.clone(), storage, None, true).unwrap());
+        let vid = ok(&mut late, open(&old))["vid"].clone();
+        let pull = json!({ "op": "pull", "vid": vid });
+        let mut commits = old.content.commits.iter();
+        let mut put = |count| {
+            for commit in commits.by_ref().take(count) {
+                tokio
+                    .block_on(copy.testonly_replace_commit(commit))
+                    .unwrap();
+            }
+        };
+        put(2);
+        ok(&mut late, pull.clone());
+        put(1);
+        if pulls {
+            assert_eq!(code(&mut late, pull), "retired");
+        }
+        let read = json!({ "op": "read", "vid": vid, "pages": [1] });
+        assert_eq!(code(&mut late, read), "retired");
+        let status = json!({ "op": "volume-status", "vid": vid });
+        assert_eq!(ok(&mut late, status)["successor"], successor);
+    }
 }

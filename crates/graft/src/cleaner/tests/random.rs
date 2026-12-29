@@ -118,7 +118,7 @@ fn random_buckets_keep_every_live_log() {
         world.wait(8 * DAY);
         let mut must_stay = world.objects();
         for db in &buckets.removable {
-            for key in db.segment_keys().iter().chain(&db.commit_keys()) {
+            for key in &db.segment_keys() {
                 must_stay.remove(key);
             }
         }
@@ -146,7 +146,7 @@ fn random_buckets_keep_every_live_log() {
             world.assert_intact(db);
         }
         for db in &buckets.removable {
-            assert_gone(&world, db);
+            assert_cleaned(&world, db);
             deleted += 1;
         }
     }

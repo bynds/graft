@@ -28,10 +28,13 @@ tryiter = { workspace = true }
 zerocopy = { workspace = true }
 
 [features]
-default = ["trust-changes"]
+default = ["trust-changes", "follow-successors"]
 # `pragma graft_key_add`, `graft_key_revoke`, `graft_succeed` and
 # `graft_retire`. Without it they fail.
 trust-changes = ["graft/trust-changes"]
+# `pragma graft_successor`, `graft_follow` and `graft_follow_successors`. Without it
+# they fail, and `graft_status` still tells the successor.
+follow-successors = ["graft/follow-successors"]
 # export a register_static method allowing the Graft SQLite extension to be
 # statically setup in a Rust project
 register-static = ["sqlite-plugin/static"]

@@ -15,8 +15,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bytes = { workspace = true }
 fjall = { workspace = true }
-# Without `trust-changes`, see there: it would be a part of the download that
-# nothing can use.
+# Without `trust-changes` and `follow-successors`, see there.
 graft = { path = "../graft", default-features = false, features = ["crypto-aws-lc"] }
 graft-sqlite = { path = "../graft-sqlite", default-features = false }
 rusqlite = { workspace = true, features = ["bundled", "hooks"] }

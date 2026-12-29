@@ -364,7 +364,7 @@ pub(crate) async fn resolve_pending(
         let log = storage.read().volume(vid)?.remote;
         storage.read().check_finish_push(&log)?;
         if let Err(err) = fetch_whole_log(ctx, log).await
-            && !blocked_after_pending(ctx, vid, &err)?
+            && !has_passed_pending(ctx, vid, &err)?
         {
             return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
@@ -388,15 +388,21 @@ pub(crate) async fn resolve_pending(
     }
 }
 
-/// Whether a fetch failed only because the log is blocked at an LSN after the
-/// one of the volume's pending push. The commit that took that LSN is stored
-/// then, which is all it takes to settle the push.
-fn blocked_after_pending(ctx: &RtCtx, vid: &VolumeId, err: &GraftErr) -> Result<bool, GraftErr> {
-    let GraftErr::Logical(LogicalErr::SlotBlocked { lsn, .. }) = err else {
+/// Whether a fetch failed only because the log is blocked or has ended at an LSN
+/// after the one of the volume's pending push. The commit that took that LSN is
+/// stored then, which is all it takes to settle the push.
+fn has_passed_pending(ctx: &RtCtx, vid: &VolumeId, err: &GraftErr) -> Result<bool, GraftErr> {
+    if !matches!(
+        err,
+        GraftErr::Logical(LogicalErr::SlotBlocked { .. } | LogicalErr::LogRetired { .. })
+    ) {
         return Ok(false);
-    };
-    let pending = ctx.storage.read().volume(vid)?.pending_commit;
-    Ok(pending.is_some_and(|pending| pending.commit < *lsn))
+    }
+    let reader = ctx.storage.read();
+    let volume = reader.volume(vid)?;
+    let stored = reader.latest_lsn(&volume.remote)?;
+    let pending = volume.pending_commit;
+    Ok(pending.is_some_and(|pending| Some(pending.commit) <= stored))
 }
 
 /// Fetches everything the remote has of `log`, under the runtime's policy.

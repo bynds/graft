@@ -17,18 +17,22 @@ const HYDRATE_CONCURRENCY: usize = 5;
 #[derive(Debug)]
 pub struct HydrateSnapshot {
     pub snapshot: Snapshot,
+    /// Only these pages, which only fills the cache, or all.
+    pub pages: Option<PageSet>,
 }
 
 impl Action for HydrateSnapshot {
     async fn run(self, ctx: &RtCtx) -> Result<(), GraftErr> {
         let reader = ctx.storage.read();
-        reader.check_serve_snapshot(&self.snapshot)?;
-        let mut remaining = self
-            .snapshot
-            .page_count
-            .last_pageidx()
-            .map(|last| PageSet::from_range(PageIdx::FIRST..=last))
-            .unwrap_or_default();
+        // Some pages alone are not shown to anyone yet. That is checked later.
+        if self.pages.is_none() {
+            reader.check_serve_snapshot(&self.snapshot)?;
+        }
+        let mut remaining = self.pages.unwrap_or_else(|| {
+            let last = self.snapshot.page_count.last_pageidx();
+            last.map(|last| PageSet::from_range(PageIdx::FIRST..=last))
+                .unwrap_or_default()
+        });
         let mut fetches = Vec::new();
         for stored in reader.commit_headers(&self.snapshot) {
             let stored = stored?;
@@ -65,7 +69,11 @@ impl Action for HydrateSnapshot {
                 .collect_vec();
             for range in frames {
                 missing.cut(&range.pageset);
-                fetches.push(FetchSegment { range, leaf_hashes: hashes.clone() });
+                fetches.push(FetchSegment {
+                    range,
+                    leaf_hashes: hashes.clone(),
+                    commit: commit.logref(),
+                });
             }
             if let Some(pageidx) = missing.first() {
                 return Err(LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx }.into());

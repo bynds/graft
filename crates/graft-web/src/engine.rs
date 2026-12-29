@@ -430,6 +430,10 @@ fn status(runtime: &Runtime, vid: &VolumeId) -> Result<Answer> {
         "remoteChanges": status.remote_status.changes().is_some(),
         "diverged": status.has_diverged(),
         "pushPending": volume.pending_commit().is_some(),
+        "successor": status.successor.as_ref().map(|successor| json!({
+            "log": successor.log.serialize(),
+            "anchor": successor.anchor.as_ref().map(format_anchor),
+        })),
     })
     .into())
 }

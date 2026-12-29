@@ -35,19 +35,25 @@ use crate::{
     trust::{
         blocked::LogEvent,
         head::{HeadFinding, HeadMark},
-        mode::LogMode,
         verify::TrustHead,
     },
     volume::{SyncPoint, Volume},
 };
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod bind_hashes;
 mod blocked;
 pub(crate) mod fetched;
 mod fjall_repr;
 mod fjall_typed;
+#[cfg(feature = "follow-successors")]
+mod follow;
 mod keys;
 pub(crate) mod log_trust;
 mod neutral;
+#[cfg(not(target_family = "wasm"))]
+mod notes;
+mod origin;
 mod pending_push;
 mod pending_trust;
 mod reclaim;
@@ -168,7 +174,8 @@ struct Keyspaces {
     /// a log, and what they came to.
     trust_requests: TypedKeyspace<TrustRequestKey, TrustRequestRecord>,
 
-    /// Markers for one-time migrations that have completed.
+    /// Markers for one-time migrations that have completed, and what is noted about
+    /// single commits, see `notes`.
     meta: TypedKeyspace<ByteString, ()>,
 }
 
@@ -241,6 +248,16 @@ pub struct FjallStorage {
 
     /// How many logs were forgotten since the store was opened.
     forgotten: std::sync::atomic::AtomicU64,
+
+    /// Logs that are fetched to follow another one, whose anchor says enough about
+    /// theirs. See `Vouched`.
+    #[cfg(feature = "follow-successors")]
+    vouched: Mutex<Vec<LogId>>,
+
+    /// Held while the hashes of a commit are looked for on the remote, so that this is
+    /// done once for all of its frames.
+    #[cfg(not(target_family = "wasm"))]
+    binding: tokio::sync::Mutex<()>,
 
     /// The hash of the object that was last refused in each blocked log.
     refused_objects: Mutex<std::collections::HashMap<LogId, [u8; 32]>>,
@@ -504,6 +521,10 @@ impl FjallStorage {
             sync_locks: Default::default(),
             trust_locks: Default::default(),
             signed_only: Default::default(),
+            #[cfg(feature = "follow-successors")]
+            vouched: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            binding: Default::default(),
             forgotten: Default::default(),
             refused_objects: Default::default(),
             head_findings: Default::default(),
@@ -775,10 +796,46 @@ impl FjallStorage {
         let mut batch = self.batch();
         if let Some(volume) = writer.read.snapshot.get(&self.ks.volumes, vid)? {
             writer.stage_log_boundary(&mut batch, &volume.remote, None)?;
+            // Nothing else would tell that its log was never on the remote.
+            writer.update_log_integrity(&mut batch, &volume.local, |record| record.local = true)?;
         }
         batch.batch.remove_typed(&self.ks.volumes, vid.clone());
         batch.batch.remove_typed(&self.ks.pending_push, vid.clone());
         batch.commit()
+    }
+
+    /// Test-only: makes a local log look as if an older version had made the copy, and
+    /// forgets which commits have no hashes.
+    #[cfg(all(
+        test,
+        feature = "cleaner",
+        feature = "follow-successors",
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn forget_origins_for_test(&self, log: &LogId) {
+        let reader = self.read();
+        for key in reader
+            .notes_about(log)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        {
+            self.ks.meta.remove(key).unwrap();
+        }
+    }
+
+    /// Test-only: stores a commit as a version without leaf hashes did.
+    #[cfg(all(
+        test,
+        feature = "cleaner",
+        feature = "follow-successors",
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn store_without_hashes_for_test(&self, mut commit: Commit) {
+        commit.leaf_hashes = LeafHashIndex::default();
+        commit.leaf_hashes_required = false;
+        let mut batch = self.batch();
+        batch.store_commit(commit, false);
+        batch.commit().unwrap();
     }
 
     pub fn volume_from_logref(
@@ -858,6 +915,13 @@ impl FjallStorage {
         for commit in commits {
             sources.push((commit.logref(), reclaim::segment_of(&commit)));
             lsn = lsn.checked_prev().unwrap();
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(origin) = reader.origin(&commit.logref())? {
+                let copy = LogRef::new(volume.local.clone(), lsn);
+                batch
+                    .batch
+                    .insert_typed(&self.ks.meta, notes::copied_from(&copy, &origin), ());
+            }
             commit.verify_binding(reader.required_from(
                 snapshot,
                 &commit.log,
@@ -1693,12 +1757,17 @@ impl<'a> ReadWriteGuard<'a> {
                 return Err(conflict(remote, "local", "remote"));
             }
         }
+        if let Some(remote) = &remote
+            && self.read.is_orphan(remote)?
+        {
+            return Err(conflict(remote, "local", "remote"));
+        }
         // If no volume writes to a log directly, its commits were fetched. An
         // anchor is only pinned for a log that is to be fetched.
         if let Some(local) = &local
             && !local_elsewhere
             && (self.read.latest_lsn(local)?.is_some()
-                || self.read.log_mode(local)? != LogMode::Unpinned
+                || (self.read.stored_integrity(local)?.is_some() && !self.read.is_orphan(local)?)
                 || self.read.pending_trust(local)?.is_some())
         {
             return Err(conflict(local, "remote", "local"));

@@ -93,12 +93,6 @@ impl Setup {
         }
         files
     }
-
-    fn has(&self, part: &str) -> bool {
-        self.files()
-            .iter()
-            .any(|path| path.to_str().unwrap().contains(part))
-    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -115,29 +109,87 @@ fn clean_deletes_only_when_told_to() {
     let output = setup.clean(&["--delete"]);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains(&format!("{old}: left alone: it was retired too recently")));
-    assert!(stdout(&output).contains("0 deleted, 2 left alone, 0 failed"));
+    assert!(stdout(&output).contains("0 cleaned, 2 left alone, 0 failed"));
     assert_eq!(setup.files(), before);
 
     let output = setup.clean(&["--grace-days", "0"]);
     assert!(output.status.success(), "{output:?}");
     assert!(stdout(&output).contains("dry run"));
-    assert!(stdout(&output).contains(&format!("{old}: would be deleted: 3 commits and 1 seg")));
+    assert!(stdout(&output).contains(&format!(
+        "{old}: would be cleaned: 1 segments to be deleted, 3 com"
+    )));
     assert_eq!(setup.files(), before);
 
     let output = setup.clean(&["--grace-days", "0", "--delete"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(stdout(&output).contains(&format!("{old}: deleted: 3 commits and 1 segments")));
+    assert!(stdout(&output).contains(&format!(
+        "{old}: cleaned: 1 segments deleted, 3 commits stay"
+    )));
     assert!(stdout(&output).contains(&format!("{new}: left alone: in use")));
-    assert!(!setup.has(&format!("logs/{old}/")));
-    assert!(setup.has(&format!("cleaner/{old}/record")));
-    assert!(setup.has(&format!("cleaner/{old}/done")));
-    // One segment and one record more than half of what there was.
-    assert_eq!(setup.files().len(), before.len() - 4 + 2);
+    let segment = setup.old.content.commits[1].segment_id().unwrap();
+    let mut expected = before;
+    assert!(expected.remove(&setup.path("remote/segments").join(segment.serialize())));
+    expected.insert(setup.path("remote/cleaner").join(&old).join("cleaned"));
+    assert_eq!(setup.files(), expected);
 
-    // The empty directory of the log is not worth a word.
+    // It is not worth more than a number after that.
     let output = setup.clean(&["--grace-days", "0", "--delete"]);
     assert!(output.status.success(), "{output:?}");
     assert!(!stdout(&output).contains(&old));
+    assert!(stdout(&output).contains("0 cleaned, 1 left alone, 0 failed, 1 cleaned before"));
+    assert_eq!(setup.files(), expected);
+}
+
+/// The same as one document. Programs rely on these names.
+#[test]
+fn clean_reports_as_json() {
+    let setup = Setup::new();
+    let (old, new) = (setup.old.log().serialize(), setup.new.log().serialize());
+    let run = |args: &[&str]| {
+        let output = setup.clean(&[args, &["--json"]].concat());
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["schema"], 1);
+        assert_eq!(document["trusted_keys"].as_array().unwrap().len(), 1);
+        (output.status.code(), document)
+    };
+    let (code, document) = run(&["--delete"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(document["dry_run"], false);
+    assert_eq!(document["stopped"], serde_json::Value::Null);
+    // Two ids of the same millisecond are in no particular order.
+    let entry = |document: &serde_json::Value, name: &str| {
+        let logs = document["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        logs.iter().find(|log| log["name"] == name).unwrap().clone()
+    };
+    assert_eq!(entry(&document, &old)["reason"], "too_recent");
+    assert_eq!(entry(&document, &new)["reason"], "in_use");
+
+    for (args, outcome) in [
+        (&["--grace-days", "0"][..], "to_be_cleaned"),
+        (&["--grace-days", "0", "--delete"], "cleaned"),
+    ] {
+        let (code, document) = run(args);
+        assert_eq!(code, Some(0));
+        let log = entry(&document, &old);
+        assert_eq!(log["outcome"], outcome);
+        assert_eq!((&log["segments"], &log["commits"]), (&1.into(), &3.into()));
+        assert_eq!(log["successor"], new);
+        assert_eq!(log["signer"], document["trusted_keys"][0]);
+        let expected = serde_json::json!({
+            "cleaned": 1, "left_alone": 1, "failed": 0, "cleaned_before": 0, "no_space": 0,
+        });
+        assert_eq!(document["summary"], expected);
+    }
+
+    // The mark cannot be written, so the run is stopped.
+    let setup = Setup::new();
+    std::fs::write(setup.path("remote/cleaner"), "").unwrap();
+    let output = setup.clean(&["--grace-days", "0", "--delete", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(document["stopped"].is_string(), "{document}");
+    assert_eq!(document["summary"], serde_json::Value::Null);
 }
 
 #[test]
@@ -145,16 +197,6 @@ fn clean_fails_if_something_is_wrong() {
     let setup = Setup::new();
     let before = setup.files();
     let args = ["--grace-days", "0", "--delete"];
-
-    let live = setup.new.log().serialize();
-    let record = setup.path("remote/cleaner").join(live);
-    std::fs::create_dir_all(&record).unwrap();
-    std::fs::write(record.join("record"), "junk").unwrap();
-    let output = setup.clean(&args);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Nothing was deleted"), "{stderr}");
-    std::fs::remove_dir_all(setup.path("remote/cleaner")).unwrap();
 
     for keys in ["", "# none", "gk1:abc", "gs1:secret"] {
         std::fs::write(setup.path("keys"), keys).unwrap();
@@ -293,14 +335,16 @@ fn clean_after_a_host_moved_to_a_new_log() {
     let out = stdout(&output);
     // A genesis, three commits with a segment each, and the retirement.
     assert!(
-        out.contains(&format!("{old_log}: deleted: 5 commits and 3 segments")),
+        out.contains(&format!(
+            "{old_log}: cleaned: 3 segments deleted, 5 commits stay"
+        )),
         "{out}"
     );
     assert!(
         out.contains(&format!("{new_log}: left alone: in use")),
         "{out}"
     );
-    assert_eq!(count(&format!("logs/{old_log}/")), 0);
+    assert_eq!(count(&format!("logs/{old_log}/")), 5);
     assert_eq!(count(&format!("logs/{new_log}/")), 3);
     assert_eq!(count("segments/"), 1);
 
@@ -320,4 +364,211 @@ fn clean_after_a_host_moved_to_a_new_log() {
     let output = clean(&["--grace-days", "0", "--delete"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(files(), before);
+}
+
+/// The other clients of a log that its host moved: one that reads it in time, and
+/// some that come back after it was cleaned, from ever longer ago.
+#[test]
+fn readers_get_to_the_new_log_before_and_after_the_cleaner_ran() {
+    use graft::{
+        GraftErr, LogicalErr,
+        core::{PageIdx, VolumeId, page::Page},
+        local::fjall_storage::FjallStorage,
+        rt::runtime::{Runtime, RuntimeBuilder},
+        trust::{alg::SigAlg, key::ROLE_WRITER, key_file::SecretKeyFile, locator::LogLocator},
+        volume_reader::VolumeRead,
+        volume_writer::VolumeWrite,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("remote");
+    let new_key = || Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+    let key = new_key();
+    let builder = || {
+        let root = root.to_str().unwrap().to_owned();
+        let remote = Arc::new(RemoteConfig::Fs { root }.build().unwrap());
+        let storage = Arc::new(FjallStorage::open_temporary().unwrap());
+        RuntimeBuilder::new(remote, storage).require_signed(true)
+    };
+    let host = builder().signer(key.clone()).build().unwrap();
+    let old = host.volume_open(None, None, None).unwrap();
+    host.trust_init(&old.remote, None).unwrap();
+    let write = |pages: &[(u32, u8)]| {
+        let mut writer = host.volume_writer(old.vid.clone()).unwrap();
+        for (page, fill) in pages {
+            let page = PageIdx::try_new(*page).unwrap();
+            writer.write_page(page, Page::test_filled(*fill)).unwrap();
+        }
+        writer.commit().unwrap();
+        host.volume_push(old.vid.clone()).unwrap();
+    };
+    let content = |runtime: &Runtime, vid: &VolumeId| -> Vec<Page> {
+        let reader = runtime.volume_reader(vid.clone()).unwrap();
+        let pages = reader.page_count().iter();
+        pages.map(|page| reader.read_page(page).unwrap()).collect()
+    };
+    // A client with nothing but the ticket.
+    let open = |ticket: &str| {
+        let runtime = builder().build().unwrap();
+        let locator: LogLocator = ticket.parse().unwrap();
+        runtime.pin_locator(&locator).unwrap();
+        let volume = runtime.volume_open(None, None, Some(locator.log)).unwrap();
+        (runtime, volume.vid)
+    };
+    let ticket = || {
+        let mut locator = host.log_locator(&old.remote).unwrap();
+        locator.head = host.head_mark(&old.remote).unwrap();
+        locator.to_string()
+    };
+
+    write(&[(1, 1), (2, 1), (3, 1)]);
+    // It has the log from before the last change of its keys.
+    let (outdated, outdated_vid) = open(&ticket());
+    outdated.volume_pull(outdated_vid.clone()).unwrap();
+    content(&outdated, &outdated_vid);
+    // One that has not even asked.
+    let (new_one, new_one_vid) = open(&ticket());
+    let writer = new_key().public_key().with_roles(ROLE_WRITER);
+    let add = graft::trust::payload::Op::AddKey(writer);
+    host.trust_commit(&old.remote, vec![add], None).unwrap();
+
+    let (reader, vid) = open(&ticket());
+    reader.volume_pull(vid.clone()).unwrap();
+    let (late, late_vid) = open(&ticket());
+    late.volume_pull(late_vid.clone()).unwrap();
+    write(&[(2, 2), (5, 2)]);
+    let expected = content(&host, &old.vid);
+    let new = host.log_succeed(&old.vid).unwrap().volume;
+    host.log_retire(&new.remote).unwrap();
+
+    let assert_retired = |result: Result<(), GraftErr>| {
+        let Err(GraftErr::Logical(LogicalErr::LogRetired { log, successor })) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!((log, successor), (old.remote.clone(), new.remote.clone()));
+    };
+    assert_retired(reader.volume_pull(vid.clone()));
+    assert_eq!(content(&reader, &vid), expected);
+    let followed = reader.log_follow(&vid).unwrap();
+    assert_eq!(followed.volume.remote, new.remote);
+    reader.volume_pull(vid.clone()).unwrap();
+    assert_eq!(content(&reader, &vid), expected);
+
+    let keys = dir.path().join("keys");
+    std::fs::write(&keys, format!("{}\n", key.public_key())).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_graft-tool"));
+    command.arg("clean").arg("--fs-root").arg(&root);
+    command.arg("--trusted-keys").arg(&keys);
+    let output = command.args(["--grace-days", "0", "--delete"]).output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(stdout(&output).contains("1 cleaned"), "{output:?}");
+
+    for (client, vid) in [
+        (late, late_vid),
+        (outdated, outdated_vid),
+        (new_one, new_one_vid),
+    ] {
+        for _ in 0..2 {
+            assert_retired(client.volume_pull(vid.clone()));
+        }
+        client.log_follow(&vid).unwrap();
+        assert_eq!(content(&client, &vid), expected);
+    }
+}
+
+/// A client that was away while its log was retired and cleaned has changes to
+/// push. The commit has no place there, and the changes are not lost.
+#[test]
+fn a_late_writer_is_not_told_that_its_push_worked() {
+    use graft::{
+        GraftErr, LogicalErr,
+        core::{PageIdx, VolumeId, page::Page},
+        local::fjall_storage::FjallStorage,
+        rt::runtime::{Runtime, RuntimeBuilder},
+        trust::{alg::SigAlg, key::ROLE_WRITER, key_file::SecretKeyFile, payload::Op},
+        volume_reader::VolumeRead,
+        volume_writer::VolumeWrite,
+    };
+
+    // Whether the keys were changed while the client was away.
+    for keys_changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("remote");
+        let new_key = || Arc::new(SecretKeyFile::generate(SigAlg::DEFAULT, "host".into()).unwrap());
+        let key = new_key();
+        let open = |store: &str| {
+            let root = root.to_str().unwrap().to_owned();
+            let remote = Arc::new(RemoteConfig::Fs { root }.build().unwrap());
+            let storage = Arc::new(FjallStorage::open(dir.path().join(store)).unwrap());
+            let builder = RuntimeBuilder::new(remote, storage).signer(key.clone());
+            builder.build().unwrap()
+        };
+        let write = |runtime: &Runtime, vid: &VolumeId, page: u32, fill: u8| {
+            let mut writer = runtime.volume_writer(vid.clone()).unwrap();
+            let page = PageIdx::try_new(page).unwrap();
+            writer.write_page(page, Page::test_filled(fill)).unwrap();
+            writer.commit().unwrap();
+        };
+        let content = |runtime: &Runtime, vid: &VolumeId| -> Vec<Page> {
+            let reader = runtime.volume_reader(vid.clone()).unwrap();
+            let pages = reader.page_count().iter();
+            pages.map(|page| reader.read_page(page).unwrap()).collect()
+        };
+
+        let host = open("host");
+        let old = host.volume_open(None, None, None).unwrap();
+        host.trust_init(&old.remote, None).unwrap();
+        write(&host, &old.vid, 1, 1);
+        host.volume_push(old.vid.clone()).unwrap();
+
+        let client = open("client");
+        let vid = client.volume_open(None, None, Some(old.remote.clone()));
+        let vid = vid.unwrap().vid;
+        client.volume_pull(vid.clone()).unwrap();
+        client
+            .snapshot_hydrate(client.volume_snapshot(&vid).unwrap())
+            .unwrap();
+        write(&client, &vid, 2, 2);
+        let expected = content(&client, &vid);
+        drop(client);
+
+        if keys_changed {
+            let other = new_key().public_key().with_roles(ROLE_WRITER);
+            let ops = vec![Op::AddKey(other)];
+            host.trust_commit(&old.remote, ops, None).unwrap();
+        }
+        let new = host.log_succeed(&old.vid).unwrap().volume;
+        host.log_retire(&new.remote).unwrap();
+        let keys = dir.path().join("keys");
+        std::fs::write(&keys, format!("{}\n", key.public_key())).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_graft-tool"));
+        command.arg("clean").arg("--fs-root").arg(&root);
+        command.arg("--trusted-keys").arg(&keys);
+        let output = command.args(["--grace-days", "0", "--delete"]).output();
+        assert!(stdout(&output.unwrap()).contains("1 cleaned"));
+        let commits = root.join(format!("logs/{}/commits", old.remote.serialize()));
+        let left = || std::fs::read_dir(&commits).map_or(0, Iterator::count);
+        let before = left();
+        assert_eq!(before, if keys_changed { 4 } else { 3 });
+
+        let client = open("client");
+        for _ in 0..2 {
+            let pushed = client.volume_push(vid.clone());
+            assert!(
+                matches!(
+                    &pushed,
+                    Err(GraftErr::Logical(LogicalErr::LogRetired { successor, .. }))
+                        if *successor == new.remote
+                ),
+                "{pushed:?}"
+            );
+            assert_eq!(left(), before);
+            assert_eq!(content(&client, &vid), expected);
+        }
+        client.log_follow(&vid).unwrap();
+        client.volume_push(vid).unwrap();
+        host.volume_pull(new.vid.clone()).unwrap();
+        assert_eq!(content(&host, &new.vid), expected);
+    }
 }

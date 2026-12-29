@@ -53,6 +53,9 @@ pub(crate) struct LogIntegrity {
     /// The highest LSN of a pinned commit that is stored. No volume is served
     /// that has not got that far.
     pub floor: Option<LSN>,
+    /// Volumes wrote to this log directly, and the last of them was deleted. It is not
+    /// on the remote. While there is a volume, a local log has no record.
+    pub local: bool,
 }
 
 impl LogIntegrity {
@@ -104,6 +107,8 @@ struct LogIntegrityRecord {
     pin_hash: Bytes,
     #[bilrost(13)]
     floor_lsn: Option<LSN>,
+    #[bilrost(14)]
+    local: bool,
 }
 
 impl From<&LogIntegrity> for LogIntegrityRecord {
@@ -139,6 +144,7 @@ impl From<&LogIntegrity> for LogIntegrityRecord {
                 .map(|pin| Bytes::copy_from_slice(&<[u8; 32]>::from(pin.hash.clone())))
                 .unwrap_or_default(),
             floor_lsn: value.floor,
+            local: value.local,
         }
     }
 }
@@ -196,6 +202,7 @@ impl TryFrom<LogIntegrityRecord> for LogIntegrity {
             blocked: record.blocked.map(BlockedSlot::try_from).transpose()?,
             pin,
             floor: record.floor_lsn,
+            local: record.local,
         })
     }
 }
@@ -418,6 +425,30 @@ impl FjallStorage {
 }
 
 impl ReadGuard<'_> {
+    /// The log that continues `log`, if the commit that ended `log` is stored.
+    ///
+    /// Not while the log is known to have a commit that is not stored. Then this
+    /// one is not the end that whoever pinned the other has seen.
+    pub(crate) fn successor_of(&self, log: &LogId) -> Result<Option<Succession>> {
+        let record = self.stored_integrity(log)?;
+        if record.is_some_and(|record| record.pin.is_some()) {
+            return Ok(None);
+        }
+        Ok(self.trust_head(log)?.and_then(|head| head.state.retired))
+    }
+
+    /// Fails if `log` is known to have ended.
+    pub(crate) fn check_not_retired(&self, log: &LogId) -> Result<()> {
+        match self.successor_of(log)? {
+            Some(successor) => Err(LogicalErr::LogRetired {
+                log: log.clone(),
+                successor: successor.log,
+            }
+            .into()),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn stored_integrity(&self, log: &LogId) -> Result<Option<LogIntegrity>> {
         self.snapshot.get(&self.ks().log_integrity, log)
     }
@@ -436,9 +467,7 @@ impl ReadGuard<'_> {
     pub(crate) fn log_status(&self, log: &LogId) -> Result<LogStatus> {
         let record = self.stored_integrity(log)?.unwrap_or_default();
         let retired = if record.mode.is_signed() {
-            self.trust_head(log)?
-                .and_then(|head| head.state.retired)
-                .map(|successor| successor.log)
+            self.successor_of(log)?.map(|successor| successor.log)
         } else {
             None
         };
@@ -480,6 +509,10 @@ impl ReadGuard<'_> {
     /// Whether the remote may be asked about the log.
     pub(crate) fn check_fetch(&self, log: &LogId) -> Result<()> {
         if !self.storage.requires_signed() {
+            return Ok(());
+        }
+        #[cfg(feature = "follow-successors")]
+        if self.storage.vouched.lock().contains(log) {
             return Ok(());
         }
         match self.log_mode(log)? {
@@ -799,14 +832,7 @@ impl ReadWriteGuard<'_> {
 
     /// The mode of a log after `anchor` is pinned, if it can be.
     fn mode_with_anchor(&self, log: &LogId, mode: LogMode, anchor: [u8; 32]) -> Result<LogMode> {
-        if self.read.is_local_log(log)? {
-            return Err(LogicalErr::LogRoleConflict {
-                log: log.clone(),
-                is: "local",
-                wanted: "remote",
-            }
-            .into());
-        }
+        self.read.check_no_local_log(log)?;
         if mode.anchor().is_some_and(|current| *current != anchor) {
             return Err(LogicalErr::AnchorMismatch { log: log.clone() }.into());
         }
@@ -823,6 +849,30 @@ impl ReadWriteGuard<'_> {
             },
             LogMode::Expecting { .. } | LogMode::Signed { .. } => mode,
         })
+    }
+
+    /// Takes back [`Self::pin_anchor_and_head`] for a log of which nothing was known
+    /// before. If the log turned out to have this anchor, it is one that was trusted on
+    /// first use. Does nothing while a change of its keys is not finished.
+    #[cfg(feature = "trust-changes")]
+    pub(crate) fn undo_pin(self, log: &LogId, anchor: [u8; 32], head: &HeadMark) -> Result<()> {
+        if self.read.pending_trust(log)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = self.read.storage.batch();
+        self.update_log_integrity(&mut batch, log, |record| {
+            record.pin.take_if(|pin| pin == head);
+            match &mut record.mode {
+                LogMode::Expecting { anchor: pinned } if *pinned == anchor => {
+                    record.mode = LogMode::Unpinned;
+                }
+                LogMode::Signed { source, .. } if *source == AnchorSource::Configured => {
+                    *source = AnchorSource::FirstUse;
+                }
+                _ => {}
+            }
+        })?;
+        batch.commit_synced()
     }
 
     /// Takes back [`Self::pin_head`], if `head` is exactly what is pinned and
@@ -871,6 +921,10 @@ impl ReadWriteGuard<'_> {
         }
         let blocked = self.read.blocked_slot(log)?;
         batch.log_events.extend(events(log, blocked.as_ref(), None));
+        #[cfg(not(target_family = "wasm"))]
+        for key in self.read.notes_about(log) {
+            batch.batch.remove_typed(&ks.meta, key?);
+        }
         batch.batch.remove_typed(&ks.log_integrity, log.clone());
         batch.batch.remove_typed(&ks.log_trust, log.clone());
         self.stage_forget_trust(&mut batch, log)?;

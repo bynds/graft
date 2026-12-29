@@ -173,7 +173,7 @@ impl FjallStorage {
     /// [`Self::store_valid_prefix`], for a caller that expects every commit to
     /// be valid. If one is not, that is the error, also if commits before it
     /// were stored.
-    #[cfg(feature = "trust-changes")]
+    #[cfg(any(test, feature = "trust-changes"))]
     pub(crate) fn store_fetched_commits(
         &self,
         log: &LogId,
@@ -759,6 +759,7 @@ impl ReadWriteGuard<'_> {
             trust,
         } = verified;
         run.truncate(end);
+        self.read.check_not_local(log)?;
         let mut batch = self.read.storage.batch();
         // After the rejected commits are gone: none of those has landed.
         let trust_landed = self.stage_landed_trust(&mut batch, log, &run, &mut mode)?;

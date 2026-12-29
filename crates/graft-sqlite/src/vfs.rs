@@ -166,25 +166,33 @@ impl ErrCtx {
                 | LogicalErr::PriorHistoryMismatch { .. }
                 | LogicalErr::TrustStateMismatch { .. }
                 | LogicalErr::BadSignature { .. } => vars::SQLITE_IOERR_DATA,
-                LogicalErr::PageNotFound { .. } => SQLITE_IOERR,
+                LogicalErr::PageNotFound { .. } | LogicalErr::SourceRetired { .. } => SQLITE_IOERR,
                 // The embedder called Graft from inside the runtime it runs on.
                 LogicalErr::BlockingCallInsideRuntime
                 | LogicalErr::InvalidHeadMark { .. }
                 // Its signer does not suit this operation.
                 | LogicalErr::SignerCannotWait { .. } => vars::SQLITE_MISUSE,
                 LogicalErr::RuntimeShutDown => SQLITE_IOERR,
+                #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
+                LogicalErr::SuccessorOutdated { .. } => vars::SQLITE_CONSTRAINT,
+                #[cfg(feature = "follow-successors")]
+                LogicalErr::CannotCarryChanges { .. } | LogicalErr::SuccessionCircle { .. } => {
+                    vars::SQLITE_CONSTRAINT
+                }
+                #[cfg(feature = "follow-successors")]
+                LogicalErr::LogNotRetired { .. } => vars::SQLITE_AUTH,
+                #[cfg(feature = "follow-successors")]
+                LogicalErr::SuccessorMismatch { .. } => vars::SQLITE_IOERR_DATA,
                 // Push or pull first, then try again.
                 #[cfg(feature = "trust-changes")]
                 LogicalErr::UnpushedChanges { .. } | LogicalErr::VolumeBehind { .. } => SQLITE_BUSY,
                 #[cfg(feature = "trust-changes")]
-                LogicalErr::SuccessionConflict { .. } | LogicalErr::SuccessorOutdated { .. } => {
-                    vars::SQLITE_CONSTRAINT
-                }
+                LogicalErr::SuccessionConflict { .. } => vars::SQLITE_CONSTRAINT,
                 #[cfg(feature = "trust-changes")]
                 LogicalErr::NoPredecessor { .. } => vars::SQLITE_AUTH,
-                // Another crate can turn the feature on in graft alone. Nothing
-                // here makes the errors that come with it.
-                #[cfg(not(feature = "trust-changes"))]
+                // Another crate can turn a feature on in graft alone. Nothing here
+                // makes the errors that come with it.
+                #[cfg(not(all(feature = "trust-changes", feature = "follow-successors")))]
                 #[allow(unreachable_patterns)]
                 _ => SQLITE_INTERNAL,
             },

@@ -180,6 +180,7 @@ fn main_inner() -> Result<(), TestErr> {
         require_leaf_hashes: false,
         require_signed: false,
         sync_local_commits: false,
+        follow_successors: false,
         signing: Default::default(),
     })?;
 
