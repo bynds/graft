@@ -41,6 +41,12 @@ pub trait Source {
     fn logs(&self) -> &[LogId];
     fn segment_size(&self, segment: &Segment) -> Option<u64>;
     fn fetch(&self, locator: &Locator) -> io::Result<Bytes>;
+    fn cached(&self, _hash: Hash) -> io::Result<Option<Bytes>> {
+        Ok(None)
+    }
+    fn remember(&self, _hash: Hash, _bytes: Bytes) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn check(source: &impl Source, owner: Option<&LogId>, locator: &Locator) -> Result<(), TreeError> {
@@ -81,7 +87,19 @@ impl Reference {
             return Err(NodeError::Locator.into());
         }
         check(source, None, &self.locator)?;
-        let node = Node::decode(&fetch(source, &self.locator)?, position, self.placement)?;
+        let cached = source.cached(self.placement)?;
+        let hit = cached.is_some();
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => fetch(source, &self.locator)?,
+        };
+        if bytes.len() != self.locator.length as usize {
+            return Err(NodeError::Locator.into());
+        }
+        let node = Node::decode(&bytes, position, self.placement)?;
+        if !hit {
+            source.remember(self.placement, bytes)?;
+        }
         // Check against this snapshot even if the source returned cached bytes.
         for entry in node.entries.iter().flatten() {
             check(source, Some(&self.locator.segment.log), entry.locator())?;
@@ -126,8 +144,17 @@ impl Root {
             match &node.entries[slot] {
                 None => return Ok(Page::EMPTY),
                 Some(Entry::Page { hash, frame_index, locator }) => {
+                    if let Some(bytes) = source.cached(*hash)? {
+                        let value = Page::from_buf(bytes).map_err(|_| TreeError::Page)?;
+                        if page_hash(page, &value) != Some(*hash) {
+                            return Err(TreeError::Page);
+                        }
+                        return Ok(value);
+                    }
                     let bytes = fetch(source, locator)?;
-                    return read_frame(&bytes, *frame_index, page, *hash);
+                    let value = read_frame(&bytes, *frame_index, page, *hash)?;
+                    source.remember(*hash, value.clone().into_bytes())?;
+                    return Ok(value);
                 }
                 Some(Entry::Child { placement, locator }) => {
                     position = position.child(slot).ok_or(NodeError::Position)?;

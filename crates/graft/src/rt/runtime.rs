@@ -640,6 +640,17 @@ impl Runtime {
             return Ok(Page::EMPTY);
         }
         let reader = self.storage().read();
+        match super::tree::resolve(&reader, snapshot, pageidx)? {
+            super::tree::Resolved::Page(value) => return Ok(value),
+            super::tree::Resolved::Base(commit) => {
+                reader.check_serve_snapshot(snapshot)?;
+                let ctx = self.inner.ctx.clone();
+                return self.block_on(async move {
+                    super::tree::Base::new(&ctx, &commit)?.read(pageidx).await
+                })?;
+            }
+            super::tree::Resolved::Legacy => (),
+        }
         let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
             // It was never written, or it is not known any more that it was.
             reader.check_not_forgotten(snapshot)?;

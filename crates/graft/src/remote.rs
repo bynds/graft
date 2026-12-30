@@ -14,7 +14,6 @@ use crate::{
     local::fjall_storage::FencedCommit,
     rt::blocking::run_blocking,
 };
-#[cfg(any(test, feature = "testutil"))]
 use bilrost::Message;
 use bilrost::OwnedMessage;
 use bytes::Bytes;
@@ -94,6 +93,7 @@ enum RemotePath<'a> {
     /// the one whose commit names the segment. So everything that a log owns is
     /// below `/logs/{logid}/`.
     Segment(&'a LogId, &'a SegmentId),
+    TreeSegment(&'a LogId, LSN, &'a SegmentId),
 }
 
 impl RemotePath<'_> {
@@ -103,6 +103,12 @@ impl RemotePath<'_> {
                 "logs/{}/commits/{}",
                 &log.serialize(),
                 &CBE64::from(lsn).to_string(),
+            ),
+            Self::TreeSegment(log, slot, sid) => format!(
+                "logs/{}/segments/{}/{}",
+                log.serialize(),
+                CBE64::from(slot),
+                sid.serialize()
             ),
             Self::Segment(log, sid) => {
                 format!("logs/{}/segments/{}", &log.serialize(), &sid.serialize())
@@ -967,8 +973,22 @@ impl Remote {
         sid: &SegmentId,
         chunks: I,
     ) -> Result<()> {
+        self.put_segment_at(log, None, sid, chunks).await
+    }
+
+    pub(crate) async fn put_segment_at<I: IntoIterator<Item = Bytes>>(
+        &self,
+        log: &LogId,
+        slot: Option<LSN>,
+        sid: &SegmentId,
+        chunks: I,
+    ) -> Result<()> {
         self.check_creates().await?;
-        let path = RemotePath::Segment(log, sid).build();
+        let path = slot
+            .map_or(RemotePath::Segment(log, sid), |slot| {
+                RemotePath::TreeSegment(log, slot, sid)
+            })
+            .build();
         if self.store.info().scheme() == S3_SCHEME {
             // Create the segment with one conditional PutObject, not with a
             // multipart upload. One non-contiguous Buffer, with no explicit chunk size, is
@@ -1034,6 +1054,16 @@ impl Remote {
         sid: &SegmentId,
         bytes: Range<u64>,
     ) -> Result<Bytes> {
+        self.read_segment_at(log, None, sid, bytes).await
+    }
+
+    pub(crate) async fn read_segment_at(
+        &self,
+        log: &LogId,
+        slot: Option<LSN>,
+        sid: &SegmentId,
+        bytes: Range<u64>,
+    ) -> Result<Bytes> {
         // A commit validated on fetch names frames of at most
         // `FRAME_MAX_BYTES`, but a row stored by an older build may not.
         if bytes.end.saturating_sub(bytes.start) > segment::SEGMENT_READ_MAX_BYTES {
@@ -1043,7 +1073,11 @@ impl Remote {
                 limit: segment::SEGMENT_READ_MAX_BYTES,
             });
         }
-        let path = RemotePath::Segment(log, sid).build();
+        let path = slot
+            .map_or(RemotePath::Segment(log, sid), |slot| {
+                RemotePath::TreeSegment(log, slot, sid)
+            })
+            .build();
         let invalid = |kind, what: String| RemoteErr::InvalidSegment {
             sid: sid.clone(),
             source: std::io::Error::new(

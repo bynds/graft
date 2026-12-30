@@ -134,7 +134,7 @@ pub struct Segment {
     pub id: SegmentId,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Locator {
     pub segment: Segment,
     pub offset: u64,

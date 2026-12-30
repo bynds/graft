@@ -143,7 +143,9 @@ impl RemoteCommit {
             return Ok(false);
         };
 
-        if let Some(segment_idx) = prepared.commit.commit().segment_idx() {
+        let published = prepared.commit.commit();
+        let tree_segment = published.tree.as_ref().and_then(|t|t.segments.first());
+        if let Some(sid) = tree_segment.map(|m| &m.id).or_else(||published.segment_id()) {
             #[cfg(feature = "precept")]
             precept::sometimes_fault!(
                 "RemoteCommit: before segment upload",
@@ -151,10 +153,10 @@ impl RemoteCommit {
                 { "vid": self.vid }
             );
 
-            let sid = segment_idx.sid();
+            let slot = tree_segment.map(|_|published.lsn);
             // Below the log that the commit naming it goes to.
             let log = &prepared.commit.commit().log;
-            if let Err(err) = remote.put_segment(log, sid, segment_chunks).await {
+            if let Err(err) = remote.put_segment_at(log, slot, sid, segment_chunks).await {
                 // The commit was never sent, so the push can be given up.
                 if let Err(drop_err) = storage.read_write().drop_unsent_push(&self.vid) {
                     tracing::warn!(?drop_err, "failed to drop the record of a failed push");
@@ -163,7 +165,7 @@ impl RemoteCommit {
             }
             tracing::debug!(
                 %sid,
-                pages = %segment_idx.page_count(),
+                slot = ?slot,
                 "RemoteCommit: uploaded segment to the remote"
             );
 
@@ -240,7 +242,15 @@ impl RemoteCommit {
             // Build the segment and the commit that will be published. The
             // commit's size is checked there.
             let storage = ctx.storage.clone();
-            let built = run_blocking(move || build_push(storage, plan, limits)).await?;
+            let parent = match plan.head {
+                Some((lsn,_)) => storage.read().get_commit(&plan.remote,lsn)?,
+                None => None,
+            };
+            let built = if let Some(parent) = parent.filter(|p|p.tree.is_some()) {
+                build_tree_push(ctx,plan,limits,parent).await?
+            } else {
+                run_blocking(move || build_push(storage, plan, limits)).await?
+            };
             let built = built.sign(ctx.signer.as_deref()).await?;
 
             // The uploads ask this too, but then the push is recorded already.
@@ -581,7 +591,9 @@ fn plan_commit(
         }
     };
 
-    let end = batch_end(&reader, &volume.local, &local_lsns)?;
+    let end = if reader.latest_commit(&volume.remote)?.is_some_and(|c| c.tree.is_some()) {
+        *local_lsns.end()
+    } else {batch_end(&reader, &volume.local, &local_lsns)?};
     let page_count = reader
         .page_count(&volume.local, end)?
         .expect("BUG: no page count for commit");
@@ -670,6 +682,60 @@ impl BuiltPush {
         let commit = sign_sealed(signer, self.commit, &signing.key).await?;
         Ok(Self { commit, ..self })
     }
+}
+
+/// Merge local truncations and surviving writes in transaction order.
+/// A shrink can erase an earlier write even if the final count is unchanged.
+fn tree_changes(storage:&FjallStorage, plan:&PushPlan, base:PageCount) -> Result<crate::core::state_tree::Changes,GraftErr> {
+    let reader = storage.read();
+    let mut changes = crate::core::state_tree::Changes::new(base);
+    let mut next = *plan.lsns.start();
+    loop {
+        let c = reader.commit_header(&LogRef::new(plan.local.clone(),next))?.header;
+        if c.tree.is_some() {return Err(LogicalErr::VolumeDiverged(plan.vid.clone()).into());}
+        if let Some(mark) = c.retained {
+            changes.resize(mark);
+        }
+        changes.resize(c.page_count);
+        if let Some(idx) = c.segment_idx {
+            for page in idx.pageset.iter() {
+                let value = reader.read_page(idx.sid.clone(),page)?
+                    .ok_or_else(||LogicalErr::PageNotFound{sid:idx.sid.clone(),pageidx:page})?;
+                changes.write(page,value);
+            }
+        }
+        if next == *plan.lsns.end() {break;}
+        next = next.next();
+    }
+    Ok(changes)
+}
+
+async fn build_tree_push(ctx:&RtCtx,plan:PushPlan,limits:SizeLimits,parent:Commit) -> Result<BuiltPush,GraftErr> {
+    use crate::core::{state_tree::Segment,commit::tree::{State,Manifest}};
+    let key = plan.commit_ref();
+    let segment = Segment {log:plan.remote.clone(),slot:key.lsn(),id:SegmentId::random()};
+    let signing = plan.signing.as_ref().ok_or_else(||LogicalErr::SignerRequired{log:plan.remote.clone()})?;
+    let changes = tree_changes(&ctx.storage,&plan,parent.page_count)?;
+    let base = crate::rt::tree::Base::new(ctx,&parent)?;
+    let update = base.drive(|root,source|changes.build(root,source,segment.clone())).await?;
+    let mut state = State::from_root(&update.root,parent.tree.as_ref().expect("tree parent").digest);
+    let mut chunks = Vec::new();
+    if !update.bytes.is_empty() {
+        let size = update.bytes.len() as u64;
+        let limit = limits.segment.unwrap_or(S3_SINGLE_PUT_LIMIT).min(S3_SINGLE_PUT_LIMIT);
+        if size > limit {return Err(RemoteErr::SegmentTooLarge{sid:segment.id,size,limit}.into());}
+        state.segments.push(Manifest{id:segment.id,size});
+        chunks.push(update.bytes);
+    }
+    let mut commit = Commit::new(plan.remote.clone(),key.lsn(),update.root.count);
+    commit.tree = Some(state);
+    commit.parent = Some(signing.parent.clone());
+    commit.trust_state = Bytes::copy_from_slice(&signing.trust_state);
+    let commit = seal(commit,&signing.key)?;
+    if commit.encoded_len() as u64 > limits.commit {
+        return Err(RemoteErr::CommitTooLarge{commit:key,limit:limits.commit}.into());
+    }
+    Ok(BuiltPush {plan,commit,chunks,pages:vec![]})
 }
 
 /// Builds the segment for a planned batch and the exact commit that will be

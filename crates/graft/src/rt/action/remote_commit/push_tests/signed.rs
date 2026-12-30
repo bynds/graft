@@ -746,11 +746,9 @@ fn the_loser_of_a_race_to_create_a_log_may_not_write_to_it() {
     }
 }
 
-/// A push of three commits, each of which is signed. The signer fails at the
-/// second. The first one is done, nothing of the others was started, and the
-/// next push goes on with them.
+/// Multiple local shrinks coalesce into a single signed state transition.
 #[test]
-fn a_push_of_several_commits_stops_where_the_signer_does() {
+fn a_failed_signature_keeps_the_whole_truncated_batch() {
     let store = Store::new();
     let client = Writer::new(&store, &LogId::random(), 1);
     client.init();
@@ -765,26 +763,16 @@ fn a_push_of_several_commits_stops_where_the_signer_does() {
     client.write(3, 3);
     truncate(2);
 
-    let mut asked = 0;
+    let mut fail = true;
     client.signer.before_signing(move || {
-        asked += 1;
-        match asked {
-            2 => Err(SignErr::Unavailable("locked".into())),
-            _ => Ok(()),
-        }
+        if std::mem::take(&mut fail) { Err(SignErr::Unavailable("locked".into())) } else { Ok(()) }
     });
-    let result = client.push();
-    assert!(matches!(
-        result,
-        Err(GraftErr::Sign(SignErr::Unavailable(_)))
-    ));
-    assert_eq!((client.asked(), client.pending()), (2, None));
-    assert_eq!(client.status(), "4+3 r2");
-    assert_eq!((store.segments_sent(), store.commits()), (1, 2));
-    client.check_log();
-
+    assert!(matches!(client.push(), Err(GraftErr::Sign(SignErr::Unavailable(_)))));
+    assert_eq!((client.asked(),client.pending()),(1,None));
+    assert_eq!((store.segments_sent(),store.commits()),(0,1));
     client.push().unwrap();
-    assert_eq!((client.asked(), client.status()), (2, "4 r4".into()));
+    assert_eq!((client.asked(),client.status()),(1,"4 r2".into()));
+    assert_eq!((store.segments_sent(),store.commits()),(0,2));
     client.check_log();
     let reader = Client::new(&store, &client.log);
     reader.pull().unwrap();
@@ -793,10 +781,8 @@ fn a_push_of_several_commits_stops_where_the_signer_does() {
     assert_eq!(reader.read(1), Page::EMPTY);
 }
 
-/// A signed commit says that it is a checkpoint exactly if it has every page of
-/// the volume, also if the volume has none.
 #[test]
-fn a_signed_push_is_a_checkpoint_if_it_has_every_page() {
+fn every_signed_push_has_a_complete_root_and_no_checkpoints() {
     let store = Store::new();
     let client = Writer::new(&store, &LogId::random(), 1);
     client.init();
@@ -812,17 +798,16 @@ fn a_signed_push_is_a_checkpoint_if_it_has_every_page() {
         writer.commit().unwrap();
         client.push().unwrap();
         let commit = decode(store.commits_sent().last().unwrap());
-        let checkpoints: Vec<_> = commit.checkpoints().iter().copied().collect();
-        assert!(checkpoints.is_empty() || checkpoints == [commit.lsn]);
-        !checkpoints.is_empty()
+        assert!(commit.checkpoints().is_empty());
+        assert!(commit.segment_idx.is_none());
+        commit.tree.unwrap().root.is_some()
     };
-    assert!(push(&[1, 2, 3], None));
-    assert!(!push(&[2], None));
-    // Not all pages up to the last one were written.
-    assert!(!push(&[5], None));
-    assert!(!push(&[], Some(4)));
-    assert!(push(&[1, 2, 3, 4], None));
-    assert!(push(&[], Some(0)));
+    assert!(push(&[1,2,3],None));
+    assert!(push(&[2],None));
+    assert!(push(&[5],None));
+    assert!(push(&[],Some(4)));
+    assert!(push(&[1,2,3,4],None));
+    assert!(!push(&[],Some(0)));
     client.check_log();
     let reader = Client::new(&store, &client.log);
     reader.pull().unwrap();
@@ -873,7 +858,9 @@ fn a_fork_of_a_signed_volume_is_pushed_to_a_signed_log() {
     let snapshot = client.runtime.volume_snapshot(&client.vid).unwrap();
     let fork = client.runtime.volume_from_snapshot(&snapshot).unwrap();
     assert_ne!(fork.remote, client.log);
+    let counts=(store.segments_sent(),store.commits());
     client.runtime.volume_push(fork.vid.clone()).unwrap();
+    assert_eq!((store.segments_sent(),store.commits()), (counts.0,counts.1+1));
 
     let trust = |log| client.runtime.log_trust(log).unwrap();
     let (source, own) = (trust(&client.log), trust(&fork.remote));
@@ -911,14 +898,17 @@ fn a_commit_that_readers_would_refuse_is_not_recorded() {
         segment: None,
         commit: crate::remote::MAX_COMMIT_BYTES,
     };
-    let built = build_push(client.storage.clone(), plan, limits).unwrap();
+    let ctx = RtCtx::for_test(client.storage.clone(),client.remote.clone());
+    let parent=client.storage.read().get_commit(&client.log,LSN::FIRST).unwrap().unwrap();
+    let built=tokio::runtime::Builder::new_current_thread().build().unwrap()
+        .block_on(build_tree_push(&ctx,plan,limits,parent)).unwrap();
     let key = software_key(SigAlg::DEFAULT, 1);
     type Change = fn(&mut Commit);
     let changes: [(&str, Change); 4] = [
         ("InvalidSignedCommit", |commit| {
             commit.checkpoints = thin_vec![LSN::FIRST];
         }),
-        ("BrokenChain", |commit| commit.parent = None),
+        ("BrokenChain", |commit| commit.parent = commit.commit_hash.clone()),
         ("TrustStateMismatch", |commit| {
             commit.trust_state = vec![1; 32].into();
         }),
@@ -927,7 +917,7 @@ fn a_commit_that_readers_would_refuse_is_not_recorded() {
     for (expected, change) in changes {
         let mut commit = built.commit.clone();
         change(&mut commit);
-        let commit = if expected == "BadSignature" {
+        let commit = if matches!(expected, "BadSignature" | "InvalidSignedCommit") {
             // Sealed, but nobody has signed it.
             commit
         } else {

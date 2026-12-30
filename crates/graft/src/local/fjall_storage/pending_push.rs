@@ -221,7 +221,12 @@ impl FjallStorage {
         let volume = guard.read.volume(&plan.vid)?;
         guard.read.check_plan(plan, &volume)?;
         let attempt = Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
-        let stage = if commit.segment_idx().is_some() {
+        let stage = if commit.segment_idx().is_some()
+            || commit
+                .tree
+                .as_ref()
+                .is_some_and(|tree| !tree.segments.is_empty())
+        {
             PendingCommit::STAGE_PREPARED
         } else {
             // There is no segment to wait for.

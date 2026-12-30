@@ -159,6 +159,7 @@ struct Keyspaces {
 
     /// This keyspace stores Pages
     pages: TypedKeyspace<PageKey, Page>,
+    tree_cache: TypedKeyspace<Bytes, Bytes>,
 
     /// This keyspace holds the encoded commit of each volume's pending push,
     /// byte for byte what is sent to the remote. A volume has a row exactly
@@ -209,6 +210,7 @@ impl Keyspaces {
             log_trust: TypedKeyspace::open(db, "log_trust", keyspace_options)?,
             log: TypedKeyspace::open(db, "log", keyspace_options)?,
             page_versions: TypedKeyspace::open(db, "page_versions", keyspace_options)?,
+            tree_cache: TypedKeyspace::open(db, "state_tree_cache", keyspace_options)?,
             pages: TypedKeyspace::open(db, "pages", || {
                 keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
@@ -678,6 +680,14 @@ impl FjallStorage {
         self.trust_locks.get(log)
     }
 
+    pub(crate) fn tree_get(&self, key: Bytes) -> Result<Option<Bytes>, FjallStorageErr> {
+        self.db.snapshot().get_owned(&self.ks.tree_cache, key)
+    }
+
+    pub(crate) fn tree_put(&self, key: Bytes, bytes: Bytes) -> Result<(), FjallStorageErr> {
+        self.ks.tree_cache.insert(key, bytes)
+    }
+
     pub(crate) fn read(&self) -> ReadGuard<'_> {
         ReadGuard::open(self)
     }
@@ -907,6 +917,46 @@ impl FjallStorage {
         require_leaf_hashes: bool,
     ) -> Result<Volume, FjallStorageErr> {
         let volume = Volume::new_random();
+        // A shared base is represented by one unsigned local marker. Its
+        // dependencies, unlike its local log id, survive a second fork.
+        let mut overlay: Vec<Commit> = Vec::new();
+        for stored in reader.commit_headers(snapshot) {
+            let c = stored?.header;
+            if let Some(tree) = &c.tree {
+                let mut marker = Commit::new(volume.local.clone(), LSN::FIRST, c.page_count);
+                marker.tree = Some(if snapshot.is_local_log(&c.log) {
+                    tree.clone()
+                } else {
+                    let first = reader
+                        .get_commit(&c.log, LSN::FIRST)?
+                        .and_then(|c| c.tree)
+                        .ok_or_else(|| LogicalErr::SnapshotForgotten { log: c.log.clone() })?;
+                    crate::core::commit::tree::State::fork(&c, &first).ok_or_else(|| {
+                        LogicalErr::StateTree("invalid or too many fork dependencies".into())
+                    })?
+                });
+                let mut batch = self.batch();
+                let mut sources = vec![(c.logref(), None)];
+                batch.write_commit(marker);
+                let mut lsn = LSN::FIRST;
+                for mut local in overlay.into_iter().rev() {
+                    lsn = lsn.next();
+                    sources.push((local.logref(), reclaim::segment_of(&local)));
+                    local.log = volume.local.clone();
+                    local.lsn = lsn;
+                    batch.write_commit(local);
+                }
+                batch.write_volume(volume.clone());
+                let writer = self.read_write();
+                writer.check_sources(&sources)?;
+                batch.commit_synced()?;
+                return Ok(volume);
+            }
+            if !snapshot.is_local_log(&c.log) {
+                break;
+            }
+            overlay.push(c);
+        }
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
@@ -1811,7 +1861,7 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
     ) -> Result<Snapshot, FjallStorageErr> {
-        self.commit_with(vid, snapshot, page_count, pages, false)
+        self.commit_with(vid, snapshot, page_count, pages, false, None)
     }
 
     /// Like [`Self::commit`]. With `synced` the commit, and everything written
@@ -1828,6 +1878,7 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
         synced: bool,
+        retained: Option<PageCount>,
     ) -> Result<Snapshot, FjallStorageErr> {
         // Verify that the commit was constructed using the latest snapshot for
         // the volume.
@@ -1859,9 +1910,10 @@ impl<'a> ReadWriteGuard<'a> {
         let segment = SegmentIdx::new(sid.clone(), pageset);
 
         // build the commit
-        let commit = Commit::new(volume.local.clone(), commit_lsn, page_count)
+        let mut commit = Commit::new(volume.local.clone(), commit_lsn, page_count)
             .with_checkpoints(maybe_checkpoint)
             .with_segment_idx(Some(segment));
+        commit.retained = retained;
 
         // write out the segment and commit to storage
         let mut batch = self.read.storage.batch();

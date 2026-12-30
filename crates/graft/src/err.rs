@@ -40,6 +40,8 @@ impl From<RemoteErr> for GraftErr {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogicalErr {
+    #[error("state tree verification failed: {0}")]
+    StateTree(String),
     #[error("Concurrent write to Volume {0}")]
     VolumeConcurrentWrite(VolumeId),
 

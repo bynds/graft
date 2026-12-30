@@ -164,7 +164,7 @@ impl TrustRequest {
                 return Ok(outcome);
             }
 
-            let plan = match self.plan(ctx).await? {
+            let mut plan = match self.plan(ctx).await? {
                 Planned::Write(plan) => plan,
                 Planned::Unchanged { head } => {
                     let writer = ctx.storage.read_write();
@@ -176,6 +176,7 @@ impl TrustRequest {
                     });
                 }
             };
+            self.bind_state(ctx, &mut plan)?;
             let commit = sign_sealed(ctx.signer.as_deref(), plan.commit.clone(), &plan.signer);
             let commit = commit.await?;
             // The upload asks this too, but by then the commit is recorded, and
@@ -298,6 +299,48 @@ impl TrustRequest {
             }
             _ => LogicalErr::AnchorRequired { log },
         }
+    }
+
+    fn bind_state(&self, ctx: &RtCtx, plan: &mut TrustPlan) -> Result<()> {
+        use crate::core::commit::tree::State;
+        let reader = ctx.storage.read();
+        let c = &mut plan.commit;
+        let mut state = if let Some(lsn) = c.lsn.checked_prev() {
+            let old = reader
+                .get_commit(&self.log, lsn)?
+                .ok_or_else(|| LogicalErr::StoreContention { log: self.log.clone() })?;
+            let Some(tree) = old.tree else { return Ok(()) };
+            tree.inherited(old.page_count)
+        } else {
+            let mut state = State::empty();
+            if matches!(self.change, TrustChange::Init) {
+                for volume in reader.iter_volumes() {
+                    let v = volume?;
+                    if v.remote == self.log
+                        && let Some(marker) = reader.get_commit(&v.local, LSN::FIRST)?
+                        && let Some(base) = marker.tree
+                    {
+                        c.page_count = marker.page_count;
+                        state = base;
+                        break;
+                    }
+                }
+            }
+            state
+        };
+        if let TrustChange::Succession(Op::Retire(link)) = &self.change {
+            let new = reader.get_commit(&link.log, LSN::FIRST)?.ok_or_else(|| {
+                LogicalErr::SuccessorMismatch {
+                    log: self.log.clone(),
+                    successor: link.log.clone(),
+                }
+            })?;
+            state.successor_hash = new.commit_hash;
+        }
+        c.tree = Some(state);
+        c.leaf_hashes_required = false;
+        *c = crate::trust::signer::seal(c.clone(), &plan.signer)?;
+        Ok(())
     }
 
     async fn plan(&self, ctx: &RtCtx) -> Result<Planned> {
