@@ -19,6 +19,8 @@ codegen-units = 1
 # The module that browsers download (crates/graft-web).
 [profile.web]
 inherits = "release"
+# Keep the signer and tree verifier within the browser download budget.
+opt-level = "s"
 strip = true
 
 [workspace.dependencies]
