@@ -204,7 +204,13 @@ pub(crate) fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     if let Some((commit, reason)) = crate::core::commit::check_repeated_fields(bytes.clone())? {
         return Err(RemoteErr::InvalidCommit { commit, reason });
     }
-    let mut commit = Commit::decode(bytes)?;
+    let mut commit = Commit::decode(bytes.clone())?;
+    if commit.tree.is_some() && commit.encode_to_bytes() != bytes {
+        return Err(RemoteErr::InvalidCommit {
+            commit: commit.logref(),
+            reason: "noncanonical tree commit",
+        });
+    }
     commit
         .validate_untrusted()
         .map_err(|reason| RemoteErr::InvalidCommit { commit: commit.logref(), reason })?;
