@@ -71,6 +71,13 @@ impl S3Host for Parent {
 }
 
 fn main() {
+    // A fresh key for each isolated JS test suite. No fixture secret in the module.
+    if std::env::args().nth(1).as_deref() == Some("--test-key") {
+        use graft::trust::{alg::SigAlg, key_file::SecretKeyFile};
+        let key = SecretKeyFile::generate(SigAlg::DEFAULT, "browser test".into()).unwrap();
+        print!("{}", key.to_text());
+        return;
+    }
     let provider = |_: CredentialsNeeded| {
         let (head, _) = ask(b'C', &[]);
         let text = |name: &str| head[name].as_str().expect("credentials").to_owned();

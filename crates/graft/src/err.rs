@@ -314,7 +314,7 @@ pub enum LogicalErr {
     #[error("Log {log} is not retired. There is no other log to follow")]
     LogNotRetired { log: LogId },
 
-    #[cfg(feature = "follow-successors")]
+    #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
     #[error(
         "Log {log} names log {successor} as its successor, but that one does not continue it from \
          there with the same content"

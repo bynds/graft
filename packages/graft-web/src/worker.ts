@@ -52,6 +52,7 @@ async function open(options: WorkerOptions): Promise<void> {
       http: xhr(options.requestTimeout),
       remote: options.remote,
       requireLeafHashes: options.requireLeafHashes,
+      signingKey: options.signingKey,
       reopen: openFiles,
       requestCredentials: (reason) =>
         new Promise((resolve, reject) => {

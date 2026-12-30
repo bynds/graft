@@ -183,7 +183,7 @@ impl ErrCtx {
                 }
                 #[cfg(feature = "follow-successors")]
                 LogicalErr::LogNotRetired { .. } => vars::SQLITE_AUTH,
-                #[cfg(feature = "follow-successors")]
+                #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
                 LogicalErr::SuccessorMismatch { .. } => vars::SQLITE_IOERR_DATA,
                 // Push or pull first, then try again.
                 #[cfg(feature = "trust-changes")]
