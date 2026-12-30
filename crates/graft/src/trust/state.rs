@@ -102,7 +102,7 @@ impl TrustState {
                 successor: successor.log.clone(),
             });
         }
-        let role = if commit.trust.is_empty() {
+        let role = if commit.trust.is_empty() && !commit.tree.as_ref().is_some_and(|s| s.closed) {
             ROLE_WRITER
         } else {
             ROLE_ROOT

@@ -21,6 +21,32 @@ pub(crate) fn invalid(err: impl std::fmt::Display) -> LogicalErr {
     LogicalErr::StateTree(err.to_string())
 }
 
+/// The first tree in snapshot order supplies all pages not covered by
+/// a local write or a truncation.
+pub(crate) fn base(
+    reader: &ReadGuard<'_>,
+    snapshot: &Snapshot,
+) -> Result<Option<Commit>, GraftErr> {
+    for stored in reader.commit_headers(snapshot) {
+        let c = stored?.header;
+        if c.tree.is_some() {
+            return Ok(Some(c));
+        }
+        if !snapshot.is_local_log(&c.log) {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn indices(snapshot: &Snapshot) -> crate::core::pageset::PageSet {
+    snapshot
+        .page_count
+        .last_pageidx()
+        .map(|last| crate::core::pageset::PageSet::from_range(PageIdx::FIRST..=last))
+        .unwrap_or_default()
+}
+
 pub(crate) enum Resolved {
     Page(Page),
     Base(Commit),
@@ -143,6 +169,30 @@ impl<'a> Base<'a> {
             .await?;
         *self.loaded.lock() = Some((locator, bytes));
         Ok(true)
+    }
+
+    pub fn missing(&self, index: PageIdx) -> Result<bool, GraftErr> {
+        if !self.root.count.contains(index) {
+            return Ok(false);
+        }
+        match self.root.read(self, index) {
+            Ok(_) => Ok(false),
+            Err(TreeError::Read(err)) if err.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(err) => Err(invalid(err).into()),
+        }
+    }
+
+    pub fn hydrated(&self) -> Result<(), GraftErr> {
+        let mut key = b"hydrated/".to_vec();
+        key.extend_from_slice(&self.root.count.to_u32().to_be_bytes());
+        if let Some(reference) = &self.root.reference {
+            key.extend_from_slice(reference.placement.as_bytes());
+        }
+        self.ctx.storage.tree_put(
+            key.into(),
+            Bytes::copy_from_slice(self.root.content.as_bytes()),
+        )?;
+        Ok(())
     }
 
     pub async fn read(&self, index: PageIdx) -> Result<Page, GraftErr> {

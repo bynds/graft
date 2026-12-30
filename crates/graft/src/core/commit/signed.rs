@@ -20,7 +20,7 @@ use crate::remote::S3_SINGLE_PUT_LIMIT;
 use crate::trust::{self, alg, alg::SigAlg, key::KeyRecord, payload::DecodedPayload};
 
 /// The longest encoded trust payload in bytes.
-pub const MAX_TRUST_LEN: usize = 256 * 1024;
+pub const MAX_TRUST_LEN: usize = 512 * 1024;
 
 /// The length of the bytes that the hash of a signed commit is made from.
 pub const V2_PREIMAGE_LEN: usize = 291;

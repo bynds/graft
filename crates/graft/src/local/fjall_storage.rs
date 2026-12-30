@@ -745,6 +745,17 @@ impl FjallStorage {
         self.ks.pages.insert(PageKey::new(sid, pageidx), page)
     }
 
+    #[cfg(feature = "testutil")]
+    pub fn corrupt_tree_page(
+        &self,
+        index: PageIdx,
+        original: &Page,
+        other: Page,
+    ) -> Result<(), FjallStorageErr> {
+        let hash = crate::core::state_tree::page_hash(index, original).expect("nonempty");
+        self.tree_put(Bytes::copy_from_slice(hash.as_bytes()), other.into_bytes())
+    }
+
     /// Test-only: find the segment ID containing a page in a snapshot, then
     /// overwrite it with the given page data. Returns true if the page was
     /// found and corrupted.

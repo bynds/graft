@@ -290,6 +290,31 @@ impl ReadGuard<'_> {
     }
 
     /// The plan for a commit with `ops` after `previous`, which leads to `next`.
+    pub(crate) fn plan_close(
+        &self,
+        log: &LogId,
+        signer: Option<PublicKeyRecord>,
+    ) -> Result<Planned> {
+        let (previous, state) = self.signed_state(log)?;
+        let commit = LogRef::new(log.clone(), next_lsn(previous.as_ref()));
+        let previous = previous.ok_or_else(|| LogicalErr::NoPredecessor { log: log.clone() })?;
+        if previous.tree.as_ref().is_some_and(|s| s.closed) {
+            return Ok(Planned::Unchanged { head: previous.lsn });
+        }
+        if state.succeeds.is_none() || previous.lsn != LSN::FIRST || previous.tree.is_none() {
+            return Err(LogicalErr::InvalidTrustPayload { commit }.into());
+        }
+        let signer = self.check_signer(&commit, &state, signer, ROLE_ROOT)?;
+        Ok(Planned::Write(Box::new(TrustPlan {
+            commit: unsigned_trust_commit(log, Some(&previous), Bytes::new(), &state, signer)?,
+            signer: signer.clone(),
+            anchor: Bytes::new(),
+            head: self.log_head(log)?,
+            fence: self.log_write_fence(log)?,
+            required_from: None,
+        })))
+    }
+
     fn plan_ops_commit(
         &self,
         log: &LogId,

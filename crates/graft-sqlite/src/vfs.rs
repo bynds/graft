@@ -145,7 +145,7 @@ impl ErrCtx {
                 | LogicalErr::SignerRequired { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
-                LogicalErr::PageIntegrity { .. }
+                LogicalErr::StateTree(_) | LogicalErr::PageIntegrity { .. }
                 | LogicalErr::MissingLeafHashes { .. }
                 | LogicalErr::MissingLeafHash { .. }
                 | LogicalErr::InvalidMerkleCommit { .. }

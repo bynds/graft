@@ -1241,11 +1241,36 @@ impl Runtime {
     pub fn snapshot_checksum(&self, snapshot: &Snapshot) -> Result<Checksum> {
         let reader = self.storage().read();
         reader.check_serve_snapshot(snapshot)?;
+        if super::tree::base(&reader, snapshot)?.is_some() {
+            let mut builder = crate::core::checksum::ChecksumBuilder::new();
+            for index in super::tree::indices(snapshot).iter() {
+                let page = self.read_page(snapshot, index)?;
+                if page != Page::EMPTY {
+                    builder.write(&page);
+                }
+            }
+            return Ok(builder.build());
+        }
         Ok(reader.checksum(snapshot)?)
     }
 
     pub fn snapshot_missing_pages(&self, snapshot: &Snapshot) -> Result<PageSet> {
-        let missing_frames = self.storage().read().find_missing_frames(snapshot)?;
+        let reader = self.storage().read();
+        if let Some(c) = super::tree::base(&reader, snapshot)? {
+            let base = super::tree::Base::new(&self.inner.ctx, &c)?;
+            let mut missing = PageSet::EMPTY;
+            for index in super::tree::indices(snapshot).iter() {
+                if matches!(
+                    super::tree::resolve(&reader, snapshot, index)?,
+                    super::tree::Resolved::Base(_)
+                ) && base.missing(index)?
+                {
+                    missing.insert(index);
+                }
+            }
+            return Ok(missing);
+        }
+        let missing_frames = reader.find_missing_frames(snapshot)?;
         // merge missing_frames into a single PageSet
         Ok(missing_frames
             .into_iter()
@@ -1290,6 +1315,15 @@ impl Runtime {
     pub fn verify_snapshot_commit_hashes(&self, snapshot: &Snapshot) -> Result<()> {
         let reader = self.storage().read();
         reader.check_serve_snapshot(snapshot)?;
+        if let Some(c) = super::tree::base(&reader, snapshot)? {
+            let ctx = self.inner.ctx.clone();
+            self.block_on(async move {
+                super::tree::Base::new(&ctx, &c)?
+                    .drive(|root, source| root.verify(source))
+                    .await
+            })??;
+            self.snapshot_hydrate(snapshot.clone())?;
+        }
         let mut remaining = snapshot
             .page_count
             .last_pageidx()

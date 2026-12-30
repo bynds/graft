@@ -256,17 +256,16 @@ fn succeed_then_retire() {
             assert_eq!(added.remove(name).as_ref(), Some(bytes), "{name}");
         }
         let segments = added.keys().filter(|name| name.contains("segments"));
-        assert_eq!(segments.count(), 1, "{:?}", added.keys());
-        assert_eq!(added.len(), 4, "{:?}", added.keys());
+        assert_eq!(segments.count(), 0, "{:?}", added.keys());
+        assert_eq!(added.len(), 1, "{:?}", added.keys());
 
         // The new log is a genesis, the content, and where that is from.
         let commit = |lsn| old.runtime.get_commit(new, LSN::new(lsn)).unwrap();
         let genesis = commit(1).unwrap().decode_trust().unwrap();
         assert!(matches!(genesis, DecodedPayload::Genesis { .. }));
-        let data = commit(2).unwrap();
-        assert!(data.trust.is_empty());
+        let data = commit(1).unwrap();
         assert_eq!(data.page_count().to_usize(), expected.len());
-        let link = commit(3).unwrap().decode_trust().unwrap();
+        let link = data.tree.unwrap().predecessor.unwrap();
         let anchor = *old
             .runtime
             .log_trust(old.log())
@@ -280,13 +279,13 @@ fn succeed_then_retire() {
             through_lsn: head.lsn,
             through_hash: head.hash.clone().into(),
         };
-        assert_eq!(link, DecodedPayload::Ops(vec![Op::Succeed(predecessor)]));
-        assert_eq!(commit(4), None);
+        assert_eq!(Succession::try_from(link).unwrap(), predecessor);
+        assert_eq!(commit(2), None);
 
         // Its keys are the ones that could still sign.
         let trust = state(&old.runtime, new);
         assert_eq!(trust.policy, policy);
-        assert_eq!(trust.succeeds.unwrap().base_lsn, LSN::new(2));
+        assert_eq!(trust.succeeds.unwrap().base_lsn, LSN::FIRST);
         let mut keys: Vec<_> = trust.keys.into_values().map(|entry| entry.record).collect();
         keys.sort_by_key(|key| key.roles);
         let own = key.public_key().with_roles(ROLE_ROOT | ROLE_WRITER);
@@ -296,14 +295,14 @@ fn succeed_then_retire() {
         assert_eq!(content(&old.runtime, &volume.vid), expected);
         audit(&old.runtime, &volume.vid);
         let status = old.runtime.volume_status(&volume.vid).unwrap().to_string();
-        assert_eq!(status, "_ r3");
+        assert_eq!(status, "_ r1");
         assert_eq!(old.runtime.volume_iter().count(), 2);
         assert_eq!(content(&old.runtime, old.vid()), expected);
 
         // The locator is all that another host needs.
         assert_eq!(locator.log, *new);
         assert_eq!(locator.head, old.runtime.head_mark(new).unwrap());
-        assert_eq!(locator.head.as_ref().unwrap().lsn, LSN::new(3));
+        assert_eq!(locator.head.as_ref().unwrap().lsn, LSN::FIRST);
         let host = resume(&bucket, &locator, &key);
         assert_eq!(content(&host.runtime, host.vid()), expected);
         audit(&host.runtime, host.vid());
@@ -373,10 +372,9 @@ fn unusual_volumes_are_continued() {
     }
 }
 
-/// A genesis has room for 64 keys. The root keys that the policy demands have to
-/// be among them.
+/// All active keys, including roots, travel in one record.
 #[test]
-fn more_keys_than_a_genesis_holds_are_taken_over() {
+fn rotation_preserves_a_large_key_set_in_genesis() {
     let (bucket, key) = (Bucket::new(), new_key());
     let old = Client::owner(&bucket, &key);
     let others: Vec<KeyRecord> = (1..=140)
@@ -406,8 +404,7 @@ fn more_keys_than_a_genesis_holds_are_taken_over() {
     assert_eq!(records(new).len(), 141);
     assert_eq!(records(new), records(old.log()));
     assert_eq!(state(&old.runtime, new).policy, policy);
-    // The genesis, two commits with the other keys, the content, the link.
-    assert_eq!(succeeded.locator.head.unwrap().lsn, LSN::new(5));
+    assert_eq!(succeeded.locator.head.unwrap().lsn, LSN::FIRST);
     old.runtime.log_retire(new).unwrap();
 }
 
@@ -505,35 +502,29 @@ fn succeed_preconditions() {
     stranger.runtime.pin_anchor(stranger.log(), anchor).unwrap();
     refused(&bucket, &stranger, "GenesisNotFound");
 
-    // The pages have to be there and be the right ones.
+    // Rotation needs only verified metadata. Missing data is still
+    // reported when the successor actually reads it.
     let damaged = Client::owner(&bucket, &key);
     let reader = Client::new(&bucket, damaged.log(), &key);
     reader.pull().unwrap();
-    let commit = damaged.runtime.get_commit(damaged.log(), LSN::new(3));
-    let sid = commit.unwrap().unwrap().segment_id().unwrap().clone();
-    let dir = bucket.0.path().join("logs").join(damaged.log().serialize());
-    let segment = dir.join("segments").join(sid.serialize());
-    let bytes = std::fs::read(&segment).unwrap();
-    std::fs::remove_file(&segment).unwrap();
-    let objects = bucket.objects();
-    reader.succeed().unwrap_err();
-    assert!(bucket.objects() == objects);
-    std::fs::write(&segment, bytes).unwrap();
-    succeeds(&reader);
+    let segments = bucket
+        .0
+        .path()
+        .join("logs")
+        .join(damaged.log().serialize())
+        .join("segments");
+    let moved = bucket.0.path().join("moved");
+    std::fs::rename(&segments, &moved).unwrap();
+    let new = reader.succeed().unwrap();
+    let snapshot = reader.runtime.volume_snapshot(&new.volume.vid).unwrap();
+    assert!(reader.runtime.snapshot_hydrate(snapshot.clone()).is_err());
+    std::fs::rename(&moved, &segments).unwrap();
+    reader.runtime.snapshot_hydrate(snapshot).unwrap();
 
-    let page = PageIdx::try_new(2).unwrap();
-    let snapshot = damaged.runtime.volume_snapshot(damaged.vid()).unwrap();
-    let store = damaged.runtime.storage_for_test();
-    let corrupted = store.corrupt_page(&snapshot, page, Page::test_filled(9));
-    assert!(corrupted.unwrap());
-    refused(&bucket, &damaged, "PageIntegrity");
-
-    // Blocked.
     let blocked = Client::owner(&bucket, &key);
     bucket.put_commit(blocked.log(), blocked.head().lsn.next(), b"junk");
     refused(&bucket, &blocked, "SlotBlocked");
 
-    // Retired.
     let successor = owner.succeed().unwrap();
     owner.runtime.log_retire(&successor.locator.log).unwrap();
     refused(&bucket, &owner, "LogRetired");
@@ -555,8 +546,8 @@ fn a_write_during_the_copy_is_noticed() {
     let mut signatures = 0;
     *signer.before.lock() = Some(Box::new(move || {
         signatures += 1;
-        // The one for the content.
-        if signatures == 2 {
+        // Genesis is the only signature.
+        if signatures == 1 {
             write(&runtime, &vid, &[(1, 2)]);
         }
     }));
@@ -585,7 +576,20 @@ fn retire_idempotent_and_conflict() {
     let refused = |succeeded: &Succeeded, expected: &str| {
         let objects = bucket.objects();
         assert_err(retire(succeeded), expected);
-        assert!(bucket.objects() == objects, "{expected}");
+        if expected == "SuccessorOutdated" {
+            assert_eq!(bucket.objects().len(), objects.len() + 1);
+            assert!(
+                runtime
+                    .get_commit(&succeeded.locator.log, LSN::new(2))
+                    .unwrap()
+                    .unwrap()
+                    .tree
+                    .unwrap()
+                    .closed
+            );
+        } else {
+            assert_eq!(bucket.objects(), objects);
+        }
         assert_eq!(state(runtime, old.log()).retired, None);
     };
     let first = old.succeed().unwrap();
@@ -610,7 +614,8 @@ fn retire_idempotent_and_conflict() {
     let objects = bucket.objects();
     retire(&first).unwrap();
     assert_err(retire(&second), "SuccessionConflict");
-    assert!(bucket.objects() == objects);
+    assert_eq!(bucket.objects().len(), objects.len() + 1);
+    let objects = bucket.objects();
 
     // A host that has only the successor finds the old log from it. It learns
     // there that this is done, or does it.
@@ -696,3 +701,49 @@ fn the_old_log_is_reclaimed_locally() {
 #[cfg(feature = "follow-successors")]
 #[path = "succession/follow.rs"]
 mod follow;
+
+#[test]
+fn shrinking_is_final_across_transactions_and_pushes() {
+    for (previous, split, push_between) in [
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let (bucket, key) = (Bucket::new(), new_key());
+        let client = Client::new(&bucket, &LogId::random(), &key);
+        client.runtime.trust_init(client.log(), None).unwrap();
+        client.write(&[(1, 17)]);
+        if previous {
+            client.write(&[(3, 51)]);
+        }
+        client.push().unwrap();
+        let before = client.runtime.volume_reader(client.vid().clone()).unwrap();
+        if split {
+            client.write(&[(3, 68)]);
+        }
+        let writer = || client.runtime.volume_writer(client.vid().clone()).unwrap();
+        let mut txn = writer();
+        txn.soft_truncate(PageCount::new(2)).unwrap();
+        if split {
+            txn.commit().unwrap();
+            if push_between {
+                client.push().unwrap();
+            }
+            txn = writer();
+        }
+        txn.soft_truncate(PageCount::new(3)).unwrap();
+        txn.commit().unwrap();
+        assert_eq!(content(&client.runtime, client.vid())[2], Page::EMPTY);
+        client.push().unwrap();
+        let peer = Client::new(&bucket, client.log(), &key);
+        peer.pull().unwrap();
+        assert_eq!(content(&peer.runtime, peer.vid())[2], Page::EMPTY);
+        if previous {
+            assert_eq!(
+                before.read_page(PageIdx::try_new(3).unwrap()).unwrap(),
+                Page::test_filled(51)
+            );
+        }
+    }
+}

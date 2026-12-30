@@ -216,7 +216,7 @@ fn operations_have_exactly_their_fields() {
 #[test]
 fn trust_payload_limits() {
     // Pairs with P-384 have the longest keys, and labels can have 64 bytes.
-    let keys: Vec<_> = (1..=65)
+    let keys: Vec<_> = (1..=u8::try_from(MAX_GENESIS_KEYS + 1).unwrap())
         .map(|seed| KeyRecord {
             label: "x".repeat(64),
             ..super::fixtures::key_record(

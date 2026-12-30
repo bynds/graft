@@ -712,7 +712,7 @@ fn the_unsigned_prefix_that_is_held_is_limited_in_bytes() {
 
     // A field that no decoder knows, of 100 bytes. The commit decodes as before.
     let mut padded = commits[0].encode_to_vec();
-    padded.extend([(14 - 9) << 2 | 1, 100]);
+    padded.extend([(16 - 9) << 2 | 1, 100]);
     padded.extend([0; 100]);
     fixture.put_raw(LSN::FIRST, padded);
     pull(total + 102, 2).unwrap();
