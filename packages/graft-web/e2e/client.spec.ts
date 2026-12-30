@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { Proxy } from "./s3.ts";
 import { expect, type Remote, test } from "./fixtures.ts";
+import { signingKey } from "../test/test-key.ts";
 import { corruptions } from "../test/corruption.ts";
 import { FakeS3 } from "../test/fake-s3.ts";
 import type { RemoteOptions } from "../src/types.ts";
@@ -663,6 +664,11 @@ test("the example page saves, pushes and pulls", async ({ profile, newProfile, r
     }
     const credentials = JSON.stringify({ accessKeyId, secretAccessKey, sessionToken });
     await page.locator("[name=credentials]").fill(credentials);
+    if (!log) {
+      await page.locator("[name=signer]").setInputFiles({
+        name: "writer.gs1", mimeType: "application/octet-stream", buffer: Buffer.from(signingKey),
+      });
+    }
     await page.getByRole("button", { name: "Open" }).click();
     await expect(page.locator("#status")).toContainText("Log ");
   };
