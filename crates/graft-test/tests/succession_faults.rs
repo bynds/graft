@@ -333,7 +333,8 @@ fn follow_crash_points() {
                     for lsn in 1..=head.to_u64() {
                         let commit = other.get_commit(log, LSN::new(lsn)).unwrap().unwrap();
                         if let Some(segment) = commit.segment_id() {
-                            let segments = host.bucket.path().join("segments");
+                            let log_dir = host.bucket.path().join("logs").join(log.serialize());
+                            let segments = log_dir.join("segments");
                             std::fs::remove_file(segments.join(segment.serialize())).unwrap();
                         }
                     }

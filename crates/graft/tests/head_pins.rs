@@ -101,9 +101,11 @@ impl Fixture {
                 if let Some(idx) = commit.segment_idx() {
                     let end = idx.iter_frames(|_| true).map(|frame| frame.bytes.end).max();
                     let bytes = 0..end.unwrap();
-                    let segment = self.remote.get_segment_range(idx.sid(), bytes).await;
+                    let segment = self.remote.get_segment_range(self.id(), idx.sid(), bytes);
+                    let segment = segment.await;
                     let segment = [segment.unwrap()];
-                    remote.put_segment(idx.sid(), segment).await.unwrap();
+                    let put = remote.put_segment(self.id(), idx.sid(), segment);
+                    put.await.unwrap();
                 }
                 if commit.lsn.to_u64() <= head {
                     remote.testonly_replace_commit(commit).await.unwrap();

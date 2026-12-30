@@ -7,7 +7,7 @@ use crate::local::fjall_storage::PageHashes;
 
 use crate::{
     GraftErr, LogicalErr,
-    core::{PageIdx, logref::LogRef, page::Page},
+    core::{LogId, PageIdx, logref::LogRef, page::Page},
     remote::{RemoteErr, segment::segment_frame_iter},
     rt::{
         action::{Action, Result, fetch_whole_log},
@@ -76,6 +76,10 @@ pub struct FetchSegment {
     pub leaf_hashes: PageHashes,
     /// The stored commit that names the segment.
     pub commit: LogRef,
+    /// The log of the remote below which the segment is, see
+    /// `ReadGuard::require_segment_log`.
+    /// The log of `commit` unless that is a copy.
+    pub log: LogId,
 }
 
 impl Action for FetchSegment {
@@ -99,7 +103,7 @@ impl FetchSegment {
         #[cfg(target_family = "wasm")]
         let leaf_hashes = self.leaf_hashes;
         let mut batch = storage.batch();
-        read_pages(ctx, &self.range, &leaf_hashes, |pageidx, page| {
+        read_pages(ctx, &self.log, &self.range, &leaf_hashes, |pageidx, page| {
             batch.write_page(self.range.sid.clone(), pageidx, page);
         })
         .await?;
@@ -112,13 +116,14 @@ impl FetchSegment {
 /// its hash. After an error, what was handed over must not be used.
 pub(super) async fn read_pages(
     ctx: &RtCtx,
+    log: &LogId,
     range: &SegmentRangeRef,
     leaf_hashes: &PageHashes,
     mut on_page: impl FnMut(PageIdx, Page),
 ) -> Result<()> {
     let bytes = ctx
         .remote
-        .get_segment_range(&range.sid, range.bytes.clone())
+        .get_segment_range(log, &range.sid, range.bytes.clone())
         .await?;
     let mut pages = segment_frame_iter(&bytes);
     let reader = ctx.storage.read();
@@ -152,7 +157,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        core::{LogId, PageIdx, SegmentId, page::Page, pageset::PageSet},
+        core::{PageIdx, SegmentId, page::Page, pageset::PageSet},
         local::fjall_storage::FjallStorage,
         remote::{RemoteConfig, segment::SegmentBuilder},
     };
@@ -165,7 +170,8 @@ mod tests {
         let mut segment = SegmentBuilder::new();
         segment.write(PageIdx::FIRST, &Page::EMPTY);
         let (frames, chunks) = segment.finish();
-        remote.put_segment(&sid, chunks).await.unwrap();
+        let log = LogId::random();
+        remote.put_segment(&log, &sid, chunks).await.unwrap();
         let range = SegmentRangeRef {
             sid: sid.clone(),
             bytes: 0..frames[0].frame_size(),
@@ -174,7 +180,8 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
-            commit: LogRef::new(LogId::random(), crate::core::lsn::LSN::FIRST),
+            commit: LogRef::new(log.clone(), crate::core::lsn::LSN::FIRST),
+            log,
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;
@@ -194,7 +201,8 @@ mod tests {
         segment.write(PageIdx::FIRST, &Page::EMPTY);
         segment.write(PageIdx::FIRST.saturating_next(), &Page::EMPTY);
         let (frames, chunks) = segment.finish();
-        remote.put_segment(&sid, chunks).await.unwrap();
+        let log = LogId::random();
+        remote.put_segment(&log, &sid, chunks).await.unwrap();
         // The range claims one page but its bytes hold two.
         let range = SegmentRangeRef {
             sid: sid.clone(),
@@ -204,7 +212,8 @@ mod tests {
         let result = FetchSegment {
             range,
             leaf_hashes: PageHashes::Unbound,
-            commit: LogRef::new(LogId::random(), crate::core::lsn::LSN::FIRST),
+            commit: LogRef::new(log.clone(), crate::core::lsn::LSN::FIRST),
+            log,
         }
         .run(&RtCtx::for_test(storage.clone(), remote))
         .await;

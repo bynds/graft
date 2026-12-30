@@ -168,7 +168,8 @@ fn following_a_cached_volume_downloads_no_pages() {
     let expected = old.content();
     assert_retired(reader.pull(), old.log(), new.log());
     // Nothing but commits can be read any more.
-    let segments = bucket.0.path().join("segments");
+    let segments = bucket.0.path().join("logs").join(old.log().serialize());
+    let segments = segments.join("segments");
     let moved = bucket.0.path().join("moved");
     std::fs::rename(&segments, &moved).unwrap();
     COMMIT_BYTES.store(0, SeqCst);

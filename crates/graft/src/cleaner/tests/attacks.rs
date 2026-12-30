@@ -496,7 +496,8 @@ fn name_a_segment_twice(world: &World, db: &mut Db) {
     }
     // Large enough for either.
     content.extend([0xab; 65536]);
-    world.put(&format!("segments/{}", sid.serialize()), content);
+    let dir = format!("logs/{}/segments", db.id().serialize());
+    world.put(&format!("{dir}/{}", sid.serialize()), content);
 }
 
 /// What one commit says of a segment does not show that another one is right about it.
@@ -574,4 +575,85 @@ fn pages_that_cannot_be_checked_are_no_success() {
         store(&log, without),
         Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))
     );
+}
+
+/// The segments are all that the cleaner can delete, whatever it is told to.
+#[test]
+fn only_a_segment_can_be_deleted() {
+    let world = World::new();
+    let (old, _) = world.removable();
+    let store = world.cleaner_store();
+    let segment = old.segment_keys()[0].clone();
+    let log = old.id().serialize();
+    let sid = segment.rsplit('/').next().unwrap().to_owned();
+    let before = world.objects();
+    for key in [
+        old.key_at(1),
+        format!("logs/{log}/commits/{sid}"),
+        format!("logs/{log}/commits/../segments/{sid}"),
+        format!("logs/{log}/segments/{sid}/x"),
+        format!("logs/{log}/segments/x"),
+        format!("logs/{log}/segments/"),
+        format!("logs/{log}/{sid}"),
+        format!("logs/x/segments/{sid}"),
+        format!("segments/{sid}"),
+        format!("cleaner/{log}/cleaned"),
+    ] {
+        // With a segment or without one: nothing goes.
+        let keys = [segment.clone(), key.clone()];
+        for keys in [&keys[..], &keys[1..]] {
+            let deleted = world.tokio.block_on(store.delete_all(keys));
+            assert!(deleted.is_err(), "{key}");
+            world.tokio.block_on(store.delete_again(keys));
+            assert!(world.objects() == before, "{key}");
+        }
+    }
+    world
+        .tokio
+        .block_on(store.delete_all(std::slice::from_ref(&segment)))
+        .unwrap();
+    assert!(!world.objects().contains_key(&segment));
+}
+
+/// A commit of one log can name a segment that another one has. What it has
+/// deleted is below its own log, also without the check for shared segments.
+#[test]
+fn another_logs_segment_cannot_be_deleted() {
+    let mut world = World::new();
+    let live = world.db(2);
+    let mut old = world.db(1);
+    let source = live
+        .log
+        .content
+        .commits
+        .iter()
+        .rfind(|c| c.segment_id().is_some());
+    let source = source.unwrap().clone();
+    let target = live.segment_key_of(&source).unwrap();
+    let mut commit = old.log.content.next();
+    commit.page_count = commit.page_count.max(source.page_count);
+    commit.segment_idx = source.segment_idx.clone();
+    commit.leaf_hashes = source.leaf_hashes;
+    let commit = sign(commit, &old.log.key);
+    let copy = old.segment_key_of(&commit).unwrap();
+    // A copy of the segment, so that the content can be taken over.
+    world.put(&copy, world.objects()[&target].clone());
+    world.append(&mut old, commit);
+    old.pages.extend([(2, 7), (4, 4)]);
+    let new = world.rotate(&mut old);
+    // Without the copy, the only object with this id is that of the live log.
+    world.remove(&copy);
+    world.wait(8 * DAY);
+    world.config.skip_shared_check = true;
+    assert_matches!(world.run()[&old.id().serialize()], Outcome::Deleted(_));
+    assert!(world.objects().contains_key(&target));
+    let commits = |key: &String| key.contains("/commits/");
+    for (method, key) in &world.bucket.0.lock().changes {
+        if *method == Method::DELETE {
+            assert!(!commits(key), "{key}");
+            assert!(key.starts_with(&format!("logs/{}/segments/", old.id().serialize())));
+        }
+    }
+    world.assert_intact(&live);
+    world.assert_intact(&new);
 }

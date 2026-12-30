@@ -304,7 +304,8 @@ fn retry_after_segment_upload_uses_fresh_segment() {
         .unwrap()
         .set_pending(1);
     assert!(catch_unwind(AssertUnwindSafe(|| runtime.volume_push(volume.vid.clone()))).is_err());
-    let segments = dir.path().join("segments");
+    let log_dir = dir.path().join("logs").join(volume.remote.serialize());
+    let segments = log_dir.join("segments");
     let orphans: Vec<_> = fs::read_dir(&segments)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -733,13 +734,13 @@ fn pushes_that_crash_are_settled(signed: bool) {
                 let runtime = open();
                 let volume = runtime.volume_open(None, None, None).unwrap();
                 let vid = volume.vid.clone();
-                let commits_dir = remote_dir
+                let log_dir = remote_dir
                     .path()
                     .join("logs")
-                    .join(volume.remote.serialize())
-                    .join("commits");
+                    .join(volume.remote.serialize());
+                let commits_dir = log_dir.join("commits");
                 let on_remote = || {
-                    let segments = files(&remote_dir.path().join("segments"));
+                    let segments = files(&log_dir.join("segments"));
                     (segments, files(&commits_dir) - earlier)
                 };
                 if signed {

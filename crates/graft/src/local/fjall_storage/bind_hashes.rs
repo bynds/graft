@@ -59,7 +59,9 @@ impl FjallStorage {
         };
         for origin in &origins {
             if reader.commit_header(origin)?.has_leaf_hashes() {
-                if reader.origin(commit)?.is_none() {
+                // A note that is there also says where the segment is, so no
+                // other one is added.
+                if reader.origin(commit)?.is_none() && reader.noted_origin(commit)?.is_none() {
                     self.note(commit, notes::copied_from(commit, origin))?;
                 }
                 return Ok(KnownHashes::Of(origin.clone()));

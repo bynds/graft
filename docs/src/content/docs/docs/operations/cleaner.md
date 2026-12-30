@@ -5,6 +5,8 @@ description: How to run graft-tool clean, which deletes the pages of retired Log
 
 A Log only ever grows. To get space back, a client copies the content of a Volume into a new Log and then **retires** the old one: it adds a last commit that says that the Log has ended and names its successor. Only a key with the role `root` can sign that commit. The old Log stays in the bucket until `graft-tool clean`, the _cleaner_, deletes its Segments, which hold the pages. The commits stay.
 
+All that a Log has in the bucket is below `logs/<LogId>/`: its commits in `commits/`, and in `segments/` the Segments that they name.
+
 The cleaner is a separate program so that clients never need the right to delete. Nothing depends on it. If it never runs, you only pay for the space.
 
 :::caution
@@ -76,9 +78,9 @@ The cleaner deletes the Segments of a Log only if all of this is true. Otherwise
 - The successor is valid too, and one of the trusted keys has signed that it continues exactly this Log.
 - Where the successor begins, it has the same pages as the old Log had where it ended.
 - The successor has its data. For each of its Segments there is an object that is large enough. The cleaner also downloads and verifies all pages of two states: the one with which the successor begins, which is the last copy of what the old Log ended with, and the newest one. Pages that both have are downloaded once. No page is stored: the directory for temporary files (`$TMPDIR`) only gets the commits of the two Logs, which take about 110 kB for each 1000 pages that were changed. For a database of 307 MB, of which the successor had replaced every page, 24 MB were measured. On a file system without sparse files, add 64 MB. With `--skip-data-check` it downloads nothing, and does not notice damaged data. In neither case does it look for damage in versions in between that were overwritten.
-- No other Log uses a Segment of this one. Graft never does that, but a compromised client that could write to the old Log could have named a Segment of another Log in it, to have that deleted. To find out, the cleaner reads every commit of every Log below the prefix, also of those that were cleaned, in each run that has something to clean. With `--skip-shared-check` it does not. Use that only if there are so many commits that this takes too long, and if you trust every key that could write to the retired Logs.
+- No commit of another Log names a Segment of this one. Graft never does that. As a Segment is stored below the Log whose commit names it, naming the Segment of another Log cannot have that one deleted; the check is a further precaution. To find out, the cleaner reads every commit of every Log below the prefix, also of those that were cleaned, in each run that has something to clean. With `--skip-shared-check` it does not. Use that only if there are so many commits that this takes too long, and if you trust every key that could write to the retired Logs.
 - Every page in the commits of the Log has a hash. Without one, a client that still uses the Log could not tell a deleted Segment from another one that someone puts in its place. Commits from before Graft had these hashes have none, so a Log that has such a commit always stays.
-- The directory of the Log holds its commits and nothing else, and the newest object there is the commit that retired it.
+- The directory of the Log holds its commits and Segments and nothing else, and its newest commit is the one that retired it.
 - If the Log itself continues an older one, that one was cleaned already, or never can be. An old Log is only cleaned as long as its successor has all of its pages, so this goes from old to new.
 
 What is not deleted: Segments that no commit names, which failed pushes leave behind, and Logs that were never retired.
@@ -89,11 +91,11 @@ The cleaner deletes the Segments, up to 1000 with each request, and looks whethe
 
 ### If a run is cut off
 
-A run can end at any time, for example because the platform that it runs on has a time limit. The next one with `--delete` checks everything again and goes on. It begins with the Segments that are still there, so **every run that gets to the point of deleting gets further than the one before**. It lists the Segments in the store that are from the lifetime of the Log twice, before and after it deletes, with one request for each 1000. What is deleted already costs no more than one further request for each 1000 that are gone.
+A run can end at any time, for example because the platform that it runs on has a time limit. The next one with `--delete` checks everything again and goes on. It begins with the Segments that are still there, so **every run that gets to the point of deleting gets further than the one before**. It lists the Segments of the Log twice, before and after it deletes, with one request for each 1000. What is deleted already costs no more than one further request for each 1000 that are gone.
 
 But it does have to get to that point. Nothing of the checks is kept from one run to the next, as the store may have changed. Their time depends on the store. These are the requests that they take, of which up to 32 are on their way at a time:
 
-- two for each Log that was not cleaned yet, which are made in every run,
+- two for each Log that was not cleaned yet, which are made in every run, and more for a Log with over 1000 objects,
 - if any Log can be cleaned: one for each commit of each Log below the prefix, also of those that were cleaned before. `--skip-shared-check` avoids this,
 - for each Log that can be cleaned: one for each commit of the Log and of its successor, five at a time, one for each Segment of the successor, and those that download its data, 16 at a time, each of up to 64 pages. `--skip-data-check` avoids the last.
 
@@ -123,7 +125,7 @@ Give the cleaner credentials of its own, and nobody else the right to delete. Fo
     {
       "Effect": "Allow",
       "Action": "s3:DeleteObject",
-      "Resource": "arn:aws:s3:::my-app-graft/prod/segments/*"
+      "Resource": "arn:aws:s3:::my-app-graft/prod/logs/*/segments/*"
     },
     {
       "Effect": "Allow",
@@ -134,19 +136,21 @@ Give the cleaner credentials of its own, and nobody else the right to delete. Fo
 }
 ```
 
-The cleaner needs no right to delete below `logs/`. Do not give it that.
+The cleaner needs the right to delete Segments only. Do not give it more: no commit has a key that matches `logs/*/segments/*`, so with this policy it cannot delete one. It also refuses to delete anything that is not the key of a Segment.
+
+Clients can be limited to single Logs, as everything that a Log owns is below `prod/logs/<LogId>/`. Besides that a client that pushes to S3 needs to create `prod/probe/create-only`, which it uses to find out whether the store refuses to replace an object. A client also needs to read the Logs that it follows or has forked from, and needs the prefix of the new Log when it moves a Volume there.
 
 Clients need no access to `cleaner/`. Someone else who can write there cannot have anything deleted, and clients do not notice. But a Log for which there is an object named `cleaned`, `record` or `done` is not cleaned any more, which costs you the space. If you do not want that, deny your clients `prod/cleaner/*`.
 
 Someone who can create objects in the rest of the prefix can also prevent cleaning. They cannot have anything deleted without a trusted key. There are three ways, and the report names the object each time:
 
-- An object in the directory of a Log keeps that Log.
+- An object in the directory of a Log that is neither a commit nor a Segment keeps that Log.
 - A commit in any Log, also one that they make up, that names a Segment of a retired Log keeps that one. It needs no signature, as clients that use unsigned Logs would accept it.
 - **An object that cannot be read keeps every Log**, if it has the name of a commit, in whatever Log. The store may refuse to serve it, for example because it was archived. It could be a commit that names any Segment. So the run fails for each Log that could be cleaned otherwise.
 
 Look at the object, and find out who wrote it. If no client of yours did, delete it with your own credentials, as those of the cleaner do not allow that, and run the cleaner again. Do not use `--skip-shared-check` to get around this. It would also ignore the commits that are genuine.
 
-Whoever holds one of the trusted keys can have the Segments of the Logs deleted that this key is a `root` key of. Whoever has the credentials of the cleaner can delete everything below `segments/`.
+Whoever holds one of the trusted keys can have the Segments of the Logs deleted that this key is a `root` key of. Whoever has the credentials of the cleaner can delete the Segments of every Log.
 
 ## Settings of the bucket
 

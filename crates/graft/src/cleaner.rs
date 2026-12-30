@@ -6,7 +6,8 @@
 //! cleaner does, and is run separately. Nothing depends on it: if it never
 //! runs, only space is lost.
 //!
-//! What it deletes are the segments, which hold the pages. The commits all stay, for
+//! What it deletes are the segments, which hold the pages, at
+//! `logs/{log}/segments/{sid}`. The commits all stay, for
 //! ever: a client that was away reads them to the end, in their order, and learns
 //! there which keys were revoked meanwhile and which log to go to. If one was
 //! deleted, anyone who may create objects could put another in its place.
@@ -33,7 +34,7 @@ use crate::{
     core::{LogId, SegmentId, logref::LogRef},
     remote::{
         Remote, RemoteConfig, RemoteErr,
-        cleaner_store::{CleanerStore, LOGS, SEGMENTS, log_dir, segment_key},
+        cleaner_store::{CleanerStore, LOGS, log_dir, segment_key, segments_dir},
     },
     trust::key::KeyId,
 };
@@ -325,13 +326,13 @@ impl Cleaner {
     /// are deleted as well if that takes few requests, in case that the listing is wrong.
     /// The note is only written when none of them is listed any more.
     fn carry_out(&self, log: &LogId, deletion: &Deletion, segments: &[SegmentId]) -> CleanResult {
-        let keys: Vec<String> = segments.iter().map(segment_key).collect();
-        let listed = self.wait(self.list_segments(&keys))?;
+        let keys: Vec<String> = segments.iter().map(|sid| segment_key(log, sid)).collect();
+        let listed = self.wait(self.list_segments(log, &keys))?;
         let (there, gone): (Vec<_>, Vec<_>) =
             keys.iter().cloned().partition(|key| listed.contains(key));
         self.wait(self.store.delete_all(&there))?;
         self.wait(self.store.delete_again(&gone));
-        let left = self.wait(self.list_segments(&keys))?.len();
+        let left = self.wait(self.list_segments(log, &keys))?.len();
         if left > 0 {
             return Err(CleanErr::NotDeleted { log: log.clone(), left });
         }
@@ -346,13 +347,18 @@ impl Cleaner {
         }
     }
 
-    /// Which of these segments are listed. The ids begin with the time, so that those of
-    /// one log are not far from each other in the listing.
-    async fn list_segments(&self, keys: &[String]) -> Result<BTreeSet<String>, CleanErr> {
+    /// Which of these segments of `log` are listed. The ids begin with the time, so
+    /// this lists no more than those of the lifetime of the log.
+    async fn list_segments(
+        &self,
+        log: &LogId,
+        keys: &[String],
+    ) -> Result<BTreeSet<String>, CleanErr> {
         let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) else {
             return Ok(BTreeSet::new());
         };
-        let listed = self.store.list_range(SEGMENTS, first, last).await?;
+        let dir = segments_dir(log);
+        let listed = self.store.list_range(&dir, first, last).await?;
         Ok(keys
             .iter()
             .filter(|key| listed.contains(*key))
@@ -362,7 +368,9 @@ impl Cleaner {
 
     /// Whether the remote has any object of the log, except segments.
     fn log_exists(&self, log: &LogId) -> Result<bool, CleanErr> {
-        Ok(!self.wait(self.store.list_keys(&log_dir(log)))?.is_empty())
+        let keys = self.wait(self.store.list_keys(&log_dir(log)))?;
+        let segments = segments_dir(log);
+        Ok(keys.iter().any(|key| !key.starts_with(&segments)))
     }
 }
 

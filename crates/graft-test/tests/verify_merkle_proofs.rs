@@ -500,7 +500,7 @@ fn test_fetch_detects_corrupted_remote_segment() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(remote.testonly_replace_segment(&sid, corrupt_bytes))
+    rt.block_on(remote.testonly_replace_segment(&commit.log, &sid, corrupt_bytes))
         .unwrap();
     eprintln!("  replaced segment in remote with corrupt data");
 

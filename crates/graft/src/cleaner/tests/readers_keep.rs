@@ -56,7 +56,7 @@ fn forge(world: &World, runtime: &Runtime, local: &LogId, pages: &[u32]) {
     let commit = unsigned(commit);
     let put = world
         .remote
-        .put_segment(commit.segment_id().unwrap(), chunks);
+        .put_segment(local, commit.segment_id().unwrap(), chunks);
     world.tokio.block_on(put).unwrap();
     let key = Remote::testonly_commit_path(local, commit.lsn);
     world.put(&key, encoded(&commit));
@@ -230,7 +230,8 @@ fn a_volume_does_not_stop_half_way() {
         clean(&world, &first);
         assert_cleaned(&world, &second);
         if !changes {
-            let id = leak(last.id().serialize());
+            // The commits of the log, not its segments.
+            let id = leak(format!("{}/commits/", last.id().serialize()));
             world.bucket.0.lock().broken = Some((id, 403, "AccessDenied"));
         }
         let before = client.runtime.volume_get(&client.vid).unwrap();
@@ -370,7 +371,7 @@ fn a_pull_does_not_fetch_what_was_not_cached() {
         let reads = world.bucket.0.lock().reads.clone();
         reads
             .into_iter()
-            .filter(|key| key.starts_with("segments/"))
+            .filter(|key| key.contains("/segments/"))
             .collect::<Vec<_>>()
     };
     let expected = old.segment_keys()[2].clone();
@@ -549,7 +550,8 @@ fn following_never_takes_a_page_away() {
             world.bucket.0.lock().broken = Some(("segments/", 403, "AccessDenied"));
         } else if rng.random_bool(0.4) {
             let unreachable = &chain[rng.random_range(1..chain.len())];
-            let id = leak(unreachable.id().serialize());
+            // The commits of the log, not its segments.
+            let id = leak(format!("{}/commits/", unreachable.id().serialize()));
             world.bucket.0.lock().broken = Some((id, 403, "AccessDenied"));
         }
 
@@ -650,8 +652,7 @@ fn following_never_takes_a_page_away() {
 /// that was put back must not pass for that reason, and the client gets on.
 #[test]
 fn commits_stored_by_an_old_version_get_their_hashes() {
-    // Which version made the copy, if there is one.
-    for (copied, is_recorded) in [(false, true), (true, true), (true, false)] {
+    for copied in [false, true] {
         for reads_first in [false, true] {
             let world = World::new();
             let mut old = upgraded_db(&world);
@@ -666,9 +667,6 @@ fn commits_stored_by_an_old_version_get_their_hashes() {
             if copied {
                 let copy = runtime.volume_from_snapshot(&snapshot).unwrap();
                 snapshot = runtime.volume_snapshot(&copy.vid).unwrap();
-                if !is_recorded {
-                    runtime.storage().forget_origins_for_test(&copy.local);
-                }
             }
             let new = world.rotate(&mut old);
             clean(&world, &old);
@@ -792,7 +790,7 @@ fn replaced_pages_are_fetched_before_the_move() {
             assert_eq!(client.log(), *new.id());
             // Nothing for the pages that were not cached.
             let reads = world.bucket.0.lock().reads.clone();
-            let segments = reads.iter().filter(|key| key.starts_with("segments/"));
+            let segments = reads.iter().filter(|key| key.contains("/segments/"));
             assert_eq!(segments.collect::<Vec<_>>(), [&key]);
             world.bucket.0.lock().broken = Some(("", 403, "AccessDenied"));
             assert_eq!(client.read(2).unwrap(), page(99));
@@ -842,7 +840,7 @@ fn pages_that_are_gone_are_asked_for_once() {
 }
 
 /// A decoy has the same segments and the same hashes, which anyone can read. The copy
-/// knows where it came from. One that an older version made does not, and says nothing.
+/// knows where it came from. One that does not know it looks nowhere.
 #[test]
 fn a_decoy_with_equal_hashes_is_not_the_original() {
     for is_recorded in [true, false] {
@@ -883,7 +881,10 @@ fn a_decoy_with_equal_hashes_is_not_the_original() {
             } else {
                 let missing = copy.read(3);
                 assert!(
-                    matches!(&missing, Err(GraftErr::Remote(err)) if err.is_not_found()),
+                    matches!(
+                        &missing,
+                        Err(GraftErr::Logical(LogicalErr::SegmentLogUnknown { .. }))
+                    ),
                     "{missing:?}"
                 );
             }
@@ -891,48 +892,44 @@ fn a_decoy_with_equal_hashes_is_not_the_original() {
     }
 }
 
-/// Commits that never had hashes are looked at once on the remote, also for a copy that
-/// an older version made, and whether that works or not makes no difference to them.
+/// Commits that never had hashes are looked at once on the remote, also for a copy, and
+/// whether that works or not makes no difference to them.
 #[test]
 fn commits_without_hashes_are_read_as_before() {
     for copied in [false, true] {
-        for is_recorded in [false, true] {
-            let world = World::new();
-            let old = legacy_db(&world);
-            let client = Reader::bare(&world, old.id());
-            client.pull().unwrap();
-            let runtime = &client.runtime;
-            let first = &old.log.content.commits[0];
-            let range = LSN::FIRST..=LSN::FIRST;
-            let mut snapshot = Snapshot::new(old.id().clone(), range, first.page_count);
-            if copied {
-                let copy = runtime.volume_from_snapshot(&snapshot).unwrap();
-                snapshot = runtime.volume_snapshot(&copy.vid).unwrap();
-                if !is_recorded {
-                    runtime.storage().forget_origins_for_test(&copy.local);
-                }
-            }
-            let sid = first.segment_id().unwrap();
-            let read = || {
-                let storage = runtime.storage();
-                storage.remove_page(sid.clone(), PageIdx::FIRST).unwrap();
-                world.bucket.0.lock().reads.clear();
-                let read = runtime.read_page(&snapshot, PageIdx::FIRST).unwrap();
-                assert_eq!(read, page(1));
-                let reads = world.bucket.0.lock().reads.clone();
-                let logs = reads.iter().filter(|key| key.starts_with("logs/"));
-                logs.count()
-            };
-            for (status, code) in [(403, "AccessDenied"), (500, "InternalError")] {
-                let id = leak(old.id().serialize());
-                world.bucket.0.lock().broken = Some((id, status, code));
-                assert!(read() > 0);
-            }
-            world.bucket.0.lock().broken = None;
-            assert_eq!(read(), 1);
-            for _ in 0..3 {
-                assert_eq!(read(), 0);
-            }
+        let world = World::new();
+        let old = legacy_db(&world);
+        let client = Reader::bare(&world, old.id());
+        client.pull().unwrap();
+        let runtime = &client.runtime;
+        let first = &old.log.content.commits[0];
+        let range = LSN::FIRST..=LSN::FIRST;
+        let mut snapshot = Snapshot::new(old.id().clone(), range, first.page_count);
+        if copied {
+            let copy = runtime.volume_from_snapshot(&snapshot).unwrap();
+            snapshot = runtime.volume_snapshot(&copy.vid).unwrap();
+        }
+        let sid = first.segment_id().unwrap();
+        let read = || {
+            let storage = runtime.storage();
+            storage.remove_page(sid.clone(), PageIdx::FIRST).unwrap();
+            world.bucket.0.lock().reads.clear();
+            let read = runtime.read_page(&snapshot, PageIdx::FIRST).unwrap();
+            assert_eq!(read, page(1));
+            let reads = world.bucket.0.lock().reads.clone();
+            let commits = reads.iter().filter(|key| key.contains("/commits/"));
+            commits.count()
+        };
+        for (status, code) in [(403, "AccessDenied"), (500, "InternalError")] {
+            // The commits of the log, not its segments.
+            let id = leak(format!("{}/commits/", old.id().serialize()));
+            world.bucket.0.lock().broken = Some((id, status, code));
+            assert!(read() > 0);
+        }
+        world.bucket.0.lock().broken = None;
+        assert_eq!(read(), 1);
+        for _ in 0..3 {
+            assert_eq!(read(), 0);
         }
     }
 }
@@ -963,7 +960,7 @@ fn a_commit_without_hashes_is_asked_about_once_for_all_frames() {
     assert!(
         reads
             .iter()
-            .filter(|key| key.starts_with("segments/"))
+            .filter(|key| key.contains("/segments/"))
             .count()
             == 3
     );

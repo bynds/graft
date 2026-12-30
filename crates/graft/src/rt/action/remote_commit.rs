@@ -152,7 +152,9 @@ impl RemoteCommit {
             );
 
             let sid = segment_idx.sid();
-            if let Err(err) = remote.put_segment(sid, segment_chunks).await {
+            // Below the log that the commit naming it goes to.
+            let log = &prepared.commit.commit().log;
+            if let Err(err) = remote.put_segment(log, sid, segment_chunks).await {
                 // The commit was never sent, so the push can be given up.
                 if let Err(drop_err) = storage.read_write().drop_unsent_push(&self.vid) {
                     tracing::warn!(?drop_err, "failed to drop the record of a failed push");

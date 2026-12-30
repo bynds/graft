@@ -110,6 +110,7 @@ fn logical_code(err: &LogicalErr) -> Code {
     match err {
         LogicalErr::VolumeNotFound(_)
         | LogicalErr::PageNotFound { .. }
+        | LogicalErr::SegmentLogUnknown { .. }
         | LogicalErr::SourceRetired { .. }
         | LogicalErr::SnapshotForgotten { .. } => Code::NotFound,
         LogicalErr::VolumeConcurrentWrite(_)

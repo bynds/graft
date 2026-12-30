@@ -67,12 +67,18 @@ impl Action for HydrateSnapshot {
                 .iter_frames(|range| missing.contains_any(range))
                 .coalesce(SegmentRangeRef::coalesce)
                 .collect_vec();
+            // Only needed, and only known to be, if something is fetched.
+            let log = match frames.first() {
+                Some(_) => Some(reader.require_segment_log(&commit.logref(), &idx.sid)?),
+                None => None,
+            };
             for range in frames {
                 missing.cut(&range.pageset);
                 fetches.push(FetchSegment {
                     range,
                     leaf_hashes: hashes.clone(),
                     commit: commit.logref(),
+                    log: log.clone().expect("there are frames"),
                 });
             }
             if let Some(pageidx) = missing.first() {

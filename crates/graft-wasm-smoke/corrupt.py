@@ -58,8 +58,10 @@ A, logA = make_volume("A", 0)
 B, logB = make_volume("B", 7)
 
 def files(d):
-    segs = sorted(os.path.join(d, "segments", f) for f in os.listdir(os.path.join(d, "segments")))
-    cdir = os.path.join(d, "logs", os.listdir(os.path.join(d, "logs"))[0], "commits")
+    ldir = os.path.join(d, "logs", os.listdir(os.path.join(d, "logs"))[0])
+    sdir = os.path.join(ldir, "segments")
+    segs = sorted(os.path.join(sdir, f) for f in os.listdir(sdir))
+    cdir = os.path.join(ldir, "commits")
     # commit files are named by complemented LSN: fffffffffffffffe = LSN 1
     commits = sorted((os.path.join(cdir, f) for f in os.listdir(cdir)), reverse=True)
     return segs, commits
