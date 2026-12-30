@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Wed, 30 Dec 2026 14:30:10 -0800
+Subject: [PATCH] Redirect the active journal under the writer lock in
+ power-loss tests
+
+
+diff --git a/Cargo.toml b/Cargo.toml
+index a7d8ca417011f7dddcadf209b4e4fc922f5121f9..f2b1e4aac1e9363f48b979cbb9bd8b37da0f261e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -51,6 +51,7 @@ denylist = ["__internal_whitebox"]
+
+ [features]
+ __internal_whitebox = []
++__internal_power_loss = []
+ bytes_1 = ["lsm-tree/bytes_1"]
+ default = ["lz4"]
+ lz4 = [
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index 10aada1dba4697a32260672e9047304f87429cc2..98460af45e15b20885b56dbfa970fe2017e52ea6 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -77,6 +77,19 @@ pub enum PersistMode {
+     SyncAll,
+ }
+
++#[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
++impl crate::Database {
++    /// Redirects journal writes to a file that fails every sync. The power-loss
++    /// harness must do this between writes, while rotation is excluded.
++    #[doc(hidden)]
++    pub fn break_journal_sync_for_test(&self) -> crate::Result<()> {
++        let broken = File::options().write(true).open("/dev/null")?;
++        let mut writer = self.supervisor.journal.get_writer()?;
++        *writer.file.get_mut() = broken;
++        Ok(())
++    }
++}
++
+ impl Writer {
+     pub fn set_compression(&mut self, comp: CompressionType, threshold: usize) {
+         self.compression = comp;

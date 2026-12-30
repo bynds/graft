@@ -77,6 +77,19 @@ pub enum PersistMode {
     SyncAll,
 }
 
+#[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+impl crate::Database {
+    /// Redirects journal writes to a file that fails every sync. The power-loss
+    /// harness must do this between writes, while rotation is excluded.
+    #[doc(hidden)]
+    pub fn break_journal_sync_for_test(&self) -> crate::Result<()> {
+        let broken = File::options().write(true).open("/dev/null")?;
+        let mut writer = self.supervisor.journal.get_writer()?;
+        *writer.file.get_mut() = broken;
+        Ok(())
+    }
+}
+
 impl Writer {
     pub fn set_compression(&mut self, comp: CompressionType, threshold: usize) {
         self.compression = comp;
