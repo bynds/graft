@@ -387,7 +387,7 @@ fn rollback_regrowth_and_vacuum_preserve_the_signed_snapshot() {
 fn missing_tree_segment_is_an_io_error() {
     use graft::remote::RemoteConfig;
     graft_test::ensure_test_env();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = graft::testutil::tempdir().unwrap();
     let root = dir.path().to_str().unwrap().to_owned();
     let mut owner =
         GraftTestRuntime::with_remote(RemoteConfig::Fs { root }.build().unwrap().into());
