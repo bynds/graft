@@ -101,6 +101,12 @@ later sync writes it, as on Linux: it may be missing after a power cut, whatever
 synced afterwards. The same goes for all that is written to those blocks later, as ext4
 can treat it. Only another file helps.
 
+The harness redirects the active journal to `/dev/null` while holding Fjall's
+writer lock. A worker may still be writing a sync marker after the last memtable
+has flushed. Replacing its descriptor during the write could make the recorder
+read the position of another file. The recorder rejects a trace if the position
+after a write is less than the number of bytes written.
+
 ## A process that is killed
 
 A process that is killed leaves files that others can read, though they are not on the

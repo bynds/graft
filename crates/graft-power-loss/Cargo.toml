@@ -18,8 +18,6 @@ graft-sqlite = { path = "../graft-sqlite" }
 
 blake3 = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-# To create a store whose memtables are small, so that it flushes and compacts.
-fjall = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -28,5 +26,6 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fjall = { workspace = true, features = ["__internal_power_loss"] }
 # ptrace. Already in the tree through the standard library's users.
 libc = "0.2"
