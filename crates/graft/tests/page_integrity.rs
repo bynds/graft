@@ -9,7 +9,7 @@ use graft::{
         lsn::LSN, page::Page,
     },
     local::fjall_storage::FjallStorage,
-    remote::{Remote, RemoteConfig},
+    remote::{Remote, RemoteConfig, segment::SegmentBuilder},
     rt::runtime::Runtime,
     volume::Volume,
     volume_reader::VolumeRead,
@@ -477,7 +477,7 @@ fn fetch_pull_and_hydrate_old_empty_segment() {
     let sid = SegmentId::random();
     fixture
         .tokio
-        .block_on(fixture.remote.put_segment(&sid, []))
+        .block_on(fixture.remote.put_segment(&fixture.log, &sid, []))
         .unwrap();
     old.segment_idx = Some(SegmentIdx::new(sid, PageSet::EMPTY));
     fixture.replace(&old);
@@ -1187,15 +1187,19 @@ fn truncated_segment_read_errors_without_panic() {
     let size = seg.frames[0].frame_size() as usize;
     let full = fixture
         .tokio
-        .block_on(fixture.remote.get_segment_range(seg.sid(), 0..size as u64))
-        .unwrap();
-    fixture
-        .tokio
         .block_on(
             fixture
                 .remote
-                .testonly_replace_segment(seg.sid(), full.slice(..size / 2)),
+                .get_segment_range(&fixture.log, seg.sid(), 0..size as u64),
         )
+        .unwrap();
+    fixture
+        .tokio
+        .block_on(fixture.remote.testonly_replace_segment(
+            &fixture.log,
+            seg.sid(),
+            full.slice(..size / 2),
+        ))
         .unwrap();
 
     let (reader, volume) = fixture.peer(false);
@@ -1503,6 +1507,13 @@ fn remote_files(root: &std::path::Path, dir: &str) -> Vec<std::path::PathBuf> {
     files
 }
 
+/// The commit objects of a filesystem remote.
+fn remote_commits(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = remote_files(root, "logs");
+    files.retain(|file| file.parent().is_some_and(|dir| dir.ends_with("commits")));
+    files
+}
+
 /// A push whose commit would exceed the remote's commit size limit is
 /// refused before anything is uploaded or a pending commit is recorded. The
 /// check uses the exact encoded size: a commit of exactly the limit is
@@ -1515,7 +1526,7 @@ fn oversized_commit_refused_before_upload() {
     let (dir, remote) = fs_remote_with_limit(None);
     let (_, _, result) = push_sparse_pages(remote);
     result.unwrap();
-    let commits = remote_files(dir.path(), "logs");
+    let commits = remote_commits(dir.path());
     assert_eq!(commits.len(), 1);
     let size = std::fs::metadata(&commits[0]).unwrap().len();
 
@@ -1529,10 +1540,7 @@ fn oversized_commit_refused_before_upload() {
         ),
         "{result:?}"
     );
-    assert_eq!(
-        remote_files(dir.path(), "segments"),
-        Vec::<std::path::PathBuf>::new()
-    );
+    // Neither a segment nor a commit.
     assert_eq!(
         remote_files(dir.path(), "logs"),
         Vec::<std::path::PathBuf>::new()
@@ -1545,7 +1553,7 @@ fn oversized_commit_refused_before_upload() {
     let (dir, remote) = fs_remote_with_limit(Some(size));
     let (_, _, result) = push_sparse_pages(remote);
     result.unwrap();
-    assert_eq!(remote_files(dir.path(), "logs").len(), 1);
+    assert_eq!(remote_commits(dir.path()).len(), 1);
 }
 
 /// A create-only commit write can report a conflict while a read of that LSN
@@ -1563,7 +1571,7 @@ fn push_whose_conflict_reads_as_absent_is_retryable() {
     // The file name of LSN 1, from a push on another log.
     let (_, _, result) = push_sparse_pages(remote.clone());
     result.unwrap();
-    let commits = remote_files(dir.path(), "logs");
+    let commits = remote_commits(dir.path());
     let name = commits[0].file_name().unwrap().to_owned();
 
     let runtime = Runtime::new(
@@ -1631,9 +1639,9 @@ fn upgrade_log(fixture: &Fixture, root: &std::path::Path, prior: Vec<Commit>) ->
     let prior = log.commits.iter().map(Ok::<_, LogicalErr>);
     verify_genesis(&commit, log.last(), prior, None).unwrap();
 
-    let before = remote_files(root, "logs");
+    let before = remote_commits(root);
     fixture.replace(&commit);
-    let mut files = remote_files(root, "logs");
+    let mut files = remote_commits(root);
     files.retain(|file| !before.contains(file));
     assert_eq!(files.len(), 1);
     (commit.lsn, std::fs::read(&files[0]).unwrap())
@@ -1721,7 +1729,7 @@ fn a_client_that_cannot_decode_signed_commits_stays_out_of_the_log() {
     local.commit().unwrap();
     for _ in 0..2 {
         refused(writer.volume_push(volume.vid.clone()));
-        let files: Vec<_> = remote_files(dir.path(), "logs")
+        let files: Vec<_> = remote_commits(dir.path())
             .iter()
             .map(|file| std::fs::read(file).unwrap())
             .collect();
@@ -1792,5 +1800,82 @@ fn malformed_signed_fields_are_refused_at_fetch() {
             pull(bytes),
             Err(GraftErr::Remote(RemoteErr::Decode(_)))
         ));
+    }
+}
+
+/// A push puts its segment below the log whose commit names it, and nothing in a
+/// directory that the logs share.
+#[test]
+fn a_segment_is_stored_below_its_log() {
+    let (dir, remote) = fs_remote_with_limit(None);
+    let (runtime, volume, result) = push_sparse_pages(remote);
+    result.unwrap();
+    let commit = runtime
+        .get_commit(&volume.remote, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let log_dir = dir.path().join("logs").join(volume.remote.serialize());
+    let segment = log_dir
+        .join("segments")
+        .join(commit.segment_id().unwrap().serialize());
+    assert!(segment.is_file(), "{segment:?}");
+    assert_eq!(remote_files(&log_dir, "segments"), [segment]);
+    assert!(!dir.path().join("segments").exists());
+}
+
+/// The local log of a fork is not on the remote. Its pages are below the log that
+/// it was forked from, also for a fork of the fork, and are checked as ever.
+#[test]
+fn a_fork_reads_pages_from_the_log_it_came_from() {
+    let fixture = Fixture::new();
+    let (writer, volume) = fixture.peer(false);
+    Fixture::push_page(&writer, &volume, 0x11);
+
+    let (reader, volume) = fixture.peer(false);
+    reader.volume_pull(volume.vid.clone()).unwrap();
+    let snapshot = reader.volume_snapshot(&volume.vid).unwrap();
+    let fork = reader.volume_from_snapshot(&snapshot).unwrap();
+    let snapshot = reader.volume_snapshot(&fork.vid).unwrap();
+    let second = reader.volume_from_snapshot(&snapshot).unwrap();
+    assert_ne!(fork.local, fixture.log);
+    assert!(!reader.snapshot_missing_pages(&snapshot).unwrap().is_empty());
+
+    let commit = reader
+        .get_commit(&fixture.log, LSN::FIRST)
+        .unwrap()
+        .unwrap();
+    let segment = commit.segment_idx().unwrap();
+    let range = 0..segment.frames[0].frame_size();
+    let get = fixture
+        .remote
+        .get_segment_range(&fixture.log, segment.sid(), range);
+    let original = fixture.tokio.block_on(get).unwrap();
+    let replace = |bytes| {
+        let put = fixture
+            .remote
+            .testonly_replace_segment(&fixture.log, segment.sid(), bytes);
+        fixture.tokio.block_on(put).unwrap();
+    };
+
+    // Another page in the place of the right one does not pass.
+    let mut other = SegmentBuilder::new();
+    other.write(PageIdx::FIRST, &Page::test_filled(0x99));
+    let (_, chunks) = other.finish();
+    let mut other: Vec<u8> = chunks.iter().flat_map(|chunk| chunk.to_vec()).collect();
+    other.resize(original.len(), 0);
+    replace(other.into());
+    let result = reader
+        .volume_reader(second.vid.clone())
+        .unwrap()
+        .read_page(PageIdx::FIRST);
+    assert!(result.is_err(), "{result:?}");
+
+    replace(original);
+    for vid in [second.vid, fork.vid] {
+        let pages = reader.volume_reader(vid).unwrap();
+        assert_eq!(
+            pages.read_page(PageIdx::FIRST).unwrap(),
+            Page::test_filled(0x11)
+        );
     }
 }

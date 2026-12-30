@@ -7,7 +7,7 @@ use futures::{TryStreamExt, stream};
 use super::{Action, Result, fetch_segment::read_pages};
 use crate::{
     LogicalErr,
-    core::{commit::SegmentRangeRef, logref::LogRef, pageset::PageSet},
+    core::{LogId, commit::SegmentRangeRef, logref::LogRef, pageset::PageSet},
     local::fjall_storage::PageHashes,
     rt::ctx::RtCtx,
     snapshot::Snapshot,
@@ -29,8 +29,8 @@ impl Action for CheckRemotePages {
     async fn run(self, ctx: &RtCtx) -> Result<()> {
         let frames = self.frames(ctx)?;
         stream::iter(frames.into_iter().map(Ok))
-            .try_for_each_concurrent(CONCURRENCY, |(range, hashes)| async move {
-                read_pages(ctx, &range, &hashes, |_, _| {}).await
+            .try_for_each_concurrent(CONCURRENCY, |(log, range, hashes)| async move {
+                read_pages(ctx, &log, &range, &hashes, |_, _| {}).await
             })
             .await
     }
@@ -38,7 +38,7 @@ impl Action for CheckRemotePages {
 
 impl CheckRemotePages {
     /// The frames that the snapshots need. The states of a log have most in common.
-    fn frames(&self, ctx: &RtCtx) -> Result<Vec<(SegmentRangeRef, PageHashes)>> {
+    fn frames(&self, ctx: &RtCtx) -> Result<Vec<(LogId, SegmentRangeRef, PageHashes)>> {
         let reader = ctx.storage.read();
         let mut known = HashSet::new();
         let mut frames = Vec::new();
@@ -64,9 +64,11 @@ impl CheckRemotePages {
                     needed.cut(&range.pageset);
                     // Of the same commit. Another one can say something else of the
                     // same segment.
-                    let LogRef { log, lsn } = stored.header.logref();
+                    let commit = stored.header.logref();
+                    let segment_log = reader.require_segment_log(&commit, &idx.sid)?;
+                    let LogRef { log, lsn } = commit;
                     if known.insert((log, lsn, range.bytes.start)) {
-                        frames.push((range, stored.page_hashes()));
+                        frames.push((segment_log, range, stored.page_hashes()));
                     }
                 }
                 if let Some(pageidx) = needed.iter().next() {

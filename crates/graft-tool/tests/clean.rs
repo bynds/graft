@@ -128,7 +128,8 @@ fn clean_deletes_only_when_told_to() {
     assert!(stdout(&output).contains(&format!("{new}: left alone: in use")));
     let segment = setup.old.content.commits[1].segment_id().unwrap();
     let mut expected = before;
-    assert!(expected.remove(&setup.path("remote/segments").join(segment.serialize())));
+    let segments = setup.path("remote/logs").join(&old).join("segments");
+    assert!(expected.remove(&segments.join(segment.serialize())));
     expected.insert(setup.path("remote/cleaner").join(&old).join("cleaned"));
     assert_eq!(setup.files(), expected);
 
@@ -298,12 +299,14 @@ fn clean_after_a_host_moved_to_a_new_log() {
     write(&host, &old.vid, &[(2, 2), (5, 2)]);
     write(&host, &old.vid, &[(1, 3)]);
     let expected = content(&host, &old.vid);
-    assert_eq!(count("segments/"), 3);
+    assert_eq!(count("/segments/"), 3);
+    let below_logs = || files().iter().all(|name| name.starts_with("logs/"));
+    assert!(below_logs(), "{:?}", files());
 
     let Succeeded { volume: new, locator } = host.log_succeed(&old.vid).unwrap();
     let ticket = locator.to_string();
     host.log_retire(&new.remote).unwrap();
-    assert_eq!(count("segments/"), 4);
+    assert_eq!(count("/segments/"), 4);
 
     // The old volume and its logs go from the host as well.
     host.volume_delete(&old.vid).unwrap();
@@ -344,9 +347,11 @@ fn clean_after_a_host_moved_to_a_new_log() {
         out.contains(&format!("{new_log}: left alone: in use")),
         "{out}"
     );
-    assert_eq!(count(&format!("logs/{old_log}/")), 5);
-    assert_eq!(count(&format!("logs/{new_log}/")), 3);
-    assert_eq!(count("segments/"), 1);
+    assert_eq!(count(&format!("logs/{old_log}/commits/")), 5);
+    assert_eq!(count(&format!("logs/{old_log}/segments/")), 0);
+    assert_eq!(count(&format!("logs/{new_log}/commits/")), 3);
+    assert_eq!(count(&format!("logs/{new_log}/segments/")), 1);
+    assert_eq!(count("/segments/"), 1);
 
     // The host goes on, and so does one that has nothing but the ticket.
     assert_eq!(content(&host, &new.vid), expected);

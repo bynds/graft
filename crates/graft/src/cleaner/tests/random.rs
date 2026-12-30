@@ -87,6 +87,13 @@ fn name_segment_of_any(world: &World, rng: &mut StdRng, db: &mut Db, other: &Db)
     commit.segment_idx = source.segment_idx.clone();
     commit.leaf_hashes = source.leaf_hashes.clone();
     let commit = sign(commit, &db.log.key);
+    // A copy of the segment below the log, so that the pages can be read.
+    let source_key = other.segment_key_of(source).unwrap();
+    let Some(content) = world.objects().get(&source_key).cloned() else {
+        world.put(&other.next_key(), "junk");
+        return;
+    };
+    world.put(&db.segment_key_of(&commit).unwrap(), content);
     // What the pages are now does not matter, only that they can be read.
     for (page, _) in commit.leaf_hashes.iter() {
         db.pages.remove(&page.to_u32());
@@ -113,7 +120,11 @@ fn random_buckets_keep_every_live_log() {
         for _ in 0..rng.random_range(0..3) {
             let name = format!("logs/{}/commits/x", LogId::random().serialize());
             world.put(&name, "junk");
-            world.put(&format!("segments/{}", rng.random::<u64>()), "junk");
+            let log = LogId::random().serialize();
+            world.put(
+                &format!("logs/{log}/segments/{}", rng.random::<u64>()),
+                "junk",
+            );
         }
         world.wait(8 * DAY);
         let mut must_stay = world.objects();

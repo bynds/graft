@@ -233,7 +233,7 @@ impl RemoteLog {
             commit = with_pages;
             let sid = commit.segment_id().expect("a segment");
             self.remote
-                .put_segment(sid, chunks)
+                .put_segment(&commit.log, sid, chunks)
                 .await
                 .expect("the remote takes the segment");
         }

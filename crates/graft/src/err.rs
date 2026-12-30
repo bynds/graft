@@ -377,6 +377,17 @@ pub enum LogicalErr {
 
     #[error("Page not found for segment {sid} page {pageidx}")]
     PageNotFound { sid: SegmentId, pageidx: PageIdx },
+
+    /// The pages of a commit are not cached, and nothing says below which log
+    /// of the remote its segment is.
+    #[error(
+        "Segment {sid} of commit {commit} cannot be fetched: it is not known which log of the \
+         remote it belongs to"
+    )]
+    SegmentLogUnknown {
+        sid: SegmentId,
+        commit: crate::core::logref::LogRef,
+    },
 }
 
 pub(crate) fn ends_at(local: Option<LSN>) -> String {

@@ -51,7 +51,6 @@ mod follow;
 mod keys;
 pub(crate) mod log_trust;
 mod neutral;
-#[cfg(not(target_family = "wasm"))]
 mod notes;
 mod origin;
 mod pending_push;
@@ -915,8 +914,9 @@ impl FjallStorage {
         for commit in commits {
             sources.push((commit.logref(), reclaim::segment_of(&commit)));
             lsn = lsn.checked_prev().unwrap();
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(origin) = reader.origin(&commit.logref())? {
+            // Where the pages of the copy are on the remote. A copy of a copy is
+            // one of the original.
+            if let Some(origin) = reader.segment_source(&commit.logref())? {
                 let copy = LogRef::new(volume.local.clone(), lsn);
                 batch
                     .batch

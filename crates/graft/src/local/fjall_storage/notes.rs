@@ -10,7 +10,8 @@ use crate::core::{LogId, logref::LogRef, lsn::LSN};
 
 type Result<T> = std::result::Result<T, FjallStorageErr>;
 
-/// The commit in the local log of a fork is a copy of one of a remote log.
+/// The commit in the local log of a fork is a copy of one of a remote log. That is
+/// also where its segment is.
 const COPIED_FROM: &str = "copied-from";
 /// The commit has no leaf hashes on the remote either.
 const NO_HASHES: &str = "no-leaf-hashes";
@@ -24,6 +25,7 @@ pub(super) fn copied_from(copy: &LogRef, origin: &LogRef) -> ByteString {
     (key(COPIED_FROM, copy) + &origin).into()
 }
 
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 pub(super) fn no_hashes(commit: &LogRef) -> ByteString {
     key(NO_HASHES, commit).into()
 }

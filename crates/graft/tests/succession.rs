@@ -511,7 +511,8 @@ fn succeed_preconditions() {
     reader.pull().unwrap();
     let commit = damaged.runtime.get_commit(damaged.log(), LSN::new(3));
     let sid = commit.unwrap().unwrap().segment_id().unwrap().clone();
-    let segment = bucket.0.path().join("segments").join(sid.serialize());
+    let dir = bucket.0.path().join("logs").join(damaged.log().serialize());
+    let segment = dir.join("segments").join(sid.serialize());
     let bytes = std::fs::read(&segment).unwrap();
     std::fs::remove_file(&segment).unwrap();
     let objects = bucket.objects();

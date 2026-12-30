@@ -166,7 +166,9 @@ impl ErrCtx {
                 | LogicalErr::PriorHistoryMismatch { .. }
                 | LogicalErr::TrustStateMismatch { .. }
                 | LogicalErr::BadSignature { .. } => vars::SQLITE_IOERR_DATA,
-                LogicalErr::PageNotFound { .. } | LogicalErr::SourceRetired { .. } => SQLITE_IOERR,
+                LogicalErr::PageNotFound { .. }
+                | LogicalErr::SegmentLogUnknown { .. }
+                | LogicalErr::SourceRetired { .. } => SQLITE_IOERR,
                 // The embedder called Graft from inside the runtime it runs on.
                 LogicalErr::BlockingCallInsideRuntime
                 | LogicalErr::InvalidHeadMark { .. }

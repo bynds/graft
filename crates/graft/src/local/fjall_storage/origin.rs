@@ -11,7 +11,7 @@ use super::{FjallStorageErr, ReadGuard, ReadWriteGuard};
 use super::{StoredCommit, fjall_typed::ReadableExt};
 use crate::{
     LogicalErr,
-    core::{LogId, VolumeId, logref::LogRef, lsn::LSN, pageset::PageSet},
+    core::{LogId, SegmentId, VolumeId, logref::LogRef, lsn::LSN, pageset::PageSet},
     snapshot::Snapshot,
 };
 
@@ -130,12 +130,40 @@ impl ReadGuard<'_> {
         Ok(false)
     }
 
+    /// The commit of a remote log below which the segment of `commit` is: the one
+    /// that it was copied from, or itself. `None` if it is not on a remote, or that
+    /// is not known.
+    ///
+    /// Unlike [`Self::origin`], this does not ask whether the original is still
+    /// stored here: its segment is where it was, also after it was forgotten.
+    pub(super) fn segment_source(&self, commit: &LogRef) -> Result<Option<LogRef>> {
+        if let Some(origin) = self.noted_origin(commit)? {
+            return Ok(Some(origin));
+        }
+        match self.check_not_local(&commit.log) {
+            Ok(()) => Ok(Some(commit.clone())),
+            Err(FjallStorageErr::LogicalErr(LogicalErr::LogRoleConflict { .. })) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// The log of the remote below which the segment `sid`, which the stored `commit`
+    /// names, is. It fails rather than guess one.
+    pub(crate) fn require_segment_log(&self, commit: &LogRef, sid: &SegmentId) -> Result<LogId> {
+        match self.segment_source(commit)? {
+            Some(source) => Ok(source.log),
+            None => Err(
+                LogicalErr::SegmentLogUnknown { sid: sid.clone(), commit: commit.clone() }.into(),
+            ),
+        }
+    }
+
     /// The commit of a remote log that `commit` is, or that it was copied from. `None`
     /// if that is not known: an older version made the copy, or the original was
     /// forgotten.
     ///
-    /// In a browser this is not recorded, to save space: there a page that a copy lacks
-    /// is just missing.
+    /// In a browser the note about a copy is only used to find its segments, see
+    /// [`Self::segment_source`]: there this says nothing of a copy.
     pub(crate) fn origin(&self, commit: &LogRef) -> Result<Option<LogRef>> {
         if self.is_fetched_log(&commit.log)? {
             return Ok(Some(commit.clone()));

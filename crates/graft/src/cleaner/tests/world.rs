@@ -382,10 +382,16 @@ impl Db {
         self.key_at(self.head().lsn.to_u64() + 1)
     }
 
+    /// The key of the segment of `commit`, below this log.
+    pub fn segment_key_of(&self, commit: &Commit) -> Option<String> {
+        let (log, sid) = (self.id().serialize(), commit.segment_id()?.serialize());
+        Some(format!("logs/{log}/segments/{sid}"))
+    }
+
     pub fn segment_keys(&self) -> Vec<String> {
         let commits = self.log.content.commits.iter();
         commits
-            .filter_map(|commit| Some(format!("segments/{}", commit.segment_id()?.serialize())))
+            .filter_map(|commit| self.segment_key_of(commit))
             .collect()
     }
 
@@ -473,9 +479,13 @@ impl World {
         }
     }
 
+    /// The store as the cleaner has it, which may delete.
+    pub fn cleaner_store(&self) -> CleanerStore {
+        CleanerStore::for_test(Bucket(self.bucket.0.clone(), User::Cleaner), BUCKET)
+    }
+
     pub fn cleaner(&self, config: CleanerConfig) -> Cleaner {
-        let store = CleanerStore::for_test(Bucket(self.bucket.0.clone(), User::Cleaner), BUCKET);
-        Cleaner::with_store(store, self.remote.clone(), config).unwrap()
+        Cleaner::with_store(self.cleaner_store(), self.remote.clone(), config).unwrap()
     }
 
     /// Runs the cleaner. Returns the outcomes by log.

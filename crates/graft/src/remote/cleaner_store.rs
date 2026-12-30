@@ -35,20 +35,49 @@ use crate::{
 
 /// The directory that has a directory for each log.
 pub const LOGS: &str = "logs/";
-/// The directory that has the segments of all logs.
-pub const SEGMENTS: &str = "segments/";
 
 pub fn commit_key(log: &LogId, lsn: LSN) -> String {
     RemotePath::Commit(log, lsn).build()
 }
 
-pub fn segment_key(sid: &SegmentId) -> String {
-    RemotePath::Segment(sid).build()
+pub fn segment_key(log: &LogId, sid: &SegmentId) -> String {
+    RemotePath::Segment(log, sid).build()
 }
 
-/// Everything of a log is below this, except for its segments.
+/// Everything of a log is below this.
 pub fn log_dir(log: &LogId) -> String {
     format!("{LOGS}{}/", log.serialize())
+}
+
+/// The commits of a log are below this. Nothing there is ever deleted.
+pub fn commits_dir(log: &LogId) -> String {
+    format!("{}commits/", log_dir(log))
+}
+
+/// The segments of a log are below this.
+pub fn segments_dir(log: &LogId) -> String {
+    format!("{}segments/", log_dir(log))
+}
+
+/// The log and the segment of a key, if it is exactly the key of a segment.
+pub fn parse_segment_key(key: &str) -> Option<(LogId, SegmentId)> {
+    let (log, sid) = key.strip_prefix(LOGS)?.split_once("/segments/")?;
+    let (log, sid) = (log.parse().ok()?, sid.parse().ok()?);
+    // An id has one text form, so this also refuses anything that is not one.
+    (segment_key(&log, &sid) == key).then_some((log, sid))
+}
+
+/// The only objects that may be deleted are segments, never a commit and never
+/// anything else. Fails if a key is not that of a segment.
+fn check_deletable(keys: &[String]) -> Result<()> {
+    match keys.iter().find(|key| parse_segment_key(key).is_none()) {
+        None => Ok(()),
+        Some(key) => Err(Error::new(
+            ErrorKind::Unexpected,
+            "refusing to delete an object that is not a segment",
+        )
+        .with_context("key", key)),
+    }
 }
 
 /// Two times by the clock of the store, from the same answer.
@@ -363,13 +392,16 @@ impl CleanerStore {
         }
     }
 
-    /// Deletes objects, as many as possible with each request, and several of them at a
+    /// Deletes segments, as many as possible with each request, and several of them at a
     /// time. If there is no such object, that is a success.
+    ///
+    /// Fails, and deletes nothing, if a key is not that of a segment.
     ///
     /// An error means that some may be left. Not every store has the request for many
     /// objects, and it can fail for some of them. So then they are deleted one by one,
     /// and what that says counts.
     pub async fn delete_all(&self, keys: &[String]) -> Result<()> {
+        check_deletable(keys)?;
         let batch = self.batch.max(1);
         for keys in keys.chunks(batch.saturating_mul(BATCH_CONCURRENCY)) {
             let left: Vec<&[String]> = stream::iter(keys.chunks(batch))
@@ -385,9 +417,13 @@ impl CleanerStore {
         Ok(())
     }
 
-    /// Deletes objects that should be gone already. This is only tried if it takes few
-    /// requests, and says nothing if it fails.
+    /// Deletes segments that should be gone already. This is only tried if it takes few
+    /// requests, and says nothing if it fails. Nothing is deleted if a key is not
+    /// that of a segment.
     pub async fn delete_again(&self, keys: &[String]) {
+        if check_deletable(keys).is_err() {
+            return;
+        }
         for keys in keys.chunks(self.batch.max(1)) {
             if !self.delete_batch(keys).await {
                 return;

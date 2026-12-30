@@ -680,10 +680,12 @@ impl Runtime {
         let range = idx
             .frame_for_pageidx(pageidx)
             .ok_or_else(|| LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx })?;
+        let log = reader.require_segment_log(&commit.logref(), &idx.sid)?;
         self.run_action(FetchSegment {
             range,
             leaf_hashes: hashes.clone(),
             commit: commit.logref(),
+            log,
         })?;
         let reader = self.storage().read();
         let page = reader

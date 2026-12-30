@@ -90,8 +90,10 @@ enum RemotePath<'a> {
     /// Commits are stored at `/logs/{logid}/commits/{CBE64 hex LSN}`
     Commit(&'a LogId, LSN),
 
-    /// Segments are stored at `/segments/{sid}`
-    Segment(&'a SegmentId),
+    /// Segments are stored at `/logs/{logid}/segments/{sid}`, where the log is
+    /// the one whose commit names the segment. So everything that a log owns is
+    /// below `/logs/{logid}/`.
+    Segment(&'a LogId, &'a SegmentId),
 }
 
 impl RemotePath<'_> {
@@ -102,7 +104,9 @@ impl RemotePath<'_> {
                 &log.serialize(),
                 &CBE64::from(lsn).to_string(),
             ),
-            Self::Segment(sid) => format!("segments/{}", &sid.serialize()),
+            Self::Segment(log, sid) => {
+                format!("logs/{}/segments/{}", &log.serialize(), &sid.serialize())
+            }
         }
     }
 }
@@ -943,7 +947,8 @@ impl Remote {
             .then(|| S3_SINGLE_PUT_LIMIT.min(usize::MAX as u64))
     }
 
-    /// Creates a segment. An existing ID causes a precondition failure.
+    /// Creates a segment of `log`, whose commit will name it. An existing ID
+    /// causes a precondition failure.
     #[tracing::instrument(
         level = "debug",
         err(level = "debug"),
@@ -952,11 +957,12 @@ impl Remote {
     )]
     pub async fn put_segment<I: IntoIterator<Item = Bytes>>(
         &self,
+        log: &LogId,
         sid: &SegmentId,
         chunks: I,
     ) -> Result<()> {
         self.check_creates().await?;
-        let path = RemotePath::Segment(sid).build();
+        let path = RemotePath::Segment(log, sid).build();
         if self.store.info().scheme() == S3_SCHEME {
             // Create the segment with one conditional PutObject, not with a
             // multipart upload. One non-contiguous Buffer, with no explicit chunk size, is
@@ -1010,13 +1016,18 @@ impl Remote {
         Ok(())
     }
 
-    /// Reads a byte range of a segment.
+    /// Reads a byte range of a segment of `log`.
     ///
     /// Returns `InvalidSegment` unless exactly the requested bytes are read,
     /// so a segment shorter than its frame index says is an error on every
     /// backend.
     #[tracing::instrument(level = "debug", err(level = "debug"), skip(self))]
-    pub async fn get_segment_range(&self, sid: &SegmentId, bytes: Range<u64>) -> Result<Bytes> {
+    pub async fn get_segment_range(
+        &self,
+        log: &LogId,
+        sid: &SegmentId,
+        bytes: Range<u64>,
+    ) -> Result<Bytes> {
         // A commit validated on fetch names frames of at most
         // `FRAME_MAX_BYTES`, but a row stored by an older build may not.
         if bytes.end.saturating_sub(bytes.start) > segment::SEGMENT_READ_MAX_BYTES {
@@ -1026,7 +1037,7 @@ impl Remote {
                 limit: segment::SEGMENT_READ_MAX_BYTES,
             });
         }
-        let path = RemotePath::Segment(sid).build();
+        let path = RemotePath::Segment(log, sid).build();
         let invalid = |kind, what: String| RemoteErr::InvalidSegment {
             sid: sid.clone(),
             source: std::io::Error::new(
@@ -1080,8 +1091,13 @@ impl Remote {
 
     /// Test-only: replace a segment's raw bytes in remote storage.
     #[cfg(feature = "testutil")]
-    pub async fn testonly_replace_segment(&self, sid: &SegmentId, data: Bytes) -> Result<()> {
-        let path = RemotePath::Segment(sid).build();
+    pub async fn testonly_replace_segment(
+        &self,
+        log: &LogId,
+        sid: &SegmentId,
+        data: Bytes,
+    ) -> Result<()> {
+        let path = RemotePath::Segment(log, sid).build();
         self.store.write(&path, data).await?;
         Ok(())
     }
@@ -1738,15 +1754,15 @@ pub(crate) mod tests {
     async fn segment_read_beyond_the_limit_refused() {
         use segment::SEGMENT_READ_MAX_BYTES;
         let remote = RemoteConfig::Memory.build().unwrap();
-        let sid = SegmentId::random();
+        let (log, sid) = (LogId::random(), SegmentId::random());
         let len = SEGMENT_READ_MAX_BYTES + 1;
         remote
-            .put_segment(&sid, [Bytes::from(vec![0u8; len as usize])])
+            .put_segment(&log, &sid, [Bytes::from(vec![0u8; len as usize])])
             .await
             .unwrap();
-        let fits = remote.get_segment_range(&sid, 1..len).await.unwrap();
+        let fits = remote.get_segment_range(&log, &sid, 1..len).await.unwrap();
         assert_eq!(fits.len() as u64, SEGMENT_READ_MAX_BYTES);
-        let result = remote.get_segment_range(&sid, 0..len).await;
+        let result = remote.get_segment_range(&log, &sid, 0..len).await;
         assert!(
             matches!(result, Err(RemoteErr::SegmentReadTooLarge { .. })),
             "{result:?}"
@@ -1786,7 +1802,7 @@ pub(crate) mod tests {
         let polled = Arc::new(AtomicUsize::new(0));
         let remote = s3_with_transport(IgnoresRange(polled.clone(), true));
         let result = remote
-            .get_segment_range(&SegmentId::random(), 0..PART as u64)
+            .get_segment_range(&LogId::random(), &SegmentId::random(), 0..PART as u64)
             .await;
         assert!(
             matches!(result, Err(RemoteErr::InvalidSegment { .. })),
@@ -1798,7 +1814,7 @@ pub(crate) mod tests {
         // Without the header it is refused before any of it is read.
         let remote = s3_with_transport(IgnoresRange(polled.clone(), false));
         let result = remote
-            .get_segment_range(&SegmentId::random(), 0..PART as u64)
+            .get_segment_range(&LogId::random(), &SegmentId::random(), 0..PART as u64)
             .await;
         assert!(result.is_err());
         assert_eq!(polled.load(Ordering::SeqCst), read);
@@ -2104,19 +2120,20 @@ pub(crate) mod tests {
     }
 
     async fn check_segment_collision(remote: Remote) {
-        let sid = SegmentId::random();
+        let (log, sid) = (LogId::random(), SegmentId::random());
         remote
             .put_segment(
+                &log,
                 &sid,
                 [Bytes::from_static(b"abc"), Bytes::from_static(b"def")],
             )
             .await
             .unwrap();
         let second = remote
-            .put_segment(&sid, [Bytes::from_static(b"replace")])
+            .put_segment(&log, &sid, [Bytes::from_static(b"replace")])
             .await;
         assert_eq!(
-            &remote.get_segment_range(&sid, 0..6).await.unwrap()[..],
+            &remote.get_segment_range(&log, &sid, 0..6).await.unwrap()[..],
             b"abcdef"
         );
         assert!(second.unwrap_err().precondition_failed());
@@ -2125,17 +2142,17 @@ pub(crate) mod tests {
     async fn check_segment_range_past_end(remote: Remote) {
         use futures::FutureExt;
         use std::panic::AssertUnwindSafe;
-        let sid = SegmentId::random();
+        let (log, sid) = (LogId::random(), SegmentId::random());
         remote
-            .put_segment(&sid, [Bytes::from_static(b"abcdef")])
+            .put_segment(&log, &sid, [Bytes::from_static(b"abcdef")])
             .await
             .unwrap();
         assert_eq!(
-            &remote.get_segment_range(&sid, 2..6).await.unwrap()[..],
+            &remote.get_segment_range(&log, &sid, 2..6).await.unwrap()[..],
             b"cdef"
         );
         for range in [0..10, 4..7, 8..10] {
-            let result = AssertUnwindSafe(remote.get_segment_range(&sid, range.clone()))
+            let result = AssertUnwindSafe(remote.get_segment_range(&log, &sid, range.clone()))
                 .catch_unwind()
                 .await;
             let result = result.unwrap_or_else(|_| panic!("range {range:?} panicked"));
@@ -2296,16 +2313,35 @@ pub(crate) mod tests {
     async fn fs_segment_directory_synced() {
         let (_dir, remote) = fs_remote();
         let root = remote.fs_root.as_ref().unwrap().root.clone();
+        let log = LogId::random();
+        let logs = root.join("logs");
+        let log_dir = logs.join(log.serialize());
+        let segments = log_dir.join("segments");
         remote
-            .put_segment(&SegmentId::random(), [Bytes::from_static(b"abc")])
+            .put_segment(&log, &SegmentId::random(), [Bytes::from_static(b"abc")])
             .await
             .unwrap();
-        assert_eq!(take_synced(&remote), [root.join("segments"), root.clone()]);
+        // Every new directory is named durably, up to the root.
+        assert_eq!(
+            take_synced(&remote),
+            [segments.clone(), log_dir, logs.clone(), root.clone()]
+        );
         remote
-            .put_segment(&SegmentId::random(), [Bytes::from_static(b"def")])
+            .put_segment(&log, &SegmentId::random(), [Bytes::from_static(b"def")])
             .await
             .unwrap();
-        assert_eq!(take_synced(&remote), [root.join("segments")]);
+        assert_eq!(take_synced(&remote), [segments]);
+        // Another log: only what is new, and the directory that names it.
+        let other = LogId::random();
+        let other_dir = logs.join(other.serialize());
+        remote
+            .put_segment(&other, &SegmentId::random(), [Bytes::from_static(b"ghi")])
+            .await
+            .unwrap();
+        assert_eq!(
+            take_synced(&remote),
+            [other_dir.join("segments"), other_dir, logs]
+        );
     }
 
     /// Commit directories created by another writer, which may have stopped
@@ -2511,7 +2547,9 @@ pub(crate) mod tests {
         // Reading writes nothing.
         let missing = remote.get_commit(&LogId::random(), LSN::FIRST).await;
         assert!(missing.unwrap().is_none());
-        let missing = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        let missing = remote
+            .get_segment_range(&LogId::random(), &SegmentId::random(), 0..4)
+            .await;
         assert!(missing.unwrap_err().is_not_found());
         assert_eq!(store.count(http::Method::PUT, ""), 0);
 
@@ -2552,7 +2590,9 @@ pub(crate) mod tests {
             assert_eq!(store.count(http::Method::PUT, PROBE_KEY), 2 * attempt);
         }
         let segment = [Bytes::from_static(b"abc")];
-        let err = remote.put_segment(&SegmentId::random(), segment).await;
+        let err = remote
+            .put_segment(&LogId::random(), &SegmentId::random(), segment)
+            .await;
         assert!(matches!(err, Err(RemoteErr::CreateOnlyNotEnforced)));
         assert_eq!(store.count(http::Method::PUT, "/commits/"), 0);
         assert_eq!(store.count(http::Method::PUT, "/segments/"), 0);
@@ -2617,13 +2657,17 @@ pub(crate) mod tests {
     async fn s3_retries_after_a_pause() {
         let (remote, count) = s3_answering(&[(503, "SlowDown"), (500, ""), (206, "abcd")]);
         let start = tokio::time::Instant::now();
-        let bytes = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        let bytes = remote
+            .get_segment_range(&LogId::random(), &SegmentId::random(), 0..4)
+            .await;
         assert_eq!(&bytes.unwrap()[..], b"abcd");
         assert_eq!(*count.lock().unwrap(), 3);
         assert!(start.elapsed() >= Duration::from_secs(1));
 
         let (remote, count) = s3_answering(&[(503, "SlowDown")]);
-        let err = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+        let err = remote
+            .get_segment_range(&LogId::random(), &SegmentId::random(), 0..4)
+            .await;
         assert!(
             matches!(&err, Err(RemoteErr::ObjectStore(err)) if err.kind() == ErrorKind::RateLimited),
             "{err:?}"
@@ -2643,7 +2687,9 @@ pub(crate) mod tests {
             ((206, "abcde"), std::io::ErrorKind::InvalidData),
         ] {
             let (remote, _) = s3_answering(&[answer]);
-            let result = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+            let result = remote
+                .get_segment_range(&LogId::random(), &SegmentId::random(), 0..4)
+                .await;
             assert!(
                 matches!(&result, Err(RemoteErr::InvalidSegment { source, .. })
                     if source.kind() == kind),
@@ -2652,7 +2698,9 @@ pub(crate) mod tests {
         }
         for answer in [(403, "AccessDenied"), (404, "NoSuchKey")] {
             let (remote, _) = s3_answering(&[answer]);
-            let result = remote.get_segment_range(&SegmentId::random(), 0..4).await;
+            let result = remote
+                .get_segment_range(&LogId::random(), &SegmentId::random(), 0..4)
+                .await;
             assert!(
                 matches!(result, Err(RemoteErr::ObjectStore(_))),
                 "{answer:?}: {result:?}"
@@ -2756,9 +2804,16 @@ pub(crate) mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let remote = s3_with_transport(ExpectPut(requests.clone()));
         let chunk = Bytes::from(vec![1; 5 * 1024 * 1024]);
-        remote.put_segment(&SegmentId::random(), []).await.unwrap();
         remote
-            .put_segment(&SegmentId::random(), [chunk.clone(), chunk.clone()])
+            .put_segment(&LogId::random(), &SegmentId::random(), [])
+            .await
+            .unwrap();
+        remote
+            .put_segment(
+                &LogId::random(),
+                &SegmentId::random(),
+                [chunk.clone(), chunk.clone()],
+            )
             .await
             .unwrap();
         let limit = S3_SINGLE_PUT_LIMIT.min(usize::MAX as u64);
@@ -2767,13 +2822,15 @@ pub(crate) mod tests {
         let at_limit = std::iter::repeat_n(chunk.clone(), (limit / chunk.len() as u64) as usize)
             .chain([chunk.slice(..(limit % chunk.len() as u64) as usize)]);
         remote
-            .put_segment(&SegmentId::random(), at_limit.clone())
+            .put_segment(&LogId::random(), &SegmentId::random(), at_limit.clone())
             .await
             .unwrap();
         let sid = SegmentId::random();
         let too_large = at_limit.chain([Bytes::from_static(b"x")]);
-        assert!(matches!(remote.put_segment(&sid, too_large).await,
-            Err(RemoteErr::SegmentTooLarge { sid: actual, size, .. }) if actual == sid && size == limit + 1));
+        assert!(
+            matches!(remote.put_segment(&LogId::random(), &sid, too_large).await,
+            Err(RemoteErr::SegmentTooLarge { sid: actual, size, .. }) if actual == sid && size == limit + 1)
+        );
         assert_eq!(*requests.lock().unwrap(), [0, 10 * 1024 * 1024, limit]);
     }
 }

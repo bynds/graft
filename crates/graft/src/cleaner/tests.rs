@@ -677,6 +677,9 @@ fn name_segment_of(world: &World, db: &mut Db, other: &Db, lsn: usize) {
     commit.segment_idx = source.segment_idx.clone();
     commit.leaf_hashes = source.leaf_hashes.clone();
     let commit = sign(commit, &db.log.key);
+    // Who can write the commit can also put a copy of the segment below the log.
+    let content = world.objects()[&other.segment_key_of(source).unwrap()].clone();
+    world.put(&db.segment_key_of(&commit).unwrap(), content);
     world.append(db, commit);
     db.pages.extend([(2, 7), (4, 4)]);
 }
@@ -865,7 +868,7 @@ fn a_store_that_refuses_stops_the_run() {
     // Nothing can be deleted, for example because of an object lock.
     let world = World::new();
     let (old, new) = world.removable();
-    world.bucket.0.lock().refuses = Some("segments/");
+    world.bucket.0.lock().refuses = Some("/segments/");
     let before = world.objects();
     assert_matches!(
         world.run_with(world.config.clone()).1,

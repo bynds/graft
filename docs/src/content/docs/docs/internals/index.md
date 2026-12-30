@@ -73,7 +73,7 @@ When pushing local changes to remote storage:
 1. **Plan Commit**: Determine which LSN range to push by comparing the local log head against the SyncPoint's `local_watermark`
 2. **Build Segment**: Create a snapshot of the LSN range and collect all referenced pages, deduplicating to include only the latest version of each page. This effectively rolls up multiple local commits into a single remote commit
 3. **Compress**: Use Zstd to compress pages into frames (up to 64 pages per frame) for efficient storage and transfer
-4. **Upload**: Write the segment to object storage at `/segments/{SegmentId}`
+4. **Upload**: Write the segment to object storage at `/logs/{LogId}/segments/{SegmentId}`, below the remote Log that the commit goes to
 5. **Atomic Commit**: Write the commit metadata to `/logs/{LogId}/commits/{LSN}` using a conditional write to detect conflicts
 6. **Update SyncPoint**: On success, update the Volume's SyncPoint with the new LSNs in the local and remote logs, marking these changes as synced
 

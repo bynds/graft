@@ -284,15 +284,23 @@ async fn objects_round_trip() {
 async fn a_segment_range_past_the_end_is_invalid() {
     let store = FakeS3::new();
     let remote = remote(&store);
-    let sid = SegmentId::random();
-    remote.put_segment(&sid, ["abcdef".into()]).await.unwrap();
-    assert_eq!(remote.get_segment_range(&sid, 2..6).await.unwrap(), "cdef");
+    let (log, sid) = (LogId::random(), SegmentId::random());
+    remote
+        .put_segment(&log, &sid, ["abcdef".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        remote.get_segment_range(&log, &sid, 2..6).await.unwrap(),
+        "cdef"
+    );
     for range in [0..10, 4..7, 6..7, 8..10] {
-        let result = remote.get_segment_range(&sid, range.clone()).await;
+        let result = remote.get_segment_range(&log, &sid, range.clone()).await;
         let err = result.expect_err("the range is not there");
         assert!(err.is_invalid_data(), "{range:?}: {err}");
     }
-    let missing = remote.get_segment_range(&SegmentId::random(), 0..1).await;
+    let missing = remote
+        .get_segment_range(&log, &SegmentId::random(), 0..1)
+        .await;
     assert!(missing.unwrap_err().is_not_found());
 }
 
@@ -876,16 +884,22 @@ fn a_taken_lsn_is_a_divergence() {
 async fn a_short_segment_is_invalid() {
     let store = FakeS3::new();
     let remote = remote(&store);
-    let sid = SegmentId::random();
+    let (log, sid) = (LogId::random(), SegmentId::random());
     remote
-        .put_segment(&sid, [Bytes::from("abcd")])
+        .put_segment(&log, &sid, [Bytes::from("abcd")])
         .await
         .unwrap();
-    assert_eq!(remote.get_segment_range(&sid, 1..3).await.unwrap(), "bc");
-    let err = remote.get_segment_range(&sid, 1..9).await.unwrap_err();
+    assert_eq!(
+        remote.get_segment_range(&log, &sid, 1..3).await.unwrap(),
+        "bc"
+    );
+    let err = remote
+        .get_segment_range(&log, &sid, 1..9)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("too little data"), "{err}");
     let err = remote
-        .put_segment(&sid, [Bytes::from("other")])
+        .put_segment(&log, &sid, [Bytes::from("other")])
         .await
         .unwrap_err();
     assert!(err.precondition_failed(), "{err}");

@@ -470,8 +470,11 @@ fn copy_log(from: &Remote, log: &LogId, last: u64) -> Arc<Remote> {
             let commit = from.get_commit(log, LSN::new(lsn)).await.unwrap().unwrap();
             if let Some(idx) = commit.segment_idx() {
                 let end = idx.iter_frames(|_| true).map(|frame| frame.bytes.end).max();
-                let bytes = from.get_segment_range(idx.sid(), 0..end.unwrap()).await;
-                to.put_segment(idx.sid(), [bytes.unwrap()]).await.unwrap();
+                let bytes = from.get_segment_range(log, idx.sid(), 0..end.unwrap());
+                let bytes = bytes.await;
+                to.put_segment(log, idx.sid(), [bytes.unwrap()])
+                    .await
+                    .unwrap();
             }
             to.testonly_replace_commit(&commit).await.unwrap();
         }

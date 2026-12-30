@@ -449,12 +449,9 @@ test("damaged and forged remotes are refused", async ({ profile, browserName, re
     return volumes;
   }, options);
   const [good, other] = volumes.map(({ log }) => {
-    return new Map([...s3.objects].filter(([key]) => key.startsWith("segments/") || key.includes(log)));
+    // The commits and the segments of a log are all below it.
+    return new Map([...s3.objects].filter(([key]) => key.includes(log)));
   });
-  // Segments do not name their volume; the first three are of the first one.
-  const segments = [...s3.objects.keys()].filter((key) => key.startsWith("segments/"));
-  for (const key of segments.slice(3)) good!.delete(key);
-  for (const key of segments.slice(0, 3)) other!.delete(key);
 
   const attempt = (name: string) =>
     page.evaluate(

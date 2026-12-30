@@ -654,7 +654,7 @@ reads writes nothing. The memory and filesystem remotes are create-only by
 construction and are not probed.
 
 Segments on the filesystem remote are written through OpenDAL, which syncs
-the file but not its directory, so `put_segment` then syncs `segments/`
+the file but not its directory, so `put_segment` then syncs `logs/{log}/segments/`
 itself before it returns. The segment's name is therefore durable before
 the commit that references it is published. Each directory sync, for a
 segment or a commit, also syncs the ancestors up to the root the first time

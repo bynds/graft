@@ -6,7 +6,7 @@
 //! counts. Listings only ever speak against a deletion.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     pin::pin,
     sync::Arc,
     time::Duration,
@@ -29,7 +29,10 @@ use crate::{
     local::fjall_storage::FjallStorage,
     remote::{
         ObjectErrorKind, RemoteErr,
-        cleaner_store::{ObjectTimes, commit_key, log_dir, segment_key},
+        cleaner_store::{
+            ObjectTimes, commit_key, commits_dir, log_dir, parse_segment_key, segment_key,
+            segments_dir,
+        },
     },
     rt::runtime::{Runtime, RuntimeBuilder},
     snapshot::Snapshot,
@@ -197,8 +200,8 @@ pub(super) type Checked<T> = Result<T, Stop>;
 /// objects are held in memory.
 const LISTED_LOGS: usize = 8;
 
-/// The names of the objects of a log that claims to be retired. `None` if it has none.
-pub(super) type Survey = Checked<Option<BTreeSet<String>>>;
+/// Whether there is a log that claims to be retired. `None` if it has no objects.
+pub(super) type Survey = Checked<Option<()>>;
 
 /// A deletion that is allowed, and the segments to delete.
 type Allowed = (Deletion, Vec<SegmentId>);
@@ -250,7 +253,7 @@ impl Run<'_> {
 
     fn check(&mut self, log: &LogId, survey: Survey, logs: &[LogId]) -> Checked<Option<Allowed>> {
         let cleaner = self.cleaner;
-        let Some(keys) = survey? else {
+        let Some(()) = survey? else {
             return Ok(None);
         };
         if self.limit_reached() {
@@ -263,6 +266,8 @@ impl Run<'_> {
         self.check_predecessor(&retired)?;
         cleaner.check_grace(&retired)?;
 
+        // The same listing as the one that finds the segments of other logs.
+        let keys = cleaner.wait(cleaner.store.list_keys(&commits_dir(log)))?;
         let listed = |lsn: &LSN| keys.contains(&commit_key(log, *lsn));
         let missing = lsns(retired.head).filter(|lsn| !listed(lsn)).count();
         if missing > 0 {
@@ -307,8 +312,11 @@ impl Run<'_> {
     }
 
     /// No other log may name a segment of this one. Graft never shares segments
-    /// between logs, but whoever could write to the log could name the segment
-    /// of another one in it, and have the cleaner delete that.
+    /// between logs.
+    ///
+    /// Segments are stored below the log whose commit names them, so deleting
+    /// those of one log cannot take an object from another, whatever a commit
+    /// names. This check does not have to be relied on for that any more.
     fn check_shared(&mut self, log: &LogId, segments: &[SegmentId], logs: &[LogId]) -> Checked<()> {
         if self.shared.is_none() {
             self.shared = Some(self.cleaner.index_segments(logs)?);
@@ -340,7 +348,12 @@ impl Cleaner {
             return Ok(None);
         }
         let mut head = None;
+        let segments = segments_dir(log);
         for key in &keys {
+            // Segments say nothing about whether the log has ended.
+            if key.starts_with(&segments) && parse_segment_key(key).is_some() {
+                continue;
+            }
             let lsn =
                 parse_commit_key(log, key).ok_or(Kept::UnexpectedObject { key: key.clone() })?;
             head = head.max(Some(lsn));
@@ -356,7 +369,7 @@ impl Cleaner {
         if retirement_of(&commit).is_none() {
             return Err(Kept::NotRetired.into());
         }
-        Ok(Some(keys))
+        Ok(Some(()))
     }
 
     pub(super) fn scratch(&self) -> Result<Scratch, CleanErr> {
@@ -470,7 +483,7 @@ impl Cleaner {
             }
         }
         let sizes = stream::iter(expected).map(|(sid, expected)| async move {
-            let size = self.store.size(&segment_key(&sid)).await?;
+            let size = self.store.size(&segment_key(&next.log, &sid)).await?;
             Ok::<_, Stop>((sid, expected, size))
         });
         let wrong = sizes
@@ -498,7 +511,7 @@ impl Cleaner {
     fn index_segments(&self, logs: &[LogId]) -> Result<SharedIndex, CleanErr> {
         let keys = stream::iter(logs)
             .map(|log| async move {
-                let keys = self.store.list_keys(&log_dir(log)).await?;
+                let keys = self.store.list_keys(&commits_dir(log)).await?;
                 let commits = keys.into_iter().filter_map(|key| {
                     Some((LogRef::new(log.clone(), parse_commit_key(log, &key)?), key))
                 });
