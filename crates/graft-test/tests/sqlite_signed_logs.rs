@@ -421,10 +421,11 @@ fn databases_are_pushed_to_a_signed_log() {
     let (other, conn2, key) = open("other");
     pragma(&conn2, &format!("clone = '{locator}'")).unwrap();
     pragma(&conn2, "pull").unwrap();
-    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
-    assert_denied(pragma(&conn2, "push"));
+    assert_denied(conn2.execute_batch("INSERT INTO t VALUES (3)"));
+    assert_eq!(count(&conn2).unwrap(), 2);
     pragma(&conn, &format!("key_add = '{key} writer'")).unwrap();
     pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
     pragma(&conn2, "push").unwrap();
 
     pragma(&conn, "pull").unwrap();

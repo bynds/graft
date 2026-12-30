@@ -106,11 +106,22 @@ impl Changes {
                 }
             }
         }
+        // Keep the writer able to read its own changes offline. Wait until
+        // the whole path is built so a range miss does not cache partial work.
+        let bytes = Bytes::from(output.bytes);
+        for (hash, range) in &output.nodes {
+            source.remember(*hash, bytes.slice(range.clone()))?;
+        }
+        for (&index, page) in &self.pages {
+            if let Some(hash) = page_hash(index, page) {
+                source.remember(hash, page.clone().into_bytes())?;
+            }
+        }
         Ok(Update {
             root,
-            bytes: output.bytes.into(),
+            bytes,
             frame_bytes: output.frame_bytes,
-            nodes: output.nodes,
+            nodes: output.nodes.len(),
         })
     }
 }
@@ -129,7 +140,7 @@ struct Output {
     pages: BTreeMap<PageIdx, Entry>,
     bytes: Vec<u8>,
     frame_bytes: usize,
-    nodes: usize,
+    nodes: Vec<(Hash, std::ops::Range<usize>)>,
 }
 
 impl Output {
@@ -169,7 +180,7 @@ impl Output {
             pages,
             frame_bytes: bytes.len(),
             bytes,
-            nodes: 0,
+            nodes: Vec::new(),
         }
     }
 }
@@ -315,8 +326,9 @@ impl Work {
             offset: output.bytes.len() as u64,
             length: u32::try_from(bytes.len()).expect("bounded node"),
         };
+        let start = output.bytes.len();
         output.bytes.extend(bytes);
-        output.nodes += 1;
+        output.nodes.push((placement, start..output.bytes.len()));
         Ok(Some((Reference { placement, locator }, node.content)))
     }
 }

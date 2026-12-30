@@ -983,3 +983,19 @@ fn a_signer_outside_the_writer_set_can_read_but_cannot_edit() {
         "SignerNotAuthorised",
     );
 }
+
+#[test]
+fn publishing_keeps_the_writers_pages_available_offline() {
+    let bucket = Bucket::new();
+    let writer = Client::owner(&bucket, &new_key());
+    let dir = bucket.0.path().join("logs").join(writer.log().to_string());
+    std::fs::rename(dir.join("segments"), dir.join("offline")).unwrap();
+    assert_eq!(
+        content(&writer.runtime, writer.vid()),
+        vec![
+            Page::test_filled(2),
+            Page::test_filled(1),
+            Page::test_filled(2)
+        ]
+    );
+}

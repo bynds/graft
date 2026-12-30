@@ -657,6 +657,7 @@ test("an operation that needs many files gets them", async () => {
     http: s3.http,
     remote: remoteOf(s3),
     requireLeafHashes: true,
+    signingKey,
     requestCredentials: async () => s3.issue(),
     log: () => {},
   });
