@@ -26,7 +26,9 @@ impl Changes {
 
     pub fn resize(&mut self, count: PageCount) {
         if count < self.count {
-            self.pages.split_off(&PageIdx::must_new(count.to_u32() + 1));
+            self.pages.split_off(
+                &PageIdx::try_new(count.to_u32() + 1).expect("shrinking from a larger count"),
+            );
             self.retained = self.retained.min(count);
         }
         self.count = count;
@@ -243,7 +245,7 @@ impl Work {
             let Some(first) = self.position.start(slot) else {
                 break;
             };
-            let index = PageIdx::must_new(first + 1);
+            let index = PageIdx::try_new(first + 1).ok_or(NodeError::Position)?;
             if self.position.height == 1 {
                 if changes.resolve(index).is_none()
                     && let Some((_, node)) = &self.old
