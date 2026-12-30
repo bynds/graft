@@ -1011,7 +1011,20 @@ impl Runtime {
     }
 
     pub fn volume_snapshot(&self, vid: &VolumeId) -> Result<Snapshot> {
-        Ok(self.storage().read().snapshot(vid)?)
+        let reader = self.storage().read();
+        let snapshot = reader.snapshot(vid)?;
+        if !self.inner.ctx.config.legacy_fixture() {
+            for range in snapshot.iter().filter(|r| !snapshot.is_local_log(&r.log)) {
+                let tip = reader.commit_header(&range.end_ref())?.header;
+                if tip.tree.is_none() || tip.commit_hash.is_none() {
+                    return Err(crate::rt::tree::invalid(
+                        "stored remote snapshot predates signed state trees",
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn volume_reader(&self, vid: VolumeId) -> Result<VolumeReader> {

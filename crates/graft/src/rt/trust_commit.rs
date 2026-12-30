@@ -368,12 +368,43 @@ impl TrustRequest {
             state
         };
         if let TrustChange::Succession(Op::Retire(link)) = &self.change {
-            let new = reader.get_commit(&link.log, LSN::FIRST)?.ok_or_else(|| {
-                LogicalErr::SuccessorMismatch {
+            // A root signing the retirement has both logs. Verify the same
+            // inheritance that followers will require before ending the old log.
+            let mismatch = || LogicalErr::SuccessorMismatch {
+                log: self.log.clone(),
+                successor: link.log.clone(),
+            };
+            let new = reader
+                .get_commit(&link.log, LSN::FIRST)?
+                .ok_or_else(mismatch)?;
+            let source = reader
+                .get_commit(&self.log, link.through_lsn)?
+                .ok_or_else(mismatch)?;
+            let first = reader
+                .get_commit(&self.log, LSN::FIRST)?
+                .and_then(|c| c.tree)
+                .ok_or_else(mismatch)?;
+            let mut expected = State::fork(&source, &first).ok_or_else(mismatch)?;
+            expected.predecessor = Some(
+                crate::trust::payload::Succession {
                     log: self.log.clone(),
-                    successor: link.log.clone(),
+                    anchor: reader
+                        .log_mode(&self.log)?
+                        .anchor()
+                        .copied()
+                        .ok_or_else(mismatch)?,
+                    ..link.clone()
                 }
-            })?;
+                .into(),
+            );
+            let proposed = new.tree.ok_or_else(mismatch)?;
+            expected.receipt = proposed.receipt.clone();
+            if proposed != expected
+                || new.page_count != source.page_count
+                || new.commit_hash.is_none()
+            {
+                return Err(mismatch().into());
+            }
             state.successor_hash = new.commit_hash;
         }
         state.closed = matches!(self.change, TrustChange::Close);
@@ -433,6 +464,11 @@ impl TrustRequest {
             { "log": self.log }
         );
 
+        if !ctx.config.legacy_fixture() && fenced.commit().tree.is_none() {
+            return Err(
+                crate::rt::tree::invalid("pending trust commit predates state trees").into(),
+            );
+        }
         let sent = ctx.remote.put_commit_holding(fenced, guard.clone()).await;
 
         #[cfg(feature = "precept")]

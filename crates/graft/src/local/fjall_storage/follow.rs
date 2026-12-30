@@ -62,6 +62,12 @@ impl ReadGuard<'_> {
             let successor = self
                 .get_commit(&link.log, LSN::FIRST)?
                 .ok_or_else(mismatch)?;
+            fork.receipt = successor
+                .tree
+                .as_ref()
+                .ok_or_else(mismatch)?
+                .receipt
+                .clone();
             let retired = self
                 .get_commit(log, link.through_lsn.checked_next().ok_or_else(mismatch)?)?
                 .and_then(|c| c.tree)

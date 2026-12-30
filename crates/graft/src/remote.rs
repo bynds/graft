@@ -254,6 +254,13 @@ impl CommitObject {
     pub fn decode(self) -> Result<Commit> {
         let Self { logref, bytes } = self;
         let commit = decode_untrusted_commit(bytes, || logref.clone())?;
+        #[cfg(not(any(test, feature = "testutil")))]
+        if commit.tree.is_none() {
+            return Err(RemoteErr::InvalidCommit {
+                commit: logref,
+                reason: "expected a signed state tree",
+            });
+        }
         if commit.log != logref.log || commit.lsn != logref.lsn {
             return Err(RemoteErr::CommitIdentityMismatch {
                 expected: logref,
