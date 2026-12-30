@@ -382,3 +382,37 @@ fn rollback_regrowth_and_vacuum_preserve_the_signed_snapshot() {
         .unwrap();
     assert_eq!(integrity, "ok");
 }
+
+#[test]
+fn missing_tree_segment_is_an_io_error() {
+    use graft::remote::RemoteConfig;
+    graft_test::ensure_test_env();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_owned();
+    let mut owner =
+        GraftTestRuntime::with_remote(RemoteConfig::Fs { root }.build().unwrap().into());
+    let log = LogId::random();
+    let db = owner.open_sqlite("main", Some(log.clone()));
+    db.execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES(42)")
+        .unwrap();
+    db.graft_pragma("push").unwrap();
+    let mut reader = owner.spawn_peer();
+    let peer = reader.open_sqlite("main", Some(log.clone()));
+    peer.graft_pragma("pull").unwrap();
+    let segments = dir
+        .path()
+        .join("logs")
+        .join(log.to_string())
+        .join("segments");
+    let hidden = dir.path().join("hidden");
+    std::fs::rename(&segments, &hidden).unwrap();
+    let read = |db: &Connection| db.query_row("SELECT v FROM t", [], |row| row.get::<_, i64>(0));
+    let err = read(&peer).unwrap_err();
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::SystemIoFailure),
+        "{err:?}"
+    );
+    std::fs::rename(hidden, segments).unwrap();
+    assert_eq!(read(&peer).unwrap(), 42);
+}

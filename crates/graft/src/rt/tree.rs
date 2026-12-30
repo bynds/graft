@@ -47,6 +47,15 @@ pub(crate) fn indices(snapshot: &Snapshot) -> crate::core::pageset::PageSet {
         .unwrap_or_default()
 }
 
+pub(crate) fn hydration_key(root: &Root) -> Bytes {
+    let mut key = b"hydrated/".to_vec();
+    key.extend_from_slice(&root.count.to_u32().to_be_bytes());
+    if let Some(reference) = &root.reference {
+        key.extend_from_slice(reference.placement.as_bytes());
+    }
+    key.into()
+}
+
 pub(crate) enum Resolved {
     Page(Page),
     Base(Commit),
@@ -191,13 +200,8 @@ impl<'a> Base<'a> {
     }
 
     pub fn hydrated(&self) -> Result<(), GraftErr> {
-        let mut key = b"hydrated/".to_vec();
-        key.extend_from_slice(&self.root.count.to_u32().to_be_bytes());
-        if let Some(reference) = &self.root.reference {
-            key.extend_from_slice(reference.placement.as_bytes());
-        }
         self.ctx.storage.tree_put(
-            key.into(),
+            hydration_key(&self.root),
             Bytes::copy_from_slice(self.root.content.as_bytes()),
         )?;
         Ok(())

@@ -944,3 +944,26 @@ fn production_runtime_rejects_unsigned_remote_even_without_a_pinned_anchor() {
         "SignerRequired",
     );
 }
+
+#[test]
+fn reclaim_preserves_live_tree_paths_and_removes_forgotten_ones() {
+    let (bucket, key) = (Bucket::new(), new_key());
+    let owner = Client::owner(&bucket, &key);
+    let peer = Client::new(&bucket, owner.log(), &key);
+    peer.pull().unwrap();
+    let rt = &peer.runtime;
+    assert_eq!(
+        content(rt, peer.vid()),
+        content(&owner.runtime, owner.vid())
+    );
+    let entries = || rt.storage_for_test().tree_cache_len_for_test();
+    let live = entries();
+    assert!(live > 0);
+    rt.reclaim().unwrap();
+    assert_eq!(entries(), live);
+    rt.volume_delete(peer.vid()).unwrap();
+    rt.log_forget(&peer.volume.local).unwrap();
+    rt.log_forget(peer.log()).unwrap();
+    rt.reclaim().unwrap();
+    assert_eq!(entries(), 0);
+}

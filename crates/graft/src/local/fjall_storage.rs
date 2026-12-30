@@ -680,6 +680,11 @@ impl FjallStorage {
         self.trust_locks.get(log)
     }
 
+    #[cfg(feature = "testutil")]
+    pub fn tree_cache_len_for_test(&self) -> usize {
+        self.db.snapshot().iter(&self.ks.tree_cache).keys().count()
+    }
+
     pub(crate) fn tree_get(&self, key: Bytes) -> Result<Option<Bytes>, FjallStorageErr> {
         self.db.snapshot().get_owned(&self.ks.tree_cache, key)
     }
