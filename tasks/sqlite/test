@@ -18,7 +18,7 @@ GRAFT_SHELL="${GRAFT_SHELL:-}"
 # build libgraft if it's not specified
 LIBGRAFT="${LIBGRAFT:-}"
 if [ -z "${LIBGRAFT}" ] && [ -z "${GRAFT_SHELL}" ]; then
-    cargo build --package graft-ext
+    cargo build --package graft-ext --features signer-software
     if [ $? -ne 0 ]; then
         echo "Cargo build failed"
         exit 1
@@ -34,6 +34,8 @@ if [ -z "${LIBGRAFT}" ] && [ -z "${GRAFT_SHELL}" ]; then
     fi
 fi
 
+# Use a fresh test key for these disposable remotes.
+cargo build --package graft-tool --features signer-software
 # test against our min supported sqlite version
 export SQLITE_TEST=1
 
@@ -72,7 +74,7 @@ expected() {
     if [ -z "${GRAFT_SHELL}" ]; then
         cat "$1"
     else
-        sed 's/^vfs.szOsFile   = 152$/vfs.szOsFile   = 96/' "$1"
+        sed 's/^vfs.szOsFile   = 152$/vfs.szOsFile   = 100/' "$1"
     fi
 }
 
@@ -82,6 +84,8 @@ for TEST in ${TESTS}; do
 
     export GRAFT_DATA_DIR="$(mktemp -d)"
     export GRAFT_REMOTE__TYPE="memory"
+    export GRAFT_SIGNING__KEY_FILE="$GRAFT_DATA_DIR/test.key"
+    target/debug/graft-tool key generate --label sql-test --out "$GRAFT_SIGNING__KEY_FILE" >/dev/null
 
     # We add the exit code to the output since SQLite returns the number of
     # errors encountered while executing, and some of the tests want to trigger
