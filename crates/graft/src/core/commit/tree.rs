@@ -380,6 +380,31 @@ mod tests {
     }
 
     #[test]
+    fn dependency_budget() {
+        let mut c = genesis();
+        let hash = c.commit_hash.clone().unwrap();
+        let dependency = || Dependency {
+            log: LogId::random(),
+            slot: LSN::FIRST.checked_add(u64::MAX - 2).unwrap(),
+            hash: hash.clone(),
+        };
+        let tree = c.tree.as_mut().unwrap();
+        tree.dependencies = (0..MAX_DEPENDENCIES).map(|_| dependency()).collect();
+        tree.digest = dependency_digest(&tree.dependencies);
+        let bytes = tree.encoded_len();
+        eprintln!(
+            "{} inherited logs occupy {bytes} bytes",
+            tree.dependencies.len()
+        );
+        assert!(bytes < 320 * 1024);
+        c.verify_v2_structure().unwrap();
+        let tree = c.tree.as_mut().unwrap();
+        tree.dependencies.push(dependency());
+        tree.digest = dependency_digest(&tree.dependencies);
+        assert!(c.verify_v2_structure().is_err());
+    }
+
+    #[test]
     fn genesis_depends_on_ordered_unique_logs() {
         let source = genesis();
         let mut fork = genesis();
