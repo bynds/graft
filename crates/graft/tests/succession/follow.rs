@@ -298,11 +298,12 @@ fn only_a_key_of_the_new_log_writes_to_it() {
     old.rotate();
     for (index, client) in writers.iter().enumerate() {
         client.follow().unwrap();
-        client.write(&[(1, 5)]);
         if index == 0 {
+            client.write(&[(1, 5)]);
             client.push().unwrap();
         } else {
-            assert_err(client.push(), "SignerNotAuthorised");
+            let open = client.runtime.volume_writer(client.vid().clone()).map(drop);
+            assert_err(open, "SignerNotAuthorised");
         }
     }
 }

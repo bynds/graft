@@ -1041,14 +1041,31 @@ impl Runtime {
     /// Also called when SQLite upgrades an existing reader to a writer.
     pub fn check_writable(&self, vid: &VolumeId) -> Result<()> {
         let ctx = &self.inner.ctx;
-        if !ctx.config.legacy_fixture() && ctx.signer.is_none() {
-            let v = self.volume_get(vid)?;
-            if !v.local_only
-                || v.sync.is_some()
-                || ctx.storage.read().latest_lsn(&v.remote)?.is_some()
-            {
+        if ctx.config.legacy_fixture() {
+            return Ok(());
+        }
+        let v = self.volume_get(vid)?;
+        let reader = ctx.storage.read();
+        let Some(lsn) = reader.latest_lsn(&v.remote)? else {
+            if ctx.signer.is_none() && (!v.local_only || v.sync.is_some()) {
                 return Err(LogicalErr::SignerRequired { log: v.remote }.into());
             }
+            return Ok(());
+        };
+        let key = ctx
+            .signer
+            .as_ref()
+            .ok_or_else(|| LogicalErr::SignerRequired { log: v.remote.clone() })?
+            .public_key();
+        let info = reader.log_trust(&v.remote)?;
+        let writer = info.state.as_ref().and_then(|state| {
+            state.usable_key(&key.key_id().ok()?, key.alg, crate::trust::key::ROLE_WRITER)
+        });
+        if writer.is_none() {
+            return Err(LogicalErr::SignerNotAuthorised {
+                commit: LogRef::new(v.remote, lsn.checked_next().unwrap_or(lsn)),
+            }
+            .into());
         }
         Ok(())
     }

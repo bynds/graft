@@ -967,3 +967,19 @@ fn reclaim_preserves_live_tree_paths_and_removes_forgotten_ones() {
     rt.reclaim().unwrap();
     assert_eq!(entries(), 0);
 }
+
+#[test]
+fn a_signer_outside_the_writer_set_can_read_but_cannot_edit() {
+    let bucket = Bucket::new();
+    let owner = Client::owner(&bucket, &new_key());
+    let peer = Client::new(&bucket, owner.log(), &new_key());
+    peer.pull().unwrap();
+    assert_eq!(
+        content(&peer.runtime, peer.vid()),
+        content(&owner.runtime, owner.vid())
+    );
+    assert_err(
+        peer.runtime.check_writable(peer.vid()),
+        "SignerNotAuthorised",
+    );
+}
