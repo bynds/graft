@@ -64,8 +64,35 @@ impl ReadGuard<'_> {
         for stored in self.snapshot.range(&self.ks().log, range).values() {
             let header = stored?.header;
             // Signed commits are stored only once they are verified.
-            if Some(header.lsn) != expected || !header.is_v2() || header.trust.is_empty() {
+            if Some(header.lsn) != expected || !header.is_v2() {
                 return Ok(false);
+            }
+            if header.trust.is_empty() {
+                let Some(state) = &header.tree else {
+                    return Ok(false);
+                };
+                if state.repack {
+                    let Some(key) = crate::rt::tree::proof_key(&header) else {
+                        return Ok(false);
+                    };
+                    if self.storage.tree_get(key)?.as_deref() != Some(b"verified") {
+                        return Ok(false);
+                    }
+                } else {
+                    let Some(slot) = header.lsn.checked_prev() else {
+                        return Ok(false);
+                    };
+                    let Some(parent) = self.get_commit(log, slot)? else {
+                        return Ok(false);
+                    };
+                    if header.page_count != parent.page_count
+                        || !parent.tree.is_some_and(|old| {
+                            old.root == state.root && old.content == state.content
+                        })
+                    {
+                        return Ok(false);
+                    }
+                }
             }
             expected = header.lsn.checked_prev();
         }

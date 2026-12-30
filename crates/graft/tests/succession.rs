@@ -802,3 +802,40 @@ fn independent_audit_checks_shared_data_and_compares_the_observed_slot() {
     assert_eq!(report.logs[&owner].observations[0].1, "conflict");
     assert!(!report.clean());
 }
+
+#[test]
+fn pending_write_rebases_on_verified_repack_but_not_on_size_change() {
+    for repack in [true, false] {
+        let (bucket, key) = (Bucket::new(), new_key());
+        let owner = Client::owner(&bucket, &key);
+        let other = Client::new(&bucket, owner.log(), &key);
+        other.pull().unwrap();
+        other.write(&[(1, 77)]);
+        let objects = bucket.objects();
+        if repack {
+            owner.runtime.volume_repack(owner.vid().clone()).unwrap();
+            let c = owner
+                .runtime
+                .get_commit(owner.log(), owner.head().lsn)
+                .unwrap()
+                .unwrap();
+            assert!(c.tree.unwrap().repack);
+            other.push().unwrap();
+            owner.pull().unwrap();
+            assert_eq!(
+                content(&owner.runtime, owner.vid())[0],
+                Page::test_filled(77)
+            );
+        } else {
+            let mut writer = owner.runtime.volume_writer(owner.vid().clone()).unwrap();
+            writer.soft_truncate(PageCount::new(4)).unwrap();
+            writer.commit().unwrap();
+            owner.push().unwrap();
+            assert_err(other.push(), "VolumeDiverged");
+        }
+        let after = bucket.objects();
+        for (k, v) in objects {
+            assert_eq!(after.get(&k), Some(&v));
+        }
+    }
+}

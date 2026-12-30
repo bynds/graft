@@ -909,6 +909,39 @@ impl Runtime {
         self.run_action(RemoteCommit { vid })
     }
 
+    /// Rewrite a verified snapshot in a new segment without deleting its sources.
+    /// A concurrent local edit invalidates the writer's snapshot at commit.
+    pub fn volume_repack(&self, vid: VolumeId) -> Result<()> {
+        use crate::{volume_reader::VolumeRead, volume_writer::VolumeWrite};
+        let mut writer = self.volume_writer(vid.clone())?;
+        let snapshot = writer.snapshot().clone();
+        let reader = self.storage().read();
+        let volume = reader.volume(&vid)?;
+        if volume.pending_commit.is_some()
+            || volume
+                .local_changes(reader.latest_lsn(&volume.local)?)
+                .is_some()
+        {
+            return Err(LogicalErr::UnpushedChanges { vid }.into());
+        }
+        let c = super::tree::base(&reader, &snapshot)?
+            .ok_or_else(|| super::tree::invalid("repack requires a tree"))?;
+        if c.tree.as_ref().is_none_or(|s| s.root.is_none()) {
+            return Ok(());
+        }
+        self.verify_snapshot_commit_hashes(&snapshot)?;
+        writer.soft_truncate(PageCount::ZERO)?;
+        writer.soft_truncate(snapshot.page_count)?;
+        for index in super::tree::indices(&snapshot).iter() {
+            let page = self.read_page(&snapshot, index)?;
+            if page != Page::EMPTY {
+                writer.write_page(index, page)?;
+            }
+        }
+        writer.commit()?;
+        self.volume_push(vid)
+    }
+
     /// Syncs every volume once, as a tick of autosync does: fetches the logs,
     /// then pushes each volume that has local changes and pulls the others.
     /// Returns what could not be done; an empty list means every volume is

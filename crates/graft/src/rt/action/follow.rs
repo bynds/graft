@@ -176,6 +176,19 @@ pub(crate) async fn follow_successor(
     let log = ctx.storage.read().volume(vid)?.remote;
     let chain = Arc::new(find_chain(ctx, &log, guard, ask_again).await?);
 
+    let volume = ctx.storage.read().volume(vid)?;
+    if volume
+        .local_changes(ctx.storage.read().latest_lsn(&volume.local)?)
+        .is_some()
+    {
+        let mut applied = volume.remote_commit();
+        let mut source = &volume.remote;
+        for link in chain.iter() {
+            crate::rt::tree::prove_repacks(ctx, source, applied).await?;
+            source = &link.log;
+            applied = Some(LSN::FIRST);
+        }
+    }
     let mut reused_pages = 0;
     for _ in 0..=MAX_REPEATS {
         let (storage, moving, held) = (ctx.storage.clone(), vid.clone(), guard.clone());

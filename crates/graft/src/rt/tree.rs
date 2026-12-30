@@ -248,3 +248,55 @@ impl Source for Base<'_> {
             .map_err(io::Error::other)
     }
 }
+
+/// A proof is scoped to the signed child hash, which binds its exact parent.
+/// It never authorizes another transition, even in the same slot.
+pub(crate) fn proof_key(c: &Commit) -> Option<Bytes> {
+    let mut key = b"repack/".to_vec();
+    key.extend_from_slice(&<[u8; 32]>::from(c.commit_hash.clone()?));
+    Some(key.into())
+}
+
+pub(crate) async fn prove_repacks(
+    ctx: &RtCtx,
+    log: &LogId,
+    after: Option<LSN>,
+) -> Result<(), GraftErr> {
+    let Some(end) = ctx.storage.read().latest_lsn(log)? else {
+        return Ok(());
+    };
+    let Some(mut slot) = after else { return Ok(()) };
+    while slot < end {
+        let old = slot;
+        slot = slot.next();
+        let Some(c) = ctx.storage.read().get_commit(log, slot)? else {
+            break;
+        };
+        if !c.tree.as_ref().is_some_and(|s| s.repack) {
+            continue;
+        }
+        let key = proof_key(&c).ok_or_else(|| invalid("missing signed hash"))?;
+        if ctx.storage.tree_get(key.clone())?.is_some() {
+            continue;
+        }
+        let parent = ctx
+            .storage
+            .read()
+            .get_commit(log, old)?
+            .ok_or_else(|| invalid("missing parent"))?;
+        let a = Base::new(ctx, &parent)?;
+        let b = Base::new(ctx, &c)?;
+        loop {
+            match a.root.same_state(&a, &b.root, &b) {
+                Ok(true) => {
+                    ctx.storage.tree_put(key, Bytes::from_static(b"verified"))?;
+                    break;
+                }
+                Ok(false) => return Ok(()),
+                Err(_) if a.fill().await? || b.fill().await? => continue,
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+    Ok(())
+}
