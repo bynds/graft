@@ -19,8 +19,7 @@ use graft::{
     rt::runtime::{Runtime, RuntimeBuilder},
     trust::{
         alg::SigAlg,
-        fixtures::{RemoteLog, key_record, software_key},
-        head::HeadMark,
+        fixtures::{key_record, software_key},
         key::ROLE_WRITER,
         key_file::SecretKeyFile,
         locator::LogLocator,
@@ -174,20 +173,20 @@ impl Client {
                     other => return Err(format!("expected a divergence, got {other:?}").into()),
                 }
             }
-            Step::PeerWrite { log, pages } => self.peer(log, |peer, tokio| {
-                let count = pages.iter().map(|(page, _)| *page).max().unwrap_or(0);
-                let before = peer
-                    .content
-                    .last()
-                    .map_or(0, |last| last.page_count.to_u32());
-                let pages: Vec<_> = pages
-                    .iter()
-                    .map(|&(page, tag)| (PageIdx::must_new(page), page_of(tag)))
-                    .collect();
-                tokio.block_on(peer.push_page_data(count.max(before), &pages));
-            })?,
+            Step::PeerWrite { log, pages } => {
+                let (peer, vid) = self.peer(log)?;
+                let mut writer = peer.volume_writer(vid.clone())?;
+                for &(page, tag) in pages {
+                    writer.write_page(PageIdx::must_new(page), page_of(tag))?;
+                }
+                writer.commit()?;
+                peer.volume_push(vid)?;
+                peer.shutdown()?;
+            }
             Step::PeerGenesis { log } => {
-                self.peer(log, |peer, tokio| tokio.block_on(peer.push_genesis()))?;
+                let (peer, _) = self.peer(log)?;
+                peer.trust_init(&self.plan.logs[log], None)?;
+                peer.shutdown()?;
             }
             Step::PinLocator { log } => {
                 let locator = self.locator(log)?;
@@ -274,38 +273,24 @@ impl Client {
 
     /// Lets another client write to a log. What it knows of the log comes from
     /// the bucket.
-    fn peer(
-        &self,
-        log: &Name,
-        write: impl FnOnce(&mut RemoteLog, &tokio::runtime::Runtime),
-    ) -> Result {
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut peer = RemoteLog::new(self.remote.clone(), self.plan.logs[log].clone());
-        for lsn in 1.. {
-            match tokio.block_on(self.remote.get_commit(peer.log(), LSN::new(lsn)))? {
-                Some(commit) => peer.content.append(commit),
-                None => break,
-            }
-        }
-        write(&mut peer, &tokio);
-        Ok(())
+    fn peer(&self, log: &Name) -> Result<(Runtime, VolumeId)> {
+        let peer = runtime(
+            self.remote.clone(),
+            Arc::new(FjallStorage::open_temporary()?),
+            false,
+        )?;
+        let volume = peer.volume_open(None, None, Some(self.plan.logs[log].clone()))?;
+        peer.volume_pull(volume.vid.clone())?;
+        Ok((peer, volume.vid))
     }
 
-    /// What another client passes on of the newest state of a signed log.
     fn locator(&self, log: &Name) -> Result<LogLocator> {
-        let mut locator = None;
-        self.peer(log, |peer, _| {
-            let last = peer.content.last().expect("the log has commits");
-            let hash = last.commit_hash.clone().expect("a hash");
-            locator = Some(LogLocator {
-                log: peer.log().clone(),
-                anchor: Some(peer.anchor()),
-                head: Some(HeadMark { lsn: last.lsn, hash }),
-            });
-        })?;
-        Ok(locator.expect("the peer ran"))
+        let (peer, _) = self.peer(log)?;
+        let id = &self.plan.logs[log];
+        let mut locator = peer.log_locator(id)?;
+        locator.head = peer.head_mark(id)?;
+        peer.shutdown()?;
+        Ok(locator)
     }
 
     /// Reads a whole volume, and compares each page with what its number says.
