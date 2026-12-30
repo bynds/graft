@@ -254,6 +254,9 @@ impl RemoteCommit {
             let built = if let Some(parent) = parent.filter(|p| p.tree.is_some()) {
                 build_tree_push(ctx, plan, limits, parent).await?
             } else {
+                if !ctx.config.legacy_fixture() {
+                    return Err(crate::rt::tree::invalid("missing signed tree parent").into());
+                }
                 run_blocking(move || build_push(storage, plan, limits)).await?
             };
             let built = built.sign(ctx.signer.as_deref()).await?;
@@ -317,6 +320,9 @@ async fn send_commit(
     push: &PreparedPush,
     sync_guard: &SyncGuard,
 ) -> Result<(), GraftErr> {
+    if !ctx.config.legacy_fixture() && push.commit.commit().tree.is_none() {
+        return Err(crate::rt::tree::invalid("obsolete pending commit").into());
+    }
     let result = ctx
         .remote
         .put_commit_holding(&push.commit, sync_guard.clone())
@@ -465,7 +471,10 @@ async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(),
     let creates = ctx.config.signing.mode == SigningMode::Sign && ctx.signer.is_some();
     let mode = ctx.storage.read().log_write_fence(log)?.mode;
     let mode = match mode {
-        WriteMode::Unpinned if !creates => return Ok(()),
+        WriteMode::Unpinned if !creates && ctx.config.legacy_fixture() => return Ok(()),
+        WriteMode::Unpinned if !creates => {
+            return Err(LogicalErr::SignerRequired { log: log.clone() }.into());
+        }
         WriteMode::Unpinned => {
             fetch_whole_log(ctx, log.clone()).await?;
             create_signed_log(ctx, vid, log).await?;
@@ -1118,9 +1127,13 @@ mod tests {
     ) {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = Arc::new(crate::remote::RemoteConfig::Memory.build().unwrap());
-        let runtime =
-            crate::rt::runtime::Runtime::new(remote.clone(), storage.clone(), None, strict)
-                .unwrap();
+        let runtime = crate::rt::runtime::Runtime::legacy_fixture(
+            remote.clone(),
+            storage.clone(),
+            None,
+            strict,
+        )
+        .unwrap();
         let volume = runtime
             .volume_open(None, None, Some(LogId::random()))
             .unwrap();
@@ -1384,7 +1397,8 @@ mod tests {
         );
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime =
-            crate::rt::runtime::Runtime::new(remote, storage.clone(), None, false).unwrap();
+            crate::rt::runtime::Runtime::legacy_fixture(remote, storage.clone(), None, false)
+                .unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         let write = {
             let (storage, vid) = (storage.clone(), volume.vid.clone());

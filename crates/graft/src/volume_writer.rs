@@ -99,6 +99,7 @@ impl VolumeWrite for VolumeWriter {
         {
             return Ok(VolumeReader::new(self.runtime, self.vid, self.snapshot));
         }
+        self.runtime.check_writable(&self.vid)?;
         let synced = self.runtime.syncs_local_commits();
         let snapshot = self.runtime.storage().read_write().commit_with(
             &self.vid,

@@ -127,7 +127,9 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::VolumeRemoteMismatch { .. }
         | LogicalErr::InvalidHeadMark { .. }
         | LogicalErr::LogRoleConflict { .. } => Code::Invalid,
-        LogicalErr::PageIntegrity { .. }
+        LogicalErr::SignerRequired { .. } => Code::Denied,
+        LogicalErr::StateTree(_)
+        | LogicalErr::PageIntegrity { .. }
         | LogicalErr::MissingLeafHashes { .. }
         | LogicalErr::MissingLeafHash { .. }
         | LogicalErr::InvalidMerkleCommit { .. }

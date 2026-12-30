@@ -6,9 +6,7 @@ use graft::{
 };
 use graft_test::GraftTestRuntime;
 
-/// This test verifies the behavior of soft truncation in Graft.
-/// Notably, truncation doesn't actually erase pages. Thus if you resize smaller
-/// and then larger, pages from before the first resize may become visible.
+/// Shrinking permanently removes every page above the new count.
 #[test]
 fn test_soft_truncate() -> anyhow::Result<()> {
     graft_test::ensure_test_env();
@@ -36,20 +34,19 @@ fn test_soft_truncate() -> anyhow::Result<()> {
     writer.commit()?;
     runtime1.volume_push(vid1.clone())?;
 
-    // Verify that we can still read page 3 on the original volume
+    // Verify that page 3 is empty on the original volume
     let reader = runtime1.volume_reader(vid1.clone())?;
     let page = reader.read_page(pageidx!(3))?;
-    assert!(page == Page::test_filled(3));
+    assert!(page == Page::EMPTY);
 
-    // Verify that soft truncation is being respected on the replica. We should
-    // see page 3 even though we just truncated the volume through PageCount == 0
+    // The replica sees the same empty page.
     runtime2.volume_pull(vid2.clone())?;
     let reader = runtime2.volume_reader(vid2.clone())?;
     let page = reader.read_page(pageidx!(3))?;
-    assert!(page == Page::test_filled(3));
+    assert!(page == Page::EMPTY);
 
     // A push that ends on a truncate hiding a page written in the same push
-    // must not lose that page: regrowing shows the newest write on both nodes.
+    // removes the page on both nodes, even after regrowth.
     let mut writer = runtime1.volume_writer(vid1.clone())?;
     writer.write_page(pageidx!(3), Page::test_filled(4))?;
     writer.commit()?;
@@ -63,10 +60,10 @@ fn test_soft_truncate() -> anyhow::Result<()> {
     runtime1.volume_push(vid1.clone())?;
 
     let reader = runtime1.volume_reader(vid1)?;
-    assert!(reader.read_page(pageidx!(3))? == Page::test_filled(4));
+    assert!(reader.read_page(pageidx!(3))? == Page::EMPTY);
     runtime2.volume_pull(vid2.clone())?;
     let reader = runtime2.volume_reader(vid2)?;
-    assert!(reader.read_page(pageidx!(3))? == Page::test_filled(4));
+    assert!(reader.read_page(pageidx!(3))? == Page::EMPTY);
 
     // shutdown everything
     runtime1.shutdown().unwrap();

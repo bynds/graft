@@ -315,6 +315,5 @@ async function main(name) {
   console.log(`crash consistency of ${name}: ok (${total} crash points)`);
 }
 
-const [, , name, , , , part] = process.argv;
-await main(name);
-if (name === "push" && !part) await main("signed push");
+const [, , name] = process.argv;
+await main(name === "push" ? "signed push" : name);

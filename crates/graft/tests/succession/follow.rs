@@ -601,7 +601,12 @@ impl Pair {
     /// Follows, and expects this error, or none.
     fn check(&self, expected: Option<&str>) {
         for (auto, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let reader = Client::reader(&self.bucket, self.old.log());
+            let reader = Client::open(
+                RuntimeBuilder::legacy_fixture(self.bucket.remote(), storage())
+                    .build()
+                    .unwrap(),
+                self.old.log(),
+            );
             if pinned {
                 let (log, anchor) = (self.old.log(), self.old.anchor());
                 reader.runtime.pin_anchor(log, anchor).unwrap();

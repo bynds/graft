@@ -264,6 +264,7 @@ impl VfsFile for VolFile {
                         return Err(ErrCtx::BusySnapshot);
                     }
 
+                    self.runtime.check_writable(&self.vid)?;
                     // convert the reader into a writer
                     self.state = VolFileState::Reserved {
                         writer: VolumeWriter::from(reader.clone()),

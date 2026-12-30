@@ -243,7 +243,7 @@ impl Client {
 }
 
 fn runtime(remote: &Arc<Remote>, storage: &Arc<FjallStorage>, strict: bool) -> Runtime {
-    RuntimeBuilder::new(remote.clone(), storage.clone())
+    RuntimeBuilder::legacy_fixture(remote.clone(), storage.clone())
         .require_signed(strict)
         .build()
         .unwrap()

@@ -319,7 +319,12 @@ impl TrustRequest {
             let old = reader
                 .get_commit(&self.log, lsn)?
                 .ok_or_else(|| LogicalErr::StoreContention { log: self.log.clone() })?;
-            let Some(tree) = old.tree else { return Ok(()) };
+            let Some(tree) = old.tree else {
+                if ctx.config.legacy_fixture() {
+                    return Ok(());
+                }
+                return Err(crate::rt::tree::invalid("expected signed tree parent").into());
+            };
             tree.inherited(old.page_count)
         } else if let TrustChange::InitWith(_, link) = &self.change {
             let mismatch = || LogicalErr::SuccessorMismatch {

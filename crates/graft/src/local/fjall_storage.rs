@@ -1836,6 +1836,7 @@ impl<'a> ReadWriteGuard<'a> {
 
         // determine the local and remote LogIds
         let local = local.unwrap_or_else(LogId::random);
+        let local_only = remote.is_none();
         let remote = remote.unwrap_or_else(LogId::random);
 
         // if the remote exists, set the sync point to start from the latest
@@ -1849,7 +1850,8 @@ impl<'a> ReadWriteGuard<'a> {
             });
 
         // create the new volume
-        let volume = Volume::new(vid.clone(), local, remote, sync, None);
+        let mut volume = Volume::new(vid.clone(), local, remote, sync, None);
+        volume.local_only = local_only;
         self.ks().volumes.insert(vid, volume.clone())?;
 
         tracing::debug!(
@@ -2153,7 +2155,7 @@ mod tests {
         // The digest of a commit does not depend on how it is stored.
         let split = storage.read().get_commit(&log, LSN::FIRST).unwrap();
         assert_eq!(crate::trust::genesis::hist(&split.unwrap()), hist);
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
@@ -2202,7 +2204,7 @@ mod tests {
         assert!(!is_promoted(&storage, &forged));
         assert!(!is_promoted(&storage, &legacy));
 
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage,
             None,
@@ -2443,7 +2445,7 @@ mod tests {
         assert!(stored.verified && stored.header.leaf_hashes.is_empty());
         stored.header.commit_hash = Some(crate::core::commit_hash::CommitHash::ZERO);
         storage.ks.log.insert(key, stored).unwrap();
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
@@ -2477,7 +2479,7 @@ mod tests {
 
         let storage = Arc::new(FjallStorage::open_temporary()?);
         let log = LogId::random();
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,

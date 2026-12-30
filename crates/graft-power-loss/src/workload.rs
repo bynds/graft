@@ -385,7 +385,7 @@ pub fn prepare(root: &Path, script: &Script, plan: &Plan) -> Result {
 
 /// The keyspaces of the store. An existing one keeps the options it was made
 /// with, so the store uses these as they are.
-const KEYSPACES: [&str; 12] = [
+const KEYSPACES: [&str; 13] = [
     "tags",
     "volumes",
     "checkpoints",
@@ -397,6 +397,7 @@ const KEYSPACES: [&str; 12] = [
     "pending_push",
     "pending_trust",
     "trust_requests",
+    "state_tree_cache",
     "meta",
 ];
 

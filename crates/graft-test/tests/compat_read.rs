@@ -38,7 +38,7 @@ fn read_upstream_data_from_fs_remote() {
     let remote = RemoteConfig::Fs {
         root: dir.path().to_str().unwrap().into(),
     };
-    let runtime = GraftTestRuntime::with_remote(Arc::new(remote.build().unwrap()));
+    let runtime = GraftTestRuntime::legacy_remote(Arc::new(remote.build().unwrap()));
     let log: LogId = "74ggbzxuMf-2uAmM7FwXntwW".parse().unwrap();
     runtime.fetch_log(log.clone(), Some(lsn!(1)), None).unwrap();
     let vol = runtime.volume_open(None, None, Some(log.clone())).unwrap();
@@ -88,7 +88,7 @@ fn read_upstream_data_from_fs_remote() {
         Some(lsn!(4))
     );
 
-    let peer = runtime.spawn_peer();
+    let peer = runtime.legacy_peer();
     let vol = peer.volume_open(None, None, Some(log)).unwrap();
     peer.volume_pull(vol.vid.clone()).unwrap();
     assert_eq!(

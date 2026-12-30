@@ -1151,6 +1151,18 @@ impl Remote {
         Ok(())
     }
 
+    #[cfg(feature = "testutil")]
+    pub async fn testonly_copy_tree_segments(&self, commit: &Commit, to: &Remote) -> Result<()> {
+        if let Some(state) = &commit.tree {
+            for m in &state.segments {
+                let path = RemotePath::TreeSegment(&commit.log, commit.lsn, &m.id).build();
+                let bytes = self.store.read(&path).await?;
+                to.store.write(&path, bytes).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Test-only: overwrite a commit in remote storage (bypassing if_not_exists).
     #[cfg(feature = "testutil")]
     pub async fn testonly_replace_commit(&self, commit: &Commit) -> Result<()> {
@@ -1350,7 +1362,7 @@ pub(crate) mod tests {
         }
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = s3_with_transport(FetchDuringPush(storage.clone()));
-        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(Arc::new(remote), storage, None, false).unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         for lsn in [LSN::FIRST, LSN::FIRST.next()] {
             let with_pages = lsn == LSN::FIRST;
@@ -1410,7 +1422,7 @@ pub(crate) mod tests {
             vid: volume.vid.clone(),
             result: result.clone(),
         });
-        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(Arc::new(remote), storage, None, false).unwrap();
         let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
         tx.write_page(PageIdx::FIRST, Page::test_filled(7)).unwrap();
         tx.commit().unwrap();
@@ -1934,7 +1946,7 @@ pub(crate) mod tests {
 
         // Four commits from an honest writer.
         let source = Arc::new(RemoteConfig::Memory.build().unwrap());
-        let writer = Runtime::new(
+        let writer = Runtime::legacy_fixture(
             source,
             Arc::new(FjallStorage::open_temporary().unwrap()),
             None,
@@ -1985,7 +1997,7 @@ pub(crate) mod tests {
         // room for LSN 4 and its re-fetched checkpoint.
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         storage.set_fetch_chunk_limits_for_test(2, 0);
-        let reader = Runtime::new(
+        let reader = Runtime::legacy_fixture(
             Arc::new(s3_with_transport(fake.clone())),
             storage,
             None,

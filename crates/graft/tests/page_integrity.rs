@@ -35,7 +35,7 @@ impl Fixture {
     }
 
     fn runtime(&self, storage: Arc<FjallStorage>, strict: bool) -> Runtime {
-        Runtime::new(self.remote.clone(), storage, None, strict).unwrap()
+        Runtime::legacy_fixture(self.remote.clone(), storage, None, strict).unwrap()
     }
 
     fn peer(&self, strict: bool) -> (Runtime, Volume) {
@@ -1397,7 +1397,7 @@ fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) 
 /// Pushes sparse pages on a fresh store and log through `remote`.
 fn push_sparse_pages(remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
     const SPARSE: [u32; 5] = [1, 300, 5_000, 70_000, 1_000_000];
-    let runtime = Runtime::new(
+    let runtime = Runtime::legacy_fixture(
         remote,
         Arc::new(FjallStorage::open_temporary().unwrap()),
         None,
@@ -1505,7 +1505,7 @@ fn push_whose_conflict_reads_as_absent_is_retryable() {
     let commits = remote_commits(dir.path());
     let name = commits[0].file_name().unwrap().to_owned();
 
-    let runtime = Runtime::new(
+    let runtime = Runtime::legacy_fixture(
         remote,
         Arc::new(FjallStorage::open_temporary().unwrap()),
         None,

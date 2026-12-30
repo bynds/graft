@@ -101,6 +101,9 @@ pub struct Volume {
     /// stores that persisted this boundary on individual volumes.
     #[bilrost(6)]
     pub leaf_hash_min_lsn: Option<LSN>,
+    /// Generated here without naming a peer. Only meaningful until first sync.
+    #[bilrost(7)]
+    pub local_only: bool,
 }
 
 impl Volume {
@@ -117,6 +120,7 @@ impl Volume {
             remote,
             sync,
             pending_commit,
+            local_only: false,
             leaf_hash_min_lsn: None,
         }
     }
@@ -128,6 +132,7 @@ impl Volume {
             remote: LogId::random(),
             sync: None,
             pending_commit: None,
+            local_only: false,
             leaf_hash_min_lsn: None,
         }
     }

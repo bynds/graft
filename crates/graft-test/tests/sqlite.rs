@@ -268,16 +268,14 @@ fn test_sqlite_query_only_fetches_needed_pages() {
         .unwrap();
     assert_eq!(value, 4096);
 
-    // 7 of the 14 visible pages are now cached. The count covers visible
-    // pages only: a page of an unfetched frame that a newer commit shadows is
-    // not missing.
+    // The tree authenticates and caches the four pages actually read.
     assert_eq!(
         reader
             .snapshot_missing_pages(&snapshot)
             .unwrap()
             .cardinality()
             .to_usize(),
-        7
+        10
     );
 
     // perform a query that reads all rows
@@ -320,4 +318,67 @@ fn audit_after_overwrite() -> anyhow::Result<()> {
     reader.shutdown().unwrap();
     writer.shutdown().unwrap();
     Ok(())
+}
+
+#[test]
+fn rollback_regrowth_and_vacuum_preserve_the_signed_snapshot() {
+    graft_test::ensure_test_env();
+    let log = LogId::random();
+    let mut writer = GraftTestRuntime::with_memory_remote();
+    let mut peer = writer.spawn_peer();
+    let db = writer.open_sqlite("state", Some(log.clone()));
+    db.execute_batch(
+        "
+        PRAGMA cache_size=4;
+        PRAGMA auto_vacuum=FULL;
+        VACUUM;
+        CREATE TABLE t(id INTEGER PRIMARY KEY, data BLOB);
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<40)
+        INSERT INTO t SELECT i, zeroblob(4096+i) FROM n;
+    ",
+    )
+    .unwrap();
+    db.graft_pragma("push").unwrap();
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*),sum(length(data)) FROM t", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+    };
+    let original = count(&db);
+    db.execute_batch(
+        "
+        BEGIN;
+        DELETE FROM t WHERE id>3;
+        INSERT INTO t VALUES(100, zeroblob(150000));
+        ROLLBACK;
+    ",
+    )
+    .unwrap();
+    assert_eq!(count(&db), original);
+    db.execute_batch(
+        "
+        BEGIN;
+        SAVEPOINT a;
+        DELETE FROM t WHERE id>3;
+        SAVEPOINT b;
+        INSERT INTO t VALUES(100,zeroblob(170000));
+        ROLLBACK TO b;
+        RELEASE b;
+        ROLLBACK TO a;
+        RELEASE a;
+        COMMIT;
+        VACUUM;
+    ",
+    )
+    .unwrap();
+    assert_eq!(count(&db), original);
+    db.graft_pragma("push").unwrap();
+    let copy = peer.open_sqlite("peer", Some(log));
+    copy.graft_pragma("pull").unwrap();
+    assert_eq!(count(&copy), original);
+    let integrity: String = copy
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
 }

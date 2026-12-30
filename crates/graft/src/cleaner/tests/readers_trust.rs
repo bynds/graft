@@ -275,7 +275,8 @@ fn a_strict_client_trusts_only_where_it_has_moved() {
         let world = World::new();
         let mut old = world.db(1);
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let builder = RuntimeBuilder::new(world.remote.clone(), storage).require_signed(true);
+        let builder =
+            RuntimeBuilder::legacy_fixture(world.remote.clone(), storage).require_signed(true);
         let runtime = builder.build().unwrap();
         runtime.pin_anchor(old.id(), old.log.anchor()).unwrap();
         let volume = runtime.volume_open(None, None, Some(old.id().clone()));

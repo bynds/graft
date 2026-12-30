@@ -646,7 +646,7 @@ fn the_log_and_the_settings_decide_whether_a_push_is_signed() {
         let client = Writer::new(&store, &log, 1);
         client.pull().unwrap();
         client.write(1, 2);
-        let mut builder = RuntimeBuilder::new(client.remote.clone(), client.storage.clone())
+        let mut builder = RuntimeBuilder::legacy_fixture(client.remote.clone(), client.storage.clone())
             .signing(signing)
             .require_signed(strict);
         if with_signer {

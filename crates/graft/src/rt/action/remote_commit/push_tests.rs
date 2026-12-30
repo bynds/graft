@@ -49,7 +49,7 @@ impl Client {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = Arc::new(s3_with_transport(store.clone()));
         let builder =
-            RuntimeBuilder::new(remote.clone(), storage.clone()).require_leaf_hashes(true);
+            RuntimeBuilder::legacy_fixture(remote.clone(), storage.clone()).require_leaf_hashes(true);
         let runtime = configure(builder).build().unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         Self {
@@ -444,7 +444,7 @@ fn nothing_is_written_to_a_log_that_takes_no_unsigned_commits() {
             // And from the background, for some rounds.
             let interval = Some(Duration::from_millis(5));
             let (remote, storage) = (client.remote.clone(), client.storage.clone());
-            let background = Runtime::new(remote, storage, interval, true).unwrap();
+            let background = Runtime::legacy_fixture(remote, storage, interval, true).unwrap();
             let reads = || store.requests(Method::GET, "/commits/").len();
             let before = reads();
             wait_for("autosync", || reads() >= before + 10);
@@ -556,7 +556,7 @@ fn an_unfinished_push_to_an_unsigned_log_is_kept_when_only_signed_logs_are_used(
         let open = |strict: bool| {
             let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
             let remote = Arc::new(s3_with_transport(store.clone()));
-            let runtime = RuntimeBuilder::new(remote.clone(), storage.clone())
+            let runtime = RuntimeBuilder::legacy_fixture(remote.clone(), storage.clone())
                 .require_leaf_hashes(true)
                 .require_signed(strict)
                 .build()
@@ -638,7 +638,7 @@ fn an_unsent_push_does_not_keep_a_strict_client_from_pinning() {
     batch.commit().unwrap();
     store.0.requests.lock().clear();
 
-    let strict = RuntimeBuilder::new(client.remote.clone(), client.storage.clone())
+    let strict = RuntimeBuilder::legacy_fixture(client.remote.clone(), client.storage.clone())
         .require_signed(true)
         .build()
         .unwrap();
@@ -706,7 +706,7 @@ fn a_push_asks_whether_the_store_enforces_create_only() {
     let unprobed = |store: &Store| {
         let client = Client::new(store, &LogId::random());
         let remote = Arc::new(unprobed_s3(store.clone()));
-        let runtime = Runtime::new(remote.clone(), client.storage.clone(), None, true).unwrap();
+        let runtime = Runtime::legacy_fixture(remote.clone(), client.storage.clone(), None, true).unwrap();
         Client { remote, runtime, ..client }
     };
     let not_enforced = |result: &Result<(), GraftErr>| {
@@ -759,7 +759,7 @@ fn a_push_asks_whether_the_store_enforces_create_only() {
     let pending = client.pending().unwrap();
     store.0.ignores_conditions.store(true, SeqCst);
     let remote = Arc::new(unprobed_s3(store.clone()));
-    let runtime = Runtime::new(remote, client.storage.clone(), None, true).unwrap();
+    let runtime = Runtime::legacy_fixture(remote, client.storage.clone(), None, true).unwrap();
     let result = runtime.volume_push(client.vid.clone());
     assert!(not_enforced(&result), "{result:?}");
     assert_eq!(client.pending(), Some(pending));
@@ -898,7 +898,7 @@ fn a_push_that_is_not_recorded_caches_no_pages() {
 
     // The commit is too large.
     let remote = s3_with_transport(store.clone()).with_commit_size_limit_for_test(100);
-    let small = Runtime::new(Arc::new(remote), client.storage.clone(), None, true).unwrap();
+    let small = Runtime::legacy_fixture(Arc::new(remote), client.storage.clone(), None, true).unwrap();
     let result = small.volume_push(client.vid.clone());
     assert!(
         matches!(
@@ -977,7 +977,7 @@ fn a_push_that_is_cancelled_stays_pending() {
     store.fail_commits([Fault::Held]);
     let interval = Some(Duration::from_millis(5));
     let (remote, storage) = (client.remote.clone(), client.storage.clone());
-    let background = Runtime::new(remote, storage, interval, true).unwrap();
+    let background = Runtime::legacy_fixture(remote, storage, interval, true).unwrap();
     store.wait_until_holding();
     drop(background);
     let pending = client.pending().unwrap();

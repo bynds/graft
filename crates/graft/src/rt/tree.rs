@@ -148,6 +148,14 @@ impl<'a> Base<'a> {
                 Err(err) => err,
             };
             if !self.fill().await? {
+                if let TreeError::Read(io) = err {
+                    if let Ok(storage) =
+                        io.downcast::<crate::local::fjall_storage::FjallStorageErr>()
+                    {
+                        return Err(storage.into());
+                    }
+                    return Err(invalid("tree range unavailable").into());
+                }
                 return Err(invalid(err).into());
             }
         }

@@ -207,7 +207,7 @@ fn a_refused_object_is_verified_again_after_a_restart() {
     let open = || {
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
         let remote = Arc::new(s3_with_transport(store.clone()));
-        Runtime::new(remote, storage, None, true).unwrap()
+        Runtime::legacy_fixture(remote, storage, None, true).unwrap()
     };
     let runtime = open();
     let fetch = |runtime: &Runtime, max| {

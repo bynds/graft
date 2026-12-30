@@ -455,12 +455,21 @@ fn succeed_preconditions() {
         client.succeed().unwrap();
     }
 
-    // Not signed: an unknown log, and one with unsigned commits.
+    // A new log is signed on the first push, even with default settings.
     let unsigned = Client::new(&bucket, &LogId::random(), &key);
     refused(&bucket, &unsigned, "UnsignedLog");
     unsigned.write(&[(1, 1)]);
     unsigned.push().unwrap();
-    refused(&bucket, &unsigned, "UnsignedLog");
+    assert!(
+        unsigned
+            .runtime
+            .get_commit(unsigned.log(), LSN::FIRST)
+            .unwrap()
+            .unwrap()
+            .tree
+            .is_some()
+    );
+    succeeds(&unsigned);
 
     let owner = Client::owner(&bucket, &key);
     let anchor = state(&owner.runtime, owner.log()).anchor;
@@ -838,4 +847,100 @@ fn pending_write_rebases_on_verified_repack_but_not_on_size_change() {
             assert_eq!(after.get(&k), Some(&v));
         }
     }
+}
+
+#[test]
+fn cold_forks_preserve_overlay_order_and_nested_dependencies() {
+    let (bucket, source_key, other_key) = (Bucket::new(), new_key(), new_key());
+    let owner = Client::owner(&bucket, &source_key);
+    let host = Client::new(&bucket, owner.log(), &other_key);
+    host.pull().unwrap();
+    let rt = &host.runtime;
+    let snapshot = rt.volume_snapshot(host.vid()).unwrap();
+    assert!(!rt.snapshot_missing_pages(&snapshot).unwrap().is_empty());
+    let segments = bucket
+        .0
+        .path()
+        .join("logs")
+        .join(owner.log().serialize())
+        .join("segments");
+    let offline = bucket.0.path().join("offline");
+    std::fs::rename(&segments, &offline).unwrap();
+    let fork = rt.volume_from_snapshot(&snapshot).unwrap();
+    let n = bucket.objects().len();
+    rt.volume_push(fork.vid.clone()).unwrap();
+    assert_eq!(bucket.objects().len(), n + 1);
+    std::fs::rename(&offline, &segments).unwrap();
+    write(rt, &fork.vid, &[(1, 77)]);
+    let copy = rt
+        .volume_from_snapshot(&rt.volume_snapshot(&fork.vid).unwrap())
+        .unwrap();
+    let expected = content(rt, &fork.vid);
+    assert_eq!(content(rt, &copy.vid), expected);
+    rt.volume_push(copy.vid.clone()).unwrap();
+    let child = rt
+        .volume_from_snapshot(&rt.volume_snapshot(&copy.vid).unwrap())
+        .unwrap();
+    let n = bucket.objects().len();
+    rt.volume_push(child.vid.clone()).unwrap();
+    assert_eq!(bucket.objects().len(), n + 1);
+    let genesis = rt.get_commit(&child.remote, LSN::FIRST).unwrap().unwrap();
+    let logs: Vec<_> = genesis
+        .tree
+        .unwrap()
+        .dependencies
+        .into_iter()
+        .map(|d| d.log)
+        .collect();
+    assert_eq!(
+        logs,
+        [
+            copy.remote.clone(),
+            fork.remote.clone(),
+            owner.log().clone()
+        ]
+    );
+    let next = rt.log_succeed(&child.vid).unwrap();
+    rt.log_retire(&next.volume.remote).unwrap();
+    let reader = Client::open(
+        Client::builder(&bucket, None).build().unwrap(),
+        &next.volume.remote,
+    );
+    reader.pull().unwrap();
+    assert_eq!(content(&reader.runtime, reader.vid()), expected);
+    assert_eq!(
+        reader.runtime.get_commit(owner.log(), LSN::FIRST).unwrap(),
+        None
+    );
+    assert_err(
+        reader.runtime.volume_writer(reader.vid().clone()),
+        "SignerRequired",
+    );
+}
+
+#[test]
+fn production_runtime_rejects_unsigned_remote_even_without_a_pinned_anchor() {
+    let bucket = Bucket::new();
+    let log = LogId::random();
+    let fixture = Client::open(
+        RuntimeBuilder::legacy_fixture(bucket.remote(), storage())
+            .build()
+            .unwrap(),
+        &log,
+    );
+    fixture.write(&[(1, 1)]);
+    fixture.push().unwrap();
+    let reader = Client::open(Client::builder(&bucket, None).build().unwrap(), &log);
+    assert_err(reader.pull(), "StateTree");
+    assert!(
+        reader
+            .runtime
+            .get_commit(&log, LSN::FIRST)
+            .unwrap()
+            .is_none()
+    );
+    assert_err(
+        reader.runtime.volume_writer(reader.vid().clone()),
+        "SignerRequired",
+    );
 }

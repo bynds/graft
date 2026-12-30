@@ -604,7 +604,7 @@ impl World {
     /// A client that knows nothing.
     pub fn client(&self) -> crate::rt::runtime::Runtime {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let builder = RuntimeBuilder::new(self.remote.clone(), storage);
+        let builder = RuntimeBuilder::legacy_fixture(self.remote.clone(), storage);
         builder.build().unwrap()
     }
 
@@ -612,7 +612,7 @@ impl World {
     #[track_caller]
     pub fn assert_intact(&self, db: &Db) {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = RuntimeBuilder::new(self.remote.clone(), storage)
+        let runtime = RuntimeBuilder::legacy_fixture(self.remote.clone(), storage)
             .require_signed(true)
             .build()
             .unwrap();
