@@ -48,6 +48,8 @@ use tokio::sync::OnceCell;
 pub use opendal::ErrorKind as ObjectErrorKind;
 
 #[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+pub mod audit;
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
 pub(crate) mod cleaner_store;
 pub mod credentials;
 #[cfg(any(test, feature = "fuzzing"))]
@@ -211,6 +213,12 @@ pub(crate) fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
         return Err(RemoteErr::InvalidCommit { commit, reason });
     }
     let mut commit = Commit::decode(bytes.clone())?;
+    if commit.retained.is_some() || commit.tree.is_some() && !commit.is_v2() {
+        return Err(RemoteErr::InvalidCommit {
+            commit: commit.logref(),
+            reason: "local-only fields or unsigned tree",
+        });
+    }
     if commit.tree.is_some() && commit.encode_to_bytes() != bytes {
         return Err(RemoteErr::InvalidCommit {
             commit: commit.logref(),
@@ -794,6 +802,7 @@ impl Remote {
                 commit: logref,
                 limit: self.commit_size_limit,
             }),
+            Ok(Some(bytes)) if lsn == LSN::FIRST && bytes.as_ref() == b"GRAFT-VOID\x01" => Ok(None),
             Ok(Some(bytes)) => {
                 #[cfg(feature = "testutil")]
                 if let Some(check) = self.commit_check {

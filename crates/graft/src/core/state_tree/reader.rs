@@ -287,3 +287,45 @@ pub(super) fn read_frame(
     }
     Ok(result)
 }
+
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+impl Root {
+    /// Key each edge by its destination, independent of the current height.
+    /// Level zero denotes a page. The root is an edge too.
+    pub(crate) fn references(
+        &self,
+        source: &impl Source,
+    ) -> Result<std::collections::HashMap<(u8, u32), Entry>, TreeError> {
+        let mut refs = std::collections::HashMap::new();
+        if let Some((pos, root)) = self.start()? {
+            let mut stack = vec![(pos, root.clone())];
+            while let Some((pos, reference)) = stack.pop() {
+                let node = reference.open(source, pos)?;
+                refs.insert(
+                    (pos.height() + 1, pos.first()),
+                    Entry::Child {
+                        placement: reference.placement,
+                        locator: reference.locator,
+                    },
+                );
+                for (i, entry) in node.entries.iter().enumerate() {
+                    match entry {
+                        Some(Entry::Child { placement, locator }) => stack.push((
+                            pos.child(i).ok_or(NodeError::Position)?,
+                            Reference {
+                                placement: *placement,
+                                locator: locator.clone(),
+                            },
+                        )),
+                        Some(entry @ Entry::Page { .. }) => {
+                            let page = pos.page(i).ok_or(NodeError::Position)?;
+                            refs.insert((0, page.to_u32() - 1), entry.clone());
+                        }
+                        None => (),
+                    }
+                }
+            }
+        }
+        Ok(refs)
+    }
+}

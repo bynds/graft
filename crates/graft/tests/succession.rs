@@ -747,3 +747,58 @@ fn shrinking_is_final_across_transactions_and_pushes() {
         }
     }
 }
+
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+#[test]
+fn independent_audit_checks_shared_data_and_compares_the_observed_slot() {
+    use graft::remote::audit::{Record, audit};
+    let (bucket, key) = (Bucket::new(), new_key());
+    let old = Client::owner(&bucket, &key);
+    let mut ticket = old.runtime.log_locator(old.log()).unwrap();
+    ticket.head = Some(old.head());
+    let config = || RemoteConfig::Fs {
+        root: bucket.0.path().to_str().unwrap().into(),
+    };
+    let new = old.succeed().unwrap();
+    old.runtime.log_retire(&new.locator.log).unwrap();
+    let objects = bucket.objects();
+    let (report, record) = audit(config(), &Record::default(), &[ticket.clone()]).unwrap();
+    let owner = old.log().serialize();
+    let child = new.locator.log.serialize();
+    assert_eq!(report.logs[&owner].observations[0].1, "agree");
+    assert_eq!(report.logs[&child].dependencies.len(), 1);
+    assert!(
+        report.clean(),
+        "{:?} {:?} {:?} {:?}",
+        report.unresolved,
+        report.logs[&owner].rules,
+        report.logs[&child].rules,
+        report.logs[&owner].inventory
+    );
+    assert_eq!(bucket.objects(), objects);
+    let missing = objects
+        .keys()
+        .find(|key| key.contains("/segments/") && key.contains("fffffffffffffffc"))
+        .unwrap();
+    std::fs::rename(
+        bucket.0.path().join(missing),
+        bucket.0.path().join("offline"),
+    )
+    .unwrap();
+    let (report, after) = audit(config(), &record, &[]).unwrap();
+    assert!(!report.clean());
+    assert_eq!(report.logs[&owner].history, "verified");
+    assert_eq!(report.logs[&owner].inventory.len(), 1);
+    assert!(report.logs[&owner].live.is_some());
+    assert!(report.logs[&child].live.is_some());
+    assert_eq!(after.last_full, record.last_full);
+    std::fs::rename(
+        bucket.0.path().join("offline"),
+        bucket.0.path().join(missing),
+    )
+    .unwrap();
+    ticket.head.as_mut().unwrap().hash = old.head().hash;
+    let (report, _) = audit(config(), &record, &[ticket]).unwrap();
+    assert_eq!(report.logs[&owner].observations[0].1, "conflict");
+    assert!(!report.clean());
+}
