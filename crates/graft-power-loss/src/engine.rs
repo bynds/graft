@@ -103,7 +103,7 @@ impl Shape {
         Self {
             // Without workers, commits do their work.
             workers: [1, 2, 0, 4][(seed % 4) as usize],
-            compresses: seed % 3 == 0,
+            compresses: seed.is_multiple_of(3),
         }
     }
 }
@@ -724,10 +724,16 @@ impl Explorer<'_> {
             Ok(command)
         };
         let check = |dir: &Path| Ok(check_image(dir, seed, known)?.err().into_iter().collect());
-        let report = full::explore(image, &self.settings.work, limit, command, check)?;
+        let report = full::explore(
+            image,
+            &self.settings.work,
+            full::Limits::Sample(limit),
+            command,
+            check,
+        )?;
         self.report.without_space += report.runs;
         self.report.read_only += report.read_only;
-        for failure in report.failures {
+        for (_, failure) in report.failures {
             self.report
                 .failures
                 .push(format!("seed {seed}, image {cut}, {failure}"));

@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Wed, 30 Dec 2026 16:39:21 -0800
+Subject: [PATCH] Remember when a full disk first stopped the database from
+ writing
+
+
+diff --git a/src/batch/mod.rs b/src/batch/mod.rs
+index 930c7c87994fcab130b7a34c29ac74970302aa65..01adc9820828c901f11622effb7a622f21c4c41c 100644
+--- a/src/batch/mod.rs
++++ b/src/batch/mod.rs
+@@ -102,16 +102,14 @@ impl WriteBatch {
+         let mut journal_writer = self.db.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.db.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.db.is_poisoned.check()?;
+
+         if self.is_empty() {
+             // There is nothing to write, but the mode is for what was written before, too.
+             if let Some(mode) = self.durability {
+                 journal_writer
+                     .persist(mode)
+-                    .inspect_err(|_| self.db.is_poisoned.poison())?;
++                    .inspect_err(|e| self.db.is_poisoned.poison_with(e))?;
+             }
+             return Ok(());
+         }
+@@ -124,7 +122,7 @@ impl WriteBatch {
+                 log::error!(
+                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+                 );
+-                self.db.is_poisoned.poison();
++                self.db.is_poisoned.poison_with(e);
+             })?;
+
+         if let Some(mode) = self.durability {
+@@ -132,7 +130,7 @@ impl WriteBatch {
+                 log::error!(
+                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+                 );
+-                self.db.is_poisoned.poison();
++                self.db.is_poisoned.poison_with(e);
+             })?;
+         }
+
+diff --git a/src/db.rs b/src/db.rs
+index 1f87364b97b55e03429823f26fee8432fd19c81d..e1c65c33cd0686fc8f30c6cb068837fbc908f9e3 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -378,15 +378,13 @@ impl Database {
+         let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.is_poisoned.check()?;
+
+         journal_writer.persist(mode).inspect_err(|e| {
+             log::error!(
+                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+             );
+-            self.is_poisoned.poison();
++            self.is_poisoned.poison_with(e);
+         })?;
+
+         Ok(())
+@@ -1095,7 +1093,7 @@ impl Database {
+                 &db.stats,
+             ) {
+                 log::error!("Inline maintenance failed during recovery: {e:?}");
+-                db.is_poisoned.poison();
++                db.is_poisoned.poison_with(&e);
+             }
+         }
+
+diff --git a/src/error.rs b/src/error.rs
+index 096211e36efed4ce1c97d218c828f1cf28420333..15ce39bcf7535a3899b3367e097a1d163813b66c 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -40,6 +40,10 @@ pub enum Error {
+     /// More info: <https://www.usenix.org/system/files/atc20-rebello.pdf>
+     Poisoned,
+
++    /// A previous write or maintenance task ran out of space. The database
++    /// still refuses writes and syncs until it is reopened.
++    PoisonedOutOfSpace(std::io::Error),
++
+     /// Keyspace is deleted
+     KeyspaceDeleted,
+
+@@ -64,10 +68,11 @@ impl std::fmt::Display for Error {
+
+ impl Error {
+     /// Whether something could not be written as the disk or a quota is full.
+-    pub(crate) fn is_out_of_space(&self) -> bool {
++    #[must_use]
++    pub fn is_out_of_space(&self) -> bool {
+         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+         match self {
+-            Self::Io(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
++            Self::Io(e) | Self::PoisonedOutOfSpace(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
+                 matches!(e.kind(), StorageFull | QuotaExceeded)
+             }
+             _ => false,
+@@ -91,7 +96,7 @@ impl std::error::Error for Error {
+     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+         match self {
+             Self::Storage(inner) => Some(inner),
+-            Self::Io(inner) => Some(inner),
++            Self::Io(inner) | Self::PoisonedOutOfSpace(inner) => Some(inner),
+             Self::JournalRecovery(inner) => Some(inner),
+             _ => None,
+         }
+diff --git a/src/ingestion.rs b/src/ingestion.rs
+index 98c4165d40475a4964f78f2198978d353c899976..caa841691a5795423cbc097bb4c1e8a3b95f347a 100644
+--- a/src/ingestion.rs
++++ b/src/ingestion.rs
+@@ -58,7 +58,7 @@ impl<'a> Ingestion<'a> {
+         // what the journal has from before it
+         journal_writer
+             .persist(crate::PersistMode::SyncAll)
+-            .inspect_err(|_| self.keyspace.is_poisoned.poison())?;
++            .inspect_err(|e| self.keyspace.is_poisoned.poison_with(e))?;
+
+         self.inner
+             .finish()
+diff --git a/src/keyspace/mod.rs b/src/keyspace/mod.rs
+index 299bde0ce108b54fad5df370943834c419a6c5b1..bd6385043e9985303437222f4ee8639f51e125bb 100644
+--- a/src/keyspace/mod.rs
++++ b/src/keyspace/mod.rs
+@@ -272,9 +272,7 @@ impl Keyspace {
+         let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.is_poisoned.check()?;
+
+         let seqno = self.supervisor.seqno.next();
+
+@@ -284,7 +282,7 @@ impl Keyspace {
+                 log::error!(
+                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
+                 );
+-                self.is_poisoned.poison();
++                self.is_poisoned.poison_with(e);
+             })?;
+
+         if !self.config.manual_journal_persist {
+@@ -292,13 +290,13 @@ impl Keyspace {
+                 .persist(crate::PersistMode::Buffer)
+                 .inspect_err(|e| {
+                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
+-                    self.is_poisoned.poison();
++                    self.is_poisoned.poison_with(e);
+                 })?;
+         }
+
+-        self.tree.clear().inspect_err(|_| {
+-            self.is_poisoned.poison();
+-        })?;
++        self.tree
++            .clear()
++            .inspect_err(|e| self.is_poisoned.poison_with(e))?;
+
+         self.supervisor.snapshot_tracker.publish(seqno);
+
+@@ -951,7 +949,7 @@ impl Keyspace {
+     pub(crate) fn maintenance_inline_or_poison(&self) {
+         if let Err(e) = self.run_inline_maintenance() {
+             log::error!("Inline maintenance failed: {e:?}");
+-            self.is_poisoned.poison();
++            self.is_poisoned.poison_with(&e);
+         }
+     }
+
+@@ -1044,24 +1042,20 @@ impl Keyspace {
+         let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.is_poisoned.check()?;
+
+         let seqno = self.supervisor.seqno.next();
+
+         journal_writer
+             .write_raw(self.id, &key, &value, lsm_tree::ValueType::Value, seqno)
+-            .inspect_err(|_| {
+-                self.is_poisoned.poison();
+-            })?;
++            .inspect_err(|e| self.is_poisoned.poison_with(e))?;
+
+         if !self.config.manual_journal_persist {
+             journal_writer
+                 .persist(crate::PersistMode::Buffer)
+                 .inspect_err(|e| {
+                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
+-                    self.is_poisoned.poison();
++                    self.is_poisoned.poison_with(e);
+                 })?;
+         }
+
+@@ -1118,24 +1112,20 @@ impl Keyspace {
+         let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.is_poisoned.check()?;
+
+         let seqno = self.supervisor.seqno.next();
+
+         journal_writer
+             .write_raw(self.id, &key, &[], lsm_tree::ValueType::Tombstone, seqno)
+-            .inspect_err(|_| {
+-                self.is_poisoned.poison();
+-            })?;
++            .inspect_err(|e| self.is_poisoned.poison_with(e))?;
+
+         if !self.config.manual_journal_persist {
+             journal_writer
+                 .persist(crate::PersistMode::Buffer)
+                 .inspect_err(|e| {
+                     log::error!("persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}");
+-                    self.is_poisoned.poison();
++                    self.is_poisoned.poison_with(e);
+                 })?;
+         }
+
+@@ -1204,9 +1194,7 @@ impl Keyspace {
+         let mut journal_writer = self.supervisor.journal.get_writer()?;
+
+         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
+-        if self.is_poisoned.is_poisoned() {
+-            return Err(crate::Error::Poisoned);
+-        }
++        self.is_poisoned.check()?;
+
+         let seqno = self.supervisor.seqno.next();
+
+@@ -1218,9 +1206,7 @@ impl Keyspace {
+                 lsm_tree::ValueType::WeakTombstone,
+                 seqno,
+             )
+-            .inspect_err(|_| {
+-                self.is_poisoned.poison();
+-            })?;
++            .inspect_err(|e| self.is_poisoned.poison_with(e))?;
+
+         if !self.config.manual_journal_persist {
+             journal_writer
+@@ -1229,7 +1215,7 @@ impl Keyspace {
+                     log::error!(
+                         "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}"
+                     );
+-                    self.is_poisoned.poison();
++                    self.is_poisoned.poison_with(e);
+                 })?;
+         }
+
+diff --git a/src/poison.rs b/src/poison.rs
+index 5744b6c638f96e21bfb92fcab19f6fc346e14f9e..4683b3c63df07613b9a86c08670adcf0834a2646 100644
+--- a/src/poison.rs
++++ b/src/poison.rs
+@@ -2,18 +2,52 @@
+ // This source code is licensed under both the Apache 2.0 and MIT License
+ // (found in the LICENSE-* files in the repository)
+
+-use std::sync::{atomic::AtomicBool, Arc};
++use std::{
++    io::ErrorKind,
++    sync::{Arc, OnceLock},
++};
+
++#[derive(Debug)]
++enum Cause {
++    OutOfSpace(ErrorKind),
++    Other,
++}
++
++/// Publish the reason and the refusal to write together. A later failure
++/// (including an error from a journal already torn) cannot replace the first.
+ #[derive(Clone, Debug, Default)]
+-pub struct PoisonSignal(Arc<AtomicBool>);
++pub struct PoisonSignal(Arc<OnceLock<Cause>>);
+
+ impl PoisonSignal {
+     pub fn is_poisoned(&self) -> bool {
+-        self.0.load(std::sync::atomic::Ordering::Acquire)
++        self.0.get().is_some()
++    }
++
++    pub fn check(&self) -> crate::Result<()> {
++        match self.0.get() {
++            None => Ok(()),
++            Some(Cause::Other) => Err(crate::Error::Poisoned),
++            Some(Cause::OutOfSpace(kind)) => Err(crate::Error::PoisonedOutOfSpace((*kind).into())),
++        }
+     }
+
+     pub fn poison(&self) {
+-        self.0.store(true, std::sync::atomic::Ordering::Release);
++        let _ = self.0.set(Cause::Other);
++    }
++
++    pub fn poison_with(&self, error: &(dyn std::error::Error + 'static)) {
++        let mut source = Some(error);
++        while let Some(err) = source {
++            if let Some(io) = err.downcast_ref::<std::io::Error>() {
++                if matches!(io.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) {
++                    let _ = self.0.set(Cause::OutOfSpace(io.kind()));
++                    return;
++                }
++                break;
++            }
++            source = err.source();
++        }
++        self.poison();
+     }
+ }
+
+@@ -26,8 +60,8 @@ impl PoisonDart {
+         Self(signal)
+     }
+
+-    pub fn poison(&self) {
+-        self.0.poison();
++    pub fn poison_with(&self, error: &crate::Error) {
++        self.0.poison_with(error);
+     }
+ }
+
+@@ -35,7 +69,61 @@ impl Drop for PoisonDart {
+     fn drop(&mut self) {
+         if std::thread::panicking() {
+             log::error!("Poisoning database because of panic in background worker");
+-            self.poison();
++            self.0.poison();
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{Database, Error, KeyspaceCreateOptions, PersistMode};
++
++    #[test]
++    fn full_disk_refuses_writes_until_reopen() -> crate::Result<()> {
++        for kind in [ErrorKind::StorageFull, ErrorKind::QuotaExceeded] {
++            let dir = tempfile::tempdir()?;
++            {
++                let db = Database::builder(&dir).open()?;
++                let ks = db.keyspace("test", KeyspaceCreateOptions::default)?;
++                ks.insert("key", "saved")?;
++                db.persist(PersistMode::SyncAll)?;
++
++                // A flush fails before the next cache write. The worker then
++                // exits, and other workers may encounter secondary errors.
++                let worker = PoisonDart::new(db.is_poisoned.clone());
++                worker.poison_with(&Error::Storage(lsm_tree::Error::Io(kind.into())));
++                db.is_poisoned.poison();
++                let mut batch = db.batch();
++                batch.insert(&ks, "key", "batch");
++                for result in [
++                    ks.insert("key", "new"),
++                    ks.remove("key"),
++                    ks.clear(),
++                    batch.commit(),
++                    db.persist(PersistMode::SyncAll),
++                ] {
++                    let err = result.expect_err("the store must refuse writes");
++                    assert!(err.is_out_of_space());
++                    assert!(matches!(err, Error::PoisonedOutOfSpace(e) if e.kind() == kind));
++                }
++                assert_eq!(b"saved", &*ks.get("key")?.expect("readable"));
++            }
++
++            let db = Database::builder(&dir).open()?;
++            let ks = db.keyspace("test", KeyspaceCreateOptions::default)?;
++            assert_eq!(b"saved", &*ks.get("key")?.expect("still durable"));
++            ks.insert("key", "new")?;
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn later_disk_errors_do_not_hide_a_different_failure() {
++        let signal = PoisonSignal::default();
++        signal.poison_with(&std::io::Error::from(ErrorKind::InvalidData));
++        signal.poison_with(&std::io::Error::from(ErrorKind::StorageFull));
++        assert!(matches!(signal.check(), Err(Error::Poisoned)));
++        assert!(!Error::Poisoned.is_out_of_space());
++    }
++}
+diff --git a/src/worker_pool.rs b/src/worker_pool.rs
+index fb15b73132758b614ee4041f4adba9713890a795..506c9e82ed2e88ebb284599289ccdbe1bcd64a0d 100644
+--- a/src/worker_pool.rs
++++ b/src/worker_pool.rs
+@@ -115,7 +115,7 @@ impl WorkerPool {
+                                 }
+                                 Err(e) => {
+                                     log::error!("Worker #{i} crashed: {e:?}");
+-                                    poison_dart.poison();
++                                    poison_dart.poison_with(&e);
+                                     return Err(e);
+                                 }
+                             }
+@@ -337,7 +337,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
+             // IMPORTANT: Poison before the journal is unlocked
+             journal_manager
+                 .rotate_journal(&mut journal_writer, seqno_map)
+-                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
++                .inspect_err(|e| task.keyspace.is_poisoned.poison_with(e))?;
+
+             if journal_manager.disk_space_used()
+                 >= ctx.supervisor.db_config.max_journaling_size_in_bytes
+@@ -356,7 +356,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
+             // IMPORTANT: Poison before the journal is unlocked
+             journal_writer
+                 .persist(crate::PersistMode::SyncAll)
+-                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
++                .inspect_err(|e| task.keyspace.is_poisoned.poison_with(e))?;
+         }
+
+         // IMPORTANT: A memtable that is sealed once the journal is unlocked can

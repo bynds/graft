@@ -405,6 +405,10 @@ not have, and do not compile for it.
   worker has freed the flushed bytes in the write buffer count. The release
   returned as soon as no sealed memtable was left, a moment earlier, which made
   one of fjall's own tests fail now and then under load.
+- A failed write or maintenance task still stops further writes and syncs.
+  If the first failure was a full disk or a quota, those operations return
+  `PoisonedOutOfSpace` until reopen. A later space error cannot disguise an
+  unrelated failure as a full disk.
 - `DatabaseBuilder::inline_maintenance` turns the inline mode on for tests. It
   is off by default outside WASI. A failure of the work that recovery queues
   poisons the database and does not fail the recovery, as with workers: what

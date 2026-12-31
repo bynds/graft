@@ -456,9 +456,7 @@ pub fn run(root: &Path, script: &Script, plan: &Plan) -> Result {
 fn is_out_of_space(err: &Error) -> bool {
     match err.downcast_ref() {
         Some(GraftErr::Storage(FjallStorageErr::ReadOnly)) => true,
-        Some(GraftErr::Storage(FjallStorageErr::FjallErr(fjall::Error::Io(err)))) => {
-            err.kind() == std::io::ErrorKind::StorageFull
-        }
+        Some(GraftErr::Storage(FjallStorageErr::FjallErr(err))) => err.is_out_of_space(),
         _ => false,
     }
 }
@@ -474,7 +472,7 @@ pub fn look(root: &Path, script: &Script, plan: &Plan) -> Result {
                 Err(err) if is_out_of_space(&err) => {
                     // A write that fails later ends the use of the store.
                     if !runtime.is_read_only() {
-                        println!("{}", full::WRITABLE);
+                        println!("{}", full::EXHAUSTED);
                         return Ok(());
                     }
                 }
@@ -574,5 +572,21 @@ impl Reader {
         let volume = self.runtime.volume_from_logref(logref)?;
         let volume = volume.ok_or("the commit is not there")?;
         read_volume(&self.runtime, &volume.vid).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_store_needs_evidence_that_it_ran_out_of_space() {
+        let storage_error =
+            |err| -> Error { GraftErr::Storage(FjallStorageErr::FjallErr(err)).into() };
+        let full = std::io::ErrorKind::StorageFull;
+        assert!(is_out_of_space(&storage_error(
+            fjall::Error::PoisonedOutOfSpace(full.into())
+        )));
+        assert!(!is_out_of_space(&storage_error(fjall::Error::Poisoned)));
     }
 }

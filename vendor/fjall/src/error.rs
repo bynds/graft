@@ -40,6 +40,10 @@ pub enum Error {
     /// More info: <https://www.usenix.org/system/files/atc20-rebello.pdf>
     Poisoned,
 
+    /// A previous write or maintenance task ran out of space. The database
+    /// still refuses writes and syncs until it is reopened.
+    PoisonedOutOfSpace(std::io::Error),
+
     /// Keyspace is deleted
     KeyspaceDeleted,
 
@@ -64,10 +68,11 @@ impl std::fmt::Display for Error {
 
 impl Error {
     /// Whether something could not be written as the disk or a quota is full.
-    pub(crate) fn is_out_of_space(&self) -> bool {
+    #[must_use]
+    pub fn is_out_of_space(&self) -> bool {
         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
         match self {
-            Self::Io(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
+            Self::Io(e) | Self::PoisonedOutOfSpace(e) | Self::Storage(lsm_tree::Error::Io(e)) => {
                 matches!(e.kind(), StorageFull | QuotaExceeded)
             }
             _ => false,
@@ -91,7 +96,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Storage(inner) => Some(inner),
-            Self::Io(inner) => Some(inner),
+            Self::Io(inner) | Self::PoisonedOutOfSpace(inner) => Some(inner),
             Self::JournalRecovery(inner) => Some(inner),
             _ => None,
         }

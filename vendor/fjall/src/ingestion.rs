@@ -58,7 +58,7 @@ impl<'a> Ingestion<'a> {
         // what the journal has from before it
         journal_writer
             .persist(crate::PersistMode::SyncAll)
-            .inspect_err(|_| self.keyspace.is_poisoned.poison())?;
+            .inspect_err(|e| self.keyspace.is_poisoned.poison_with(e))?;
 
         self.inner
             .finish()
