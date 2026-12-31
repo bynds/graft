@@ -14,11 +14,12 @@
 //! The module only needs `std::fs`, so it is also compiled for native test
 //! builds, where its unit tests run. See `docs/wasm.md`.
 
+#[cfg(test)]
+use std::sync::Arc;
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
-    sync::Arc,
 };
 
 use opendal::{

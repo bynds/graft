@@ -38,6 +38,7 @@ export interface SessionOptions {
   http: Http;
   remote: RemoteOptions;
   requireLeafHashes: boolean;
+  signingKey?: Uint8Array;
   /**
    * Opens the files once more, after the session closed `fs`. Browsers close
    * files under a page that they suspend, and those stay closed.
@@ -246,7 +247,7 @@ export class Session {
       credentials: (rejected) => this.#provide(rejected),
     });
     this.#instance = instance;
-    this.#call(instance, { op: "open", path: STORE, remote, requireLeafHashes });
+    this.#call(instance, { op: "open", path: STORE, remote, requireLeafHashes }, this.#options.signingKey);
   }
 
   #call(instance: Instance, head: RequestHead, payload?: Uint8Array): Reply {

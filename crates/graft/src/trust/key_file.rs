@@ -132,7 +132,8 @@ impl SecretKeyFile {
         Ok(Self::from_text(text.trim_end())?)
     }
 
-    fn to_text(&self) -> String {
+    /// Export the plaintext secret for provisioning. Never log this value.
+    pub fn to_text(&self) -> String {
         let message = SecretKeyMessage {
             alg: self.key.alg().into(),
             ml_dsa_seed: Bytes::copy_from_slice(self.key.ml_dsa_seed()),
@@ -142,7 +143,8 @@ impl SecretKeyFile {
         key::encode_text(SECRET_KEY_PREFIX, &message)
     }
 
-    fn from_text(text: &str) -> Result<Self, KeyErr> {
+    /// Decode a software key supplied in memory. The caller controls its storage.
+    pub fn from_text(text: &str) -> Result<Self, KeyErr> {
         let message: SecretKeyMessage = key::decode_text(SECRET_KEY_PREFIX, text)?;
         let alg = SigAlg::try_from(message.alg)?;
         let key = SoftwareKey::from_secret_bytes(alg, &message.ml_dsa_seed, &message.classical)?;

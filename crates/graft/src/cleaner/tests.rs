@@ -343,12 +343,12 @@ fn requests_overlap() {
     world.bucket.0.lock().delay = Some(delay);
     world.bucket.0.lock().waiting = (0, 0);
     world.bucket.0.lock().requests = 0;
-    let started = std::time::Instant::now();
     world.run();
-    let (took, state) = (started.elapsed(), world.bucket.0.lock());
+    let state = world.bucket.0.lock();
+    let took = state.network_time;
     let one_by_one = delay * state.requests as u32;
     println!(
-        "{} requests in {took:?}, {:?} at once",
+        "{} requests in {took:?} of simulated network time, {:?} at once",
         state.requests, state.waiting.1
     );
     assert!(took < one_by_one / 3, "{took:?} of {one_by_one:?}");

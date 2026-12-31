@@ -24,7 +24,7 @@ else
 fi
 
 # Only the static library: a cdylib would need SQLite to link.
-cargo rustc --package graft-ext --no-default-features --features static \
+cargo rustc --package graft-ext --no-default-features --features static,signer-software \
   --crate-type staticlib --target wasm32-wasip1 --profile "$profile" >&2
 
 objects="$target/graft-shell"

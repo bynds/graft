@@ -10,6 +10,7 @@ env_args=(--env HOME=/)
 while IFS='=' read -r name value; do
   case "$name" in
     GRAFT_DATA_DIR) ;;
+    GRAFT_SIGNING__KEY_FILE) env_args+=(--env "$name=/data/test.key") ;;
     GRAFT_*) env_args+=(--env "$name=$value") ;;
   esac
 done < <(env)

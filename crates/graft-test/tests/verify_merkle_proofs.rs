@@ -42,7 +42,7 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
     graft_test::ensure_test_env();
 
     let remote = LogId::random();
-    let runtime = GraftTestRuntime::with_memory_remote();
+    let runtime = GraftTestRuntime::legacy_memory();
     let vid1 = runtime.volume_open(None, None, Some(remote.clone()))?.vid;
 
     // Write pages to vid1.
@@ -61,7 +61,7 @@ fn test_merkle_proof_after_push_pull() -> anyhow::Result<()> {
 
     // Pull on a peer with its own storage, so the pages it reads are
     // downloaded from the remote segment rather than found in a local cache.
-    let peer = runtime.spawn_peer();
+    let peer = runtime.legacy_peer();
     let vid2 = peer.volume_open(None, None, Some(remote.clone()))?.vid;
     peer.volume_pull(vid2.clone())?;
     let snapshot = peer.volume_snapshot(&vid2)?;
@@ -209,7 +209,7 @@ fn test_sqlite_corruption_detected_by_merkle_proof() -> anyhow::Result<()> {
     graft_test::ensure_test_env();
 
     let remote = LogId::random();
-    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let mut runtime = GraftTestRuntime::legacy_memory();
     let sqlite = runtime.open_sqlite("main", Some(remote.clone()));
 
     // Create a table and insert enough rows to span multiple SQLite pages.
@@ -244,7 +244,7 @@ fn test_sqlite_corruption_detected_by_merkle_proof() -> anyhow::Result<()> {
 
     // Pull on a peer with its own storage, so every page it reads is
     // downloaded from the remote segment.
-    let peer = runtime.spawn_peer();
+    let peer = runtime.legacy_peer();
     let vid = peer.volume_open(None, None, Some(remote.clone()))?.vid;
     peer.volume_pull(vid.clone())?;
     let volume = peer.volume_get(&vid)?;
@@ -346,7 +346,7 @@ fn test_vfs_read_detects_corrupted_cached_page() {
     let remote = LogId::random();
 
     // Node 1: write data and push.
-    let mut runtime1 = GraftTestRuntime::with_memory_remote();
+    let mut runtime1 = GraftTestRuntime::legacy_memory();
     let sqlite1 = runtime1.open_sqlite("main", Some(remote.clone()));
 
     sqlite1
@@ -371,7 +371,7 @@ fn test_vfs_read_detects_corrupted_cached_page() {
     sqlite1.graft_pragma("push").unwrap();
 
     // Node 2: pull the data (fetches commits + pages into local storage).
-    let mut runtime2 = runtime1.spawn_peer();
+    let mut runtime2 = runtime1.legacy_peer();
     let sqlite2 = runtime2.open_sqlite("main", Some(remote.clone()));
     sqlite2.graft_pragma("pull").unwrap();
 
@@ -450,7 +450,7 @@ fn test_fetch_detects_corrupted_remote_segment() {
     graft_test::ensure_test_env();
 
     let remote_log = LogId::random();
-    let runtime1 = GraftTestRuntime::with_memory_remote();
+    let runtime1 = GraftTestRuntime::legacy_memory();
 
     // Write 3 pages and push.
     let vid1 = runtime1
@@ -525,7 +525,7 @@ fn test_fetch_detects_corrupted_remote_segment() {
     eprintln!("  updated commit frame index to match corrupt segment");
 
     // Node 2: open the same remote log and pull (gets commit with old leaf hashes).
-    let runtime2 = runtime1.spawn_peer();
+    let runtime2 = runtime1.legacy_peer();
     let vid2 = runtime2
         .volume_open(None, None, Some(remote_log.clone()))
         .unwrap()

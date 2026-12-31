@@ -374,7 +374,11 @@ impl Cleaner {
 
     pub(super) fn scratch(&self) -> Result<Scratch, CleanErr> {
         let storage = FjallStorage::open_temporary().map_err(GraftErr::from)?;
-        RuntimeBuilder::new(self.remote.clone(), Arc::new(storage))
+        #[cfg(test)]
+        let builder = RuntimeBuilder::legacy_fixture(self.remote.clone(), Arc::new(storage));
+        #[cfg(not(test))]
+        let builder = RuntimeBuilder::new(self.remote.clone(), Arc::new(storage));
+        builder
             .driven_handle(self.tokio.handle().clone())
             .require_signed(true)
             .build()

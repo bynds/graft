@@ -22,7 +22,7 @@ fn test_skip_segment_cache() {
     let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
 
-    let runtime = GraftTestRuntime::with_memory_remote();
+    let runtime = GraftTestRuntime::legacy_memory();
 
     // setup RemoteCommit faults
     let fault = precept::fault::get_fault_by_name("RemoteCommit: skipping segment cache").unwrap();
@@ -53,7 +53,7 @@ fn test_skip_segment_cache() {
     let remote = runtime.volume_get(&vid).unwrap().remote;
 
     // make sure we can pull the page to a peer
-    let peer = runtime.spawn_peer();
+    let peer = runtime.legacy_peer();
     let vid2 = peer.volume_open(None, None, Some(remote)).unwrap().vid;
     peer.volume_pull(vid2.clone()).unwrap();
 
@@ -66,7 +66,7 @@ fn test_skip_segment_cache() {
 fn test_bank_balance_skip_seg_cache() {
     let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
-    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let mut runtime = GraftTestRuntime::legacy_memory();
 
     // setup the main tag
     let log = LogId::random();
@@ -112,7 +112,7 @@ struct CrashedPush {
 /// `put_commit`, and checks that the crash left exactly a pending record
 /// whose commit the remote holds.
 fn crash_bank_push_after_commit() -> CrashedPush {
-    let mut runtime = GraftTestRuntime::with_memory_remote();
+    let mut runtime = GraftTestRuntime::legacy_memory();
 
     // setup the main tag
     let log = LogId::random();
@@ -292,7 +292,7 @@ fn retry_after_segment_upload_uses_fresh_segment() {
     }
     .build()
     .unwrap();
-    let runtime = GraftTestRuntime::with_remote(Arc::new(remote));
+    let runtime = GraftTestRuntime::legacy_remote(Arc::new(remote));
     let volume = runtime.volume_open(None, None, None).unwrap();
     let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
     writer
@@ -336,7 +336,7 @@ fn recovery_rejects_relabelled_commit_with_pending_hash() {
         core::{LeafHashIndex, commit::SegmentIdx, lsn::LSN, pageset::PageSet},
     };
     graft_test::ensure_test_env();
-    let runtime = GraftTestRuntime::with_memory_remote();
+    let runtime = GraftTestRuntime::legacy_memory();
     let volume = runtime.volume_open(None, None, None).unwrap();
     let write = |pages: &[(u32, u8)]| {
         let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
@@ -422,7 +422,7 @@ fn first_push_recovery_rejects_stripped_commit() {
     let _fault_lock = graft_test::fault_lock();
     use graft::{GraftErr, LogicalErr, core::lsn::LSN};
     graft_test::ensure_test_env();
-    let runtime = GraftTestRuntime::with_memory_remote();
+    let runtime = GraftTestRuntime::legacy_memory();
     let volume = runtime.volume_open(None, None, None).unwrap();
     let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
     writer
@@ -478,7 +478,7 @@ fn own_empty_push_recovery_establishes_boundary() {
     let _fault_lock = graft_test::fault_lock();
     use graft::{GraftErr, LogicalErr, core::PageCount};
     graft_test::ensure_test_env();
-    let runtime = GraftTestRuntime::with_memory_remote();
+    let runtime = GraftTestRuntime::legacy_memory();
     let volume = runtime.volume_open(None, None, None).unwrap();
 
     // An empty first commit: page count only, no pages.
@@ -526,7 +526,7 @@ fn own_empty_push_recovery_establishes_boundary() {
 
     // A peer publishes LSN 2, and the remote copy is then stripped of its
     // binding. The boundary makes this runtime refuse it.
-    let peer = runtime.spawn_peer();
+    let peer = runtime.legacy_peer();
     let peer_volume = peer
         .volume_open(None, None, Some(volume.remote.clone()))
         .unwrap();
@@ -576,7 +576,7 @@ fn autosync_recovers_pending_push_after_fetch() {
     // Runtime A has autosync off; real clock, so autosync ticks are timely.
     let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-    let runtime_a = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+    let runtime_a = Runtime::legacy_fixture(remote.clone(), storage.clone(), None, false).unwrap();
     let volume = runtime_a.volume_open(None, None, None).unwrap();
     let vid = volume.vid.clone();
     let mut writer = runtime_a.volume_writer(vid.clone()).unwrap();
@@ -611,7 +611,7 @@ fn autosync_recovers_pending_push_after_fetch() {
     assert_eq!(runtime_a.volume_get(&vid).unwrap().sync(), None);
 
     // Runtime B, created afterwards on the same store, runs autosync.
-    let runtime_b = Runtime::new(
+    let runtime_b = Runtime::legacy_fixture(
         remote.clone(),
         storage,
         Some(Duration::from_millis(10)),
@@ -721,8 +721,8 @@ fn pushes_that_crash_are_settled(signed: bool) {
                 };
                 let open = || -> Runtime {
                     let storage = FjallStorage::open(store_dir.path()).unwrap();
-                    let mut builder =
-                        RuntimeBuilder::new(remote(), Arc::new(storage)).require_leaf_hashes(true);
+                    let mut builder = RuntimeBuilder::legacy_fixture(remote(), Arc::new(storage))
+                        .require_leaf_hashes(true);
                     if let Some(key) = &key {
                         builder = builder.signer(key.clone());
                     }
@@ -817,7 +817,7 @@ fn pushes_that_crash_are_settled(signed: bool) {
                 assert_eq!(on_remote().1, 1, "{case}");
                 let status = runtime.volume_status(&vid).unwrap().to_string();
                 assert_eq!(status, format!("1 r{lsn}"), "{case}");
-                let peer = GraftTestRuntime::with_remote(remote());
+                let peer = GraftTestRuntime::legacy_remote(remote());
                 let copy = peer
                     .volume_open(None, None, Some(volume.remote.clone()))
                     .unwrap();

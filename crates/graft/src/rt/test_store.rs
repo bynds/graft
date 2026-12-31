@@ -192,7 +192,7 @@ impl HttpTransport for Store {
             .push((parts.method.clone(), path.clone(), body.clone()));
         let (status, body) = if parts.method == Method::PUT {
             assert_eq!(parts.headers[http::header::IF_NONE_MATCH], "*");
-            self.put(path, body).await
+            self.put(path.clone(), body).await
         } else {
             assert_eq!(parts.method, Method::GET);
             let timeout = self.0.failing_reads.lock().get(&path).copied();
@@ -207,8 +207,25 @@ impl HttpTransport for Store {
             }
         };
         let size = body.len() as u64;
-        Ok(http::Response::builder()
-            .status(status)
+        let mut response = http::Response::builder().status(status);
+        if status == 206 {
+            let total = self.0.objects.lock()[&path].len();
+            let start = parts.headers[http::header::RANGE]
+                .to_str()
+                .unwrap()
+                .strip_prefix("bytes=")
+                .unwrap()
+                .split_once('-')
+                .unwrap()
+                .0
+                .parse::<u64>()
+                .unwrap();
+            response = response.header(
+                http::header::CONTENT_RANGE,
+                format!("bytes {start}-{}/{total}", start + size - 1),
+            );
+        }
+        Ok(response
             .header(http::header::CONTENT_LENGTH, size)
             .body(HttpBody::new(
                 stream::iter([Ok(Buffer::from(body))]),

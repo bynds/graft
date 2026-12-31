@@ -13,6 +13,7 @@ pub mod rt {
     mod task_set;
     #[cfg(all(test, feature = "signer-software", not(target_family = "wasm")))]
     pub(crate) mod test_signer;
+    pub(crate) mod tree;
     // Uses the native S3 service.
     #[cfg(all(test, not(target_family = "wasm")))]
     mod test_store;

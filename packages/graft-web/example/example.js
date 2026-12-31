@@ -39,18 +39,26 @@ const run = (action) => async (event) => {
 };
 
 element("settings").onsubmit = run(async () => {
-  const { endpoint, region, bucket, log, credentials } = Object.fromEntries(
+  const { endpoint, region, bucket, log, credentials, signer } = Object.fromEntries(
     new FormData(element("settings")),
   );
+  if (signer.size > 16384) throw new Error("Expected a gs1 key file.");
+  const signingKey = signer.size ? new Uint8Array(await signer.arrayBuffer()) : undefined;
   await graft?.close();
   graft = await Graft.open({
     name: "example",
+    signingKey,
     remote: endpoint ? { type: "s3", endpoint, region, bucket } : { type: "memory" },
     // A real page asks its own server for new ones each time.
     credentials: async () => JSON.parse(credentials),
   });
   volume = await graft.openVolume(log ? { log } : { tag: "note" });
-  for (const id of ["note", "save", "push", "pull"]) element(id).disabled = false;
+  const readOnly = Boolean(endpoint || log) && !signingKey;
+  element("note").disabled = false;
+  element("note").readOnly = readOnly;
+  element("save").disabled = readOnly;
+  element("push").disabled = !endpoint || !signingKey;
+  element("pull").disabled = !endpoint;
 });
 element("save").onclick = run(() =>
   graft.write(volume.vid, [{ page: 1, data: encode(element("note").value) }]),

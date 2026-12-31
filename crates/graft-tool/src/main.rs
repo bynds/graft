@@ -4,6 +4,8 @@ use clap::{Parser, Subcommand};
 use graft::core::{LogId, SegmentId, VolumeId};
 
 #[cfg(feature = "cleaner")]
+mod audit;
+#[cfg(feature = "cleaner")]
 mod clean;
 #[cfg(feature = "signer-software")]
 mod key;
@@ -20,8 +22,10 @@ enum Tool {
     #[cfg(feature = "signer-software")]
     #[command(subcommand)]
     Key(key::KeyCommand),
-    /// Delete the pages of logs that were retired, and whose content has moved
-    /// to another log. Their commits stay
+    /// Audit signed histories and live state without writing to the bucket
+    #[cfg(feature = "cleaner")]
+    Audit(audit::Args),
+    /// Legacy dry run. Deletion is disabled with shared trees
     #[cfg(feature = "cleaner")]
     Clean(clean::CleanArgs),
 }
@@ -46,6 +50,13 @@ fn main() -> ExitCode {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+        }
+        #[cfg(feature = "cleaner")]
+        Tool::Audit(args) => {
+            return audit::run(args).unwrap_or_else(|e| {
+                eprintln!("audit failed: {e}");
+                ExitCode::FAILURE
+            });
         }
         #[cfg(feature = "cleaner")]
         Tool::Clean(args) => {

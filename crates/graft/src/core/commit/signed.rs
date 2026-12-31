@@ -20,7 +20,7 @@ use crate::remote::S3_SINGLE_PUT_LIMIT;
 use crate::trust::{self, alg, alg::SigAlg, key::KeyRecord, payload::DecodedPayload};
 
 /// The longest encoded trust payload in bytes.
-pub const MAX_TRUST_LEN: usize = 256 * 1024;
+pub const MAX_TRUST_LEN: usize = 512 * 1024;
 
 /// The length of the bytes that the hash of a signed commit is made from.
 pub const V2_PREIMAGE_LEN: usize = 291;
@@ -99,7 +99,9 @@ impl Commit {
     /// Checks what a signed commit must look like on its own. Does not
     /// compare its hash or decode its trust payload.
     fn check_v2_structure(&self) -> Result<(), &'static str> {
-        if !self.leaf_hashes_required {
+        if let Some(tree) = &self.tree {
+            tree.validate(self)?;
+        } else if !self.leaf_hashes_required {
             return Err("a signed commit must require leaf hashes");
         }
         if self.trust_state.len() != 32 {
@@ -230,9 +232,13 @@ impl Commit {
             .as_ref()
             .try_into()
             .map_err(|_| "the key id does not have 32 bytes")?;
-        let root = self
-            .leaf_root()
-            .ok_or("leaf index does not match the page set")?;
+        let root = if let Some(tree) = &self.tree {
+            tree.validate(self)?;
+            blake3::derive_key("graft signed state tree v1", &tree.encode_to_bytes())
+        } else {
+            self.leaf_root()
+                .ok_or("leaf index does not match the page set")?
+        };
         let commit_pages = self
             .segment_idx
             .as_ref()
@@ -255,7 +261,11 @@ impl Commit {
         out.put(&self.segment_digest());
         out.put(&self.checkpoints_digest());
         // One byte of flags, of which only the lowest has a meaning.
-        out.put(&[u8::from(self.leaf_hashes_required)]);
+        out.put(&[if self.tree.is_some() {
+            2
+        } else {
+            u8::from(self.leaf_hashes_required)
+        }]);
         out.put(&trust);
         out.put(trust_state);
         out.put(&alg.to_be_bytes());
@@ -343,7 +353,8 @@ impl Commit {
             || !same_log
             || self.parent.as_ref() != parent
             // A trust commit does not change the volume.
-            || (!self.trust.is_empty() && self.page_count != page_count)
+            || (self.tree.is_none() && !self.trust.is_empty() && self.page_count != page_count)
+            || !self.valid_tree_transition(previous)
         {
             return Err(LogicalErr::BrokenChain { log: self.log.clone(), lsn: self.lsn });
         }

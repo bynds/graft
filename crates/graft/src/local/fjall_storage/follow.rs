@@ -48,6 +48,40 @@ impl ReadGuard<'_> {
             Some(Predecessor { log: continued, base_lsn }) if continued == expected => base_lsn,
             _ => return Err(mismatch().into()),
         };
+        let old = self
+            .get_commit(log, link.through_lsn)?
+            .ok_or_else(mismatch)?;
+        if old.tree.is_some() {
+            let first = self
+                .get_commit(log, LSN::FIRST)?
+                .and_then(|c| c.tree)
+                .ok_or_else(mismatch)?;
+            let mut fork =
+                crate::core::commit::tree::State::fork(&old, &first).ok_or_else(mismatch)?;
+            fork.predecessor = Some(expected.into());
+            let successor = self
+                .get_commit(&link.log, LSN::FIRST)?
+                .ok_or_else(mismatch)?;
+            fork.receipt = successor
+                .tree
+                .as_ref()
+                .ok_or_else(mismatch)?
+                .receipt
+                .clone();
+            let retired = self
+                .get_commit(log, link.through_lsn.checked_next().ok_or_else(mismatch)?)?
+                .and_then(|c| c.tree)
+                .ok_or_else(mismatch)?;
+            if base_lsn != LSN::FIRST
+                || successor.tree.as_ref() != Some(&fork)
+                || successor.page_count != old.page_count
+                || retired.successor_hash.is_none()
+                || retired.successor_hash != successor.commit_hash
+            {
+                return Err(mismatch().into());
+            }
+            return Ok(base_lsn);
+        }
         // Graft does not retire a log that has more, but others might.
         if let Some(head) = self.latest_lsn(log)?
             && !self.has_applied(log, Some(link.through_lsn), head)?
@@ -175,6 +209,9 @@ impl FjallStorage {
     pub(crate) fn verify_successor(&self, log: &LogId, link: &Succession) -> Result<()> {
         let reader = self.read();
         let base_lsn = reader.check_successor(log, link)?;
+        if base_lsn == LSN::FIRST {
+            return Ok(());
+        }
         reader.check_same_content(log, link, base_lsn)
     }
 
@@ -190,6 +227,12 @@ impl FjallStorage {
     /// readers may use them.
     pub(crate) fn reuse_pages(&self, old: &LogId, new: &LogId, at: LSN) -> Result<u64> {
         let reader = self.read();
+        if reader
+            .get_commit(new, LSN::FIRST)?
+            .is_some_and(|c| c.tree.is_some())
+        {
+            return Ok(0);
+        }
         let snapshot = |log: &LogId, lsn: Option<LSN>| -> Result<Option<Snapshot>> {
             let Some(lsn) = lsn else { return Ok(None) };
             let page_count = reader.page_count(log, lsn)?;

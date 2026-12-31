@@ -801,7 +801,7 @@ fn requests_do_not_show_credentials() {
 fn graft_recovers_from_a_fault_at_every_request() {
     let volume = |store: &Arc<FakeS3>, log: &LogId| {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote(store), storage, None, true).unwrap();
+        let runtime = Runtime::legacy_fixture(remote(store), storage, None, true).unwrap();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
             .unwrap()
@@ -860,7 +860,7 @@ fn a_taken_lsn_is_a_divergence() {
     let (store, log) = (FakeS3::new(), LogId::random());
     let mut clients = (0..2).map(|fill| {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote(&store), storage, None, true).unwrap();
+        let runtime = Runtime::legacy_fixture(remote(&store), storage, None, true).unwrap();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
             .unwrap()
@@ -1096,7 +1096,7 @@ fn a_refused_push_leaves_nothing_behind() {
     let (store, log) = (FakeS3::new(), LogId::random());
     let client = |store: &Arc<FakeS3>| {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote(store), storage, None, true).unwrap();
+        let runtime = Runtime::legacy_fixture(remote(store), storage, None, true).unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         (runtime, volume.vid)
     };

@@ -60,7 +60,7 @@ B, logB = make_volume("B", 7)
 def files(d):
     ldir = os.path.join(d, "logs", os.listdir(os.path.join(d, "logs"))[0])
     sdir = os.path.join(ldir, "segments")
-    segs = sorted(os.path.join(sdir, f) for f in os.listdir(sdir))
+    segs = sorted((os.path.join(root, f) for root, _, files in os.walk(sdir) for f in files), reverse=True)
     cdir = os.path.join(ldir, "commits")
     # commit files are named by complemented LSN: fffffffffffffffe = LSN 1
     commits = sorted((os.path.join(cdir, f) for f in os.listdir(cdir)), reverse=True)
@@ -68,7 +68,7 @@ def files(d):
 
 segsA, commitsA = files(A)
 print("segments:", [os.path.basename(s) + f" ({os.path.getsize(s)}B)" for s in segsA])
-print("commits (LSN1..3):", [f"{os.path.basename(c)} ({os.path.getsize(c)}B)" for c in commitsA])
+print("commits (LSN1..4):", [f"{os.path.basename(c)} ({os.path.getsize(c)}B)" for c in commitsA])
 
 def clone(tag):
     d = os.path.join(work, tag)
@@ -108,8 +108,8 @@ open(s[0], "r+b").truncate(os.path.getsize(s[0]) // 2)
 expect("segment 1 truncated to half", run(d, logA))
 d = clone("noseg"); s, c = files(d); os.remove(s[1])
 expect("segment 2 deleted", run(d, logA))
-d = clone("nocommit3"); s, c = files(d); os.remove(c[2])
-expect("latest commit (LSN 3) deleted (log tail truncation)", run(d, logA), OLDER)
+d = clone("nocommit3"); s, c = files(d); os.remove(c[3])
+expect("latest commit (LSN 4) deleted (log tail truncation)", run(d, logA), OLDER)
 d = clone("nocommit2"); s, c = files(d); os.remove(c[1])
 expect("middle commit (LSN 2) deleted (gap)", run(d, logA), OLDER)
 d = clone("swapcommit"); s, c = files(d)

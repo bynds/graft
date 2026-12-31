@@ -57,8 +57,16 @@ fn main() {
         None => FjallStorage::open_temporary(),
     };
     let storage = Arc::new(storage.unwrap_or_else(|e| reject("local store", e.into())));
-    // strict: every commit must carry leaf hashes, no TOFU grace period
-    let runtime = Runtime::new(remote, storage, None, true).unwrap();
+    let mut builder = graft::rt::runtime::RuntimeBuilder::new(remote, storage);
+    if mode == "probe" {
+        let signer = graft::trust::key_file::SecretKeyFile::generate(
+            graft::trust::alg::SigAlg::DEFAULT,
+            "probe".into(),
+        )
+        .unwrap();
+        builder = builder.signer(Arc::new(signer));
+    }
+    let runtime = builder.build().unwrap();
 
     if mode == "probe" {
         exit(if probe(&runtime) { 0 } else { 1 });

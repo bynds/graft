@@ -64,7 +64,8 @@ fn forge(world: &World, runtime: &Runtime, local: &LogId, pages: &[u32]) {
 
 fn strict(world: &World, db: &Db) -> Reader {
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-    let builder = RuntimeBuilder::new(world.remote.clone(), storage).require_signed(true);
+    let builder =
+        RuntimeBuilder::legacy_fixture(world.remote.clone(), storage).require_signed(true);
     let runtime = builder.build().unwrap();
     runtime.pin_anchor(db.id(), db.log.anchor()).unwrap();
     let volume = runtime.volume_open(None, None, Some(db.id().clone()));

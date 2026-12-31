@@ -139,7 +139,26 @@ impl GraftTestRuntime {
 
     pub fn with_remote(remote: Arc<Remote>) -> GraftTestRuntime {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        Self::with_storage(remote, storage, false)
+        Self::configured(remote, storage, |builder| {
+            use graft::trust::{alg::SigAlg, fixtures::software_key, key_file::SecretKeyFile};
+            let key = SecretKeyFile::new(software_key(SigAlg::DEFAULT, 17), "test".into()).unwrap();
+            builder.signer(Arc::new(key))
+        })
+    }
+
+    /// Fixtures for the old per-page commit and unsigned crash records.
+    pub fn legacy_memory() -> Self {
+        Self::legacy_remote(Arc::new(RemoteConfig::Memory.build().unwrap()))
+    }
+    pub fn legacy_remote(remote: Arc<Remote>) -> Self {
+        Self::with_storage(
+            remote,
+            Arc::new(FjallStorage::open_temporary().unwrap()),
+            false,
+        )
+    }
+    pub fn legacy_peer(&self) -> Self {
+        Self::legacy_remote(self.remote.clone())
     }
 
     pub fn with_storage(
@@ -148,7 +167,9 @@ impl GraftTestRuntime {
         require_signed: bool,
     ) -> GraftTestRuntime {
         Self::configured(remote, storage, |builder| {
-            builder.require_signed(require_signed)
+            builder
+                .with_legacy_fixtures()
+                .require_signed(require_signed)
         })
     }
 

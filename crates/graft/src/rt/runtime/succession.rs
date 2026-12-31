@@ -5,15 +5,12 @@ use crate::{
     GraftErr, LogicalErr,
     core::{LogId, VolumeId},
     local::fjall_storage::{check_same_succession, succession::Inheritance},
-    rt::{
-        action::{RemoteCommit, SyncGuard, fetch_whole_log},
-        trust_commit::TrustChange,
-    },
+    rt::{action::fetch_whole_log, trust_commit::TrustChange},
     trust::{
         head::HeadMark,
         locator::LogLocator,
         mode::LogMode,
-        payload::{MAX_GENESIS_KEYS, MAX_OPS, Op, Succession},
+        payload::{Op, Succession},
         signer::CommitSigner,
     },
     volume::Volume,
@@ -74,8 +71,6 @@ impl Runtime {
             .plan_successor(vid, self.public_key())?;
 
         let snapshot = &inheritance.snapshot;
-        self.snapshot_hydrate(snapshot.clone())?;
-        self.verify_snapshot_commit_hashes(snapshot)?;
         self.verify_snapshot_trust(snapshot)?;
 
         let successor = LogId::random();
@@ -116,7 +111,27 @@ impl Runtime {
     pub fn log_retire(&self, successor: &LogId) -> Result<()> {
         let (old, link, pinned) = self.predecessor(successor)?;
         let log = old.clone();
+        let slot = link.through_lsn.checked_next();
         let result = self.retire(old, link);
+        // A timeout never proves a loss. Only the verified occupant of
+        // the retirement slot can rule out the delayed conditional PUT.
+        if matches!(
+            &result,
+            Err(GraftErr::Logical(
+                LogicalErr::SuccessorOutdated { .. } | LogicalErr::SuccessionConflict { .. }
+            ))
+        ) && let Some(slot) = slot
+            && let Some(winner) = self.storage().read().get_commit(&log, slot)?
+            && let Some(tree) = winner.tree
+            && tree.successor_hash
+                != self
+                    .storage()
+                    .read()
+                    .get_commit(successor, crate::core::lsn::LSN::FIRST)?
+                    .and_then(|c| c.commit_hash)
+        {
+            self.change_trust(successor, None, TrustChange::Close)?;
+        }
         // Then nobody but the successor has said this of the log, and it did not hold.
         if result.is_err()
             && let Some((anchor, head)) = pinned
@@ -188,51 +203,10 @@ impl Runtime {
         successor: &LogId,
         inheritance: Inheritance,
     ) -> Result<Succeeded> {
-        let Inheritance { predecessor, snapshot, mut trust } = inheritance;
-        // Before there is a volume on the log. A push from the background would
-        // make it an unsigned one.
-        let later = trust.keys.split_off(trust.keys.len().min(MAX_GENESIS_KEYS));
-        self.change_trust(successor, None, TrustChange::InitWith(trust))?;
-        for keys in later.chunks(MAX_OPS) {
-            let ops = keys.iter().cloned().map(Op::AddKey).collect();
-            self.change_trust(successor, None, TrustChange::Ops(ops))?;
-        }
-
-        #[cfg(feature = "precept")]
-        precept::sometimes_fault!(
-            "log_succeed: before push",
-            crate::fault::fault_crash(),
-            { "log": successor }
-        );
-
-        // The copy refers to the segments of the old log also after its push.
-        // So it does not stay, and those can be deleted once the log is.
-        let copy = Volume {
-            remote: successor.clone(),
-            ..Volume::new_random()
-        };
-        let guard = self.lock_volume(&copy.vid)?;
-        let pushed = self
-            .storage()
-            .copy_content(&snapshot, &copy, self.require_leaf_hashes())
-            .map_err(GraftErr::from)
-            .and_then(|()| self.push_locked(&copy.vid, guard.clone()));
-        let discarded = self.storage().discard_volume(&copy);
-        drop(guard);
-        pushed?;
-        discarded?;
-
-        #[cfg(feature = "precept")]
-        precept::sometimes_fault!(
-            "log_succeed: before succession",
-            crate::fault::fault_crash(),
-            { "log": successor }
-        );
-
-        // What was written since is not in the copy.
+        let Inheritance { predecessor, trust, .. } = inheritance;
         self.storage().read().check_volume_pushed(vid)?;
-        let link = TrustChange::Succession(Op::Succeed(predecessor));
-        self.change_trust(successor, None, link)?;
+        self.change_trust(successor, None, TrustChange::InitWith(trust, predecessor))?;
+        self.storage().read().check_volume_pushed(vid)?;
         let succeeded = self.open_successor(successor)?;
 
         #[cfg(feature = "precept")]
@@ -253,12 +227,6 @@ impl Runtime {
         self.pin_locator(&locator)?;
         let volume = self.volume_open(None, None, Some(successor.clone()))?;
         Ok(Succeeded { volume, locator })
-    }
-
-    fn push_locked(&self, vid: &VolumeId, guard: SyncGuard) -> Result<()> {
-        let ctx = self.inner.ctx.clone();
-        let push = RemoteCommit { vid: vid.clone() };
-        self.block_on(async move { push.run_locked(&ctx, guard).await })?
     }
 
     fn public_key(&self) -> Option<crate::trust::key::PublicKeyRecord> {

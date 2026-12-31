@@ -224,6 +224,18 @@ impl RuntimeBuilder {
         }
     }
 
+    /// Only for regression suites that construct the retired wire format.
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn legacy_fixture(remote: Arc<Remote>, storage: Arc<FjallStorage>) -> Self {
+        Self::new(remote, storage).with_legacy_fixtures()
+    }
+
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn with_legacy_fixtures(mut self) -> Self {
+        self.config.legacy_fixture = true;
+        self
+    }
+
     /// Runs Graft on a Tokio runtime the caller owns and drives. See the
     /// contract of [`Runtime::new_with_driven_handle`].
     pub fn driven_handle(mut self, tokio_rt: Handle) -> Self {
@@ -341,8 +353,20 @@ impl RuntimeBuilder {
     /// an `Unsupported` error for autosync on wasm (see [`Runtime::new`]), and
     /// an `InvalidInput` error if the signing settings contradict each other or
     /// need a signer that was not given.
-    pub fn build(self) -> std::io::Result<Runtime> {
+    pub fn build(mut self) -> std::io::Result<Runtime> {
         check_autosync_supported(self.autosync)?;
+        if !self.config.legacy_fixture() {
+            if self.config.signing.upgrade_existing {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "state trees require signed genesis",
+                ));
+            }
+            #[cfg(feature = "trust-changes")]
+            if self.signer.is_some() {
+                self.config.signing.mode = crate::trust::signing::SigningMode::Sign;
+            }
+        }
         self.config
             .signing
             .validate(self.signer.as_deref(), self.config.require_signed)
@@ -425,6 +449,19 @@ impl Runtime {
         require_leaf_hashes: bool,
     ) -> std::io::Result<Runtime> {
         RuntimeBuilder::new(remote, storage)
+            .autosync(autosync)
+            .require_leaf_hashes(require_leaf_hashes)
+            .build()
+    }
+
+    #[cfg(any(test, feature = "testutil"))]
+    pub fn legacy_fixture(
+        remote: Arc<Remote>,
+        storage: Arc<FjallStorage>,
+        autosync: Option<Duration>,
+        require_leaf_hashes: bool,
+    ) -> std::io::Result<Runtime> {
+        RuntimeBuilder::legacy_fixture(remote, storage)
             .autosync(autosync)
             .require_leaf_hashes(require_leaf_hashes)
             .build()
@@ -640,6 +677,17 @@ impl Runtime {
             return Ok(Page::EMPTY);
         }
         let reader = self.storage().read();
+        match super::tree::resolve(&reader, snapshot, pageidx)? {
+            super::tree::Resolved::Page(value) => return Ok(value),
+            super::tree::Resolved::Base(commit) => {
+                reader.check_serve_snapshot(snapshot)?;
+                let ctx = self.inner.ctx.clone();
+                return self.block_on(async move {
+                    super::tree::Base::new(&ctx, &commit)?.read(pageidx).await
+                })?;
+            }
+            super::tree::Resolved::Legacy => (),
+        }
         let Some((key, leaf)) = reader.search_page_version(snapshot, pageidx)? else {
             // It was never written, or it is not known any more that it was.
             reader.check_not_forgotten(snapshot)?;
@@ -898,6 +946,40 @@ impl Runtime {
         self.run_action(RemoteCommit { vid })
     }
 
+    /// Rewrite a verified snapshot in a new segment without deleting its sources.
+    /// A concurrent local edit invalidates the writer's snapshot at commit.
+    #[cfg(feature = "trust-changes")]
+    pub fn volume_repack(&self, vid: VolumeId) -> Result<()> {
+        use crate::{volume_reader::VolumeRead, volume_writer::VolumeWrite};
+        let mut writer = self.volume_writer(vid.clone())?;
+        let snapshot = writer.snapshot().clone();
+        let reader = self.storage().read();
+        let volume = reader.volume(&vid)?;
+        if volume.pending_commit.is_some()
+            || volume
+                .local_changes(reader.latest_lsn(&volume.local)?)
+                .is_some()
+        {
+            return Err(LogicalErr::UnpushedChanges { vid }.into());
+        }
+        let c = super::tree::base(&reader, &snapshot)?
+            .ok_or_else(|| super::tree::invalid("repack requires a tree"))?;
+        if c.tree.as_ref().is_none_or(|s| s.root.is_none()) {
+            return Ok(());
+        }
+        self.verify_snapshot_commit_hashes(&snapshot)?;
+        writer.soft_truncate(PageCount::ZERO)?;
+        writer.soft_truncate(snapshot.page_count)?;
+        for index in super::tree::indices(&snapshot).iter() {
+            let page = self.read_page(&snapshot, index)?;
+            if page != Page::EMPTY {
+                writer.write_page(index, page)?;
+            }
+        }
+        writer.commit()?;
+        self.volume_push(vid)
+    }
+
     /// Syncs every volume once, as a tick of autosync does: fetches the logs,
     /// then pushes each volume that has local changes and pulls the others.
     /// Returns what could not be done; an empty list means every volume is
@@ -929,7 +1011,20 @@ impl Runtime {
     }
 
     pub fn volume_snapshot(&self, vid: &VolumeId) -> Result<Snapshot> {
-        Ok(self.storage().read().snapshot(vid)?)
+        let reader = self.storage().read();
+        let snapshot = reader.snapshot(vid)?;
+        if !self.inner.ctx.config.legacy_fixture() {
+            for range in snapshot.iter().filter(|r| !snapshot.is_local_log(&r.log)) {
+                let tip = reader.commit_header(&range.end_ref())?.header;
+                if tip.tree.is_none() || tip.commit_hash.is_none() {
+                    return Err(crate::rt::tree::invalid(
+                        "stored remote snapshot predates signed state trees",
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn volume_reader(&self, vid: VolumeId) -> Result<VolumeReader> {
@@ -939,7 +1034,40 @@ impl Runtime {
 
     pub fn volume_writer(&self, vid: VolumeId) -> Result<VolumeWriter> {
         let snapshot = self.volume_snapshot(&vid)?;
+        self.check_writable(&vid)?;
         Ok(VolumeWriter::new(self.clone(), vid, snapshot))
+    }
+
+    /// Also called when SQLite upgrades an existing reader to a writer.
+    pub fn check_writable(&self, vid: &VolumeId) -> Result<()> {
+        let ctx = &self.inner.ctx;
+        if ctx.config.legacy_fixture() {
+            return Ok(());
+        }
+        let v = self.volume_get(vid)?;
+        let reader = ctx.storage.read();
+        let Some(lsn) = reader.latest_lsn(&v.remote)? else {
+            if ctx.signer.is_none() && (!v.local_only || v.sync.is_some()) {
+                return Err(LogicalErr::SignerRequired { log: v.remote }.into());
+            }
+            return Ok(());
+        };
+        let key = ctx
+            .signer
+            .as_ref()
+            .ok_or_else(|| LogicalErr::SignerRequired { log: v.remote.clone() })?
+            .public_key();
+        let info = reader.log_trust(&v.remote)?;
+        let writer = info.state.as_ref().and_then(|state| {
+            state.usable_key(&key.key_id().ok()?, key.alg, crate::trust::key::ROLE_WRITER)
+        });
+        if writer.is_none() {
+            return Err(LogicalErr::SignerNotAuthorised {
+                commit: LogRef::new(v.remote, lsn.checked_next().unwrap_or(lsn)),
+            }
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -1230,11 +1358,36 @@ impl Runtime {
     pub fn snapshot_checksum(&self, snapshot: &Snapshot) -> Result<Checksum> {
         let reader = self.storage().read();
         reader.check_serve_snapshot(snapshot)?;
+        if super::tree::base(&reader, snapshot)?.is_some() {
+            let mut builder = crate::core::checksum::ChecksumBuilder::new();
+            for index in super::tree::indices(snapshot).iter() {
+                let page = self.read_page(snapshot, index)?;
+                if page != Page::EMPTY {
+                    builder.write(&page);
+                }
+            }
+            return Ok(builder.build());
+        }
         Ok(reader.checksum(snapshot)?)
     }
 
     pub fn snapshot_missing_pages(&self, snapshot: &Snapshot) -> Result<PageSet> {
-        let missing_frames = self.storage().read().find_missing_frames(snapshot)?;
+        let reader = self.storage().read();
+        if let Some(c) = super::tree::base(&reader, snapshot)? {
+            let base = super::tree::Base::new(&self.inner.ctx, &c)?;
+            let mut missing = PageSet::EMPTY;
+            for index in super::tree::indices(snapshot).iter() {
+                if matches!(
+                    super::tree::resolve(&reader, snapshot, index)?,
+                    super::tree::Resolved::Base(_)
+                ) && base.missing(index)?
+                {
+                    missing.insert(index);
+                }
+            }
+            return Ok(missing);
+        }
+        let missing_frames = reader.find_missing_frames(snapshot)?;
         // merge missing_frames into a single PageSet
         Ok(missing_frames
             .into_iter()
@@ -1279,6 +1432,15 @@ impl Runtime {
     pub fn verify_snapshot_commit_hashes(&self, snapshot: &Snapshot) -> Result<()> {
         let reader = self.storage().read();
         reader.check_serve_snapshot(snapshot)?;
+        if let Some(c) = super::tree::base(&reader, snapshot)? {
+            let ctx = self.inner.ctx.clone();
+            self.block_on(async move {
+                super::tree::Base::new(&ctx, &c)?
+                    .drive(|root, source| root.verify(source))
+                    .await
+            })??;
+            self.snapshot_hydrate(snapshot.clone())?;
+        }
         let mut remaining = snapshot
             .page_count
             .last_pageidx()
@@ -1355,14 +1517,11 @@ mod tests {
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         // This test drives the runtime itself, to control time.
-        let runtime = Runtime::new_with_driven_handle(
-            tokio_rt.handle().clone(),
-            remote.clone(),
-            storage,
-            Some(Duration::from_secs(1)),
-            false,
-        )
-        .unwrap();
+        let runtime = RuntimeBuilder::legacy_fixture(remote.clone(), storage)
+            .driven_handle(tokio_rt.handle().clone())
+            .autosync(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap();
 
         let remote_log = LogId::random();
         let vid = runtime
@@ -1398,14 +1557,11 @@ mod tests {
 
         // create a second runtime connected to the same remote
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime_2 = Runtime::new_with_driven_handle(
-            tokio_rt.handle().clone(),
-            remote.clone(),
-            storage,
-            Some(Duration::from_secs(1)),
-            false,
-        )
-        .unwrap();
+        let runtime_2 = RuntimeBuilder::legacy_fixture(remote.clone(), storage)
+            .driven_handle(tokio_rt.handle().clone())
+            .autosync(Some(Duration::from_secs(1)))
+            .build()
+            .unwrap();
 
         // open the same remote log in the second runtime
         let vid_2 = runtime_2
@@ -1488,7 +1644,7 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(remote, storage.clone(), None, false).unwrap();
         let log = LogId::random();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
@@ -1582,7 +1738,7 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(remote, storage.clone(), None, false).unwrap();
         let vid = runtime.volume_open(None, None, None).unwrap().vid;
 
         let lock = storage.volume_sync_lock(&vid);
@@ -1671,7 +1827,7 @@ mod tests {
         });
 
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             remote.clone(),
             storage.clone(),
             Some(Duration::from_millis(10)),
@@ -1714,7 +1870,7 @@ mod tests {
 
         // The commit landed after the push was cancelled. A new runtime on
         // the same store recovers it from the pending record.
-        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(remote, storage, None, false).unwrap();
         assert!(runtime.volume_get(&vid).unwrap().pending_commit.is_some());
         runtime.volume_pull(vid.clone()).unwrap();
         let volume = runtime.volume_get(&vid).unwrap();
@@ -1732,7 +1888,7 @@ mod tests {
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let peer = || {
             let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-            Runtime::new(remote.clone(), storage, None, false).unwrap()
+            Runtime::legacy_fixture(remote.clone(), storage, None, false).unwrap()
         };
         let write = |runtime: &Runtime, vid: &crate::core::VolumeId, fill: u8| {
             let mut writer = runtime.volume_writer(vid.clone()).unwrap();
@@ -1807,7 +1963,7 @@ mod tests {
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let peer = || {
             let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-            Runtime::new(remote.clone(), storage, None, false).unwrap()
+            Runtime::legacy_fixture(remote.clone(), storage, None, false).unwrap()
         };
         let (alice, bob) = (peer(), peer());
         let log = LogId::random();
@@ -1868,7 +2024,7 @@ mod tests {
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let peer = || {
             let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-            Runtime::new(remote.clone(), storage, None, false).unwrap()
+            Runtime::legacy_fixture(remote.clone(), storage, None, false).unwrap()
         };
         let (alice, bob) = (peer(), peer());
         let log = LogId::random();
@@ -1904,7 +2060,7 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let refused = Runtime::new(
+        let refused = Runtime::legacy_fixture(
             remote.clone(),
             storage.clone(),
             Some(Duration::from_secs(1)),
@@ -1912,7 +2068,7 @@ mod tests {
         );
         assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
 
-        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(remote, storage, None, false).unwrap();
         let vid = runtime.volume_open(None, None, None).unwrap().vid;
         runtime.volume_pull(vid.clone()).unwrap();
         let start = std::time::Instant::now();
@@ -1982,7 +2138,7 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote, storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(remote, storage, None, false).unwrap();
         let vid = runtime.volume_open(None, None, None).unwrap().vid;
         fn push_page(runtime: &Runtime, vid: &VolumeId, fill: u8) {
             let mut writer = runtime.volume_writer(vid.clone()).unwrap();
@@ -2044,7 +2200,8 @@ mod tests {
 
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+        let runtime =
+            Runtime::legacy_fixture(remote.clone(), storage.clone(), None, false).unwrap();
         let log = LogId::random();
         let vid = runtime
             .volume_open(None, None, Some(log.clone()))
@@ -2091,7 +2248,8 @@ mod tests {
             .vid;
         let guard = storage_2.volume_sync_lock(&vid_2).try_lock_owned().unwrap();
         let runtime_2 =
-            Runtime::new(remote, storage_2, Some(Duration::from_millis(10)), false).unwrap();
+            Runtime::legacy_fixture(remote, storage_2, Some(Duration::from_millis(10)), false)
+                .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while runtime_2.get_commit(&log, LSN::FIRST).unwrap().is_none() {
             assert!(
@@ -2136,7 +2294,8 @@ mod tests {
         let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let interval = Duration::from_millis(5);
-        let runtime = Runtime::new(remote, storage.clone(), Some(interval), false).unwrap();
+        let runtime =
+            Runtime::legacy_fixture(remote, storage.clone(), Some(interval), false).unwrap();
         let ctx = Arc::downgrade(&runtime.inner.ctx);
         assert_eq!(ctx.strong_count(), 2, "the runtime and autosync");
         let vid = runtime.volume_open(None, None, None).unwrap().vid;
