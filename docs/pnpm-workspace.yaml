@@ -9,3 +9,10 @@ minimumReleaseAgeExclude:
   - wrangler@4.59.1
   # Renovate security update: astro@6.1.10 || 6.4.6
   - astro@6.1.10 || 6.4.6
+
+overrides:
+  # Miniflare pins ws below the patched release.
+  'miniflare>ws@8.23.1': 8.23.4
+  # SVGO 4 uses the older selector stack, including domutils 3.
+  'svgo@4.1.0>css-select': 7.0.0
+  'svgo@4.1.0>css-what': 8.1.0
