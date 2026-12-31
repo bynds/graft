@@ -169,7 +169,7 @@ fn a_write_across_trust_commits_is_repeated() {
 
     let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-    let runtime = Runtime::new(remote, storage.clone(), None, false).unwrap();
+    let runtime = Runtime::legacy_fixture(remote, storage.clone(), None, false).unwrap();
     let mut log = TestLog::new(LogId::random());
     let vid = volume(&storage, &log.log, true);
     let reader = runtime.volume_reader(vid.clone()).unwrap();

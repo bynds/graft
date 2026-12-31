@@ -23,6 +23,21 @@ pub struct RuntimeConfig {
     pub require_signed: bool,
 
     pub signing: SigningConfig,
+    #[cfg(any(test, feature = "testutil"))]
+    pub(crate) legacy_fixture: bool,
+}
+
+impl RuntimeConfig {
+    pub(crate) fn legacy_fixture(&self) -> bool {
+        #[cfg(any(test, feature = "testutil"))]
+        {
+            self.legacy_fixture
+        }
+        #[cfg(not(any(test, feature = "testutil")))]
+        {
+            false
+        }
+    }
 }
 
 /// Shared by every action and task of one runtime. It does not refer to the

@@ -139,6 +139,7 @@ export interface WorkerOptions {
   wasm: string | WebAssembly.Module;
   remote: RemoteOptions;
   requireLeafHashes: boolean;
+  signingKey?: Uint8Array;
   lockTimeout: number;
   requestTimeout: number;
   spareFiles: number;

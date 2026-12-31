@@ -14,7 +14,6 @@ use crate::{
     local::fjall_storage::FencedCommit,
     rt::blocking::run_blocking,
 };
-#[cfg(any(test, feature = "testutil"))]
 use bilrost::Message;
 use bilrost::OwnedMessage;
 use bytes::Bytes;
@@ -48,6 +47,8 @@ use tokio::sync::OnceCell;
 /// The kind of an error in [`RemoteErr::ObjectStore`].
 pub use opendal::ErrorKind as ObjectErrorKind;
 
+#[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
+pub mod audit;
 #[cfg(all(feature = "cleaner", not(target_family = "wasm")))]
 pub(crate) mod cleaner_store;
 pub mod credentials;
@@ -94,6 +95,7 @@ enum RemotePath<'a> {
     /// the one whose commit names the segment. So everything that a log owns is
     /// below `/logs/{logid}/`.
     Segment(&'a LogId, &'a SegmentId),
+    TreeSegment(&'a LogId, LSN, &'a SegmentId),
 }
 
 impl RemotePath<'_> {
@@ -103,6 +105,12 @@ impl RemotePath<'_> {
                 "logs/{}/commits/{}",
                 &log.serialize(),
                 &CBE64::from(lsn).to_string(),
+            ),
+            Self::TreeSegment(log, slot, sid) => format!(
+                "logs/{}/segments/{}/{}",
+                log.serialize(),
+                CBE64::from(slot),
+                sid.serialize()
             ),
             Self::Segment(log, sid) => {
                 format!("logs/{}/segments/{}", &log.serialize(), &sid.serialize())
@@ -204,7 +212,19 @@ pub(crate) fn decode_and_validate_commit(bytes: Bytes) -> Result<Commit> {
     if let Some((commit, reason)) = crate::core::commit::check_repeated_fields(bytes.clone())? {
         return Err(RemoteErr::InvalidCommit { commit, reason });
     }
-    let mut commit = Commit::decode(bytes)?;
+    let mut commit = Commit::decode(bytes.clone())?;
+    if commit.retained.is_some() || commit.tree.is_some() && !commit.is_v2() {
+        return Err(RemoteErr::InvalidCommit {
+            commit: commit.logref(),
+            reason: "local-only fields or unsigned tree",
+        });
+    }
+    if commit.tree.is_some() && commit.encode_to_bytes() != bytes {
+        return Err(RemoteErr::InvalidCommit {
+            commit: commit.logref(),
+            reason: "noncanonical tree commit",
+        });
+    }
     commit
         .validate_untrusted()
         .map_err(|reason| RemoteErr::InvalidCommit { commit: commit.logref(), reason })?;
@@ -234,6 +254,13 @@ impl CommitObject {
     pub fn decode(self) -> Result<Commit> {
         let Self { logref, bytes } = self;
         let commit = decode_untrusted_commit(bytes, || logref.clone())?;
+        #[cfg(not(any(test, feature = "testutil")))]
+        if commit.tree.is_none() {
+            return Err(RemoteErr::InvalidCommit {
+                commit: logref,
+                reason: "expected a signed state tree",
+            });
+        }
         if commit.log != logref.log || commit.lsn != logref.lsn {
             return Err(RemoteErr::CommitIdentityMismatch {
                 expected: logref,
@@ -782,6 +809,7 @@ impl Remote {
                 commit: logref,
                 limit: self.commit_size_limit,
             }),
+            Ok(Some(bytes)) if lsn == LSN::FIRST && bytes.as_ref() == b"GRAFT-VOID\x01" => Ok(None),
             Ok(Some(bytes)) => {
                 #[cfg(feature = "testutil")]
                 if let Some(check) = self.commit_check {
@@ -961,8 +989,22 @@ impl Remote {
         sid: &SegmentId,
         chunks: I,
     ) -> Result<()> {
+        self.put_segment_at(log, None, sid, chunks).await
+    }
+
+    pub(crate) async fn put_segment_at<I: IntoIterator<Item = Bytes>>(
+        &self,
+        log: &LogId,
+        slot: Option<LSN>,
+        sid: &SegmentId,
+        chunks: I,
+    ) -> Result<()> {
         self.check_creates().await?;
-        let path = RemotePath::Segment(log, sid).build();
+        let path = slot
+            .map_or(RemotePath::Segment(log, sid), |slot| {
+                RemotePath::TreeSegment(log, slot, sid)
+            })
+            .build();
         if self.store.info().scheme() == S3_SCHEME {
             // Create the segment with one conditional PutObject, not with a
             // multipart upload. One non-contiguous Buffer, with no explicit chunk size, is
@@ -1028,6 +1070,16 @@ impl Remote {
         sid: &SegmentId,
         bytes: Range<u64>,
     ) -> Result<Bytes> {
+        self.read_segment_at(log, None, sid, bytes).await
+    }
+
+    pub(crate) async fn read_segment_at(
+        &self,
+        log: &LogId,
+        slot: Option<LSN>,
+        sid: &SegmentId,
+        bytes: Range<u64>,
+    ) -> Result<Bytes> {
         // A commit validated on fetch names frames of at most
         // `FRAME_MAX_BYTES`, but a row stored by an older build may not.
         if bytes.end.saturating_sub(bytes.start) > segment::SEGMENT_READ_MAX_BYTES {
@@ -1037,7 +1089,11 @@ impl Remote {
                 limit: segment::SEGMENT_READ_MAX_BYTES,
             });
         }
-        let path = RemotePath::Segment(log, sid).build();
+        let path = slot
+            .map_or(RemotePath::Segment(log, sid), |slot| {
+                RemotePath::TreeSegment(log, slot, sid)
+            })
+            .build();
         let invalid = |kind, what: String| RemoteErr::InvalidSegment {
             sid: sid.clone(),
             source: std::io::Error::new(
@@ -1099,6 +1155,18 @@ impl Remote {
     ) -> Result<()> {
         let path = RemotePath::Segment(log, sid).build();
         self.store.write(&path, data).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "testutil")]
+    pub async fn testonly_copy_tree_segments(&self, commit: &Commit, to: &Remote) -> Result<()> {
+        if let Some(state) = &commit.tree {
+            for m in &state.segments {
+                let path = RemotePath::TreeSegment(&commit.log, commit.lsn, &m.id).build();
+                let bytes = self.store.read(&path).await?;
+                to.store.write(&path, bytes).await?;
+            }
+        }
         Ok(())
     }
 
@@ -1301,7 +1369,7 @@ pub(crate) mod tests {
         }
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = s3_with_transport(FetchDuringPush(storage.clone()));
-        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(Arc::new(remote), storage, None, false).unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         for lsn in [LSN::FIRST, LSN::FIRST.next()] {
             let with_pages = lsn == LSN::FIRST;
@@ -1361,7 +1429,7 @@ pub(crate) mod tests {
             vid: volume.vid.clone(),
             result: result.clone(),
         });
-        let runtime = Runtime::new(Arc::new(remote), storage, None, false).unwrap();
+        let runtime = Runtime::legacy_fixture(Arc::new(remote), storage, None, false).unwrap();
         let mut tx = runtime.volume_writer(volume.vid.clone()).unwrap();
         tx.write_page(PageIdx::FIRST, Page::test_filled(7)).unwrap();
         tx.commit().unwrap();
@@ -1885,7 +1953,7 @@ pub(crate) mod tests {
 
         // Four commits from an honest writer.
         let source = Arc::new(RemoteConfig::Memory.build().unwrap());
-        let writer = Runtime::new(
+        let writer = Runtime::legacy_fixture(
             source,
             Arc::new(FjallStorage::open_temporary().unwrap()),
             None,
@@ -1936,7 +2004,7 @@ pub(crate) mod tests {
         // room for LSN 4 and its re-fetched checkpoint.
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         storage.set_fetch_chunk_limits_for_test(2, 0);
-        let reader = Runtime::new(
+        let reader = Runtime::legacy_fixture(
             Arc::new(s3_with_transport(fake.clone())),
             storage,
             None,

@@ -59,8 +59,9 @@ fn store_written_by_fjall_3_0_1_opens_and_reads() {
         .build()
         .unwrap(),
     );
-    let runtime_on =
-        |storage: Arc<FjallStorage>| Runtime::new(remote.clone(), storage, None, false).unwrap();
+    let runtime_on = |storage: Arc<FjallStorage>| {
+        Runtime::legacy_fixture(remote.clone(), storage, None, false).unwrap()
+    };
     let filled =
         |fills: &[u8]| -> Vec<Page> { fills.iter().map(|&fill| Page::test_filled(fill)).collect() };
 

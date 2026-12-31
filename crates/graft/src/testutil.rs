@@ -1,3 +1,5 @@
+pub mod state_tree;
+
 use bytes::BytesMut;
 use rand::{
     Rng, RngExt,

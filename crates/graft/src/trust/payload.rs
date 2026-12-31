@@ -26,7 +26,7 @@ pub const GENESIS_VERSION: u32 = 1;
 pub const MAX_OPS: usize = 64;
 
 /// The most keys in a genesis record.
-pub const MAX_GENESIS_KEYS: usize = 64;
+pub const MAX_GENESIS_KEYS: usize = 192;
 
 /// The highest number of root keys that a policy can demand.
 pub const MAX_MIN_ROOTS: u32 = 16;

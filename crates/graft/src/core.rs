@@ -6,6 +6,7 @@ pub mod page;
 pub mod page_count;
 pub mod pageidx;
 pub mod pageset;
+pub mod state_tree;
 
 pub mod commit;
 pub mod logref;

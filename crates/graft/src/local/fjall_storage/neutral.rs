@@ -35,10 +35,24 @@ impl ReadGuard<'_> {
         if !self.are_trust_commits(&volume.remote, first, head)? {
             return Ok(None);
         }
-        Ok(Some(SyncPoint {
-            remote: head,
-            local_watermark: volume.local_watermark(),
-        }))
+        let mut local_watermark = volume.local_watermark();
+        if volume.sync().is_none() {
+            let genesis = self.get_commit(&volume.remote, LSN::FIRST)?;
+            let marker = self
+                .get_commit(&volume.local, LSN::FIRST)?
+                .filter(|c| c.tree.is_some());
+            if let Some(marker) = marker {
+                if !genesis
+                    .is_some_and(|c| c.tree == marker.tree && c.page_count == marker.page_count)
+                {
+                    return Ok(None);
+                }
+                local_watermark = Some(LSN::FIRST);
+            } else if genesis.is_some_and(|c| c.tree.is_some_and(|s| !s.dependencies.is_empty())) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(SyncPoint { remote: head, local_watermark }))
     }
 
     /// Whether every commit of `log` from `first` to `last` is stored and is a
@@ -50,8 +64,35 @@ impl ReadGuard<'_> {
         for stored in self.snapshot.range(&self.ks().log, range).values() {
             let header = stored?.header;
             // Signed commits are stored only once they are verified.
-            if Some(header.lsn) != expected || !header.is_v2() || header.trust.is_empty() {
+            if Some(header.lsn) != expected || !header.is_v2() {
                 return Ok(false);
+            }
+            if header.trust.is_empty() {
+                let Some(state) = &header.tree else {
+                    return Ok(false);
+                };
+                if state.repack {
+                    let Some(key) = crate::rt::tree::proof_key(&header) else {
+                        return Ok(false);
+                    };
+                    if self.storage.tree_get(key)?.as_deref() != Some(b"verified") {
+                        return Ok(false);
+                    }
+                } else {
+                    let Some(slot) = header.lsn.checked_prev() else {
+                        return Ok(false);
+                    };
+                    let Some(parent) = self.get_commit(log, slot)? else {
+                        return Ok(false);
+                    };
+                    if header.page_count != parent.page_count
+                        || !parent.tree.is_some_and(|old| {
+                            old.root == state.root && old.content == state.content
+                        })
+                    {
+                        return Ok(false);
+                    }
+                }
             }
             expected = header.lsn.checked_prev();
         }
@@ -85,7 +126,7 @@ impl ReadWriteGuard<'_> {
         tracing::debug!(?vid, ?sync, "moving a volume past trust commits");
         let mut batch = self.read.storage.batch();
         batch.write_volume(volume.with_sync(Some(sync)));
-        batch.commit()?;
+        batch.commit_synced()?;
         Ok(true)
     }
 }

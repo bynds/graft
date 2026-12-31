@@ -41,7 +41,7 @@ impl Reader {
     pub fn bare(world: &World, log: &LogId) -> Self {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let signer = Arc::new(crate::rt::test_signer::Signer::new(1));
-        let builder = RuntimeBuilder::new(world.remote.clone(), storage).signer(signer);
+        let builder = RuntimeBuilder::legacy_fixture(world.remote.clone(), storage).signer(signer);
         let runtime = builder.build().unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone()));
         Self { vid: volume.unwrap().vid, runtime }

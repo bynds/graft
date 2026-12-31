@@ -25,6 +25,7 @@ use crate::remote::{
 };
 
 mod signed;
+pub mod tree;
 
 pub(crate) use signed::count;
 pub use signed::{CommitSignature, MAX_TRUST_LEN, V2_PREIMAGE_LEN, v2_hash_of_preimage};
@@ -255,6 +256,16 @@ struct CommitShape {
     segment_idx: Option<SegmentIdxShape>,
     #[bilrost(tag(7), encoding(unpacked))]
     checkpoints: Capped<LSN, MAX_COMMIT_CHECKPOINTS>,
+    #[bilrost(14)]
+    tree: Option<TreeShape>,
+}
+
+#[derive(Message, Default)]
+struct TreeShape {
+    #[bilrost(tag(4), encoding(unpacked))]
+    segments: Capped<Skipped, 4096>,
+    #[bilrost(tag(5), encoding(unpacked))]
+    dependencies: Capped<Skipped, { tree::MAX_DEPENDENCIES }>,
 }
 
 #[derive(Message, Default)]
@@ -285,6 +296,11 @@ pub(crate) fn check_repeated_fields(
         "too many checkpoints"
     } else if shape.segment_idx.is_some_and(|idx| idx.frames.overflowed) {
         "too many frames"
+    } else if shape
+        .tree
+        .is_some_and(|t| t.segments.overflowed || t.dependencies.overflowed)
+    {
+        "too many tree segments or dependencies"
     } else {
         return Ok(None);
     };
@@ -356,6 +372,11 @@ pub struct Commit {
     /// Present in signed commits only.
     #[bilrost(13)]
     pub signature: Option<CommitSignature>,
+    #[bilrost(14)]
+    pub tree: Option<tree::State>,
+    /// Local only. Hide inherited pages above this count before applying writes.
+    #[bilrost(15)]
+    pub retained: Option<PageCount>,
 }
 
 impl Commit {
@@ -374,6 +395,8 @@ impl Commit {
             trust: Bytes::new(),
             trust_state: Bytes::new(),
             signature: None,
+            tree: None,
+            retained: None,
         }
     }
 
@@ -441,6 +464,12 @@ impl Commit {
         // commit's encoded length is what it retains.
         if !self.leaf_hashes.is_empty() {
             self.leaf_hashes.data = Bytes::copy_from_slice(&self.leaf_hashes.data);
+        }
+        if self.retained.is_some() {
+            return Err("local truncation in remote commit");
+        }
+        if self.tree.is_some() && !self.is_v2() {
+            return Err("unsigned state tree");
         }
         self.validate_checkpoint_list()?;
         let pages = match self.segment_idx.as_mut() {
@@ -510,8 +539,11 @@ impl Commit {
     /// The identity, page count and hash of this commit, which is all that the
     /// commit after it refers to.
     pub(crate) fn as_predecessor(&self) -> Self {
-        Self::new(self.log.clone(), self.lsn, self.page_count)
-            .with_commit_hash(self.commit_hash.clone())
+        Self {
+            tree: self.tree.clone(),
+            ..Self::new(self.log.clone(), self.lsn, self.page_count)
+                .with_commit_hash(self.commit_hash.clone())
+        }
     }
 
     /// Computes the Merkle commit hash for this commit's identity from its
@@ -614,39 +646,6 @@ impl Commit {
             self.leaf_hashes_required = true;
         }
         Ok(self)
-    }
-
-    /// The part of this commit that wrote `pages`, as a commit of another log
-    /// whose volume has `page_count` pages.
-    ///
-    /// The caller has checked this commit, and has the pages: without frames
-    /// they cannot be fetched. If this commit has leaf hashes, so does the
-    /// excerpt.
-    #[cfg(feature = "trust-changes")]
-    pub(crate) fn excerpt(
-        &self,
-        pages: PageSet,
-        to: LogRef,
-        page_count: PageCount,
-    ) -> Result<Self, LogicalErr> {
-        let sid = self
-            .segment_id()
-            .ok_or_else(|| LogicalErr::InvalidMerkleCommit { commit: self.logref() })?;
-        let mut leaves = Vec::new();
-        for (pageidx, hash) in self.leaf_hashes.iter() {
-            if pages.contains(pageidx) {
-                leaves.push((pageidx, hash));
-            }
-        }
-        let mut excerpt = Self::new(to.log, to.lsn, page_count)
-            .with_segment_idx(Some(SegmentIdx::new(sid.clone(), pages)));
-        if !leaves.is_empty() {
-            excerpt.leaf_hashes = LeafHashIndex::new(&leaves);
-            excerpt.leaf_hashes_required = true;
-            // Fails unless there is a leaf hash for each page.
-            excerpt.commit_hash = Some(excerpt.merkle_hash()?);
-        }
-        Ok(excerpt)
     }
 
     fn check_hash(&self, actual: CommitHash) -> Result<(), LogicalErr> {

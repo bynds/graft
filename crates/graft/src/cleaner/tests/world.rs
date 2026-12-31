@@ -84,6 +84,8 @@ pub struct BucketState {
     pub requests_left: Option<usize>,
     /// How long each answer takes.
     pub delay: Option<Duration>,
+    /// Simulated time spent waiting for the network, excluding local work.
+    pub network_time: Duration,
     /// How many requests are waiting for an answer, and the most that ever were.
     pub waiting: (usize, usize),
     /// Whether the store has the request that deletes several objects.
@@ -340,19 +342,24 @@ impl HttpTransport for Bucket {
             assert_ne!(request.method(), Method::POST, "a client deletes");
             assert!(!path.contains("cleaner"), "a client looks at {path}");
         }
-        let delay = {
+        let (delay, started) = {
             let mut state = self.0.lock();
             state.waiting.0 += 1;
             let path = percent_decode(request.uri().path());
             let key = path.trim_start_matches(&format!("/{BUCKET}/"));
             state.started.insert(key.to_owned());
             state.waiting.1 = state.waiting.1.max(state.waiting.0);
-            state.delay
+            (state.delay, state.network_time)
         };
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
         let mut state = self.0.lock();
+        // Overlapping requests share a delay. Only a request started
+        // after a reply has arrived pays another round trip.
+        if let Some(delay) = delay {
+            state.network_time = state.network_time.max(started + delay);
+        }
         state.waiting.0 -= 1;
         Ok(state.answer(request))
     }
@@ -461,6 +468,7 @@ impl World {
                 requests: 0,
                 requests_left: None,
                 delay: None,
+                network_time: Duration::ZERO,
                 waiting: (0, 0),
                 no_batches: false,
                 keeps: false,
@@ -604,7 +612,7 @@ impl World {
     /// A client that knows nothing.
     pub fn client(&self) -> crate::rt::runtime::Runtime {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let builder = RuntimeBuilder::new(self.remote.clone(), storage);
+        let builder = RuntimeBuilder::legacy_fixture(self.remote.clone(), storage);
         builder.build().unwrap()
     }
 
@@ -612,7 +620,7 @@ impl World {
     #[track_caller]
     pub fn assert_intact(&self, db: &Db) {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = RuntimeBuilder::new(self.remote.clone(), storage)
+        let runtime = RuntimeBuilder::legacy_fixture(self.remote.clone(), storage)
             .require_signed(true)
             .build()
             .unwrap();

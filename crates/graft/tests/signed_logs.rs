@@ -133,7 +133,7 @@ impl Fixture {
 }
 
 fn strict_runtime(remote: &Arc<Remote>, storage: &Arc<FjallStorage>) -> Runtime {
-    RuntimeBuilder::new(remote.clone(), storage.clone())
+    RuntimeBuilder::legacy_fixture(remote.clone(), storage.clone())
         .require_signed(true)
         .build()
         .unwrap()
@@ -142,7 +142,8 @@ fn strict_runtime(remote: &Arc<Remote>, storage: &Arc<FjallStorage>) -> Runtime 
 impl Client {
     fn new(remote: &Arc<Remote>, log: &LogId) -> Self {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = Runtime::new(remote.clone(), storage.clone(), None, false).unwrap();
+        let runtime =
+            Runtime::legacy_fixture(remote.clone(), storage.clone(), None, false).unwrap();
         let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
         Self { storage, runtime, volume }
     }
@@ -467,7 +468,7 @@ fn nothing_cached_is_shown_until_the_pinned_anchor_is_verified() {
         client.runtime = if strict {
             strict_runtime(&elsewhere, &client.storage)
         } else {
-            Runtime::new(elsewhere, client.storage.clone(), None, false).unwrap()
+            Runtime::legacy_fixture(elsewhere, client.storage.clone(), None, false).unwrap()
         };
         for _ in 0..2 {
             assert_err(client.read(1), "AnchorPending");
@@ -528,7 +529,8 @@ fn a_store_of_an_unsigned_log_reopened_strictly_shows_it_only_after_an_upgrade()
     let mut fixture = Fixture::with_commits(2, None);
     let volume = {
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
-        let runtime = Runtime::new(fixture.remote.clone(), storage, None, false).unwrap();
+        let runtime =
+            Runtime::legacy_fixture(fixture.remote.clone(), storage, None, false).unwrap();
         let volume = runtime
             .volume_open(None, None, Some(fixture.id().clone()))
             .unwrap();
@@ -712,7 +714,7 @@ fn the_unsigned_prefix_that_is_held_is_limited_in_bytes() {
 
     // A field that no decoder knows, of 100 bytes. The commit decodes as before.
     let mut padded = commits[0].encode_to_vec();
-    padded.extend([(14 - 9) << 2 | 1, 100]);
+    padded.extend([(16 - 9) << 2 | 1, 100]);
     padded.extend([0; 100]);
     fixture.put_raw(LSN::FIRST, padded);
     pull(total + 102, 2).unwrap();

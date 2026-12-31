@@ -97,14 +97,15 @@ fn a_volume_is_written_read_and_reopened() {
         (&json!(true), &json!(false))
     );
     assert_eq!(
-        ok(&mut engine, json!({ "op": "push", "vid": vid })),
-        Value::Null
+        code(&mut engine, json!({ "op": "push", "vid": vid })),
+        "denied"
     );
-    assert_eq!(ok(&mut engine, status)["text"], "1 r1");
+    assert_eq!(ok(&mut engine, status)["text"], "+1 r_");
     for op in ["pull", "hydrate", "verify"] {
         ok(&mut engine, json!({ "op": op, "vid": vid }));
     }
-    assert_eq!(ok(&mut engine, json!({ "op": "sync" })), json!([]));
+    let failures = ok(&mut engine, json!({"op":"sync"}));
+    assert_eq!(failures[0]["code"], "denied");
 
     // Closing gives the store up; the name finds the volume again.
     ok(&mut engine, json!({ "op": "close" }));
@@ -143,7 +144,7 @@ fn wrong_requests_are_invalid() {
         json!({ "op": "pin-locator", "locator": "x" }),
         json!({ "op": "pin-locator", "locator": "x", "head": "x" }),
         json!({ "op": "pin-head", "log": LogId::random().serialize(), "head": "7-44" }),
-        json!({ "op": "unpin-head", "log": "x", "head": format!("7-{}", "44".repeat(32)) }),
+        json!({ "op": "unpin-head", "log": "x", "head": format!("st1-7-{}", "44".repeat(32)) }),
         json!({ "op": "write", "vid": vid, "pages": vec![1; MAX_PAGES + 1] }),
     ] {
         assert_eq!(code(&mut engine, request.clone()), "invalid", "{request}");
@@ -167,7 +168,7 @@ fn a_head_is_pinned_and_shown() {
     let mut engine = engine();
     ok(&mut engine, open(dir.path(), json!({ "type": "memory" })));
     let log = LogId::random().serialize();
-    let (anchor, head) = ("0f".repeat(32), format!("7-{}", "44".repeat(32)));
+    let (anchor, head) = ("0f".repeat(32), format!("st1-7-{}", "44".repeat(32)));
     let trust = json!({ "op": "log-trust", "log": log });
     let mut expected = json!({
         "mode": "unpinned", "anchor": null, "head": null,
@@ -222,7 +223,7 @@ fn an_unreachable_remote() {
     assert!(send(&mut engine, write, &[page(1)]).0.get("ok").is_some());
     assert_eq!(
         code(&mut engine, json!({ "op": "push", "vid": vid })),
-        "network"
+        "denied"
     );
     let failures = ok(&mut engine, json!({ "op": "sync" }));
     let failures = failures.as_array().unwrap();
@@ -233,7 +234,7 @@ fn an_unreachable_remote() {
     );
     assert_eq!(
         (&failures[1]["vid"], &failures[1]["code"]),
-        (&vid, &json!("network"))
+        (&vid, &json!("denied"))
     );
 }
 
@@ -368,8 +369,8 @@ fn failing_statements_say_why() {
     assert!(message.contains("write-ahead"), "{message}");
     // Not a disk I/O error.
     let (code, _, message) = failure("PRAGMA graft_push");
-    assert_eq!(code, "network", "{message}");
-    assert!(message.contains("offline %s%s%s"), "{message}");
+    assert_eq!(code, "denied", "{message}");
+    assert!(message.contains("key to sign"), "{message}");
     let large = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n)
                  SELECT zeroblob(50000000) FROM n";
     assert_eq!(failure(large).0, "invalid");
@@ -699,7 +700,7 @@ fn a_diverged_database_below_the_pinned_head_is_opened_and_salvaged() {
     let dir = tempdir().unwrap();
     let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
     let mut engine = self::engine();
-    engine.runtime = Some(Runtime::new(remote, storage, None, true).unwrap());
+    engine.runtime = Some(Runtime::legacy_fixture(remote, storage, None, true).unwrap());
     let locator = format!("{}#{}", log.log(), format_anchor(&log.anchor()));
     ok(
         &mut engine,
@@ -779,7 +780,7 @@ fn a_retired_log_is_reported_with_its_successor() {
     let dir = tempdir().unwrap();
     let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
     let mut engine = engine();
-    engine.runtime = Some(Runtime::new(remote, storage, None, true).unwrap());
+    engine.runtime = Some(Runtime::legacy_fixture(remote, storage, None, true).unwrap());
     let open = |log: &RemoteLog| json!({ "op": "volume-open", "log": log.log().to_string() });
     let vid = ok(&mut engine, open(&old))["vid"].clone();
     let pull = json!({ "op": "pull", "vid": vid });
@@ -823,7 +824,7 @@ fn a_retired_log_is_reported_with_its_successor() {
         let storage = Arc::new(FjallStorage::open(dir.path()).unwrap());
         let copy = Arc::new(RemoteConfig::Memory.build().unwrap());
         let mut late = self::engine();
-        late.runtime = Some(Runtime::new(copy.clone(), storage, None, true).unwrap());
+        late.runtime = Some(Runtime::legacy_fixture(copy.clone(), storage, None, true).unwrap());
         let vid = ok(&mut late, open(&old))["vid"].clone();
         let pull = json!({ "op": "pull", "vid": vid });
         let mut commits = old.content.commits.iter();

@@ -1,3 +1,4 @@
+import { signingKey } from "./test-key.ts";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -14,6 +15,7 @@ const module = new WebAssembly.Module(
   ),
 );
 const datasets = Object.fromEntries(DATASETS.map((path) => [path, new Uint8Array(read(path))]));
+datasets["data/test.key"] = signingKey;
 
 for (const name of TESTS) {
   test(`tests/sql/${name}.sql`, async () => {

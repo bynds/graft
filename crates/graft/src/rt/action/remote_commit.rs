@@ -14,11 +14,6 @@ use thin_vec::thin_vec;
 use tokio::sync::OwnedMutexGuard;
 use tryiter::TryIteratorExt;
 
-#[cfg(feature = "trust-changes")]
-use crate::{
-    rt::trust_commit::{TrustChange, TrustRequest},
-    trust::request::RequestId,
-};
 use crate::{
     GraftErr, LogicalErr,
     local::fjall_storage::{
@@ -37,6 +32,11 @@ use crate::{
         signer::{CommitSigner, seal, sign_sealed},
         signing::SigningMode,
     },
+};
+#[cfg(feature = "trust-changes")]
+use crate::{
+    rt::trust_commit::{TrustChange, TrustRequest},
+    trust::request::RequestId,
 };
 
 /// How often one batch of a push is planned again because the store changed
@@ -143,7 +143,12 @@ impl RemoteCommit {
             return Ok(false);
         };
 
-        if let Some(segment_idx) = prepared.commit.commit().segment_idx() {
+        let published = prepared.commit.commit();
+        let tree_segment = published.tree.as_ref().and_then(|t| t.segments.first());
+        if let Some(sid) = tree_segment
+            .map(|m| &m.id)
+            .or_else(|| published.segment_id())
+        {
             #[cfg(feature = "precept")]
             precept::sometimes_fault!(
                 "RemoteCommit: before segment upload",
@@ -151,10 +156,10 @@ impl RemoteCommit {
                 { "vid": self.vid }
             );
 
-            let sid = segment_idx.sid();
+            let slot = tree_segment.map(|_| published.lsn);
             // Below the log that the commit naming it goes to.
             let log = &prepared.commit.commit().log;
-            if let Err(err) = remote.put_segment(log, sid, segment_chunks).await {
+            if let Err(err) = remote.put_segment_at(log, slot, sid, segment_chunks).await {
                 // The commit was never sent, so the push can be given up.
                 if let Err(drop_err) = storage.read_write().drop_unsent_push(&self.vid) {
                     tracing::warn!(?drop_err, "failed to drop the record of a failed push");
@@ -163,7 +168,7 @@ impl RemoteCommit {
             }
             tracing::debug!(
                 %sid,
-                pages = %segment_idx.page_count(),
+                slot = ?slot,
                 "RemoteCommit: uploaded segment to the remote"
             );
 
@@ -229,6 +234,8 @@ impl RemoteCommit {
             ensure_writable(ctx, &self.vid, &log).await?;
             check_serve_for_push(ctx, &self.vid)?;
             // A commit that changes no pages is no reason not to push.
+            let applied = ctx.storage.read().volume(&self.vid)?.remote_commit();
+            crate::rt::tree::prove_repacks(ctx, &log, applied).await?;
             ctx.storage.read_write().advance_neutral(&self.vid)?;
 
             let signer = ctx.signer.as_deref().map(CommitSigner::public_key);
@@ -240,7 +247,18 @@ impl RemoteCommit {
             // Build the segment and the commit that will be published. The
             // commit's size is checked there.
             let storage = ctx.storage.clone();
-            let built = run_blocking(move || build_push(storage, plan, limits)).await?;
+            let parent = match plan.head {
+                Some((lsn, _)) => storage.read().get_commit(&plan.remote, lsn)?,
+                None => None,
+            };
+            let built = if let Some(parent) = parent.filter(|p| p.tree.is_some()) {
+                build_tree_push(ctx, plan, limits, parent).await?
+            } else {
+                if !ctx.config.legacy_fixture() {
+                    return Err(crate::rt::tree::invalid("missing signed tree parent").into());
+                }
+                run_blocking(move || build_push(storage, plan, limits)).await?
+            };
             let built = built.sign(ctx.signer.as_deref()).await?;
 
             // The uploads ask this too, but then the push is recorded already.
@@ -302,6 +320,9 @@ async fn send_commit(
     push: &PreparedPush,
     sync_guard: &SyncGuard,
 ) -> Result<(), GraftErr> {
+    if !ctx.config.legacy_fixture() && push.commit.commit().tree.is_none() {
+        return Err(crate::rt::tree::invalid("obsolete pending commit").into());
+    }
     let result = ctx
         .remote
         .put_commit_holding(&push.commit, sync_guard.clone())
@@ -370,6 +391,8 @@ pub(crate) async fn resolve_pending(
         {
             return Err(diagnose_failed_recovery_fetch(ctx, vid, err).await);
         }
+        let current = storage.read().volume(vid)?;
+        crate::rt::tree::prove_repacks(ctx, &current.remote, current.remote_commit()).await?;
         let settled = storage.read_write().settle_pending_push(vid)?;
         let Settled::Resend(push) = settled else {
             return Ok(());
@@ -448,7 +471,10 @@ async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(),
     let creates = ctx.config.signing.mode == SigningMode::Sign && ctx.signer.is_some();
     let mode = ctx.storage.read().log_write_fence(log)?.mode;
     let mode = match mode {
-        WriteMode::Unpinned if !creates => return Ok(()),
+        WriteMode::Unpinned if !creates && ctx.config.legacy_fixture() => return Ok(()),
+        WriteMode::Unpinned if !creates => {
+            return Err(LogicalErr::SignerRequired { log: log.clone() }.into());
+        }
         WriteMode::Unpinned => {
             fetch_whole_log(ctx, log.clone()).await?;
             create_signed_log(ctx, vid, log).await?;
@@ -489,7 +515,12 @@ async fn ensure_writable(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(),
 /// log cannot be made an unsigned one again.
 #[cfg(feature = "trust-changes")]
 async fn create_signed_log(ctx: &RtCtx, vid: &VolumeId, log: &LogId) -> Result<(), GraftErr> {
-    let is_signed = || ctx.storage.read().log_mode(log).map(|mode| mode.is_signed());
+    let is_signed = || {
+        ctx.storage
+            .read()
+            .log_mode(log)
+            .map(|mode| mode.is_signed())
+    };
     if is_signed()? {
         return Ok(());
     }
@@ -581,7 +612,14 @@ fn plan_commit(
         }
     };
 
-    let end = batch_end(&reader, &volume.local, &local_lsns)?;
+    let end = if reader
+        .latest_commit(&volume.remote)?
+        .is_some_and(|c| c.tree.is_some())
+    {
+        *local_lsns.end()
+    } else {
+        batch_end(&reader, &volume.local, &local_lsns)?
+    };
     let page_count = reader
         .page_count(&volume.local, end)?
         .expect("BUG: no page count for commit");
@@ -602,7 +640,8 @@ fn plan_commit(
         page_count,
         head,
     };
-    plan.fence.check(&plan.commit_ref(), plan.signing.is_some())?;
+    plan.fence
+        .check(&plan.commit_ref(), plan.signing.is_some())?;
     Ok(Some(plan))
 }
 
@@ -622,13 +661,19 @@ fn batch_end(
 ) -> Result<LSN, GraftErr> {
     let mut written = PageCount::ZERO;
     for lsn in lsns.iter() {
-        let header = reader.commit_header(&LogRef::new(local.clone(), lsn))?.header;
+        let header = reader
+            .commit_header(&LogRef::new(local.clone(), lsn))?
+            .header;
         if lsn != *lsns.start() && header.page_count < written {
             return Ok(lsn
                 .checked_prev()
                 .expect("BUG: a later LSN in the range has a predecessor"));
         }
-        if let Some(last) = header.segment_idx.as_ref().and_then(|idx| idx.pageset.last()) {
+        if let Some(last) = header
+            .segment_idx
+            .as_ref()
+            .and_then(|idx| idx.pageset.last())
+        {
             written = written.max(last.pages());
         }
     }
@@ -670,6 +715,99 @@ impl BuiltPush {
         let commit = sign_sealed(signer, self.commit, &signing.key).await?;
         Ok(Self { commit, ..self })
     }
+}
+
+/// Merge local truncations and surviving writes in transaction order.
+/// A shrink can erase an earlier write even if the final count is unchanged.
+fn tree_changes(
+    storage: &FjallStorage,
+    plan: &PushPlan,
+    base: PageCount,
+) -> Result<crate::core::state_tree::Changes, GraftErr> {
+    let reader = storage.read();
+    let mut changes = crate::core::state_tree::Changes::new(base);
+    let mut next = *plan.lsns.start();
+    loop {
+        let c = reader
+            .commit_header(&LogRef::new(plan.local.clone(), next))?
+            .header;
+        if c.tree.is_some() {
+            return Err(LogicalErr::VolumeDiverged(plan.vid.clone()).into());
+        }
+        if let Some(mark) = c.retained {
+            changes.resize(mark);
+        }
+        changes.resize(c.page_count);
+        if let Some(idx) = c.segment_idx {
+            for page in idx.pageset.iter() {
+                let value = reader.read_page(idx.sid.clone(), page)?.ok_or_else(|| {
+                    LogicalErr::PageNotFound { sid: idx.sid.clone(), pageidx: page }
+                })?;
+                changes.write(page, value);
+            }
+        }
+        if next == *plan.lsns.end() {
+            break;
+        }
+        next = next.next();
+    }
+    Ok(changes)
+}
+
+async fn build_tree_push(
+    ctx: &RtCtx,
+    plan: PushPlan,
+    limits: SizeLimits,
+    parent: Commit,
+) -> Result<BuiltPush, GraftErr> {
+    use crate::core::{
+        commit::tree::{Manifest, State},
+        state_tree::Segment,
+    };
+    let key = plan.commit_ref();
+    let segment = Segment {
+        log: plan.remote.clone(),
+        slot: key.lsn(),
+        id: SegmentId::random(),
+    };
+    let signing = plan
+        .signing
+        .as_ref()
+        .ok_or_else(|| LogicalErr::SignerRequired { log: plan.remote.clone() })?;
+    let changes = tree_changes(&ctx.storage, &plan, parent.page_count)?;
+    let base = crate::rt::tree::Base::new(ctx, &parent)?;
+    let update = base
+        .drive(|root, source| changes.build(root, source, segment.clone()))
+        .await?;
+    let mut state = State::from_root(
+        &update.root,
+        parent.tree.as_ref().expect("tree parent").digest,
+    );
+    state.repack = update.root.count == base.root.count
+        && update.root.content == base.root.content
+        && update.root.reference != base.root.reference;
+    let mut chunks = Vec::new();
+    if !update.bytes.is_empty() {
+        let size = update.bytes.len() as u64;
+        let limit = limits
+            .segment
+            .unwrap_or(S3_SINGLE_PUT_LIMIT)
+            .min(S3_SINGLE_PUT_LIMIT);
+        if size > limit {
+            return Err(RemoteErr::SegmentTooLarge { sid: segment.id, size, limit }.into());
+        }
+        state.segments.push(Manifest { id: segment.id, size });
+        chunks.push(update.bytes);
+    }
+    let mut commit = Commit::new(plan.remote.clone(), key.lsn(), update.root.count);
+    commit.tree = Some(state);
+    commit.parent = Some(signing.parent.clone());
+    commit.trust_state = Bytes::copy_from_slice(&signing.trust_state);
+    let commit = seal(commit, &signing.key)?;
+    if commit.encoded_len() as u64 > limits.commit {
+        return Err(RemoteErr::CommitTooLarge { commit: key, limit: limits.commit }.into());
+    }
+    Ok(BuiltPush { plan, commit, chunks, pages: vec![] })
 }
 
 /// Builds the segment for a planned batch and the exact commit that will be
@@ -724,7 +862,9 @@ fn build_push(
 
     // The commit holds a leaf index entry per page, so this is a lower
     // bound on its size, known before any page is read.
-    let index_bytes = pageset.cardinality().saturating_mul(LEAF_HASH_ENTRY_SIZE as u64);
+    let index_bytes = pageset
+        .cardinality()
+        .saturating_mul(LEAF_HASH_ENTRY_SIZE as u64);
     if index_bytes > limits.commit {
         return Err(too_large().into());
     }
@@ -891,10 +1031,7 @@ mod tests {
     #[test]
     fn oversized_segment_is_not_cached() {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let volume = storage
-            .read_write()
-            .volume_open(None, None, None)
-            .unwrap();
+        let volume = storage.read_write().volume_open(None, None, None).unwrap();
         let pages: BTreeMap<PageIdx, Page> = (1..=3)
             .map(|idx| (PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8)))
             .collect();
@@ -932,10 +1069,7 @@ mod tests {
     #[test]
     fn commit_size_bound_checked_before_pages_load() {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let volume = storage
-            .read_write()
-            .volume_open(None, None, None)
-            .unwrap();
+        let volume = storage.read_write().volume_open(None, None, None).unwrap();
         let pages: BTreeMap<PageIdx, Page> = (1..=3)
             .map(|idx| (PageIdx::try_new(idx).unwrap(), Page::test_filled(idx as u8)))
             .collect();
@@ -954,7 +1088,9 @@ mod tests {
             .remove_page(sid, PageIdx::try_new(2).unwrap())
             .unwrap();
 
-        let plan = plan_commit(&storage, &volume.vid, None, None).unwrap().unwrap();
+        let plan = plan_commit(&storage, &volume.vid, None, None)
+            .unwrap()
+            .unwrap();
         let bound = 3 * LEAF_HASH_ENTRY_SIZE as u64;
         let result = build_push(
             storage.clone(),
@@ -962,14 +1098,20 @@ mod tests {
             SizeLimits { segment: None, commit: bound - 1 },
         );
         assert!(
-            matches!(result, Err(GraftErr::Remote(RemoteErr::CommitTooLarge { .. }))),
+            matches!(
+                result,
+                Err(GraftErr::Remote(RemoteErr::CommitTooLarge { .. }))
+            ),
             "{result:?}"
         );
         // Control: at the bound the pages are loaded, and the missing one
         // is found missing.
         let result = build_push(storage, plan, SizeLimits { segment: None, commit: bound });
         assert!(
-            matches!(result, Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))),
+            matches!(
+                result,
+                Err(GraftErr::Logical(LogicalErr::PageNotFound { .. }))
+            ),
             "{result:?}"
         );
     }
@@ -985,9 +1127,13 @@ mod tests {
     ) {
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let remote = Arc::new(crate::remote::RemoteConfig::Memory.build().unwrap());
-        let runtime =
-            crate::rt::runtime::Runtime::new(remote.clone(), storage.clone(), None, strict)
-                .unwrap();
+        let runtime = crate::rt::runtime::Runtime::legacy_fixture(
+            remote.clone(),
+            storage.clone(),
+            None,
+            strict,
+        )
+        .unwrap();
         let volume = runtime
             .volume_open(None, None, Some(LogId::random()))
             .unwrap();
@@ -1217,7 +1363,10 @@ mod tests {
                 Err(GraftErr::Logical(LogicalErr::LegacyPendingCommit { vid, commit }))
                     if *vid == volume.vid && commit.lsn == LSN::FIRST
             );
-            if !reported || after.pending_commit.is_some() || after.sync.is_some() || stored.is_some()
+            if !reported
+                || after.pending_commit.is_some()
+                || after.sync.is_some()
+                || stored.is_some()
             {
                 failures.push(format!(
                     "{name}: {result:?}, pending={:?}, sync={:?}, stored={}",
@@ -1248,7 +1397,7 @@ mod tests {
         );
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
         let runtime =
-            crate::rt::runtime::Runtime::new(remote, storage.clone(), None, false)
+            crate::rt::runtime::Runtime::legacy_fixture(remote, storage.clone(), None, false)
                 .unwrap();
         let volume = runtime.volume_open(None, None, None).unwrap();
         let write = {

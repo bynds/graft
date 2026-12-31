@@ -175,7 +175,24 @@ pub(crate) async fn follow_successor(
     resolve_pending(ctx, vid, guard).await?;
     let log = ctx.storage.read().volume(vid)?.remote;
     let chain = Arc::new(find_chain(ctx, &log, guard, ask_again).await?);
+    #[cfg(feature = "precept")]
+    precept::sometimes_fault!(
+        "log_follow: after link verification",crate::fault::fault_crash(),{"vid":vid}
+    );
 
+    let volume = ctx.storage.read().volume(vid)?;
+    if volume
+        .local_changes(ctx.storage.read().latest_lsn(&volume.local)?)
+        .is_some()
+    {
+        let mut applied = volume.remote_commit();
+        let mut source = &volume.remote;
+        for link in chain.iter() {
+            crate::rt::tree::prove_repacks(ctx, source, applied).await?;
+            source = &link.log;
+            applied = Some(LSN::FIRST);
+        }
+    }
     let mut reused_pages = 0;
     for _ in 0..=MAX_REPEATS {
         let (storage, moving, held) = (ctx.storage.clone(), vid.clone(), guard.clone());
@@ -424,6 +441,9 @@ async fn read_named(
             return Err(LogicalErr::BootstrapTooLarge { log, held_bytes }.into());
         }
         let commit = object.decode()?;
+        if !ctx.config.legacy_fixture() && commit.tree.is_none() {
+            return Err(crate::rt::tree::invalid("expected signed successor").into());
+        }
         match (&mut trust, commits.last()) {
             (Some(trust), Some(previous)) => {
                 trust.advance::<LogicalErr>(&commit, &previous.as_predecessor(), |lsn| {

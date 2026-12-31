@@ -19,7 +19,7 @@ use crate::{
 
 fn runtime(storage: FjallStorage) -> Runtime {
     let remote = Arc::new(RemoteConfig::Memory.build().unwrap());
-    Runtime::new(remote, Arc::new(storage), None, false).unwrap()
+    Runtime::legacy_fixture(remote, Arc::new(storage), None, false).unwrap()
 }
 
 fn temporary() -> Runtime {

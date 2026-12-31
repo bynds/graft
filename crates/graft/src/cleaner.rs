@@ -249,6 +249,14 @@ impl Cleaner {
     /// Must not be called from inside a Tokio runtime, and neither must
     /// [`Self::run`].
     pub fn new(remote: &RemoteConfig, config: CleanerConfig) -> Result<Self, CleanErr> {
+        // A successor or fork can share any historical segment. The old
+        // deletion protocol cannot prove that such references are gone.
+        if config.delete {
+            return Err(CleanErr::Setup(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "remote deletion is disabled for shared state trees",
+            )));
+        }
         let store = CleanerStore::open(remote)?;
         Self::with_store(store, Arc::new(remote.clone().build()?), config)
     }

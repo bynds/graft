@@ -119,15 +119,17 @@ fn logical_code(err: &LogicalErr) -> Code {
         | LogicalErr::PlanStale { .. }
         | LogicalErr::LogInUse { .. }
         | LogicalErr::StoreContention { .. }
-        | LogicalErr::TrustCommitConflict { .. }
-        | LogicalErr::SlotBlocked { .. } => Code::Busy,
+        | LogicalErr::TrustCommitConflict { .. } => Code::Busy,
         LogicalErr::VolumeDiverged(_) => Code::Diverged,
         LogicalErr::LogRetired { .. } => Code::Retired,
         LogicalErr::InvalidTag(_)
         | LogicalErr::VolumeRemoteMismatch { .. }
         | LogicalErr::InvalidHeadMark { .. }
         | LogicalErr::LogRoleConflict { .. } => Code::Invalid,
-        LogicalErr::PageIntegrity { .. }
+        LogicalErr::SignerRequired { .. } => Code::Denied,
+        LogicalErr::StateTree(_)
+        | LogicalErr::SlotBlocked { .. }
+        | LogicalErr::PageIntegrity { .. }
         | LogicalErr::MissingLeafHashes { .. }
         | LogicalErr::MissingLeafHash { .. }
         | LogicalErr::InvalidMerkleCommit { .. }

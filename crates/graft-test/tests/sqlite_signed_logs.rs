@@ -421,10 +421,11 @@ fn databases_are_pushed_to_a_signed_log() {
     let (other, conn2, key) = open("other");
     pragma(&conn2, &format!("clone = '{locator}'")).unwrap();
     pragma(&conn2, "pull").unwrap();
-    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
-    assert_denied(pragma(&conn2, "push"));
+    assert_denied(conn2.execute_batch("INSERT INTO t VALUES (3)"));
+    assert_eq!(count(&conn2).unwrap(), 2);
     pragma(&conn, &format!("key_add = '{key} writer'")).unwrap();
     pragma(&conn2, "pull").unwrap();
+    conn2.execute_batch("INSERT INTO t VALUES (3)").unwrap();
     pragma(&conn2, "push").unwrap();
 
     pragma(&conn, "pull").unwrap();
@@ -476,6 +477,9 @@ fn copy_log(from: &Remote, log: &LogId, last: u64) -> Arc<Remote> {
                     .await
                     .unwrap();
             }
+            from.testonly_copy_tree_segments(&commit, &to)
+                .await
+                .unwrap();
             to.testonly_replace_commit(&commit).await.unwrap();
         }
     };
@@ -507,7 +511,7 @@ fn a_host_resumes_on_another_machine() {
     pragma(&conn, "push").unwrap();
     let ticket = first_line(&pragma(&conn, "locator = 'head'").unwrap());
     // Two pushes and the genesis.
-    assert!(ticket.contains("@3-44"), "{ticket}");
+    assert!(ticket.contains("@st1-3-44"), "{ticket}");
     let log: LogId = ticket.split('#').next().unwrap().parse().unwrap();
 
     // The store that the new machine sees: with the log to its end, with more
@@ -622,7 +626,7 @@ fn a_host_resumes_on_another_machine() {
         conn.execute_batch("INSERT INTO t VALUES (100)").unwrap();
         pragma(&conn, "push").unwrap();
         let next = first_line(&pragma(&conn, "locator = 'head'").unwrap());
-        assert!(next.contains(&format!("@{}-44", rows + 1)), "{next}");
+        assert!(next.contains(&format!("@st1-{}-44", rows + 1)), "{next}");
         drop(conn);
         runtime.shutdown().unwrap();
         let (runtime, conn) = host(&good, &storage(), &key);
@@ -645,7 +649,7 @@ fn a_head_is_pinned_and_unpinned_by_pragmas() {
     let (runtime, conn) = fixture.open(&storage, false);
     let hash = "44".repeat(32);
     // Nobody knows whether the log is signed.
-    assert_denied(pragma(&conn, &format!("pin_head = '3-{hash}'")));
+    assert_denied(pragma(&conn, &format!("pin_head = 'st1-3-{hash}'")));
     pragma(&conn, &format!("clone = '{}'", fixture.locator())).unwrap();
     pragma(&conn, "pull").unwrap();
     assert_eq!(count(&conn).unwrap(), 3);
@@ -655,7 +659,7 @@ fn a_head_is_pinned_and_unpinned_by_pragmas() {
         .next_back()
         .unwrap()
         .to_owned();
-    assert!(head.starts_with("2-44"), "{head}");
+    assert!(head.starts_with("st1-2-44"), "{head}");
     assert!(locator.contains("\nAnchor fingerprint: "), "{locator}");
 
     for sql in [
@@ -663,9 +667,9 @@ fn a_head_is_pinned_and_unpinned_by_pragmas() {
         "unpin_head".into(),
         "pin_head = ''".into(),
         format!("pin_head = '{hash}'"),
-        format!("pin_head = '03-{hash}'"),
-        format!("pin_head = '0-{hash}'"),
-        format!("pin_head = '3-43{}'", &hash[2..]),
+        format!("pin_head = 'st1-03-{hash}'"),
+        format!("pin_head = 'st1-0-{hash}'"),
+        format!("pin_head = 'st1-3-43{}'", &hash[2..]),
         "locator = 'tail'".into(),
         format!("clone = '{}@{head}'", fixture.log),
         format!("clone = '{}@{head}x'", fixture.locator()),
@@ -676,10 +680,10 @@ fn a_head_is_pinned_and_unpinned_by_pragmas() {
     // This one is here. Pinning it changes nothing for this database.
     pragma(&conn, &format!("pin_head = '{head}'")).unwrap();
     assert_eq!(count(&conn).unwrap(), 3);
-    let err = pragma(&conn, &format!("pin_head = '2-{hash}'")).unwrap_err();
+    let err = pragma(&conn, &format!("pin_head = 'st1-2-{hash}'")).unwrap_err();
     assert_eq!(err.sqlite_error_code(), Some(ErrorCode::SystemIoFailure));
 
-    let later = format!("'9-{hash}'");
+    let later = format!("'st1-9-{hash}'");
     conn.execute_batch("BEGIN; SELECT count(*) FROM t;")
         .unwrap();
     for sql in ["pin_head", "unpin_head"] {
@@ -698,7 +702,7 @@ fn a_head_is_pinned_and_unpinned_by_pragmas() {
         let err = pragma(&conn, &sql).unwrap_err();
         assert_eq!(err.sqlite_error_code(), Some(ErrorCode::ApiMisuse), "{err}");
     };
-    misused(format!("pin_head = '8-{hash}'"));
+    misused(format!("pin_head = 'st1-8-{hash}'"));
     misused(format!("unpin_head = '{head}'"));
     pragma(&conn, &format!("unpin_head = {later}")).unwrap();
     assert_eq!(count(&conn).unwrap(), 3);

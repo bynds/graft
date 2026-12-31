@@ -1,4 +1,5 @@
 /** The whole client except for what browsers provide, with the real module. */
+import { signingKey } from "./test-key.ts";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -75,6 +76,7 @@ class Client {
       http: http ?? s3?.http ?? noNetwork,
       remote: s3 ? remoteOf(s3) : { type: "memory" },
       requireLeafHashes: true,
+      signingKey,
       reopen: async () => (client.fs = await PoolFs.open(source, 64, options.reserve ?? 0)),
       requestCredentials: async (reason) => {
         client.reasons.push(reason);
@@ -141,6 +143,20 @@ test("commits survive a worker that ends without closing", async () => {
     ((await last.session.request({ op: "volumes" })).value as Volume[]).map(({ vid }) => vid),
     [vid],
   );
+});
+
+test("a browser without a signer can read a signed volume but cannot edit it", async () => {
+  const s3 = new FakeS3();
+  const writer = await Client.open({ s3 });
+  const { vid, log } = await writer.volume();
+  await writer.write(vid, [1], 43);
+  await writer.do("push", vid);
+  const reader = await Client.open({ s3, signingKey: undefined });
+  const copy = await reader.volume({ log });
+  await reader.do("pull", copy.vid);
+  assert.deepEqual(await reader.read(copy.vid, [1]), [43]);
+  await rejects("denied", reader.write(copy.vid, [1], 99), /sign/i);
+  assert.equal((await reader.status(copy.vid)).localChanges, false);
 });
 
 test("two clients share a volume through the remote", async () => {
@@ -608,7 +624,7 @@ test("a store that replaces what was to be created is not pushed to", async () =
   s3.ignoresConditions = false;
   await client.do("push", vid);
   assert.equal((await client.status(vid)).localChanges, false);
-  assert.equal(commits().length, 1);
+  assert.equal(commits().length, 2); // Signed genesis, then the pages.
 });
 
 test("a module that traps is replaced", async () => {
@@ -641,6 +657,7 @@ test("an operation that needs many files gets them", async () => {
     http: s3.http,
     remote: remoteOf(s3),
     requireLeafHashes: true,
+    signingKey,
     requestCredentials: async () => s3.issue(),
     log: () => {},
   });

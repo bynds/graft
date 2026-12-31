@@ -15,8 +15,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bytes = { workspace = true }
 fjall = { workspace = true }
-# Without `trust-changes` and `follow-successors`, see there.
-graft = { path = "../graft", default-features = false, features = ["crypto-aws-lc"] }
+graft = { path = "../graft", default-features = false, features = ["crypto-aws-lc", "signer-software", "trust-changes"] }
 graft-sqlite = { path = "../graft-sqlite", default-features = false }
 rusqlite = { workspace = true, features = ["bundled", "hooks"] }
 serde = { workspace = true, features = ["derive"] }

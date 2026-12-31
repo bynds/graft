@@ -46,12 +46,12 @@ export interface GraftOptions {
   /** Required for an S3 remote. */
   credentials?: CredentialProvider;
   /**
-   * Refuse volumes that have commits without the hashes of their pages: true.
-   * Every commit and page from the bucket is then checked. Only clients older
-   * than these hashes wrote commits without them; `false` accepts those, and
-   * with them a bucket that removed the hashes from the commits of a volume
-   * that this store sees for the first time.
+   * Optional plaintext gs1 software key for this session. Supply only to trusted
+   * application code and a trusted module. Graft does not save it in the store.
+   * Without a key, synced volumes are read-only.
    */
+  signingKey?: Uint8Array;
+  /** @deprecated Remote commits always require a verified signed state tree. */
   requireLeafHashes?: boolean;
   /** How long to wait for another tab to close the store, in ms: 2000. */
   lockTimeout?: number;
@@ -138,6 +138,7 @@ export class Graft {
       // Relative URLs are meant relative to the page, not the worker.
       wasm: wasm instanceof WebAssembly.Module ? wasm : new URL(wasm, document.baseURI).href,
       requireLeafHashes: options.requireLeafHashes ?? true,
+      signingKey: options.signingKey?.slice(),
       lockTimeout: options.lockTimeout ?? 2000,
       requestTimeout: options.requestTimeout ?? 120_000,
       spareFiles,

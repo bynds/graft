@@ -10,10 +10,10 @@ const bytes = async (path) => {
   return new Uint8Array(await response.arrayBuffer());
 };
 
-self.onmessage = async ({ data: name }) => {
+self.onmessage = async ({ data: { name, key } }) => {
   try {
     const module = await WebAssembly.compile(await bytes("/shell.wasm"));
-    const datasets = {};
+    const datasets = { "data/test.key": new Uint8Array(key) };
     for (const path of DATASETS) datasets[path] = await bytes(`/repository/${path}`);
     const sql = new TextDecoder().decode(await bytes(`/repository/tests/sql/${name}.sql`));
     const fs = await PoolFs.open(await OpfsSource.open(`shell-${name}`, 1000), 128);

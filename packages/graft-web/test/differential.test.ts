@@ -4,6 +4,7 @@
  *
  * Needs `cargo build -p graft-web --example native_engine`.
  */
+import { signingKey } from "./test-key.ts";
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -72,7 +73,7 @@ class NativePeer implements Peer {
       this.#received = Buffer.concat([this.#received, data]);
       this.#wake();
     });
-    await this.request({ op: "open", path: this.#directory, remote: this.#remote });
+    await this.request({ op: "open", path: this.#directory, remote: this.#remote }, signingKey);
   }
 
   #send(message: Buffer): void {
@@ -164,6 +165,7 @@ class WasmPeer implements Peer {
       http: this.#s3.http,
       remote: this.#remote,
       requireLeafHashes: true,
+      signingKey,
       requestCredentials: async () => this.#s3.issue(),
       log: console.log,
     });
@@ -180,7 +182,7 @@ class WasmPeer implements Peer {
 
 /** The state of a volume. */
 interface State {
-  /** What each page is filled with, also those beyond the count. */
+  /** What each surviving page is filled with. */
   pages: Map<number, number>;
   count: number;
 }
@@ -267,7 +269,12 @@ test("native and wasm clients agree over long random streams", async (context) =
           trace.push(`${peer.name} writes ${fill} to ${pages}, count ${pageCount}`);
           const payload = new Uint8Array(pages.length * PAGE_SIZE).fill(fill);
           await peer.request({ op: "write", vid, pages, pageCount }, payload);
-          // A smaller count hides pages; they show again when it grows.
+          // Truncation discards older values even after the volume grows again.
+          if (pageCount !== undefined) {
+            for (const page of client.local.pages.keys()) {
+              if (page > pageCount) client.local.pages.delete(page);
+            }
+          }
           for (const page of pages) {
             if (page <= (pageCount ?? page)) client.local.pages.set(page, fill);
           }

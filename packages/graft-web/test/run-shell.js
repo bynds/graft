@@ -9,7 +9,7 @@ export const TESTS = ["test_follow", "test_graft_sanity", "test_info_pragmas", "
 
 /** What the shell prints, as the `.expected` files have it on a 32-bit target. */
 export const expectedOn32Bit = (/** @type {string} */ text) =>
-  text.replace(/^vfs\.szOsFile {3}= 152$/m, "vfs.szOsFile   = 96");
+  text.replace(/^vfs\.szOsFile {3}= 152$/m, "vfs.szOsFile   = 100");
 
 /**
  * @param {{ Wasi: typeof import("../src/wasi.ts").Wasi, ExitError: typeof import("../src/wasi.ts").ExitError }} shim
@@ -30,7 +30,7 @@ export async function runShell({ Wasi, ExitError }, module, fs, sql, datasets) {
   const output = [];
   const wasi = new Wasi(fs, {
     args: ["sqlite3", "-cmd", ".log stderr", "-header", "-table", "-echo"],
-    env: { HOME: "/", GRAFT_DATA_DIR: "/data/store", GRAFT_REMOTE__TYPE: "memory" },
+    env: { HOME: "/", GRAFT_DATA_DIR: "/data/store", GRAFT_REMOTE__TYPE: "memory", GRAFT_SIGNING__KEY_FILE: "/data/test.key" },
     stdin: new TextEncoder().encode(sql),
     output: (bytes) => {
       for (const byte of bytes) output.push(byte);

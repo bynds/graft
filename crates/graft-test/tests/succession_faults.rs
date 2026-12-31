@@ -173,20 +173,10 @@ fn assert_content(runtime: &Runtime, vid: &VolumeId, fill: u8) {
 fn succeed_crash_points() {
     let _fault_lock = graft_test::fault_lock();
     graft_test::ensure_test_env();
-    // The signatures are for the genesis, the content, and the link. Zero is
-    // for a step that is taken once.
+    // The successor is published with one conditional PUT.
     let steps = [
         ("TrustRequest: before commit", 1),
         ("TrustRequest: after commit", 1),
-        ("log_succeed: before push", 0),
-        ("RemoteCommit: before prepare", 0),
-        ("RemoteCommit: before segment upload", 0),
-        ("RemoteCommit: before segment recorded", 0),
-        ("RemoteCommit: before commit", 0),
-        ("RemoteCommit: after commit", 0),
-        ("log_succeed: before succession", 0),
-        ("TrustRequest: before commit", 3),
-        ("TrustRequest: after commit", 3),
         ("log_succeed: before return", 0),
     ];
     for (fault, signature) in steps {
@@ -214,7 +204,7 @@ fn succeed_crash_points() {
 
             let Succeeded { volume, locator } = runtime.log_succeed(&old.vid).unwrap();
             assert_content(&runtime, &volume.vid, 2);
-            assert_eq!(host.commits(&locator.log).len(), 3);
+            assert_eq!(host.commits(&locator.log).len(), 1);
             let (other, vid) = host.resume(&locator);
             assert_content(&other, &vid, 2);
             runtime.log_retire(&locator.log).unwrap();
@@ -306,7 +296,7 @@ fn follow_crash_points() {
     let steps = [
         ("log_follow: before fetch", false),
         ("log_follow: before reuse", false),
-        ("log_follow: during reuse", false),
+        ("log_follow: after link verification", false),
         ("log_follow: before move", false),
         ("log_follow: after move", true),
     ];
@@ -327,18 +317,8 @@ fn follow_crash_points() {
             if is_chain {
                 let last = other.log_succeed(&new.volume.vid).unwrap().locator.log;
                 other.log_retire(&last).unwrap();
-                // What a cleaner leaves of the two logs.
-                for log in [&volume.remote, &successor] {
-                    let head = other.head_mark(log).unwrap().unwrap().lsn;
-                    for lsn in 1..=head.to_u64() {
-                        let commit = other.get_commit(log, LSN::new(lsn)).unwrap().unwrap();
-                        if let Some(segment) = commit.segment_id() {
-                            let log_dir = host.bucket.path().join("logs").join(log.serialize());
-                            let segments = log_dir.join("segments");
-                            std::fs::remove_file(segments.join(segment.serialize())).unwrap();
-                        }
-                    }
-                }
+                // Both old logs retain their segments. A reader of the last
+                // successor must still be able to use them.
                 successor = last;
             }
             let fill = if changes { 2 } else { 1 };
@@ -381,7 +361,7 @@ fn follow_crash_points() {
             }
             assert_content(&runtime, &vid, fill);
             runtime.volume_push(vid.clone()).unwrap();
-            assert_eq!(host.commits(&successor).len(), 3 + usize::from(changes));
+            assert_eq!(host.commits(&successor).len(), 1 + usize::from(changes));
             let (last, vid) = host.resume(&runtime.log_locator(&successor).unwrap());
             assert_content(&last, &vid, fill);
 
