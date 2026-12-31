@@ -53,6 +53,8 @@ pub struct Writer {
     /// is in the file is not known then, so no marker may vouch for it, and nothing
     /// that is written after it can be promised to be durable.
     is_torn: bool,
+    #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+    fail_sync_for_test: bool,
 
     compression: CompressionType,
     compression_threshold: usize,
@@ -75,6 +77,18 @@ pub enum PersistMode {
 
     /// Flushes data + metadata using `fsync`.
     SyncAll,
+}
+
+#[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+impl crate::Database {
+    /// Fail journal syncs while preserving the file and its position.
+    /// The power-loss harness calls this between writes.
+    #[doc(hidden)]
+    pub fn break_journal_sync_for_test(&self) -> crate::Result<()> {
+        let mut writer = self.supervisor.journal.get_writer()?;
+        writer.fail_sync_for_test = true;
+        Ok(())
+    }
 }
 
 impl Writer {
@@ -200,6 +214,8 @@ impl Writer {
             is_unmarked: false,
             is_marker_unsynced: false,
             is_torn: false,
+            #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+            fail_sync_for_test: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -241,6 +257,8 @@ impl Writer {
             is_unmarked: false,
             is_marker_unsynced: false,
             is_torn: false,
+            #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+            fail_sync_for_test: false,
             compression: CompressionType::None,
             compression_threshold: 0,
         })
@@ -322,6 +340,11 @@ impl Writer {
     fn sync(&mut self, mode: PersistMode) -> std::io::Result<()> {
         self.is_torn = true;
         self.flush_buffer()?;
+
+        #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+        if self.fail_sync_for_test {
+            return Err(std::io::Error::other("injected journal sync failure"));
+        }
 
         let file = self.file.get_ref();
         match mode {

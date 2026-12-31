@@ -410,6 +410,9 @@ not have, and do not compile for it.
   poisons the database and does not fail the recovery, as with workers: what
   is stored can still be read, and a store that is out of space, or has one
   damaged table, can still be opened.
+- On Linux, the power-loss harness enables `__internal_power_loss` to
+  fail journal syncs under the writer lock. The file and its
+  position stay intact while the writer marks the journal torn.
 - `Cargo.toml` turns the integration tests on, silences lints (cargo does that
   for registry crates but not for path dependencies) and drops lsm-tree's
   unused `criterion` dev-dependency.

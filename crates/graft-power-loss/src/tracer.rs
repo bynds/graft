@@ -360,7 +360,7 @@ impl Recorder {
                     let vector = call.number == libc::SYS_writev;
                     let bytes = process.buffers(args[1], args[2], result as usize, vector)?;
                     let end = process.position(args[0] as i32)?;
-                    self.wrote(&target, end.saturating_sub(result as u64), &bytes)?;
+                    self.wrote_ending_at(&target, end, &bytes)?;
                 }
             }
             libc::SYS_pwrite64 | libc::SYS_pwritev => {
@@ -552,6 +552,19 @@ impl Recorder {
             }
         };
         self.fds.insert(fd, target);
+    }
+
+    /// A descriptor replaced between a write and the read of its position
+    /// can report the position of another file. Never invent an overwrite.
+    fn wrote_ending_at(&mut self, target: &Fd, end: u64, bytes: &[u8]) -> io::Result<()> {
+        let Some(offset) = end.checked_sub(bytes.len() as u64) else {
+            self.violation(format!(
+                "{target:?} is at {end} after a write of {} bytes",
+                bytes.len()
+            ));
+            return Ok(());
+        };
+        self.wrote(target, offset, bytes)
     }
 
     fn wrote(&mut self, target: &Fd, offset: u64, bytes: &[u8]) -> io::Result<()> {
@@ -1003,6 +1016,27 @@ mod tests {
                 Event::SyncEnd { sync: 0 },
                 Event::Rename { from: "a".into(), to: "b".into() },
             ]
+        );
+    }
+
+    #[test]
+    fn a_lost_write_position_is_not_an_overwrite_at_zero() {
+        let mut recorder = Recorder::default();
+        let journal = Fd::File(131);
+        let marker = [1; 85];
+        recorder.wrote_ending_at(&journal, 0, &marker).unwrap();
+        assert_eq!(recorder.violations.len(), 1);
+        assert!(recorder.events.is_empty());
+        assert!(recorder.data.is_empty());
+
+        recorder.wrote_ending_at(&journal, 16828, &marker).unwrap();
+        assert_eq!(
+            recorder.events,
+            [Event::Write {
+                file: 131,
+                offset: 16743,
+                data: Blob { start: 0, len: 85 },
+            }]
         );
     }
 

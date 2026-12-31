@@ -239,10 +239,6 @@ fn check_seen(trace: &Trace) -> Result {
     Ok(())
 }
 
-/// How soon after a deletion its sync must follow. Other threads do something in
-/// between, too.
-const PROMPTLY: usize = 20;
-
 /// Fails unless the deletion of each journal is synced at once. If an old one came
 /// back and its successor did not, items could come back that the successor
 /// removed. That takes a compaction in between that drops every table of a
@@ -259,7 +255,14 @@ fn check_deletions(trace: &Trace) -> Result {
             continue;
         }
         let is_sync = |event: &Event| matches!(event, Event::SyncBegin { target: crate::trace::Target::Dir(path), .. } if path == folder);
-        if !trace.events[index..].iter().take(PROMPTLY).any(is_sync) {
+        // Other threads can record any number of unrelated events while the
+        // journal manager still holds its lock between unlink and directory
+        // sync. Its next journal deletion cannot start until this sync ends.
+        let next_delete = trace.events[index + 1..]
+            .iter()
+            .position(|event| matches!(event, Event::Unlink { path } if path.rsplit_once('/').is_some_and(|(parent, name)| parent == folder && name.ends_with(".jnl"))))
+            .map_or(trace.events.len(), |offset| index + 1 + offset);
+        if !trace.events[index + 1..next_delete].iter().any(is_sync) {
             return Err(format!("the deletion of {path} was not synced").into());
         }
     }
@@ -287,6 +290,23 @@ fn check_rotated(trace: &Trace) -> Result {
 mod tests {
     use super::*;
     use crate::trace::Target;
+
+    #[test]
+    fn unrelated_threads_do_not_limit_the_journal_deletion_check() {
+        let mut events = vec![Event::Unlink { path: "db/0.jnl".into() }];
+        events.extend((0..100).map(|sync| Event::SyncBegin { sync, target: Target::File(0) }));
+        events.push(Event::SyncBegin {
+            sync: 101,
+            target: Target::Dir("db".into()),
+        });
+        let trace = Trace {
+            plan: Plan::default(),
+            base: vec![],
+            events,
+            data: vec![],
+        };
+        check_deletions(&trace).unwrap();
+    }
 
     /// Set for the process that is recorded: this test program again.
     const DATABASE: &str = "POWER_LOSS_DATABASE";

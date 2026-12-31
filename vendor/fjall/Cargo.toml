@@ -51,6 +51,7 @@ denylist = ["__internal_whitebox"]
 
 [features]
 __internal_whitebox = []
+__internal_power_loss = []
 bytes_1 = ["lsm-tree/bytes_1"]
 default = ["lz4"]
 lz4 = [

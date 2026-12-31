@@ -10,7 +10,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    os::fd::AsRawFd,
     path::Path,
     process::Stdio,
     time::Duration,
@@ -103,7 +102,7 @@ impl Shape {
         Self {
             // Without workers, commits do their work.
             workers: [1, 2, 0, 4][(seed % 4) as usize],
-            compresses: seed % 3 == 0,
+            compresses: seed.is_multiple_of(3),
         }
     }
 }
@@ -323,35 +322,6 @@ impl Work {
         }
         Ok(())
     }
-
-    /// Makes every sync of the newest journal fail from now on. Its descriptor becomes one
-    /// of something that cannot be synced.
-    fn break_journal(&mut self, root: &Path) -> Result {
-        self.wait_for_flushes(Duration::from_secs(60))?;
-        let mut newest = None;
-        for entry in fs::read_dir("/proc/self/fd")? {
-            let entry = entry?;
-            let Ok(path) = fs::read_link(entry.path()) else {
-                continue;
-            };
-            if path.starts_with(root) && path.extension().is_some_and(|end| end == "jnl") {
-                let id: u64 = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .parse()?;
-                let fd: i32 = entry.file_name().to_string_lossy().parse()?;
-                newest = newest.max(Some((id, fd)));
-            }
-        }
-        let (_, journal) = newest.ok_or("no journal is open")?;
-        let broken = fs::File::options().write(true).open("/dev/null")?;
-        // SAFETY: both are open, and the engine closes its own later as if it were the old.
-        if unsafe { libc::dup2(broken.as_raw_fd(), journal) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(())
-    }
 }
 
 pub fn work(root: &Path, seed: u64, run: u64, commits: u64) -> Result {
@@ -368,14 +338,17 @@ pub fn work(root: &Path, seed: u64, run: u64, commits: u64) -> Result {
                 // that it was synced. The database is closed and opened again, by one who
                 // was told of the failure or by one who was not.
                 work.commit(random.below(2) == 0)?;
-                work.break_journal(root)?;
+                work.wait_for_flushes(Duration::from_secs(60))?;
+                // A worker can still be writing a sync marker or rotating the journal.
+                // Change the file under the writer lock so its position stays valid
+                // until the recorder has seen the write finish.
+                work.db.break_journal_sync_for_test()?;
                 let choice = random.below(3);
                 if has_workers {
-                    // One of them may have started a new journal in between, and then nothing
-                    // has failed. Whether this does tells.
-                    if work.db.persist(PersistMode::SyncAll).is_err() {
-                        work.mark(Mark::SyncFailed)?;
+                    if work.db.persist(PersistMode::SyncAll).is_ok() {
+                        return Err("a sync that must fail succeeded".into());
                     }
+                    work.mark(Mark::SyncFailed)?;
                     drop(work);
                     work = Work::open(root, seed, run)?;
                     continue;
@@ -890,6 +863,24 @@ pub fn replay(dir: &Path, trace: &Trace, cut: Cut, keep: Option<&Path>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_sync_leaves_the_synced_prefix_readable() {
+        // Four workers, as in the trace that misplaced a sync marker.
+        let dir = tempfile::tempdir().unwrap();
+        let mut work = Work::open(dir.path(), 1007, 1).unwrap();
+        work.commit(true).unwrap();
+        work.commit(false).unwrap();
+        work.wait_for_flushes(Duration::from_secs(60)).unwrap();
+        work.db.break_journal_sync_for_test().unwrap();
+        assert!(work.db.persist(PersistMode::SyncAll).is_err());
+        assert!(work.db.persist(PersistMode::SyncAll).is_err());
+        drop(work);
+
+        let mut reopened = Work::open(dir.path(), 1007, 2).unwrap();
+        assert_eq!(last_commit(&reopened.keyspaces).unwrap(), 2);
+        reopened.commit(true).unwrap();
+    }
 
     /// As after a flush that failed: it must not look like a workload that takes long.
     #[test]

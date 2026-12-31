@@ -101,6 +101,11 @@ later sync writes it, as on Linux: it may be missing after a power cut, whatever
 synced afterwards. The same goes for all that is written to those blocks later, as ext4
 can treat it. Only another file helps.
 
+The harness asks Fjall to fail journal syncs under the writer lock. It leaves
+the journal file and its position intact. The writer marks the journal torn
+when the injected sync fails, so no later write can promise durability for a
+batch that may have been lost.
+
 ## A process that is killed
 
 A process that is killed leaves files that others can read, though they are not on the

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: vendor <vendor@localhost>
+Date: Wed, 30 Dec 2026 20:37:04 -0800
+Subject: [PATCH] Keep the journal file when injecting a sync failure
+
+
+diff --git a/src/journal/writer.rs b/src/journal/writer.rs
+index 98460af45e15b20885b56dbfa970fe2017e52ea6..f10990ca4d42c5beb3b2dd2b918399e30ff8a4bb 100644
+--- a/src/journal/writer.rs
++++ b/src/journal/writer.rs
+@@ -53,6 +53,8 @@ pub struct Writer {
+     /// is in the file is not known then, so no marker may vouch for it, and nothing
+     /// that is written after it can be promised to be durable.
+     is_torn: bool,
++    #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
++    fail_sync_for_test: bool,
+ 
+     compression: CompressionType,
+     compression_threshold: usize,
+@@ -79,13 +81,12 @@ pub enum PersistMode {
+ 
+ #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
+ impl crate::Database {
+-    /// Redirects journal writes to a file that fails every sync. The power-loss
+-    /// harness must do this between writes, while rotation is excluded.
++    /// Fail journal syncs while preserving the file and its position.
++    /// The power-loss harness calls this between writes.
+     #[doc(hidden)]
+     pub fn break_journal_sync_for_test(&self) -> crate::Result<()> {
+-        let broken = File::options().write(true).open("/dev/null")?;
+         let mut writer = self.supervisor.journal.get_writer()?;
+-        *writer.file.get_mut() = broken;
++        writer.fail_sync_for_test = true;
+         Ok(())
+     }
+ }
+@@ -213,6 +214,8 @@ impl Writer {
+             is_unmarked: false,
+             is_marker_unsynced: false,
+             is_torn: false,
++            #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
++            fail_sync_for_test: false,
+             compression: CompressionType::None,
+             compression_threshold: 0,
+         })
+@@ -254,6 +257,8 @@ impl Writer {
+             is_unmarked: false,
+             is_marker_unsynced: false,
+             is_torn: false,
++            #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
++            fail_sync_for_test: false,
+             compression: CompressionType::None,
+             compression_threshold: 0,
+         })
+@@ -336,6 +341,11 @@ impl Writer {
+         self.is_torn = true;
+         self.flush_buffer()?;
+ 
++        #[cfg(all(target_os = "linux", feature = "__internal_power_loss"))]
++        if self.fail_sync_for_test {
++            return Err(std::io::Error::other("injected journal sync failure"));
++        }
++
+         let file = self.file.get_ref();
+         match mode {
+             PersistMode::SyncData => file.sync_data(),
