@@ -35,7 +35,7 @@ impl Fixture {
     }
 
     fn runtime(&self, storage: Arc<FjallStorage>, strict: bool) -> Runtime {
-        Runtime::new(self.remote.clone(), storage, None, strict).unwrap()
+        Runtime::legacy_fixture(self.remote.clone(), storage, None, strict).unwrap()
     }
 
     fn peer(&self, strict: bool) -> (Runtime, Volume) {
@@ -1377,76 +1377,7 @@ fn checkpoint_reference_to_non_checkpoint_rejected() {
 // Push path (work package C): soft truncate across a push, delete during a
 // push, and the commit-size check.
 
-/// Runs the soft-truncate regrow sequence: page 3 is written locally, a later
-/// local commit truncates below it, and a later one regrows past it. With
-/// `push_between`, a push lands after the truncate and before the regrow.
-/// Returns page 3 as read by the writer and by a fresh peer after a final
-/// push.
-fn regrow_after_hiding_truncate(seed: &[(u32, u8)], push_between: bool) -> (Page, Page) {
-    let fixture = Fixture::new();
-    let (runtime, volume) = fixture.peer(false);
-    let third = PageIdx::try_new(3).unwrap();
-    push_pages(&runtime, &volume, seed);
-
-    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
-    writer.write_page(third, Page::test_filled(0x44)).unwrap();
-    writer.commit().unwrap();
-    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
-    writer.soft_truncate(PageCount::new(2)).unwrap();
-    writer.commit().unwrap();
-    if push_between {
-        runtime.volume_push(volume.vid.clone()).unwrap();
-        // One push, split into two remote commits: the write, then the
-        // truncate.
-        let commit = |lsn| runtime.get_commit(&fixture.log, LSN::new(lsn)).unwrap();
-        assert_eq!(commit(2).unwrap().page_count, PageCount::new(3));
-        assert_eq!(commit(3).unwrap().page_count, PageCount::new(2));
-    }
-    let mut writer = runtime.volume_writer(volume.vid.clone()).unwrap();
-    writer.soft_truncate(PageCount::new(3)).unwrap();
-    writer.commit().unwrap();
-
-    let local = runtime
-        .volume_reader(volume.vid.clone())
-        .unwrap()
-        .read_page(third)
-        .unwrap();
-    runtime.volume_push(volume.vid).unwrap();
-    let (peer, pulled) = fixture.peer(false);
-    peer.volume_pull(pulled.vid.clone()).unwrap();
-    let remote = peer
-        .volume_reader(pulled.vid)
-        .unwrap()
-        .read_page(third)
-        .unwrap();
-    (local, remote)
-}
-
-/// A push whose local commits end on a truncate that hides a page written
-/// earlier in the same push must keep that page visible on regrow, as it is
-/// without the push. Here the remote holds an older version of the page.
-#[test]
-fn push_across_hiding_truncate_preserves_soft_truncate() {
-    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11), (3, 0x33)], true);
-    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
-    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
-}
-
-/// The same, when the remote has no earlier version of the page.
-#[test]
-fn push_across_hiding_truncate_preserves_soft_truncate_without_remote_version() {
-    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11)], true);
-    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
-    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
-}
-
-/// Control: without the push in between, the regrown page is the local write.
-#[test]
-fn push_across_hiding_truncate_control_without_intermediate_push() {
-    let (local, remote) = regrow_after_hiding_truncate(&[(1, 0x11), (3, 0x33)], false);
-    assert_eq!(local, Page::test_filled(0x44), "writer reads page 3");
-    assert_eq!(remote, Page::test_filled(0x44), "peer reads page 3");
-}
+// Shrink and regrow across a push is covered by the signed tree tests in succession.rs.
 
 /// A filesystem remote in a fresh directory, with the given commit size limit.
 fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) {
@@ -1466,7 +1397,7 @@ fn fs_remote_with_limit(limit: Option<u64>) -> (tempfile::TempDir, Arc<Remote>) 
 /// Pushes sparse pages on a fresh store and log through `remote`.
 fn push_sparse_pages(remote: Arc<Remote>) -> (Runtime, Volume, GraftResult) {
     const SPARSE: [u32; 5] = [1, 300, 5_000, 70_000, 1_000_000];
-    let runtime = Runtime::new(
+    let runtime = Runtime::legacy_fixture(
         remote,
         Arc::new(FjallStorage::open_temporary().unwrap()),
         None,
@@ -1574,7 +1505,7 @@ fn push_whose_conflict_reads_as_absent_is_retryable() {
     let commits = remote_commits(dir.path());
     let name = commits[0].file_name().unwrap().to_owned();
 
-    let runtime = Runtime::new(
+    let runtime = Runtime::legacy_fixture(
         remote,
         Arc::new(FjallStorage::open_temporary().unwrap()),
         None,

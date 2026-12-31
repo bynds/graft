@@ -448,6 +448,13 @@ impl FetchLog {
                     (commit, size, digest)
                 }
             };
+            if !ctx.config.legacy_fixture() && commit.tree.is_none() {
+                return Err(crate::rt::tree::invalid(format!(
+                    "expected signed state tree at {}",
+                    commit.logref()
+                ))
+                .into());
+            }
             chunk.digests.insert(commit.lsn, digest);
             // The first signed commit has to be the genesis. The chunk ends with
             // it, so that what follows is judged as part of a signed log.

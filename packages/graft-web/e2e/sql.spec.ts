@@ -1,3 +1,4 @@
+import { signingKey } from "../test/test-key.ts";
 import { readFileSync } from "node:fs";
 import { expect, test } from "./fixtures.ts";
 import { expectedOn32Bit, TESTS } from "../test/run-shell.js";
@@ -8,16 +9,16 @@ for (const name of TESTS) {
   test(`tests/sql/${name}.sql`, async ({ profile }) => {
     const page = await profile.tab();
     const result = await page.evaluate(
-      (name) =>
+      ({ name, key }) =>
         new Promise<{ output?: string; error?: string }>((resolve, reject) => {
           const worker = new Worker("/e2e/shell-worker.js", { type: "module" });
           worker.onerror = (event) => reject(new Error(event.message));
           worker.onmessage = ({ data }) => {
-            if (data === "ready") worker.postMessage(name);
+            if (data === "ready") worker.postMessage({ name, key });
             else resolve(data);
           };
         }),
-      name,
+      { name, key: [...signingKey] },
     );
     expect(result.error).toBeUndefined();
     const expected = readFileSync(new URL(`tests/sql/${name}.sql.expected`, REPOSITORY), "utf8");

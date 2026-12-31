@@ -14,7 +14,7 @@ use crate::core::{commit_hash::CommitHash, lsn::LSN};
 /// knows one of these knows what the log is up to there, and can tell a store
 /// that shows less, or something else.
 ///
-/// The text form is the LSN in decimal, a hyphen, and the 32 bytes of the hash
+/// The text form is `st1-`, the LSN in decimal, a hyphen, and the 32 bytes of the hash
 /// in lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadMark {
@@ -28,7 +28,7 @@ impl FromStr for HeadMark {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let parse = || {
-            let (lsn, hash) = text.split_once('-')?;
+            let (lsn, hash) = text.strip_prefix("st1-")?.split_once('-')?;
             // Parsing an integer accepts a sign and leading zeros.
             if lsn.starts_with('0') || !lsn.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
@@ -43,7 +43,7 @@ impl FromStr for HeadMark {
 
 impl Display for HeadMark {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}-", self.lsn)?;
+        write!(f, "st1-{}-", self.lsn)?;
         let hash: [u8; 32] = self.hash.clone().into();
         hash.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
     }
@@ -77,7 +77,7 @@ mod tests {
             (LSN::LAST, "18446744073709551615"),
         ] {
             let mark = HeadMark { lsn, hash: hash.clone() };
-            let text = format!("{text}-{hex}");
+            let text = format!("st1-{text}-{hex}");
             assert_eq!(mark.to_string(), text);
             assert_eq!(text.parse(), Ok(mark.clone()));
 
@@ -89,6 +89,7 @@ mod tests {
             assert_eq!(locator.to_string(), text);
         }
 
+        assert!(format!("7-{hex}").parse::<HeadMark>().is_err());
         let upper = format!("44{}", "A5".repeat(31));
         for mark in [
             "",
@@ -116,6 +117,7 @@ mod tests {
             &format!("7-43{}", &hex[2..]),
             &format!("7-00{}", &hex[2..]),
         ] {
+            let mark = format!("st1-{mark}");
             assert_eq!(
                 mark.parse::<HeadMark>(),
                 Err(LocatorErr::InvalidHead),

@@ -793,7 +793,7 @@ impl ReadWriteGuard<'_> {
         if let Some(trust) = trust {
             batch.write_trust_head(log, trust);
         }
-        if trust_landed {
+        if trust_landed || landed.is_some() {
             batch.commit_synced()?;
         } else {
             batch.commit()?;

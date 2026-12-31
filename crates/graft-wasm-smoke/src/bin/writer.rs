@@ -13,7 +13,8 @@ use graft::{
     core::{LogId, PageIdx},
     local::fjall_storage::FjallStorage,
     remote::RemoteConfig,
-    rt::runtime::Runtime,
+    rt::runtime::RuntimeBuilder,
+    trust::{alg::SigAlg, key_file::SecretKeyFile},
     volume_writer::VolumeWrite,
 };
 
@@ -23,7 +24,11 @@ fn main() {
     let salt: u32 = args.next().map_or(0, |s| s.parse().expect("salt"));
     let remote = Arc::new(RemoteConfig::Fs { root: dir }.build().unwrap());
     let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-    let runtime = Runtime::new(remote, storage, None, true).unwrap();
+    let signer = SecretKeyFile::generate(SigAlg::DEFAULT, "smoke".into()).unwrap();
+    let runtime = RuntimeBuilder::new(remote, storage)
+        .signer(Arc::new(signer))
+        .build()
+        .unwrap();
     let log = LogId::random();
     let volume = runtime.volume_open(None, None, Some(log.clone())).unwrap();
 

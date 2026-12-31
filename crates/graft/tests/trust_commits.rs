@@ -48,7 +48,7 @@ impl Client {
         let key = SecretKeyFile::generate(SigAlg::DEFAULT, "test".into()).unwrap();
         let key = Arc::new(key);
         let storage = Arc::new(FjallStorage::open_temporary().unwrap());
-        let runtime = RuntimeBuilder::new(remote.clone(), storage)
+        let runtime = RuntimeBuilder::legacy_fixture(remote.clone(), storage)
             .signer(key.clone())
             .signing(signing)
             .build()

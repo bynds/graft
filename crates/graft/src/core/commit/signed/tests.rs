@@ -463,8 +463,8 @@ fn structural_rules_table() {
         ("a checkpoint", |c| {
             c.checkpoints = [c.lsn].into_iter().collect()
         }),
-        ("257 KiB", |c| c.trust = vec![0; 257 * 1024].into()),
-        ("a byte over 256 KiB", |c| {
+        ("513 KiB", |c| c.trust = vec![0; 513 * 1024].into()),
+        ("a byte over 512 KiB", |c| {
             c.trust = vec![0; MAX_TRUST_LEN + 1].into()
         }),
     ];

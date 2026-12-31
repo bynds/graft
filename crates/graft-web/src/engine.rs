@@ -228,12 +228,17 @@ impl Engine {
             frame::split(request).ok_or_else(|| WebError::invalid("incomplete request"))?;
         let request: Request = serde_json::from_slice(&head)
             .map_err(|err| WebError::invalid(format!("invalid request: {err}")))?;
-        if !payload.is_empty() && !matches!(request, Request::Write { .. } | Request::Sql { .. }) {
+        if !payload.is_empty()
+            && !matches!(
+                request,
+                Request::Write { .. } | Request::Sql { .. } | Request::Open { .. }
+            )
+        {
             return Err(WebError::invalid("the request takes no payload"));
         }
         match request {
             Request::Open { path, remote, require_leaf_hashes } => {
-                self.open(&path, remote, require_leaf_hashes)
+                self.open(&path, remote, require_leaf_hashes, &payload)
             }
             Request::Close {} => {
                 // The last clone, unless a database was opened: drops the store,
@@ -342,7 +347,13 @@ impl Engine {
             .ok_or_else(|| WebError::invalid("no store is open"))
     }
 
-    fn open(&mut self, path: &str, remote: RemoteOptions, strict: bool) -> Result<Answer> {
+    fn open(
+        &mut self,
+        path: &str,
+        remote: RemoteOptions,
+        strict: bool,
+        key: &[u8],
+    ) -> Result<Answer> {
         if self.runtime.is_some() {
             return Err(WebError::invalid("a store is open already"));
         }
@@ -366,7 +377,21 @@ impl Engine {
             }
         };
         let storage = FjallStorage::open(Path::new(path))?;
-        let runtime = Runtime::new(Arc::new(remote), Arc::new(storage), None, strict)
+        let mut builder =
+            graft::rt::runtime::RuntimeBuilder::new(Arc::new(remote), Arc::new(storage))
+                .require_leaf_hashes(strict);
+        if !key.is_empty() {
+            // Only the binary payload carries the secret. Do not echo parse errors.
+            let signer = std::str::from_utf8(key)
+                .ok()
+                .and_then(|text| {
+                    graft::trust::key_file::SecretKeyFile::from_text(text.trim_end()).ok()
+                })
+                .ok_or_else(|| WebError::invalid("invalid signing key"))?;
+            builder = builder.signer(Arc::new(signer));
+        }
+        let runtime = builder
+            .build()
             .map_err(|err| WebError::new(Code::Failed, err.to_string()))?;
         let answer = json!({ "readOnly": runtime.is_read_only() });
         self.runtime = Some(runtime);

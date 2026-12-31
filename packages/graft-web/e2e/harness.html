@@ -8,6 +8,7 @@
   window.graftWeb = graftWeb;
   window.openStore = async (options) => {
     window.clients[options.name] = await graftWeb.Graft.open({
+      signingKey: window.testSigningKey ? new Uint8Array(await window.testSigningKey()) : undefined,
       credentials: (request) => window.provideCredentials(request.reason),
       log: (line) => console.log(line),
       ...options,

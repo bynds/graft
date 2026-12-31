@@ -28,6 +28,29 @@ impl Action for HydrateSnapshot {
         if self.pages.is_none() {
             reader.check_serve_snapshot(&self.snapshot)?;
         }
+        if let Some(c) = crate::rt::tree::base(&reader, &self.snapshot)? {
+            use crate::rt::tree::{self, Base, Resolved};
+            let base = Base::new(ctx, &c)?;
+            let complete = self.pages.is_none();
+            let pages = self.pages.unwrap_or_else(|| tree::indices(&self.snapshot));
+            let mut whole = complete && self.snapshot.page_count == c.page_count;
+            for n in 1..=self.snapshot.page_count.to_u32() {
+                let page = PageIdx::try_new(n).expect("positive page number");
+                if !pages.contains(page) {
+                    continue;
+                }
+                if let Resolved::Base(_) = tree::resolve(&reader, &self.snapshot, page)? {
+                    base.read(page).await?;
+                } else {
+                    whole = false;
+                }
+            }
+            if whole {
+                base.drive(|root, source| root.verify(source)).await?;
+                base.hydrated()?;
+            }
+            return Ok(());
+        }
         let mut remaining = self.pages.unwrap_or_else(|| {
             let last = self.snapshot.page_count.last_pageidx();
             last.map(|last| PageSet::from_range(PageIdx::FIRST..=last))

@@ -1,3 +1,4 @@
+import { signingKey } from "../test/test-key.ts";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -68,6 +69,7 @@ export class Profile {
   async tab(): Promise<Page> {
     const page = await this.context.newPage();
     const remote = this.#remote;
+    await page.exposeFunction("testSigningKey", () => [...signingKey]);
     await page.exposeFunction("provideCredentials", (reason: CredentialsRequest["reason"]) => {
       remote.reasons.push(reason);
       return remote.provide(reason);

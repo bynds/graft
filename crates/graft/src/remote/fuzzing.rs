@@ -129,7 +129,7 @@ pub fn exercise_locator(bytes: &[u8]) {
 pub fn locator_seeds() -> Vec<(&'static str, String)> {
     let log = "74ghU7TrEw-3PATvX3s3j3ZU";
     let anchor = "0f".repeat(32);
-    let head = format!("1024-44{}", "a5".repeat(31));
+    let head = format!("st1-1024-44{}", "a5".repeat(31));
     vec![
         ("log", log.to_string()),
         ("anchor", format!("{log}#{anchor}")),

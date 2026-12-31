@@ -159,6 +159,7 @@ struct Keyspaces {
 
     /// This keyspace stores Pages
     pages: TypedKeyspace<PageKey, Page>,
+    tree_cache: TypedKeyspace<Bytes, Bytes>,
 
     /// This keyspace holds the encoded commit of each volume's pending push,
     /// byte for byte what is sent to the remote. A volume has a row exactly
@@ -209,6 +210,7 @@ impl Keyspaces {
             log_trust: TypedKeyspace::open(db, "log_trust", keyspace_options)?,
             log: TypedKeyspace::open(db, "log", keyspace_options)?,
             page_versions: TypedKeyspace::open(db, "page_versions", keyspace_options)?,
+            tree_cache: TypedKeyspace::open(db, "state_tree_cache", keyspace_options)?,
             pages: TypedKeyspace::open(db, "pages", || {
                 keyspace_options().with_kv_separation(Some(KvSeparationOptions::default()))
             })?,
@@ -678,6 +680,19 @@ impl FjallStorage {
         self.trust_locks.get(log)
     }
 
+    #[cfg(feature = "testutil")]
+    pub fn tree_cache_len_for_test(&self) -> usize {
+        self.db.snapshot().iter(&self.ks.tree_cache).keys().count()
+    }
+
+    pub(crate) fn tree_get(&self, key: Bytes) -> Result<Option<Bytes>, FjallStorageErr> {
+        self.db.snapshot().get_owned(&self.ks.tree_cache, key)
+    }
+
+    pub(crate) fn tree_put(&self, key: Bytes, bytes: Bytes) -> Result<(), FjallStorageErr> {
+        self.ks.tree_cache.insert(key, bytes)
+    }
+
     pub(crate) fn read(&self) -> ReadGuard<'_> {
         ReadGuard::open(self)
     }
@@ -733,6 +748,17 @@ impl FjallStorage {
         page: Page,
     ) -> Result<(), FjallStorageErr> {
         self.ks.pages.insert(PageKey::new(sid, pageidx), page)
+    }
+
+    #[cfg(feature = "testutil")]
+    pub fn corrupt_tree_page(
+        &self,
+        index: PageIdx,
+        original: &Page,
+        other: Page,
+    ) -> Result<(), FjallStorageErr> {
+        let hash = crate::core::state_tree::page_hash(index, original).expect("nonempty");
+        self.tree_put(Bytes::copy_from_slice(hash.as_bytes()), other.into_bytes())
     }
 
     /// Test-only: find the segment ID containing a page in a snapshot, then
@@ -907,6 +933,46 @@ impl FjallStorage {
         require_leaf_hashes: bool,
     ) -> Result<Volume, FjallStorageErr> {
         let volume = Volume::new_random();
+        // A shared base is represented by one unsigned local marker. Its
+        // dependencies, unlike its local log id, survive a second fork.
+        let mut overlay: Vec<Commit> = Vec::new();
+        for stored in reader.commit_headers(snapshot) {
+            let c = stored?.header;
+            if let Some(tree) = &c.tree {
+                let mut marker = Commit::new(volume.local.clone(), LSN::FIRST, c.page_count);
+                marker.tree = Some(if snapshot.is_local_log(&c.log) {
+                    tree.clone()
+                } else {
+                    let first = reader
+                        .get_commit(&c.log, LSN::FIRST)?
+                        .and_then(|c| c.tree)
+                        .ok_or_else(|| LogicalErr::SnapshotForgotten { log: c.log.clone() })?;
+                    crate::core::commit::tree::State::fork(&c, &first).ok_or_else(|| {
+                        LogicalErr::StateTree("invalid or too many fork dependencies".into())
+                    })?
+                });
+                let mut batch = self.batch();
+                let mut sources = vec![(c.logref(), None)];
+                batch.write_commit(marker);
+                let mut lsn = LSN::FIRST;
+                for mut local in overlay.into_iter().rev() {
+                    lsn = lsn.next();
+                    sources.push((local.logref(), reclaim::segment_of(&local)));
+                    local.log = volume.local.clone();
+                    local.lsn = lsn;
+                    batch.write_commit(local);
+                }
+                batch.write_volume(volume.clone());
+                let writer = self.read_write();
+                writer.check_sources(&sources)?;
+                batch.commit_synced()?;
+                return Ok(volume);
+            }
+            if !snapshot.is_local_log(&c.log) {
+                break;
+            }
+            overlay.push(c);
+        }
         let commits = reader.commits(snapshot).collect::<Result<Vec<_>, _>>()?;
         let mut lsn = LSN::FIRST.checked_add(commits.len() as u64).unwrap();
         let mut batch = self.batch();
@@ -1775,6 +1841,7 @@ impl<'a> ReadWriteGuard<'a> {
 
         // determine the local and remote LogIds
         let local = local.unwrap_or_else(LogId::random);
+        let local_only = remote.is_none();
         let remote = remote.unwrap_or_else(LogId::random);
 
         // if the remote exists, set the sync point to start from the latest
@@ -1788,7 +1855,8 @@ impl<'a> ReadWriteGuard<'a> {
             });
 
         // create the new volume
-        let volume = Volume::new(vid.clone(), local, remote, sync, None);
+        let mut volume = Volume::new(vid.clone(), local, remote, sync, None);
+        volume.local_only = local_only;
         self.ks().volumes.insert(vid, volume.clone())?;
 
         tracing::debug!(
@@ -1811,7 +1879,7 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
     ) -> Result<Snapshot, FjallStorageErr> {
-        self.commit_with(vid, snapshot, page_count, pages, false)
+        self.commit_with(vid, snapshot, page_count, pages, false, None)
     }
 
     /// Like [`Self::commit`]. With `synced` the commit, and everything written
@@ -1828,6 +1896,7 @@ impl<'a> ReadWriteGuard<'a> {
         page_count: PageCount,
         pages: BTreeMap<PageIdx, Page>,
         synced: bool,
+        retained: Option<PageCount>,
     ) -> Result<Snapshot, FjallStorageErr> {
         // Verify that the commit was constructed using the latest snapshot for
         // the volume.
@@ -1859,9 +1928,10 @@ impl<'a> ReadWriteGuard<'a> {
         let segment = SegmentIdx::new(sid.clone(), pageset);
 
         // build the commit
-        let commit = Commit::new(volume.local.clone(), commit_lsn, page_count)
+        let mut commit = Commit::new(volume.local.clone(), commit_lsn, page_count)
             .with_checkpoints(maybe_checkpoint)
             .with_segment_idx(Some(segment));
+        commit.retained = retained;
 
         // write out the segment and commit to storage
         let mut batch = self.read.storage.batch();
@@ -2090,7 +2160,7 @@ mod tests {
         // The digest of a commit does not depend on how it is stored.
         let split = storage.read().get_commit(&log, LSN::FIRST).unwrap();
         assert_eq!(crate::trust::genesis::hist(&split.unwrap()), hist);
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
@@ -2139,7 +2209,7 @@ mod tests {
         assert!(!is_promoted(&storage, &forged));
         assert!(!is_promoted(&storage, &legacy));
 
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage,
             None,
@@ -2380,7 +2450,7 @@ mod tests {
         assert!(stored.verified && stored.header.leaf_hashes.is_empty());
         stored.header.commit_hash = Some(crate::core::commit_hash::CommitHash::ZERO);
         storage.ks.log.insert(key, stored).unwrap();
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,
@@ -2414,7 +2484,7 @@ mod tests {
 
         let storage = Arc::new(FjallStorage::open_temporary()?);
         let log = LogId::random();
-        let runtime = Runtime::new(
+        let runtime = Runtime::legacy_fixture(
             Arc::new(RemoteConfig::Memory.build().unwrap()),
             storage.clone(),
             None,

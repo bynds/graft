@@ -40,6 +40,8 @@ impl From<RemoteErr> for GraftErr {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogicalErr {
+    #[error("state tree verification failed: {0}")]
+    StateTree(String),
     #[error("Concurrent write to Volume {0}")]
     VolumeConcurrentWrite(VolumeId),
 
@@ -312,7 +314,7 @@ pub enum LogicalErr {
     #[error("Log {log} is not retired. There is no other log to follow")]
     LogNotRetired { log: LogId },
 
-    #[cfg(feature = "follow-successors")]
+    #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
     #[error(
         "Log {log} names log {successor} as its successor, but that one does not continue it from \
          there with the same content"

@@ -711,6 +711,8 @@ impl GraftPragma {
                         trust,
                         trust_state: _,
                         signature,
+                        tree,
+                        retained,
                     } = commit;
                     let mut out = formatdoc!(
                         "
@@ -721,6 +723,12 @@ impl GraftPragma {
                             checkpoints: {checkpoints:?}
                         "
                     );
+                    if let Some(tree) = tree {
+                        writeln!(&mut out, "state tree: {tree:#?}")?;
+                    }
+                    if let Some(count) = retained {
+                        writeln!(&mut out, "retained: {count}")?;
+                    }
                     if let Some(signature) = signature {
                         let key_id: String = signature
                             .key_id

@@ -41,7 +41,7 @@ pragma graft_push;
 | Pushed LSNs ..=2 from local Log 74ggc1B6R4-2kkvcy9fi4CHJ |
 +----------------------------------------------------------+
 | Pushed LSNs ..=2 from local Log 74ggc1B6R4-2kkvcy9fi4CHJ |
-| to remote Log 74ggc1B6jg-2udz14pbDayZC @ 1               |
+| to remote Log 74ggc1B6jg-2udz14pbDayZC @ 2               |
 +----------------------------------------------------------+
 pragma graft_pull;
 +---------------------------------------------------+

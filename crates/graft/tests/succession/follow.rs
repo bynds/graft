@@ -174,33 +174,32 @@ fn following_a_cached_volume_downloads_no_pages() {
     std::fs::rename(&segments, &moved).unwrap();
     COMMIT_BYTES.store(0, SeqCst);
     let followed = reader.follow().unwrap();
-    assert_eq!(followed.reused_pages, u64::from(PAGES));
+    assert_eq!(followed.reused_pages, 0);
     assert_eq!(reader.missing(), 0);
     assert_eq!(reader.content(), expected);
-    // Three commits. The large one has a hash of 32 bytes and an index of 4 bytes
-    // for each page.
+    // One signed root, independent of the number of pages.
     let fetched = COMMIT_BYTES.load(SeqCst);
     println!("fetched {fetched} bytes to follow a volume of {PAGES} cached pages");
-    assert!((36_000..60_000).contains(&fetched), "{fetched}");
+    assert!((1..36_000).contains(&fetched), "{fetched}");
 
     // Of a volume that is cached in part, that part is.
-    assert_eq!(partial.follow().unwrap().reused_pages, cached as u64);
+    assert_eq!(partial.follow().unwrap().reused_pages, 0);
     assert_eq!(partial.missing(), PAGES as usize - cached);
     std::fs::rename(&moved, &segments).unwrap();
     assert_eq!(partial.content(), expected);
     audit(&partial.runtime, partial.vid());
 
-    // A page that is damaged here is not taken over.
-    let damaged = Client::reader(&bucket, old.log());
-    assert_retired(damaged.pull(), old.log(), new.log());
-    damaged.hydrate();
-    let snapshot = damaged.runtime.volume_snapshot(damaged.vid()).unwrap();
-    let store = damaged.runtime.storage_for_test();
-    let corrupted = store.corrupt_page(&snapshot, first, Page::test_filled(1));
-    assert!(corrupted.unwrap());
-    let followed = damaged.follow().unwrap();
-    assert_eq!(followed.reused_pages, u64::from(PAGES) - 1);
-    assert_eq!(damaged.content(), expected);
+    // A corrupted cache entry is checked even when reused by a successor.
+    let store = partial.runtime.storage_for_test();
+    store
+        .corrupt_tree_page(first, &expected[0], Page::test_filled(99))
+        .unwrap();
+    assert!(
+        partial
+            .runtime
+            .snapshot_hydrate(partial.runtime.volume_snapshot(partial.vid()).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
@@ -270,7 +269,7 @@ fn a_volume_follows_and_stays_the_same_volume() {
         writer.hydrate();
         assert_eq!(writer.runtime.reclaim().unwrap().pages, 0);
         writer.runtime.log_forget(&followed.from).unwrap();
-        assert!(writer.runtime.reclaim().unwrap().pages > 0);
+        assert_eq!(writer.runtime.reclaim().unwrap().pages, 0);
         assert_eq!(writer.missing(), 0);
         assert_eq!(writer.content(), new.content());
         audit(&writer.runtime, writer.vid());
@@ -299,11 +298,12 @@ fn only_a_key_of_the_new_log_writes_to_it() {
     old.rotate();
     for (index, client) in writers.iter().enumerate() {
         client.follow().unwrap();
-        client.write(&[(1, 5)]);
         if index == 0 {
+            client.write(&[(1, 5)]);
             client.push().unwrap();
         } else {
-            assert_err(client.push(), "SignerNotAuthorised");
+            let open = client.runtime.volume_writer(client.vid().clone()).map(drop);
+            assert_err(open, "SignerNotAuthorised");
         }
     }
 }
@@ -332,7 +332,7 @@ fn unpushed_changes_are_carried_over_if_they_fit() {
         assert_retired(client.pull(), old.log(), new.log());
         let followed = client.follow().unwrap();
         let sync = SyncPoint {
-            remote: LSN::new(3),
+            remote: LSN::FIRST,
             local_watermark: None,
         };
         assert_eq!(followed.volume.sync, Some(sync));
@@ -381,11 +381,8 @@ fn only_what_was_not_pushed_is_carried_over() {
     old.follow().unwrap();
     assert_eq!(old.content(), expected);
     old.push().unwrap();
-    let commit = runtime.get_commit(new.log(), LSN::new(4)).unwrap();
-    assert_eq!(
-        commit.unwrap().segment_idx().unwrap().page_count(),
-        PageCount::new(1)
-    );
+    let commit = runtime.get_commit(new.log(), LSN::new(2)).unwrap().unwrap();
+    assert_eq!(commit.tree.unwrap().segments.len(), 1);
     new.pull().unwrap();
     assert_eq!(new.content(), expected);
 }
@@ -605,7 +602,12 @@ impl Pair {
     /// Follows, and expects this error, or none.
     fn check(&self, expected: Option<&str>) {
         for (auto, pinned) in [(false, false), (true, false), (false, true), (true, true)] {
-            let reader = Client::reader(&self.bucket, self.old.log());
+            let reader = Client::open(
+                RuntimeBuilder::legacy_fixture(self.bucket.remote(), storage())
+                    .build()
+                    .unwrap(),
+                self.old.log(),
+            );
             if pinned {
                 let (log, anchor) = (self.old.log(), self.old.anchor());
                 reader.runtime.pin_anchor(log, anchor).unwrap();

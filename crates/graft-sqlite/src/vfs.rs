@@ -145,7 +145,7 @@ impl ErrCtx {
                 | LogicalErr::SignerRequired { .. } => vars::SQLITE_AUTH,
                 // Data that failed verification is an I/O data error, as with
                 // SQLite's own checksum VFS. It is not an engine malfunction.
-                LogicalErr::PageIntegrity { .. }
+                LogicalErr::StateTree(_) | LogicalErr::PageIntegrity { .. }
                 | LogicalErr::MissingLeafHashes { .. }
                 | LogicalErr::MissingLeafHash { .. }
                 | LogicalErr::InvalidMerkleCommit { .. }
@@ -183,7 +183,7 @@ impl ErrCtx {
                 }
                 #[cfg(feature = "follow-successors")]
                 LogicalErr::LogNotRetired { .. } => vars::SQLITE_AUTH,
-                #[cfg(feature = "follow-successors")]
+                #[cfg(any(feature = "trust-changes", feature = "follow-successors"))]
                 LogicalErr::SuccessorMismatch { .. } => vars::SQLITE_IOERR_DATA,
                 // Push or pull first, then try again.
                 #[cfg(feature = "trust-changes")]

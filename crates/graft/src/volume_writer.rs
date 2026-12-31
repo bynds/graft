@@ -13,14 +13,8 @@ use crate::{
 pub trait VolumeWrite {
     fn write_page(&mut self, pageidx: PageIdx, page: Page) -> Result<(), GraftErr>;
 
-    /// Soft truncates the Volume to the given `PageCount`.
-    ///
-    /// It's important to understand that this operation does not actually write
-    /// any pages to the Volume. It simply updates the page count.
-    ///
-    /// This means that truncation is soft. If you truncate to a smaller size
-    /// and then truncate to a larger size later, pages that were previously
-    /// hidden by the smaller page count will be visible again.
+    /// Resize without allocating pages. Shrinking permanently clears the
+    /// discarded suffix. Growing again exposes zeros until a page is written.
     fn soft_truncate(&mut self, page_count: PageCount) -> Result<(), GraftErr>;
 
     /// Commits what was written to the local store. The commit survives a crash
@@ -38,6 +32,7 @@ pub struct VolumeWriter {
     snapshot: Snapshot,
     /// The size of the volume when the writer was made.
     base_page_count: PageCount,
+    retained: PageCount,
     pages: BTreeMap<PageIdx, Page>,
 }
 
@@ -47,6 +42,7 @@ impl VolumeWriter {
             runtime,
             vid,
             base_page_count: snapshot.page_count,
+            retained: snapshot.page_count,
             snapshot,
             pages: Default::default(),
         }
@@ -67,6 +63,8 @@ impl VolumeRead for VolumeWriter {
             Ok(Page::EMPTY)
         } else if let Some(page) = self.pages.get(&pageidx) {
             Ok(page.clone())
+        } else if !self.retained.contains(pageidx) {
+            Ok(Page::EMPTY)
         } else {
             self.runtime.read_page(&self.snapshot, pageidx)
         }
@@ -82,6 +80,7 @@ impl VolumeWrite for VolumeWriter {
 
     fn soft_truncate(&mut self, page_count: PageCount) -> Result<(), GraftErr> {
         if page_count < self.page_count() {
+            self.retained = self.retained.min(page_count);
             self.pages.retain(|&k, _| page_count.contains(k));
         }
         self.snapshot.page_count = page_count;
@@ -94,9 +93,13 @@ impl VolumeWrite for VolumeWriter {
         // nothing, and enough to make the volume diverge from a remote that
         // it only lags behind. SQLite ends up here for a transaction that it
         // rolled back, or that had nothing to do.
-        if self.pages.is_empty() && page_count == self.base_page_count {
+        if self.pages.is_empty()
+            && page_count == self.base_page_count
+            && self.retained == self.base_page_count
+        {
             return Ok(VolumeReader::new(self.runtime, self.vid, self.snapshot));
         }
+        self.runtime.check_writable(&self.vid)?;
         let synced = self.runtime.syncs_local_commits();
         let snapshot = self.runtime.storage().read_write().commit_with(
             &self.vid,
@@ -104,6 +107,7 @@ impl VolumeWrite for VolumeWriter {
             page_count,
             self.pages,
             synced,
+            Some(self.retained),
         )?;
         Ok(VolumeReader::new(self.runtime, self.vid, snapshot))
     }

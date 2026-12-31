@@ -88,7 +88,8 @@ impl Client {
     ) -> Self {
         let signer = Arc::new(Signer::new(seed));
         let remote = Arc::new(s3_with_transport(store.clone()));
-        let builder = RuntimeBuilder::new(remote, storage.clone()).signer(signer.clone());
+        let builder =
+            RuntimeBuilder::legacy_fixture(remote, storage.clone()).signer(signer.clone());
         let runtime = configure(builder).build().unwrap();
         Self {
             storage,
@@ -549,7 +550,7 @@ fn nothing_is_written_without_a_valid_signature() {
     let created = Client::new(&store, &log, 1);
     // The first check of the store would write an object.
     let remote: Arc<Remote> = Arc::new(unprobed_s3(store.clone()));
-    let runtime = RuntimeBuilder::new(remote, created.storage.clone())
+    let runtime = RuntimeBuilder::legacy_fixture(remote, created.storage.clone())
         .signer(created.signer.clone())
         .build()
         .unwrap();
@@ -597,7 +598,7 @@ fn nothing_is_written_without_a_valid_signature() {
     assert!(!confused.is_pending());
 
     let remote = Arc::new(s3_with_transport(store.clone()));
-    let runtime = RuntimeBuilder::new(remote, client.storage.clone())
+    let runtime = RuntimeBuilder::legacy_fixture(remote, client.storage.clone())
         .build()
         .unwrap();
     let keyless = Client { runtime, ..client };

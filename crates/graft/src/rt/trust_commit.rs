@@ -44,7 +44,8 @@ pub(crate) enum TrustChange {
     Init,
     /// Make the log a signed one with these keys. The first is that of this
     /// client.
-    InitWith(InitialTrust),
+    InitWith(InitialTrust, crate::trust::payload::Succession),
+    Close,
     /// Change its keys or its policy.
     Ops(Vec<Op>),
     /// End the log, or say which one it continues. Only [`log_succeed`] and
@@ -61,10 +62,19 @@ impl TrustChange {
         let (kind, ops) = match self {
             Self::Init => (1, None),
             Self::Ops(ops) => (2, Some(ops.clone())),
-            Self::InitWith(InitialTrust { policy, keys }) => {
+            Self::Close => (5, None),
+            Self::InitWith(InitialTrust { policy, keys }, link) => {
                 let keys = keys.iter().cloned().map(Op::AddKey);
                 let policy = Op::SetPolicy(policy.clone());
-                (3, Some(std::iter::once(policy).chain(keys).collect()))
+                (
+                    3,
+                    Some(
+                        std::iter::once(policy)
+                            .chain(keys)
+                            .chain([Op::Succeed(link.clone())])
+                            .collect(),
+                    ),
+                )
             }
             Self::Succession(op) => (4, Some(vec![op.clone()])),
         };
@@ -78,7 +88,7 @@ impl TrustChange {
 
     /// Whether this makes a log a signed one.
     fn creates(&self) -> bool {
-        matches!(self, Self::Init | Self::InitWith(_))
+        matches!(self, Self::Init | Self::InitWith(..))
     }
 }
 
@@ -164,7 +174,7 @@ impl TrustRequest {
                 return Ok(outcome);
             }
 
-            let plan = match self.plan(ctx).await? {
+            let mut plan = match self.plan(ctx).await? {
                 Planned::Write(plan) => plan,
                 Planned::Unchanged { head } => {
                     let writer = ctx.storage.read_write();
@@ -176,6 +186,7 @@ impl TrustRequest {
                     });
                 }
             };
+            self.bind_state(ctx, &mut plan)?;
             let commit = sign_sealed(ctx.signer.as_deref(), plan.commit.clone(), &plan.signer);
             let commit = commit.await?;
             // The upload asks this too, but by then the commit is recorded, and
@@ -300,6 +311,109 @@ impl TrustRequest {
         }
     }
 
+    fn bind_state(&self, ctx: &RtCtx, plan: &mut TrustPlan) -> Result<()> {
+        use crate::core::commit::tree::State;
+        let reader = ctx.storage.read();
+        let c = &mut plan.commit;
+        let mut state = if let Some(lsn) = c.lsn.checked_prev() {
+            let old = reader
+                .get_commit(&self.log, lsn)?
+                .ok_or_else(|| LogicalErr::StoreContention { log: self.log.clone() })?;
+            let Some(tree) = old.tree else {
+                if ctx.config.legacy_fixture() {
+                    return Ok(());
+                }
+                return Err(crate::rt::tree::invalid("expected signed tree parent").into());
+            };
+            tree.inherited(old.page_count)
+        } else if let TrustChange::InitWith(_, link) = &self.change {
+            let mismatch = || LogicalErr::SuccessorMismatch {
+                log: link.log.clone(),
+                successor: self.log.clone(),
+            };
+            let old = reader
+                .get_commit(&link.log, link.through_lsn)?
+                .ok_or_else(mismatch)?;
+            let first = reader
+                .get_commit(&link.log, LSN::FIRST)?
+                .and_then(|c| c.tree)
+                .ok_or_else(mismatch)?;
+            let mut state = State::fork(&old, &first).ok_or_else(mismatch)?;
+            c.page_count = old.page_count;
+            state.predecessor = Some(link.clone().into());
+            let DecodedPayload::Genesis { anchor, genesis } = c.decode_trust()? else {
+                return Err(mismatch().into());
+            };
+            let mut trust = crate::trust::state::TrustState::from_genesis(anchor, c.lsn, &genesis)
+                .map_err(|_| mismatch())?;
+            trust.succeeds =
+                Some(crate::trust::state::Predecessor { log: link.clone(), base_lsn: LSN::FIRST });
+            c.trust_state = bytes::Bytes::copy_from_slice(&trust.digest());
+            state
+        } else {
+            let mut state = State::empty();
+            if matches!(self.change, TrustChange::Init) {
+                for volume in reader.iter_volumes() {
+                    let v = volume?;
+                    if v.remote == self.log
+                        && let Some(marker) = reader.get_commit(&v.local, LSN::FIRST)?
+                        && let Some(base) = marker.tree
+                    {
+                        c.page_count = marker.page_count;
+                        state = base;
+                        break;
+                    }
+                }
+            }
+            state
+        };
+        if let TrustChange::Succession(Op::Retire(link)) = &self.change {
+            // A root signing the retirement has both logs. Verify the same
+            // inheritance that followers will require before ending the old log.
+            let mismatch = || LogicalErr::SuccessorMismatch {
+                log: self.log.clone(),
+                successor: link.log.clone(),
+            };
+            let new = reader
+                .get_commit(&link.log, LSN::FIRST)?
+                .ok_or_else(mismatch)?;
+            let source = reader
+                .get_commit(&self.log, link.through_lsn)?
+                .ok_or_else(mismatch)?;
+            let first = reader
+                .get_commit(&self.log, LSN::FIRST)?
+                .and_then(|c| c.tree)
+                .ok_or_else(mismatch)?;
+            let mut expected = State::fork(&source, &first).ok_or_else(mismatch)?;
+            expected.predecessor = Some(
+                crate::trust::payload::Succession {
+                    log: self.log.clone(),
+                    anchor: reader
+                        .log_mode(&self.log)?
+                        .anchor()
+                        .copied()
+                        .ok_or_else(mismatch)?,
+                    ..link.clone()
+                }
+                .into(),
+            );
+            let proposed = new.tree.ok_or_else(mismatch)?;
+            expected.receipt = proposed.receipt.clone();
+            if proposed != expected
+                || new.page_count != source.page_count
+                || new.commit_hash.is_none()
+            {
+                return Err(mismatch().into());
+            }
+            state.successor_hash = new.commit_hash;
+        }
+        state.closed = matches!(self.change, TrustChange::Close);
+        c.tree = Some(state);
+        c.leaf_hashes_required = false;
+        *c = crate::trust::signer::seal(c.clone(), &plan.signer)?;
+        Ok(())
+    }
+
     async fn plan(&self, ctx: &RtCtx) -> Result<Planned> {
         let (storage, config) = (ctx.storage.clone(), ctx.config.clone());
         let (log, change) = (self.log.clone(), self.change.clone());
@@ -313,7 +427,8 @@ impl TrustRequest {
                     let upgrade = config.signing.upgrade_existing;
                     reader.plan_genesis(&log, initial, upgrade, required_from)
                 }
-                TrustChange::InitWith(initial) => {
+                TrustChange::Close => reader.plan_close(&log, signer),
+                TrustChange::InitWith(initial, _) => {
                     reader.plan_genesis(&log, Some(initial), false, required_from)
                 }
                 TrustChange::Ops(ops) => reader.plan_trust_ops(&log, &ops, signer),
@@ -349,6 +464,11 @@ impl TrustRequest {
             { "log": self.log }
         );
 
+        if !ctx.config.legacy_fixture() && fenced.commit().tree.is_none() {
+            return Err(
+                crate::rt::tree::invalid("pending trust commit predates state trees").into(),
+            );
+        }
         let sent = ctx.remote.put_commit_holding(fenced, guard.clone()).await;
 
         #[cfg(feature = "precept")]

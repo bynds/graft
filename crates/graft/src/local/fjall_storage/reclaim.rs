@@ -81,22 +81,71 @@ impl FjallStorage {
 }
 
 impl ReadGuard<'_> {
+    /// Traverse cached paths only. A cache miss stops marking below that
+    /// edge. It is never evidence that the corresponding database page is
+    /// empty. Without the parent the path already requires a remote fetch.
+    fn mark_tree(&self, c: &Commit, live: &mut HashSet<Bytes>) -> Result<()> {
+        use crate::core::state_tree::{Entry, Node};
+        let Some(state) = &c.tree else { return Ok(()) };
+        if state.repack
+            && let Some(key) = crate::rt::tree::proof_key(c)
+        {
+            live.insert(key);
+        }
+        let root = state.root(c.page_count);
+        live.insert(crate::rt::tree::hydration_key(&root));
+        let Some(reference) = root.reference else {
+            return Ok(());
+        };
+        let invalid = || LogicalErr::StateTree("invalid cached index during reclaim".into());
+        let pos = root.fanout.root(root.count).ok_or_else(invalid)?;
+        let mut stack = vec![(pos, reference.placement)];
+        while let Some((pos, hash)) = stack.pop() {
+            let key = Bytes::copy_from_slice(hash.as_bytes());
+            if !live.insert(key.clone()) {
+                continue;
+            }
+            let Some(bytes) = self.snapshot.get_owned(&self.ks().tree_cache, key)? else {
+                continue;
+            };
+            let node = Node::decode(&bytes, pos, hash).map_err(|_| invalid())?;
+            for (slot, entry) in node.entries().iter().enumerate() {
+                match entry {
+                    Some(Entry::Child { placement, .. }) => {
+                        stack.push((pos.child(slot).ok_or_else(invalid)?, *placement))
+                    }
+                    Some(Entry::Page { hash, .. }) => {
+                        live.insert(Bytes::copy_from_slice(hash.as_bytes()));
+                    }
+                    None => (),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The segments that any record names.
     ///
     /// Fails if a record cannot be read, as it may name one.
-    fn referenced_segments(&self) -> Result<HashSet<SegmentId>> {
+    fn referenced_segments(&self, live: &mut HashSet<Bytes>) -> Result<HashSet<SegmentId>> {
         let ks = self.ks();
         let mut referenced = HashSet::new();
         for stored in self.snapshot.iter(&ks.log).values() {
-            referenced.extend(segment_of(&stored?.header));
+            let c = stored?.header;
+            self.mark_tree(&c, live)?;
+            referenced.extend(segment_of(&c));
         }
         let decode = |bytes: Bytes| Commit::try_from_slice(bytes.into());
         for bytes in self.snapshot.iter(&ks.pending_push).values() {
-            referenced.extend(segment_of(&decode(bytes?)?));
+            let c = decode(bytes?)?;
+            self.mark_tree(&c, live)?;
+            referenced.extend(segment_of(&c));
         }
         // A trust commit has no pages today.
         for pending in self.snapshot.iter(&ks.pending_trust).values() {
-            referenced.extend(segment_of(&decode(pending?.bytes)?));
+            let c = decode(pending?.bytes)?;
+            self.mark_tree(&c, live)?;
+            referenced.extend(segment_of(&c));
         }
         Ok(referenced)
     }
@@ -133,7 +182,8 @@ impl ReadWriteGuard<'_> {
     /// one that nothing refers to, whatever became of the others.
     fn reclaim(self, batch_pages: usize) -> Result<ReclaimStats> {
         assert!(batch_pages > 0, "a batch removes something");
-        let referenced = self.read.referenced_segments()?;
+        let mut live = HashSet::new();
+        let referenced = self.read.referenced_segments(&mut live)?;
         let (storage, ks) = (self.read.storage, self.ks());
         let mut stats = ReclaimStats::default();
         let mut batch = storage.batch();
@@ -172,7 +222,20 @@ impl ReadWriteGuard<'_> {
             batched += 1;
             stats.pages += 1;
         }
-        if stats.pages > 0 {
+        for key in self.read.snapshot.iter(&ks.tree_cache).keys() {
+            let key = key?;
+            if live.contains(&key) {
+                continue;
+            }
+            if batched == batch_pages {
+                std::mem::replace(&mut batch, storage.batch()).commit()?;
+                batched = 0;
+                storage.during_sweep();
+            }
+            batch.batch.remove_typed(&ks.tree_cache, key);
+            batched += 1;
+        }
+        if batched > 0 {
             batch.commit_synced()?;
         }
         Ok(stats)

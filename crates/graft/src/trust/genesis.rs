@@ -167,7 +167,13 @@ pub fn verify_genesis<C: Borrow<Commit>, E: From<LogicalErr>>(
     }
 
     // The keys of the genesis authorise it: there is no state before it.
-    let state = TrustState::from_genesis(anchor, commit.lsn, &genesis).map_err(invalid)?;
+    let mut state = TrustState::from_genesis(anchor, commit.lsn, &genesis).map_err(invalid)?;
+    if let Some(link) = commit.tree.as_ref().and_then(|s| s.predecessor.clone()) {
+        state.succeeds = Some(super::state::Predecessor {
+            log: link.try_into().map_err(invalid)?,
+            base_lsn: LSN::FIRST,
+        });
+    }
     let signer = state.authorise(commit)?;
     state.verify_digest(commit)?;
     commit.verify_v2_signature(signer)?;
