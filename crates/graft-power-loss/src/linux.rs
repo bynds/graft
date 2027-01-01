@@ -47,6 +47,9 @@ enum Command {
         /// Write the image to this directory instead of checking it.
         #[arg(long)]
         keep: Option<PathBuf>,
+        /// Reopen a script's final image and fail disk changes after this many calls.
+        #[arg(long, conflicts_with = "keep")]
+        full_after: Option<u64>,
         #[command(flatten)]
         options: Options,
     },
@@ -160,12 +163,17 @@ pub fn main() -> ExitCode {
             run(&workload, &options.settings(exhaustive))
         }
         Command::Selftest { options } => selftest(&options.settings(false)),
-        Command::Replay { trace, cut, keep, options } => {
-            replay(&trace, cut, &options.settings(false), keep.as_deref()).map(|findings| {
-                println!("findings: {findings:#?}");
-                findings.is_empty()
-            })
-        }
+        Command::Replay { trace, cut, keep, full_after, options } => replay(
+            &trace,
+            cut,
+            &options.settings(false),
+            keep.as_deref(),
+            full_after,
+        )
+        .map(|findings| {
+            println!("findings: {findings:#?}");
+            findings.is_empty()
+        }),
         Command::Prepare { root, plan } => with_plan(&plan, |plan| {
             let script = script(&plan.script).ok_or("the script is unknown")?;
             workload::prepare(&root, &script, plan)
@@ -422,8 +430,12 @@ fn print_report(name: &str, trace: &Trace, report: &Report) {
             println!("    {finding}");
         }
         let trace = failure.trace.display();
+        let limit = failure
+            .full_after
+            .map(|n| format!(" --full-after {n}"))
+            .unwrap_or_default();
         println!(
-            "    repeat: graft-power-loss replay {trace} {}",
+            "    repeat: graft-power-loss replay {trace} {}{limit}",
             failure.cut
         );
     }

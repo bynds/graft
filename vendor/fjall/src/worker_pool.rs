@@ -115,7 +115,7 @@ impl WorkerPool {
                                 }
                                 Err(e) => {
                                     log::error!("Worker #{i} crashed: {e:?}");
-                                    poison_dart.poison();
+                                    poison_dart.poison_with(&e);
                                     return Err(e);
                                 }
                             }
@@ -337,7 +337,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
             // IMPORTANT: Poison before the journal is unlocked
             journal_manager
                 .rotate_journal(&mut journal_writer, seqno_map)
-                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+                .inspect_err(|e| task.keyspace.is_poisoned.poison_with(e))?;
 
             if journal_manager.disk_space_used()
                 >= ctx.supervisor.db_config.max_journaling_size_in_bytes
@@ -356,7 +356,7 @@ fn flush(ctx: &WorkerState, task: &crate::flush::Task) -> crate::Result<()> {
             // IMPORTANT: Poison before the journal is unlocked
             journal_writer
                 .persist(crate::PersistMode::SyncAll)
-                .inspect_err(|_| task.keyspace.is_poisoned.poison())?;
+                .inspect_err(|e| task.keyspace.is_poisoned.poison_with(e))?;
         }
 
         // IMPORTANT: A memtable that is sealed once the journal is unlocked can

@@ -378,15 +378,13 @@ impl Database {
         let mut journal_writer = self.supervisor.journal.get_writer()?;
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.is_poisoned.check()?;
 
         journal_writer.persist(mode).inspect_err(|e| {
             log::error!(
                 "flush failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
             );
-            self.is_poisoned.poison();
+            self.is_poisoned.poison_with(e);
         })?;
 
         Ok(())
@@ -1095,7 +1093,7 @@ impl Database {
                 &db.stats,
             ) {
                 log::error!("Inline maintenance failed during recovery: {e:?}");
-                db.is_poisoned.poison();
+                db.is_poisoned.poison_with(&e);
             }
         }
 

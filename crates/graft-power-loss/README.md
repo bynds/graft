@@ -121,6 +121,20 @@ create, rename or delete something. All others fail with `ENOSPC`, as `ptrace` c
 them do on x86-64. The store must open and show what it had, refuse every write if it says
 that it can only be read, and be as good as before when there is space again.
 
+For a script, the repeat command includes the number of changes allowed before
+the disk filled. For example, to allow the first 32 changes under the store during
+reopen and then check the store again with space available, run
+
+```text
+graft-power-loss replay target/power-loss/sync-commits-4ad750cc 702:strict:everything:sync --full-after 32
+```
+
+Use the trace and final cut from the report and a build that can read that store
+format. Without `--full-after`, replay checks the image with space available.
+The limit fixes the call count. Linux can schedule a flush worker differently
+on each run, so a different call can fail first. Replay reports an error if the
+run never reaches the limit.
+
 ## When it fails
 
 It prints each failure with a command that repeats it:

@@ -102,16 +102,14 @@ impl WriteBatch {
         let mut journal_writer = self.db.supervisor.journal.get_writer()?;
 
         // IMPORTANT: Check the poisoned flag after getting journal mutex, otherwise TOCTOU
-        if self.db.is_poisoned.is_poisoned() {
-            return Err(crate::Error::Poisoned);
-        }
+        self.db.is_poisoned.check()?;
 
         if self.is_empty() {
             // There is nothing to write, but the mode is for what was written before, too.
             if let Some(mode) = self.durability {
                 journal_writer
                     .persist(mode)
-                    .inspect_err(|_| self.db.is_poisoned.poison())?;
+                    .inspect_err(|e| self.db.is_poisoned.poison_with(e))?;
             }
             return Ok(());
         }
@@ -124,7 +122,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison_with(e);
             })?;
 
         if let Some(mode) = self.durability {
@@ -132,7 +130,7 @@ impl WriteBatch {
                 log::error!(
                     "persist failed, which is a FATAL, and possibly hardware-related, failure: {e:?}",
                 );
-                self.db.is_poisoned.poison();
+                self.db.is_poisoned.poison_with(e);
             })?;
         }
 

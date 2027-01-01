@@ -125,6 +125,7 @@ impl FromStr for Cut {
 #[derive(Debug, Clone)]
 pub struct Failure {
     pub cut: Cut,
+    pub full_after: Option<u64>,
     pub findings: Vec<String>,
     /// Where the trace is that the cut belongs to.
     pub trace: PathBuf,
@@ -264,6 +265,41 @@ fn explore_full(trace: &Trace, script: &Script, settings: &Settings) -> Result<R
         survival: Survival::Everything,
         phase: Phase::Sync,
     };
+    let image = disk.image(trace, cut.survival);
+    let found = check_full(
+        trace,
+        &image,
+        &progress,
+        settings,
+        full::Limits::Sample(settings.points.unwrap_or(1000)),
+    )?;
+    let mut report = Report {
+        states: found.runs,
+        checked: found.runs,
+        failed: found.failures.len(),
+        ..Report::default()
+    };
+    if !found.failures.is_empty() {
+        let kept = keep_trace(trace, None, settings)?;
+        for (after, finding) in found.failures {
+            report.failures.push(Failure {
+                cut,
+                full_after: Some(after),
+                findings: vec![finding],
+                trace: kept.clone(),
+            });
+        }
+    }
+    Ok(report)
+}
+
+fn check_full(
+    trace: &Trace,
+    image: &Image,
+    progress: &Progress,
+    settings: &Settings,
+    limits: full::Limits,
+) -> Result<full::Report> {
     let dir = tempfile::tempdir_in(&settings.work)?;
     let plan = dir.path().join("plan.json");
     fs::write(&plan, serde_json::to_vec(&trace.plan)?)?;
@@ -274,27 +310,11 @@ fn explore_full(trace: &Trace, script: &Script, settings: &Settings) -> Result<R
     };
     let check = |dir: &Path| {
         fs::create_dir(dir.join("root/tmp"))?;
-        let case = serde_json::to_vec(&progress.case(trace, cut.phase))?;
+        let case = serde_json::to_vec(&progress.case(trace, Phase::Sync))?;
         fs::write(dir.join("root/case.json"), case)?;
         check_dir(&dir.join("root"))
     };
-    let image = disk.image(trace, cut.survival);
-    let limit = settings.points.unwrap_or(1000);
-    let found = full::explore(&image, &settings.work, limit, command, check)?;
-    let mut report = Report {
-        states: found.runs,
-        checked: found.runs,
-        failed: found.failures.len(),
-        ..Report::default()
-    };
-    if !found.failures.is_empty() {
-        report.failures.push(Failure {
-            cut,
-            findings: found.failures,
-            trace: keep_trace(trace, None, settings)?,
-        });
-    }
-    Ok(report)
+    full::explore(image, &settings.work, limits, command, check)
 }
 
 /// Kills the process of the workload, has another one open what it left, and cuts the
@@ -336,6 +356,7 @@ fn explore_kill(
                 failed: 1,
                 failures: vec![Failure {
                     cut,
+                    full_after: None,
                     findings: vec![format!("after a kill: {err}")],
                     trace: keep_trace(trace, None, settings)?,
                 }],
@@ -385,7 +406,12 @@ fn explore_recovery(
             let kept = keep_trace(trace, None, settings)?;
             return Ok(Report {
                 failed: 1,
-                failures: vec![Failure { cut, findings, trace: kept }],
+                failures: vec![Failure {
+                    cut,
+                    full_after: None,
+                    findings,
+                    trace: kept,
+                }],
                 ..Report::default()
             });
         }
@@ -581,7 +607,12 @@ fn explore_trace(
         let kept = keep_trace(trace, parent.as_ref(), settings)?;
         let failures = failures.into_iter().take(KEPT_FAILURES);
         report.failures = failures
-            .map(|(cut, findings)| Failure { cut, findings, trace: kept.clone() })
+            .map(|(cut, findings)| Failure {
+                cut,
+                full_after: None,
+                findings,
+                trace: kept.clone(),
+            })
             .collect();
     }
     Ok(report)
@@ -666,8 +697,21 @@ pub fn replay(
     cut: Cut,
     settings: &Settings,
     keep: Option<&Path>,
+    full_after: Option<u64>,
 ) -> Result<Vec<String>> {
     let trace = Trace::load(dir)?;
+    if full_after.is_some()
+        && (!full::IS_SUPPORTED
+            || trace.plan.script == crate::engine::NAME
+            || cut.point != trace.events.len()
+            || cut.phase != Phase::Sync
+            || cut.metadata != Metadata::Strict
+            || cut.survival != Survival::Everything)
+    {
+        return Err(
+            "--full-after requires a final strict:everything:sync script cut on x86-64".into(),
+        );
+    }
     if trace.plan.script == crate::engine::NAME {
         return crate::engine::replay(dir, &trace, cut, keep);
     }
@@ -681,6 +725,14 @@ pub fn replay(
         (progress.marks, progress.durable) = serde_json::from_slice(&parent)?;
     }
     let image = disk.image(&trace, cut.survival);
+    if let Some(n) = full_after {
+        let report = check_full(&trace, &image, &progress, settings, full::Limits::After(n))?;
+        return Ok(report
+            .failures
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect());
+    }
     let case = progress.case(&trace, cut.phase);
     if let Some(keep) = keep {
         fs::create_dir_all(keep)?;
